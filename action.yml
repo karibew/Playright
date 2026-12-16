@@ -1,5 +1,5 @@
 name: Setup PlayRight
-description: Install PlayRight CLI and @crewkit/playright SDK with SHA256 verification, browser caching, and optional test execution.
+description: Install PlayRight CLI and @crewkit/playright SDK with SHA256 verification, browser caching, optional test execution (audit, impacted, mock, matrix, quarantine), and GitHub Step Summary publishing.
 author: Karibew
 
 branding:
@@ -8,7 +8,7 @@ branding:
 
 inputs:
   version:
-    description: PlayRight version to install ("latest", "v0.3.17", or "0.3.17").
+    description: PlayRight version to install ("latest", "v1.4.0", or "1.4.0").
     required: false
     default: latest
   cache-browsers:
@@ -20,11 +20,39 @@ inputs:
     required: false
     default: "false"
   run:
-    description: Optional arguments passed directly to `playright test` (e.g. "--reporter=github" or "--shard=1/4"). Leave empty to only set up PlayRight.
+    description: Optional arguments passed directly to `playright test` (e.g. "--reporter=github" or "--shard=1/4"). Leave empty to only set up PlayRight (unless another test flag input is set).
     required: false
     default: ""
+  audit:
+    description: Optional quality gates passed to `playright test --audit` (e.g. "all", "a11y,perf,security").
+    required: false
+    default: ""
+  impacted:
+    description: Run only tests impacted by git changes (`--impacted`, "true" or "false").
+    required: false
+    default: "false"
+  base-ref:
+    description: Optional base git ref passed to `--base` when `impacted` is "true" (e.g. "origin/main").
+    required: false
+    default: ""
+  mock:
+    description: Optional deterministic network mock vault mode (`--mock`, e.g. "auto", "replay", "record", "off").
+    required: false
+    default: ""
+  matrix:
+    description: Optional cross-viewport/theme/engine matrix spec (`--matrix`, e.g. "default" or "desktop,mobile x light,dark x chromium").
+    required: false
+    default: ""
+  quarantine:
+    description: Enable flake quarantine mode (`--quarantine`, "true" or "false").
+    required: false
+    default: "false"
+  step-summary:
+    description: Publish `playright ci-summary --step-summary` Markdown report to `$GITHUB_STEP_SUMMARY` after tests ("true" or "false").
+    required: false
+    default: "true"
   working-directory:
-    description: Working directory for running `playright test` when `run` is set.
+    description: Working directory for running `playright test` and `playright ci-summary`.
     required: false
     default: "."
   github-token:
@@ -34,7 +62,7 @@ inputs:
 
 outputs:
   version:
-    description: Resolved PlayRight release version tag (e.g. v0.3.17).
+    description: Resolved PlayRight release version tag (e.g. v1.4.0).
     value: ${{ steps.install.outputs.version }}
   binary-path:
     description: Absolute path to the installed `playright` binary.
@@ -68,24 +96,68 @@ runs:
       if: ${{ inputs.install-browsers == 'true' }}
       shell: bash
       env:
-        PLAYRIGHT_BIN: ${{ steps.install.outputs.binary-path }}
+        PLAYRIGHT_ACTION_BIN: ${{ steps.install.outputs.binary-path }}
       run: |
         set -euo pipefail
-        "$PLAYRIGHT_BIN" install chromium
+        "$PLAYRIGHT_ACTION_BIN" install chromium
 
     - name: Run PlayRight tests
-      if: ${{ inputs.run != '' }}
+      if: ${{ inputs.run != '' || inputs.audit != '' || inputs.impacted == 'true' || inputs.mock != '' || (inputs.matrix != '' && inputs.matrix != 'false') || inputs.quarantine == 'true' }}
       shell: bash
       env:
-        PLAYRIGHT_BIN: ${{ steps.install.outputs.binary-path }}
-        PLAYRIGHT_RUN_ARGS: ${{ inputs.run }}
-        PLAYRIGHT_WORKDIR: ${{ inputs.working-directory }}
+        PLAYRIGHT_ACTION_BIN: ${{ steps.install.outputs.binary-path }}
+        PLAYRIGHT_ACTION_RUN_ARGS: ${{ inputs.run }}
+        PLAYRIGHT_ACTION_AUDIT: ${{ inputs.audit }}
+        PLAYRIGHT_ACTION_IMPACTED: ${{ inputs.impacted }}
+        PLAYRIGHT_ACTION_BASE_REF: ${{ inputs.base-ref }}
+        PLAYRIGHT_ACTION_MOCK: ${{ inputs.mock }}
+        PLAYRIGHT_ACTION_MATRIX: ${{ inputs.matrix }}
+        PLAYRIGHT_ACTION_QUARANTINE: ${{ inputs.quarantine }}
+        PLAYRIGHT_ACTION_WORKDIR: ${{ inputs.working-directory }}
       run: |
         set -euo pipefail
-        cd -- "$PLAYRIGHT_WORKDIR"
-        if command -v python3 >/dev/null 2>&1; then
-          python3 -c 'import os, shlex; bin_path = os.environ["PLAYRIGHT_BIN"]; os.execvp(bin_path, [bin_path, "test", *shlex.split(os.environ["PLAYRIGHT_RUN_ARGS"])])'
+        cd -- "$PLAYRIGHT_ACTION_WORKDIR"
+        extra_args=()
+        if [ -n "$PLAYRIGHT_ACTION_AUDIT" ]; then
+          extra_args+=("--audit=$PLAYRIGHT_ACTION_AUDIT")
+        fi
+        if [ "$PLAYRIGHT_ACTION_IMPACTED" = "true" ]; then
+          extra_args+=("--impacted")
+          if [ -n "$PLAYRIGHT_ACTION_BASE_REF" ]; then
+            extra_args+=("--base=$PLAYRIGHT_ACTION_BASE_REF")
+          fi
+        fi
+        if [ -n "$PLAYRIGHT_ACTION_MOCK" ]; then
+          extra_args+=("--mock=$PLAYRIGHT_ACTION_MOCK")
+        fi
+        if [ -n "$PLAYRIGHT_ACTION_MATRIX" ] && [ "$PLAYRIGHT_ACTION_MATRIX" != "false" ]; then
+          if [ "$PLAYRIGHT_ACTION_MATRIX" = "true" ] || [ "$PLAYRIGHT_ACTION_MATRIX" = "default" ]; then
+            extra_args+=("--matrix")
+          else
+            extra_args+=("--matrix=$PLAYRIGHT_ACTION_MATRIX")
+          fi
+        fi
+        if [ "$PLAYRIGHT_ACTION_QUARANTINE" = "true" ]; then
+          extra_args+=("--quarantine")
+        fi
+        if [ -n "$PLAYRIGHT_ACTION_RUN_ARGS" ] && command -v python3 >/dev/null 2>&1; then
+          python3 -I -c 'import os, shlex, sys; bin_path = os.environ["PLAYRIGHT_ACTION_BIN"]; os.execvp(bin_path, [bin_path, "test", *shlex.split(os.environ["PLAYRIGHT_ACTION_RUN_ARGS"]), *sys.argv[1:]])' ${extra_args[@]+"${extra_args[@]}"}
+        elif [ -n "$PLAYRIGHT_ACTION_RUN_ARGS" ]; then
+          read -r -a run_args <<< "$PLAYRIGHT_ACTION_RUN_ARGS"
+          exec "$PLAYRIGHT_ACTION_BIN" test ${run_args[@]+"${run_args[@]}"} ${extra_args[@]+"${extra_args[@]}"}
         else
-          read -r -a args <<< "$PLAYRIGHT_RUN_ARGS"
-          exec "$PLAYRIGHT_BIN" test "${args[@]}"
+          exec "$PLAYRIGHT_ACTION_BIN" test ${extra_args[@]+"${extra_args[@]}"}
+        fi
+
+    - name: Publish GitHub Step Summary
+      if: ${{ always() && inputs.step-summary == 'true' && (inputs.run != '' || inputs.audit != '' || inputs.impacted == 'true' || inputs.mock != '' || (inputs.matrix != '' && inputs.matrix != 'false') || inputs.quarantine == 'true') && steps.install.outputs.binary-path != '' }}
+      shell: bash
+      env:
+        PLAYRIGHT_ACTION_BIN: ${{ steps.install.outputs.binary-path }}
+        PLAYRIGHT_ACTION_WORKDIR: ${{ inputs.working-directory }}
+      run: |
+        set -euo pipefail
+        cd -- "$PLAYRIGHT_ACTION_WORKDIR"
+        if [ -d "test-results" ]; then
+          "$PLAYRIGHT_ACTION_BIN" ci-summary test-results --step-summary || true
         fi

@@ -1,4 +1,5 @@
 mod blob_report;
+mod ci_summary_cmd;
 mod client;
 mod compare_cmd;
 mod explore_cmd;
@@ -267,6 +268,31 @@ struct CompareArgs {
     ignore_flaky: bool,
 }
 
+#[derive(Args)]
+struct CiSummaryArgs {
+    /// Test results directory (or results.json file; default: test-results)
+    #[arg(default_value = "test-results")]
+    results_dir: std::path::PathBuf,
+    /// Optional baseline run directory or results.json for regression comparison
+    #[arg(long, value_name = "BASE_DIR")]
+    base: Option<std::path::PathBuf>,
+    /// Custom heading for the PR / Step Summary report
+    #[arg(long, value_name = "TITLE")]
+    title: Option<String>,
+    /// Output PR-ready Markdown report
+    #[arg(long)]
+    markdown: bool,
+    /// Write report output atomically (0600, symlink-safe) to this path
+    #[arg(long, value_name = "PATH")]
+    out: Option<std::path::PathBuf>,
+    /// Append Markdown summary to $GITHUB_STEP_SUMMARY when set (symlink-safe)
+    #[arg(long)]
+    step_summary: bool,
+    /// Exit with code 1 when failed tests or regressions are detected
+    #[arg(long)]
+    fail_on_regression: bool,
+}
+
 #[derive(Subcommand)]
 #[allow(clippy::large_enum_variant)]
 enum Subcommands {
@@ -469,6 +495,8 @@ enum Subcommands {
     },
     /// Compare two PlayRight test runs across status, duration, a11y, perf, security, and visual diffs
     Compare(Box<CompareArgs>),
+    /// Generate a redacted PR & GitHub Step Summary from test, audit, visual, and heal artifacts
+    CiSummary(Box<CiSummaryArgs>),
     /// Inspect flake history, flake scores, first-flaky commits, and manage test quarantine
     Flakes {
         /// Maximum number of flaky tests to display (when no subcommand is given)
@@ -1120,6 +1148,7 @@ async fn real_main() -> anyhow::Result<()> {
             | Subcommands::ShowTrace { .. }
             | Subcommands::Review { .. }
             | Subcommands::Compare(_)
+            | Subcommands::CiSummary(_)
             | Subcommands::Flakes { .. }
             | Subcommands::Mock { .. }
             | Subcommands::Generate {
@@ -1657,6 +1686,32 @@ async fn real_main() -> anyhow::Result<()> {
         return Ok(());
     }
 
+    if let Subcommands::CiSummary(ci_args) = cli.command {
+        let CiSummaryArgs {
+            results_dir,
+            base,
+            title,
+            markdown,
+            out,
+            step_summary,
+            fail_on_regression,
+        } = *ci_args;
+        let code = ci_summary_cmd::run_ci_summary_command(ci_summary_cmd::CiSummaryOpts {
+            results_dir,
+            base,
+            title,
+            json: cli.json,
+            markdown,
+            out,
+            step_summary,
+            fail_on_regression,
+        })?;
+        if code != 0 {
+            std::process::exit(code);
+        }
+        return Ok(());
+    }
+
     if let Subcommands::Mock { action } = cli.command {
         let code = mock_cmd::run_mock_command(action, cli.json)?;
         if code != 0 {
@@ -2109,6 +2164,7 @@ async fn real_main() -> anyhow::Result<()> {
         | Subcommands::ShowTrace { .. }
         | Subcommands::Review { .. }
         | Subcommands::Compare(_)
+        | Subcommands::CiSummary(_)
         | Subcommands::Flakes { .. }
         | Subcommands::Mock { .. }
         | Subcommands::Explore { .. }
@@ -2659,6 +2715,54 @@ mod tests {
                 assert!(c.ignore_flaky);
             }
             _ => panic!("expected Subcommands::Compare"),
+        }
+    }
+
+    #[test]
+    fn cli_parses_ci_summary_flags_and_defaults() {
+        let defaults = Cli::try_parse_from(["playright", "ci-summary"])
+            .expect("parse ci-summary defaults");
+        match defaults.command {
+            Subcommands::CiSummary(c) => {
+                assert_eq!(c.results_dir, std::path::PathBuf::from("test-results"));
+                assert!(c.base.is_none());
+                assert!(c.title.is_none());
+                assert!(!c.markdown);
+                assert!(c.out.is_none());
+                assert!(!c.step_summary);
+                assert!(!c.fail_on_regression);
+            }
+            _ => panic!("expected Subcommands::CiSummary"),
+        }
+
+        let parsed = Cli::try_parse_from([
+            "playright",
+            "ci-summary",
+            "head-results",
+            "--base",
+            "base-results",
+            "--title",
+            "Nightly Suite",
+            "--json",
+            "--markdown",
+            "--out",
+            "summary.md",
+            "--step-summary",
+            "--fail-on-regression",
+        ])
+        .expect("parse ci-summary flags");
+        assert!(parsed.json);
+        match parsed.command {
+            Subcommands::CiSummary(c) => {
+                assert_eq!(c.results_dir, std::path::PathBuf::from("head-results"));
+                assert_eq!(c.base, Some(std::path::PathBuf::from("base-results")));
+                assert_eq!(c.title.as_deref(), Some("Nightly Suite"));
+                assert!(c.markdown);
+                assert_eq!(c.out, Some(std::path::PathBuf::from("summary.md")));
+                assert!(c.step_summary);
+                assert!(c.fail_on_regression);
+            }
+            _ => panic!("expected Subcommands::CiSummary"),
         }
     }
 

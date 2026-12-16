@@ -135,6 +135,17 @@ playright compare base-results/ head-results/ --markdown --out diff.md --fail-on
 playright compare base/results.json head/results.json --json --ignore-flaky
 ```
 
+### `playright ci-summary`
+
+Offline PR & GitHub Step Summary generator (no daemon required) that aggregates `results.json`, `playright-audit.json` (plus per-test audit attachments), `.playright-visual.json`, `.playright-heal.json`, and an optional `--base <base_dir>` regression comparison into a single secret-redacted report:
+
+- **Outputs & CI Integration**: Emits terminal, camelCase `--json` (`CiSummaryReport`), or PR-ready `--markdown`. Pass `--out <path>` for atomic `0600` writes (symlink-rejected), `--step-summary` to append Markdown to `$GITHUB_STEP_SUMMARY` (symlink-rejected via `symlink_metadata` + `O_NOFOLLOW`), and `--fail-on-regression` to exit `1` on failed tests, regressions, or audit violations.
+
+```bash
+playright ci-summary test-results --base base-results --markdown --step-summary --fail-on-regression
+playright ci-summary test-results --json --out ci-summary.json
+```
+
 ### `playright merge-reports`
 
 Combines `blob` report archives from sharded CI runs offline into one or more final reports:
@@ -181,6 +192,7 @@ playright export-test tests/checkout.spec.ts --name "completes checkout" [--no-a
 | `daemon` | `playright daemon start\|stop\|restart\|logs\|connect` | Explicit daemon lifecycle, `--listen <host:port>` authenticated remote TCP mode, and `connect ssh://user@host`. |
 | `review` | `playright review [path] [--host] [--port] [--no-open] [--json]` | Interactive visual diff & Matrix Grid studio with atomic undo backups. |
 | `compare` | `playright compare <base> <head> [--json] [--markdown] [--out <path>] [--fail-on-regression] [--perf-threshold-pct 15] [--duration-threshold-pct 25] [--min-duration-delta-ms 100] [--ignore-flaky]` | Unified regression diff engine across status, duration, CWV perf, WCAG a11y, passive security & visual diffs with secret redaction. |
+| `ci-summary` | `playright ci-summary [results_dir] [--base <base_dir>] [--title <title>] [--json] [--markdown] [--out <path>] [--step-summary] [--fail-on-regression]` | Offline PR & `$GITHUB_STEP_SUMMARY` aggregator for results, audits, visual diffs, self-healing suggestions & optional `--base` diff. |
 | `flakes` | `playright flakes [report\|quarantine\|unquarantine\|list-quarantine\|reset] [--limit N] [--all] [--json]` | Inspect `.playright/history.jsonl` flake scores (0–100), `first_flaky_sha`, and `.playright/quarantine.json`. |
 | `fix` | `playright fix [path] [--apply] [--dry-run] [--min-confidence 0.7] [--json]` | Preview or apply confidence-scored self-healing locator patches from `.playright-heal.json`. |
 | `mock` | `playright mock <list\|inspect\|verify\|clean> [--mock-dir <path>] [--json]` | Inspect `.playright/mocks/` vaults and run automated secret-leak verification (`verify`). |

@@ -56,12 +56,12 @@ Verified with `astack map` (Phase 8B engine, 512 KiB limit for JS/TS/Rust/Swift)
 - SDK build & CLI shim: `packages/test/scripts/build.mjs`, `packages/test/scripts/pack-npm.mjs`, `packages/test/bin/playright.mjs`, `packages/test/index.ts`.
 - Tests: `packages/test/tests/aria-snapshot-files.test.ts`, `packages/test/tests/expect-extend-merge.test.ts`, `packages/test/tests/expect-generic-matchers.test.ts`, `crates/playright-cli/tests/phase2_acceptance.rs`, `crates/playright-cli/tests/blob_merge_reports.rs`, `crates/playright-cli/tests/reporters_list_github.rs`.
 
-## F-009 · Built-in Quality Gates & Unified Regression Comparison (v0.6.0, v1.1.0)
+## F-009 · Built-in Quality Gates, Regression Diff & CI Summary (v0.6.0, v1.1.0, v1.4.0)
 - Accessibility (16 WCAG 2.1 rules), Performance budgets (CWV CLS/LCP/FCP/TTFB), Passive Security audit (8 checks), Secret redaction:
   `packages/test/src/audits/index.ts`, `packages/test/src/audits/a11y.ts`, `packages/test/src/audits/perf.ts`, `packages/test/src/audits/security.ts`, `packages/test/src/audits/redact.ts`.
 - CLI `--audit` integration: `crates/playright-cli/src/test_runner.rs`, `packages/test/src/worker.ts`.
-- Unified regression diff engine (`playright compare <base> <head>`, `v1.1.0`): `crates/playright-cli/src/compare_cmd.rs`.
-- Tests: `packages/test/tests/audits.test.ts`, `trials/realistic-suite/tests/quality-gates.spec.ts`, `crates/playright-cli/tests/compare_runs.rs`.
+- Unified regression diff engine (`playright compare <base> <head>`, `v1.1.0`) & offline CI/PR summary (`playright ci-summary`, `v1.4.0`): `crates/playright-cli/src/compare_cmd.rs`, `crates/playright-cli/src/ci_summary_cmd.rs`.
+- Tests: `packages/test/tests/audits.test.ts`, `trials/realistic-suite/tests/quality-gates.spec.ts`, `crates/playright-cli/tests/compare_runs.rs`, `crates/playright-cli/tests/ci_summary.rs`.
 
 ## F-010 · Flake Diagnosis, History, Quarantine & Watch Mode (v0.4.0, v0.6.1)
 - 8-category flake diagnosis: `crates/playright-cli/src/flake_diagnosis.rs`.
