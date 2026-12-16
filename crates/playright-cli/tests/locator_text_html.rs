@@ -280,8 +280,11 @@ test('allTextContents returns textContent of all matches without waiting or stri
 test('allInnerTexts returns rendered innerText of all matches without waiting or strict mode', async ({ page }) => {
   await page.goto('/');
 
+  // WebKit can include a trailing newline on the first list item. Preserve native innerText.
+  const first = await page.evaluate(() => document.querySelector<HTMLElement>('#items li.item')!.innerText);
+  expect(first.trim()).toBe('Alpha');
   expect(await page.locator('#items li.item').allInnerTexts()).toEqual([
-    'Alpha',
+    first,
     'BETA',
     '',
   ]);
