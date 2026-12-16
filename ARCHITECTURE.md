@@ -428,7 +428,7 @@ Each limit in `config.toml` is optional. The collector removes expired items fir
 
 ---
 
-## 7. Post-Phase 3 Subsystems (v0.4.0–v1.1.0)
+## 7. Post-Phase 3 Subsystems (v0.4.0–v1.2.0)
 
 Subsequent releases extend the core daemon, CLI, and `@crewkit/playright` SDK with nine modular subsystems while preserving the single-daemon architecture, `0600` private storage, and zero-`innerHTML` local UI contracts:
 
@@ -476,3 +476,7 @@ Subsequent releases extend the core daemon, CLI, and `@crewkit/playright` SDK wi
 - `playright compare <base> <head>` compares two result directories (auto-loading `results.json`, root/per-test `playright-audit.json`, and `.playright-visual.json`) or two `results.json` files keyed by canonical test ID (`file :: title [project]`).
 - Detects status regressions, fixed/added/removed tests, flaky transitions (`--ignore-flaky`), duration regressions (`--duration-threshold-pct` default `25.0`, `--min-duration-delta-ms` default `100`, guarded against `base == 0`/NaN/Inf), WCAG a11y and passive security diffs, CWV performance regressions (`--perf-threshold-pct` default `15.0`, CLS delta `>= +0.05`), and visual diffs.
 - Scrubs all URLs, error messages, and audit findings via `trace_viewer::redact_ai_prompt_secrets`; writes `--out <path>` atomically with `0600` permissions and symlink rejection; emits terminal, camelCase `--json` (`CompareReport`), or PR-ready `--markdown` output with `--fail-on-regression` exit-code gating.
+
+### 7.11 Mission Control v2 (`crates/playright-cli/src/watch.rs`)
+- `playright watch` serves a loopback-only, zero-`innerHTML` web dashboard (`Content-Security-Policy`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`) protected by a loopback `Host` DNS-rebinding guard (`403`), mandatory per-session bearer auth (`X-PlayRight-Token` / `pr_watch_tok` cookie: `401` missing, `403` invalid), same-origin `Origin` checks + `Content-Type: application/json` (`415`) on `POST`, and `validate_session_id` (`400`).
+- Provides live takeover and inspection endpoints: `POST /api/navigate` (strict `http://`/`https://` validation), `POST /api/press` (bounded 1..=64 char key), `POST /api/pin` & `POST /api/unpin` (`Command::SetPinned`), `GET /api/console` & `GET /api/network` (redacted via `redact_ai_prompt_secrets`), and `POST /api/export-test` (`Command::ExportTest`, redacted `@crewkit/playright` spec), alongside existing `/api/overview`, `/api/session`, `/api/frame`, `/api/ai-prompt`, and `/api/action`.

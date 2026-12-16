@@ -46,8 +46,8 @@ Verified with `astack map` (Phase 8B engine, 512 KiB limit for JS/TS/Rust/Swift)
 ## F-007 · CLI Entry Point, MCP Server & Interactive Modes
 - CLI command dispatch, UDS/TCP client, session ID resolution, output formatting: `crates/playright-cli/src/main.rs`, `crates/playright-cli/src/client.rs`, `crates/playright-cli/src/session_id.rs`, `crates/playright-cli/src/format.rs`, `crates/playright-cli/src/init_cmd.rs`, `crates/playright-cli/src/setup_cmd.rs`.
 - Multi-session / multi-tab stdio MCP server (`playright mcp`, 17 tools): `crates/playright-cli/src/mcp_server.rs`.
-- Interactive debugging, Mission Control watch, UI mode, Time-Travel trace viewer & redacted "Copy Prompt for AI" (`v0.9.0`), headful recorder: `crates/playright-cli/src/watch.rs`, `crates/playright-cli/src/ui_mode.rs`, `crates/playright-cli/src/trace_viewer.rs`, `crates/playright-cli/src/headful.rs`, `crates/playright-cli/src/recorder_init.js`.
-- Tests: `crates/playright-cli/tests/mcp_server.rs`, `crates/playright-cli/tests/ui_debug_pause.rs`, `crates/playright-cli/tests/tracing.rs`.
+- Interactive debugging, Mission Control v2 watch (`v1.2.0`), UI mode, Time-Travel trace viewer & redacted "Copy Prompt for AI" (`v0.9.0`), headful recorder: `crates/playright-cli/src/watch.rs`, `crates/playright-cli/src/ui_mode.rs`, `crates/playright-cli/src/trace_viewer.rs`, `crates/playright-cli/src/headful.rs`, `crates/playright-cli/src/recorder_init.js`.
+- Tests: `crates/playright-cli/tests/mcp_server.rs`, `crates/playright-cli/tests/ui_debug_pause.rs`, `crates/playright-cli/tests/tracing.rs`, `crates/playright-cli/tests/watch_mission_control.rs`.
 
 ## F-008 · Test Runner, Reporters & `@crewkit/playright` SDK
 - Rust test coordinator (including `--matrix` expansion, `v0.8.0`), HTML/blob/merge reporters: `crates/playright-cli/src/test_runner.rs`, `crates/playright-cli/src/html_reporter.rs`, `crates/playright-cli/src/blob_report.rs`.
