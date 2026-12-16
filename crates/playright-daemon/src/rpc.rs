@@ -2281,24 +2281,22 @@ async fn dispatch_command(
                         false,
                     ));
                 }
-                let force = matches!(
-                    action,
-                    LocatorActionKind::Click { force: true, .. }
-                        | LocatorActionKind::Check { force: true }
-                        | LocatorActionKind::Uncheck { force: true }
-                        | LocatorActionKind::Hover { force: true, .. }
-                        | LocatorActionKind::ScrollIntoView
-                        | LocatorActionKind::Focus
-                        | LocatorActionKind::Blur
-                        | LocatorActionKind::Tap { force: true, .. }
-                        | LocatorActionKind::SelectText { force: true }
-                        | LocatorActionKind::SetInputFiles { .. }
-                        | LocatorActionKind::DragTo { force: true, .. }
-                );
                 let mode = match action {
                     LocatorActionKind::Press { .. } => LocatorMode::Keyboard,
-                    _ => LocatorMode::Pointer { force },
+                    LocatorActionKind::Click { force: true, .. }
+                    | LocatorActionKind::Check { force: true }
+                    | LocatorActionKind::Uncheck { force: true }
+                    | LocatorActionKind::Hover { force: true, .. }
+                    | LocatorActionKind::ScrollIntoView
+                    | LocatorActionKind::Focus
+                    | LocatorActionKind::Blur
+                    | LocatorActionKind::Tap { force: true, .. }
+                    | LocatorActionKind::SelectText { force: true }
+                    | LocatorActionKind::SetInputFiles { .. }
+                    | LocatorActionKind::DragTo { force: true, .. } => LocatorMode::Pointer { force: true },
+                    _ => LocatorMode::Pointer { force: false },
                 };
+                let force = matches!(mode, LocatorMode::Pointer { force: true });
                 let ap = live
                     .page
                     .resolve_strict_locator_for_action(&locator, mode, timeout)
@@ -2871,6 +2869,7 @@ async fn dispatch_command(
                             false,
                         ));
                     }
+                    let jpeg_quality = quality.unwrap_or(80);
                     let parsed_mask_color = match mask_color.as_deref() {
                         Some(color) => parse_css_color(color).map_err(|e| {
                             CodedAppError::simple(ErrorCode::InvalidRequest, e.to_string(), false)
@@ -2940,7 +2939,7 @@ async fn dispatch_command(
                                 && scale == playright_protocol::ScreenshotScale::Device
                             {
                                 if let Some(data) = live.page
-                                    .capture_trace_jpeg(quality.unwrap_or(80))
+                                    .capture_trace_jpeg(jpeg_quality)
                                     .await
                                     .map_err(CodedAppError::from_engine)?
                                 {
@@ -3043,7 +3042,7 @@ async fn dispatch_command(
                         playright_protocol::ScreenshotImageType::Png => ScreenshotEncoding::Png,
                         playright_protocol::ScreenshotImageType::Jpeg => {
                             ScreenshotEncoding::Jpeg {
-                                quality: quality.unwrap_or(80),
+                                quality: jpeg_quality,
                             }
                         }
                     };
