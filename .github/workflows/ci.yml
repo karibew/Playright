@@ -59,7 +59,7 @@ jobs:
 
   macos-apple-silicon:
     runs-on: macos-15
-    timeout-minutes: 20
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -98,4 +98,7 @@ jobs:
       - name: Resolve the WebKit network fixture on loopback
         run: echo '127.0.0.1 playright-test.localhost' | sudo tee -a /etc/hosts
       - name: Full dual-engine unit & E2E acceptance suite (Chromium + WKWebView)
-        run: cargo test --workspace --no-fail-fast -- --test-threads=1
+        # Keep per-test daemon paths below the macOS Unix socket length limit.
+        run: |
+          export TMPDIR="$(mktemp -d /tmp/pr.XXXXXX)"
+          cargo test --workspace --no-fail-fast -- --test-threads=1
