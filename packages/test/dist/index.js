@@ -12698,10 +12698,10 @@ class BrowserContextImpl {
       await child.registerExposedBinding(name, entry.callback, entry.needsHandle, true);
     }
     this.attachAllForwardersToPage(child, true);
+    this.emit("page", child);
     if (this.hasPageWaiters()) {
       child.ensurePopupLoop();
     }
-    this.emit("page", child);
     return child;
   }
   hasListeners(event) {
@@ -12793,10 +12793,10 @@ class BrowserContextImpl {
     if (this.primaryDeferred) {
       this.primaryDeferred = false;
       this.attachAllForwardersToPage(this.primaryPage, false);
+      this.emit("page", this.primaryPage);
       if (this.hasPageWaiters()) {
         this.primaryPage.ensurePopupLoop();
       }
-      this.emit("page", this.primaryPage);
       return this.primaryPage;
     }
     const resp = await this.primaryPage.client.send(this.primaryPage.sessionId, "context_new_page");
