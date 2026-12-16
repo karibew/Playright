@@ -47,6 +47,8 @@ impl RunnerEnv {
                 concat!(env!("CARGO_MANIFEST_DIR"), "/../../packages/test"),
             )
             .env("PLAYRIGHT_MAX_HOT_TABS", "4")
+            // The three repetitions synchronize at a barrier, even on small CI runners.
+            .env("PLAYRIGHT_MAX_WORKERS", "3")
             .env("PLAYRIGHT_FREEZE_SECS", "600")
             .env("PLAYRIGHT_HIBERNATE_SECS", "600")
             .env_remove("PLAYRIGHT_SESSION")
