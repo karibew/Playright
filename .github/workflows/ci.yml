@@ -54,7 +54,8 @@ jobs:
           ln -sf "$SHELL_BIN" "$HOME/.local/bin/chrome-headless-shell"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - name: Full unit & E2E acceptance suite
-        run: cargo test --workspace -- --test-threads=1
+        # The --debug acceptance test launches headed Chromium even on CI.
+        run: xvfb-run -a cargo test --workspace --no-fail-fast -- --test-threads=1
 
   macos-apple-silicon:
     runs-on: macos-15
@@ -92,5 +93,9 @@ jobs:
               echo "$HOME/.local/bin" >> "$GITHUB_PATH"
             fi
           fi
+      # The WebKit proxy resolves upstream hosts through the system resolver.
+      # Bare loopback addresses bypass the proxy and cannot exercise interception.
+      - name: Resolve the WebKit network fixture on loopback
+        run: echo '127.0.0.1 playright-test.localhost' | sudo tee -a /etc/hosts
       - name: Full dual-engine unit & E2E acceptance suite (Chromium + WKWebView)
-        run: cargo test --workspace -- --test-threads=1
+        run: cargo test --workspace --no-fail-fast -- --test-threads=1
