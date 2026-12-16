@@ -6,6 +6,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-15
+
+### Added
+- **Unified Regression Diff Engine (`playright compare <base> <head>`)**: compares two PlayRight test result directories or `results.json` files offline (without starting `playrightd`) across status regressions/fixes, flaky transitions (`--ignore-flaky`), duration regressions (`--duration-threshold-pct`, `--min-duration-delta-ms`), WCAG a11y new/resolved violations, passive security findings, Core Web Vitals performance regressions (`--perf-threshold-pct`, CLS `+0.05`), and visual diffs (`.playright-visual.json`). Supports terminal output, `--json`, PR-ready `--markdown`, atomic `0600` symlink-rejected `--out <path>`, defense-in-depth secret redaction, and CI gating via `--fail-on-regression` (#160).
+
+### Changed
+- **CLI stack footprint reduction (`crates/playright-cli/src/main.rs`)**: boxed `Subcommands::Test` and `Subcommands::Compare` to reduce `Subcommands` enum size and prevent debug-build stack overflows during CLI parsing.
+- **Docs sync**: documented `playright compare` in `README.md` (below L186), `docs/site/cli-and-reporters.md`, `ARCHITECTURE.md` §7.10, and `PROJECT-MAP.md`.
+
 ## [1.0.1] - 2026-12-15
 
 ### Security & Fixed

@@ -123,6 +123,18 @@ Launches a zero-dependency, CSP-hardened local Visual Review Studio (without sta
 playright review [path] [--host 127.0.0.1] [--port 0] [--no-open] [--json]
 ```
 
+### `playright compare`
+
+Compares two test result directories (auto-loading `results.json`, `playright-audit.json` or per-test audit attachments, and `.playright-visual.json` when present) or two `results.json` files directly to detect regressions across status, duration, Core Web Vitals performance, WCAG accessibility, passive security, and visual diffs:
+
+- **Outputs & CI Gating**: Emits a compact terminal summary, structured camelCase JSON (`--json`), or a PR-ready Markdown report (`--markdown`). Pass `--out <path>` to write atomically (`0600` permissions, symlink-rejected) and `--fail-on-regression` to exit `1` when any regression is detected (`--ignore-flaky` excludes flaky transitions).
+- **Configurable Thresholds & Secret Redaction**: Tune `--perf-threshold-pct` (default `15.0`), `--duration-threshold-pct` (default `25.0`), and `--min-duration-delta-ms` (default `100`). All URLs, error messages, and audit findings are automatically scrubbed for secrets.
+
+```bash
+playright compare base-results/ head-results/ --markdown --out diff.md --fail-on-regression
+playright compare base/results.json head/results.json --json --ignore-flaky
+```
+
 ### `playright merge-reports`
 
 Combines `blob` report archives from sharded CI runs offline into one or more final reports:
@@ -168,6 +180,7 @@ playright export-test tests/checkout.spec.ts --name "completes checkout" [--no-a
 | `sessions` | `playright sessions list\|pin\|unpin\|close [<id>\|--all]` | Inspect `HOT`/`FROZEN`/`COLD` tabs, pin sessions against eviction, or close contexts. |
 | `daemon` | `playright daemon start\|stop\|restart\|logs\|connect` | Explicit daemon lifecycle, `--listen <host:port>` authenticated remote TCP mode, and `connect ssh://user@host`. |
 | `review` | `playright review [path] [--host] [--port] [--no-open] [--json]` | Interactive visual diff & Matrix Grid studio with atomic undo backups. |
+| `compare` | `playright compare <base> <head> [--json] [--markdown] [--out <path>] [--fail-on-regression] [--perf-threshold-pct 15] [--duration-threshold-pct 25] [--min-duration-delta-ms 100] [--ignore-flaky]` | Unified regression diff engine across status, duration, CWV perf, WCAG a11y, passive security & visual diffs with secret redaction. |
 | `flakes` | `playright flakes [report\|quarantine\|unquarantine\|list-quarantine\|reset] [--limit N] [--all] [--json]` | Inspect `.playright/history.jsonl` flake scores (0–100), `first_flaky_sha`, and `.playright/quarantine.json`. |
 | `fix` | `playright fix [path] [--apply] [--dry-run] [--min-confidence 0.7] [--json]` | Preview or apply confidence-scored self-healing locator patches from `.playright-heal.json`. |
 | `mock` | `playright mock <list\|inspect\|verify\|clean> [--mock-dir <path>] [--json]` | Inspect `.playright/mocks/` vaults and run automated secret-leak verification (`verify`). |
