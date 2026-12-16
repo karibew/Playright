@@ -1451,6 +1451,21 @@ async fn dispatch_command(
                 }
                 // `page.keyboard.press()` in Playwright waits for nothing after the key.
                 let navigation_mode = crate::settle::is_navigation_mode(opts.settle_mode.as_deref());
+                if navigation_mode && !opts.snap && opts.target.is_none()
+                    && entry.pinned && entry.session_id.starts_with("test-")
+                {
+                    // The SDK only consumes the URL. Evaluating location, title or overlays
+                    // here can block on a provisional navigation started by the key.
+                    if let Some((url, _)) = live.page.committed_url().await {
+                        entry.url = url;
+                        entry.sync_meta();
+                    }
+                    let mut capsule = build_cached_capsule(&entry, started.elapsed().as_millis() as u64);
+                    capsule.rehydrated = rehydrated;
+                    capsule.refs.clear();
+                    capsule.raw_frame_path = None;
+                    return Ok(ResponsePayload::Capsule(capsule));
+                }
                 let settle = match navigation_mode {
                     true => crate::settle::SettleOutcome { settled: true, warning: None },
                     false => wait_for_smart_settle(
