@@ -2152,6 +2152,14 @@ export class PageImpl implements Page {
     this.defaultNavigationTimeoutOverride = timeout;
   }
 
+  hasExplicitActionTimeout(): boolean {
+    if (this.defaultTimeoutOverride !== undefined) return true;
+    if (this.browserContext && this.browserContext.getDefaultTimeoutOverride() !== undefined) {
+      return true;
+    }
+    return this.initialActionTimeout !== undefined;
+  }
+
   /**
    * Resolves the action timeout following Playwright's precedence:
    * per-call option > page.setDefaultTimeout > context.setDefaultTimeout > fallback.
@@ -4682,7 +4690,9 @@ ${rawExpr}
         this.currentUrl = u;
       },
       this.locatorHandlerHooks,
-      this.handleHost()
+      this.handleHost(),
+      this,
+      () => this.hasExplicitActionTimeout()
     );
   }
 

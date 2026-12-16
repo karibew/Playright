@@ -184,11 +184,13 @@ pub enum ActionPointResult {
     },
 }
 
-/// Keyboard actions need a focus target, without pointer scrolling or hit testing.
+/// Keyboard actions need a focus target without pointer scrolling or hit testing;
+/// `Attached` only requires DOM attachment (e.g. hidden `<input type="file">`).
 #[derive(Debug, Clone, Copy)]
 pub enum LocatorMode {
     Pointer { force: bool },
     Keyboard,
+    Attached,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

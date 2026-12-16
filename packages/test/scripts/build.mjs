@@ -94,7 +94,7 @@ const runnerSrc = fs.readFileSync(path.join(srcDir, 'runner.ts'), 'utf8');
 
 const expectAssertionsBlock = extractBetween(
   expectSrc,
-  "export interface LocatorAssertions extends Omit<ValueAssertions, 'not'> {",
+  "export interface LocatorAssertions extends Omit<ValueAssertions, 'not' | 'resolves' | 'rejects'> {",
   '\nfunction makeLocatorAssertions('
 );
 const expectFnBlock = extractBetween(

@@ -923,6 +923,8 @@ export interface Locator {
   first(): Locator;
   last(): Locator;
   nth(index: number): Locator;
+  /** Returns the `Page` this locator belongs to. */
+  page(): Page;
 
   click(options?: ClickOptions): Promise<void>;
   dblclick(options?: ClickOptions): Promise<void>;

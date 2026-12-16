@@ -5636,10 +5636,12 @@ class LocatorImpl {
   onUrlUpdate;
   handlerHooks;
   handleHost;
+  ownerPage;
+  hasExplicitTimeout;
   get defaultTimeout() {
     return typeof this.defaultTimeoutProvider === "function" ? this.defaultTimeoutProvider() : this.defaultTimeoutProvider;
   }
-  constructor(client, sessionId, steps, defaultTimeout = 5000, settleMode = "navigation", beforeAction, onUrlUpdate, handlerHooks, handleHost) {
+  constructor(client, sessionId, steps, defaultTimeout = 5000, settleMode = "navigation", beforeAction, onUrlUpdate, handlerHooks, handleHost, ownerPage, hasExplicitTimeout) {
     this.client = client;
     this.sessionId = sessionId;
     this.chain = { steps };
@@ -5649,9 +5651,17 @@ class LocatorImpl {
     this.onUrlUpdate = onUrlUpdate;
     this.handlerHooks = handlerHooks;
     this.handleHost = handleHost;
+    this.ownerPage = ownerPage;
+    this.hasExplicitTimeout = hasExplicitTimeout;
   }
   append(step) {
-    return new LocatorImpl(this.client, this.sessionId, [...this.chain.steps, step], this.defaultTimeoutProvider, this.settleMode, this.beforeAction, this.onUrlUpdate, this.handlerHooks, this.handleHost);
+    return new LocatorImpl(this.client, this.sessionId, [...this.chain.steps, step], this.defaultTimeoutProvider, this.settleMode, this.beforeAction, this.onUrlUpdate, this.handlerHooks, this.handleHost, this.ownerPage, this.hasExplicitTimeout);
+  }
+  page() {
+    if (!this.ownerPage) {
+      throw new Error("locator.page(): locator is not associated with a Page");
+    }
+    return this.ownerPage;
   }
   locator(selector, options) {
     let next = this;
@@ -6153,7 +6163,15 @@ class LocatorImpl {
       default:
         throw new Error(`locator.waitFor: state must be one of "attached", "detached", "visible", "hidden"; got ${JSON.stringify(state2)}`);
     }
-    const rawTimeout = options?.timeout ?? this.defaultTimeout;
+    let rawTimeout = options?.timeout;
+    if (rawTimeout === undefined) {
+      if (this.hasExplicitTimeout?.()) {
+        rawTimeout = this.defaultTimeout;
+      } else {
+        const activeInfo = globalThis.__playrightActiveTestInfo;
+        rawTimeout = typeof activeInfo?.timeout === "number" && activeInfo.timeout > 0 ? Math.max(this.defaultTimeout, activeInfo.timeout) : this.defaultTimeout;
+      }
+    }
     const timeout = rawTimeout === 0 ? 300000 : rawTimeout;
     await this.client.send(this.sessionId, "assert_locator", {
       locator: this.chain,
@@ -6248,7 +6266,7 @@ class FrameLocatorImpl {
     this.frameOwner = frameOwner;
   }
   entered() {
-    return new LocatorImpl(this.frameOwner.client, this.frameOwner.sessionId, [...this.frameOwner.chain.steps, { kind: "enter_frame" }], this.frameOwner.defaultTimeoutProvider, this.frameOwner.settleMode, this.frameOwner.beforeAction, this.frameOwner.onUrlUpdate, this.frameOwner.handlerHooks, this.frameOwner.handleHost);
+    return new LocatorImpl(this.frameOwner.client, this.frameOwner.sessionId, [...this.frameOwner.chain.steps, { kind: "enter_frame" }], this.frameOwner.defaultTimeoutProvider, this.frameOwner.settleMode, this.frameOwner.beforeAction, this.frameOwner.onUrlUpdate, this.frameOwner.handlerHooks, this.frameOwner.handleHost, this.frameOwner.ownerPage, this.frameOwner.hasExplicitTimeout);
   }
   locator(selector, options) {
     return this.entered().locator(selector, options);
@@ -12842,6 +12860,14 @@ class PageImpl {
   setDefaultNavigationTimeout(timeout) {
     this.defaultNavigationTimeoutOverride = timeout;
   }
+  hasExplicitActionTimeout() {
+    if (this.defaultTimeoutOverride !== undefined)
+      return true;
+    if (this.browserContext && this.browserContext.getDefaultTimeoutOverride() !== undefined) {
+      return true;
+    }
+    return this.initialActionTimeout !== undefined;
+  }
   resolveActionTimeout(override, fallback = DEFAULT_ACTION_TIMEOUT_MS) {
     if (override !== undefined)
       return override;
@@ -14827,7 +14853,7 @@ ${rawExpr}
   rootLocator() {
     return new LocatorImpl(this.client, this.sessionId, [], () => this.defaultTimeout, this.settleMode, () => this.waitDialogReady(), (u) => {
       this.currentUrl = u;
-    }, this.locatorHandlerHooks, this.handleHost());
+    }, this.locatorHandlerHooks, this.handleHost(), this, () => this.hasExplicitActionTimeout());
   }
   frameLocator(selector) {
     return new FrameLocatorImpl(this.locator(selector));
@@ -16542,7 +16568,7 @@ Received: ${received}`), soft);
   const rawValueBase = makeValueAssertions(loc, negate, soft, false, {});
   const valueBase = {};
   for (const k of Object.keys(rawValueBase)) {
-    if (k !== "not")
+    if (k !== "not" && k !== "resolves" && k !== "rejects")
       valueBase[k] = rawValueBase[k];
   }
   return attachCustomMatchers({
@@ -16864,7 +16890,7 @@ function makePageAssertions(page, negate, soft = false, customMatchers = {}) {
   const rawValueBase = makeValueAssertions(page, negate, soft, false, {});
   const valueBase = {};
   for (const k of Object.keys(rawValueBase)) {
-    if (k !== "not")
+    if (k !== "not" && k !== "resolves" && k !== "rejects")
       valueBase[k] = rawValueBase[k];
   }
   return attachCustomMatchers({
@@ -17132,9 +17158,56 @@ function makeValueAssertions(actual, negate, soft = false, inPoll = false, custo
       handleSoftOrThrow(new Error(`Expected function not to throw matching ${expected ?? "any"}, but threw ${String(threw)}`), soft);
     }
   };
+  const makePromiseAssertions = (mode, pNegate) => {
+    const target = {};
+    return new Proxy(target, {
+      get(_t, prop) {
+        if (prop === "then")
+          return;
+        if (prop === "not") {
+          return makePromiseAssertions(mode, !pNegate);
+        }
+        if (typeof prop !== "string")
+          return;
+        return async (...args) => {
+          let settledVal;
+          let didReject = false;
+          try {
+            settledVal = await actual;
+          } catch (err) {
+            didReject = true;
+            settledVal = err;
+          }
+          if (mode === "resolves" && didReject) {
+            handleSoftOrThrow(new Error(`expect(promise).resolves.${prop}() failed: promise rejected with ${fmtValue(settledVal)}`), soft);
+            return;
+          }
+          if (mode === "rejects" && !didReject) {
+            handleSoftOrThrow(new Error(`expect(promise).rejects.${prop}() failed: promise resolved with ${fmtValue(settledVal)}`), soft);
+            return;
+          }
+          const subject = mode === "rejects" && (prop === "toThrow" || prop === "toThrowError") ? () => {
+            throw settledVal;
+          } : settledVal;
+          const inner = makeValueAssertions(subject, pNegate, soft, false, customMatchers);
+          const fn = inner[prop];
+          if (typeof fn !== "function") {
+            throw new TypeError(`expect(promise).${mode}.${prop} is not a function`);
+          }
+          await fn(...args);
+        };
+      }
+    });
+  };
   return attachCustomMatchers({
     get not() {
       return makeValueAssertions(actual, !negate, soft, inPoll, customMatchers);
+    },
+    get resolves() {
+      return makePromiseAssertions("resolves", negate);
+    },
+    get rejects() {
+      return makePromiseAssertions("rejects", negate);
     },
     toBe(expected) {
       equality("toBe", expected, Object.is(actual, expected));
@@ -18000,20 +18073,50 @@ function buildTestFn(customFixtures, mode = {}) {
     }
     const reg = getRegistry();
     const scope = topScope();
-    if (typeof titleOrCond === "function" && (mode.skip || mode.fixme)) {
+    if (typeof titleOrCond === "function" && (mode.skip || mode.fixme || mode.fail)) {
+      const label = mode.fail ? "fail" : mode.fixme ? "fixme" : "skip";
       if (globalThis.__playrightActiveTestInfo) {
-        throw new Error(`test.${mode.fixme ? "fixme" : "skip"}(callback) can only be called at file or describe scope, not inside a test body`);
+        throw new Error(`test.${label}(callback) can only be called at file or describe scope, not inside a test body`);
       }
-      if (!scope.skipConditions)
-        scope.skipConditions = [];
-      scope.skipConditions.push({
+      const entry = {
         fn: titleOrCond,
         reason: typeof fnOrReason === "string" ? fnOrReason : undefined,
         fixme: !!mode.fixme
-      });
+      };
+      if (mode.fail) {
+        if (!scope.failConditions)
+          scope.failConditions = [];
+        scope.failConditions.push(entry);
+      } else {
+        if (!scope.skipConditions)
+          scope.skipConditions = [];
+        scope.skipConditions.push(entry);
+      }
       return;
     }
     if (typeof titleOrCond === "boolean" || titleOrCond === undefined) {
+      if (mode.fail) {
+        if (titleOrCond !== false) {
+          const reason = typeof fnOrReason === "string" ? fnOrReason : undefined;
+          const activeInfo = globalThis.__playrightActiveTestInfo;
+          if (activeInfo) {
+            globalThis.__playrightActiveTestExpectedFail = { reason };
+            activeInfo.expectedStatus = "failed";
+            activeInfo.annotations?.push({
+              type: "fail",
+              ...reason ? { description: reason } : {}
+            });
+          } else {
+            scope.expectedFail = true;
+            if (reason) {
+              if (!scope.annotations)
+                scope.annotations = [];
+              scope.annotations.push({ type: "fail", description: reason });
+            }
+          }
+        }
+        return;
+      }
       if (titleOrCond === true) {
         throw new Error(`__PR_SKIP__:${typeof fnOrReason === "string" ? fnOrReason : ""}`);
       }
@@ -18027,8 +18130,10 @@ function buildTestFn(customFixtures, mode = {}) {
     const allBeforeAll = reg.scopeStack.flatMap((s) => s.beforeAllHooks);
     const allAfterAll = [...reg.scopeStack].reverse().flatMap((s) => s.afterAllHooks);
     const allSkipConditions = reg.scopeStack.flatMap((s) => s.skipConditions ?? []);
+    const allFailConditions = reg.scopeStack.flatMap((s) => s.failConditions ?? []);
     const scopeSkip = reg.scopeStack.some((s) => !!s.skip || !!s.fixme);
     const scopeFixme = reg.scopeStack.some((s) => !!s.fixme);
+    const scopeFail = reg.scopeStack.some((s) => !!s.expectedFail);
     const scopeOnly = reg.scopeStack.some((s) => !!s.only);
     const scopes = reg.scopeStack.map((s) => ({
       id: s.scopeId,
@@ -18049,6 +18154,7 @@ function buildTestFn(customFixtures, mode = {}) {
       skip: !!mode.skip || !!mode.fixme || scopeSkip,
       only: !!mode.only || scopeOnly,
       fixme: !!mode.fixme || scopeFixme,
+      expectedFail: !!mode.fail || scopeFail || undefined,
       timeoutMs: mergedTimeoutMs(),
       slow: mergedSlow(),
       useOptions: mergedUseOptions(),
@@ -18058,6 +18164,7 @@ function buildTestFn(customFixtures, mode = {}) {
       beforeAllHooks: allBeforeAll,
       afterAllHooks: allAfterAll,
       skipConditions: allSkipConditions.length > 0 ? allSkipConditions : undefined,
+      failConditions: allFailConditions.length > 0 ? allFailConditions : undefined,
       scopes,
       fn: fnOrReason,
       serialScopeId: serialScope?.scopeId,
@@ -18093,6 +18200,7 @@ function buildTestFn(customFixtures, mode = {}) {
       skip: !!mode.skip || !!dMode.skip,
       only: !!mode.only || !!dMode.only,
       fixme: !!mode.fixme || !!dMode.fixme,
+      expectedFail: !!mode.fail,
       serial: !!dMode.serial,
       mode: dMode.mode,
       tags: [...detailList(details?.tag), ...title.match(/@[\w-]+/g) ?? []],
@@ -18221,6 +18329,9 @@ function buildTestFn(customFixtures, mode = {}) {
   }
   if (!mode.fixme) {
     fnObj.fixme = buildTestFn(customFixtures, { ...mode, fixme: true });
+  }
+  if (!mode.fail) {
+    fnObj.fail = buildTestFn(customFixtures, { ...mode, fail: true });
   }
   return fnObj;
 }
@@ -18717,7 +18828,8 @@ function selectFixtures(t) {
     t.fn,
     ...t.beforeEachHooks,
     ...t.afterEachHooks,
-    ...(t.skipConditions ?? []).map((c) => c.fn)
+    ...(t.skipConditions ?? []).map((c) => c.fn),
+    ...(t.failConditions ?? []).map((c) => c.fn)
   ]) {
     const names = fixtureParamNames(fn);
     if (names === null)
@@ -18899,6 +19011,12 @@ async function runWithFixtures(t, builtin, testInfo, timeoutMs, onTimeout, useOp
       return;
     }
     let skippedByCondition = false;
+    let expectedFail = Boolean(t.expectedFail);
+    globalThis.__playrightActiveTestExpectedFail = null;
+    if (expectedFail) {
+      testInfo.expectedStatus = "failed";
+      testInfo.annotations.push({ type: "fail" });
+    }
     const body = (async () => {
       for (const cond of t.skipConditions ?? []) {
         if (cond.fn(resolved)) {
@@ -18908,6 +19026,16 @@ async function runWithFixtures(t, builtin, testInfo, timeoutMs, onTimeout, useOp
             ...cond.reason ? { description: cond.reason } : {}
           });
           throw new Error(`__PR_SKIP__:${cond.reason ?? ""}`);
+        }
+      }
+      for (const cond of t.failConditions ?? []) {
+        if (cond.fn(resolved)) {
+          expectedFail = true;
+          testInfo.expectedStatus = "failed";
+          testInfo.annotations.push({
+            type: "fail",
+            ...cond.reason ? { description: cond.reason } : {}
+          });
         }
       }
       for (const hook of t.beforeEachHooks) {
@@ -18932,7 +19060,22 @@ async function runWithFixtures(t, builtin, testInfo, timeoutMs, onTimeout, useOp
         else
           endTestAbortScope();
       }
-      testInfo.status = timedOut ? "timedOut" : primaryError === null ? "passed" : primaryError instanceof Error && primaryError.message.startsWith("__PR_SKIP__:") ? "skipped" : "failed";
+      const isExpectedFail = expectedFail || Boolean(globalThis.__playrightActiveTestExpectedFail);
+      globalThis.__playrightActiveTestExpectedFail = null;
+      const isSkipped = primaryError instanceof Error && primaryError.message.startsWith("__PR_SKIP__:");
+      const activeExpectCtx = globalThis.__playrightExpectContext;
+      const hasSoftErrors = Boolean(activeExpectCtx?.softErrors && activeExpectCtx.softErrors.length > 0);
+      if (isExpectedFail && !isSkipped && !timedOut) {
+        if (primaryError === null && !hasSoftErrors) {
+          primaryError = new Error("Expected to fail, but passed.");
+        } else {
+          primaryError = null;
+          if (activeExpectCtx?.softErrors) {
+            activeExpectCtx.softErrors.length = 0;
+          }
+        }
+      }
+      testInfo.status = timedOut ? "timedOut" : primaryError === null ? "passed" : isSkipped ? "skipped" : "failed";
       if (!skippedByCondition) {
         for (const hook of t.afterEachHooks) {
           try {
