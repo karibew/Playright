@@ -5,6 +5,7 @@ use std::time::Instant;
 
 use playright_engine::{
     ActionPointResult, CaptureOptions, CookieRecord, EngineError, HibernatedTabState, HitTarget,
+    LocatorMode,
 };
 use playright_protocol::framing::{
     decode_frame_slice, read_handshake, read_raw_frame_bytes, write_frame, WireFormat,
@@ -440,7 +441,7 @@ where
                     tokio::time::sleep(pause).await;
                     let left = deadline.saturating_duration_since(tokio::time::Instant::now());
                     let ap = page
-                        .resolve_strict_locator_for_action(locator, force, left.as_millis() as u64)
+                        .resolve_strict_locator_for_action(locator, LocatorMode::Pointer { force }, left.as_millis() as u64)
                         .await
                         .map_err(CodedAppError::from_engine)?;
                     at = action_point(ap, locator)?;
@@ -472,7 +473,7 @@ where
         tokio::time::sleep(pause).await;
         let left = deadline.saturating_duration_since(tokio::time::Instant::now());
         let ap = page
-            .resolve_strict_locator_for_action(locator, force, left.as_millis() as u64)
+            .resolve_strict_locator_for_action(locator, LocatorMode::Pointer { force }, left.as_millis() as u64)
             .await
             .map_err(CodedAppError::from_engine)?;
         at = action_point(ap, locator)?;
@@ -2294,9 +2295,13 @@ async fn dispatch_command(
                         | LocatorActionKind::SetInputFiles { .. }
                         | LocatorActionKind::DragTo { force: true, .. }
                 );
+                let mode = match action {
+                    LocatorActionKind::Press { .. } => LocatorMode::Keyboard,
+                    _ => LocatorMode::Pointer { force },
+                };
                 let ap = live
                     .page
-                    .resolve_strict_locator_for_action(&locator, force, timeout)
+                    .resolve_strict_locator_for_action(&locator, mode, timeout)
                     .await
                     .map_err(CodedAppError::from_engine)?;
                 let (x, y, bnid) = action_point(ap, &locator)?;
@@ -2348,17 +2353,6 @@ async fn dispatch_command(
                             .await
                             .map_err(CodedAppError::from_engine)?;
                     }
-                    LocatorActionKind::Press { key } => {
-                        live.page
-                            .mouse_click(x, y, MouseButton::Left, 1)
-                            .await
-                            .map_err(CodedAppError::from_engine)?;
-                        live.page
-                            .key_press(&key)
-                            .await
-                            .map_err(CodedAppError::from_engine)?;
-                        should_settle = true;
-                    }
                     LocatorActionKind::PressSequentially { text, delay_ms } => {
                         live.page
                             .mouse_click(x, y, MouseButton::Left, 1)
@@ -2397,12 +2391,12 @@ async fn dispatch_command(
                         .await
                         .map_err(CodedAppError::from_engine)?;
                     }
-                    LocatorActionKind::Focus => {
-                        live.page
+                    LocatorActionKind::Focus | LocatorActionKind::Press { .. } => {
+                        let focused = live.page
                             .eval_internal_json(
                                 r#"(() => {
                                   const el = window.__pr_loc_target;
-                                  if (!el) return false;
+                                  if (!el?.isConnected) return false;
                                   const frames = [];
                                   let f = el.ownerDocument?.defaultView?.frameElement;
                                   while (f) {
@@ -2414,12 +2408,26 @@ async fn dispatch_command(
                                     try { fr.focus?.(); } catch (_) {}
                                   }
                                   el.focus?.();
-                                  return true;
+                                  return el.isConnected && el.getRootNode().activeElement === el;
                                 })()"#,
                                 false,
                             )
                             .await
                             .map_err(CodedAppError::from_engine)?;
+                        if let LocatorActionKind::Press { key } = action {
+                            if focused.as_bool() != Some(true) {
+                                return Err(CodedAppError::simple(
+                                    ErrorCode::InvalidRequest,
+                                    "locator.press could not focus the target element",
+                                    false,
+                                ));
+                            }
+                            live.page
+                                .key_press(&key)
+                                .await
+                                .map_err(CodedAppError::from_engine)?;
+                            should_settle = true;
+                        }
                     }
                     LocatorActionKind::Blur => {
                         live.page
@@ -2538,7 +2546,7 @@ async fn dispatch_command(
                         let drag_res: Result<(), CodedAppError> = async {
                             let ap_dst = live
                                 .page
-                                .resolve_strict_locator_for_action(&target, force, timeout)
+                                .resolve_strict_locator_for_action(&target, LocatorMode::Pointer { force }, timeout)
                                 .await
                                 .map_err(CodedAppError::from_engine)?;
                             let (tx, ty) = match ap_dst {

@@ -21,7 +21,7 @@ use playright_engine::{
     ActionPointResult, AssertionOutcome, BrowserEngine, CaptureOptions, CapturedFrame,
     ContextOptions, CookieRecord, ElementBoundingBox, EngineCapabilities, EngineContext,
     EngineError, EngineHealth, EnginePage, EngineRawEvent, FormFieldDraft, InteractiveElementRaw,
-    HitGuard, HitTarget, LifecycleState, NavigationOutcome, NavigationSignal, NavigationSignals, OriginStorageSnapshot, ScrollSnapshot,
+    HitGuard, HitTarget, LifecycleState, LocatorMode, NavigationOutcome, NavigationSignal, NavigationSignals, OriginStorageSnapshot, ScrollSnapshot,
     SettleStateSnapshot,
 };
 use playright_protocol::{
@@ -2314,11 +2314,11 @@ impl EnginePage for WebKitPage {
     async fn resolve_strict_locator_for_action(
         &self,
         chain: &LocatorChain,
-        force: bool,
+        mode: LocatorMode,
         timeout_ms: u64,
     ) -> Result<ActionPointResult, EngineError> {
         let val = if !self.javascript_enabled {
-            let script = build_resolve_strict_locator_sync_js(chain, force);
+            let script = build_resolve_strict_locator_sync_js(chain, mode);
             let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
             let mut last_val = json!({ "status": "not_found" });
             loop {
@@ -2348,7 +2348,7 @@ impl EnginePage for WebKitPage {
         } else {
             match self
                 .eval_with_nav_retry("playright", timeout_ms, true, |rem| {
-                    build_resolve_strict_locator_js(chain, force, rem)
+                    build_resolve_strict_locator_js(chain, mode, rem)
                 })
                 .await
             {

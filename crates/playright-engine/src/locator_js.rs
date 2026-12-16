@@ -1,3 +1,4 @@
+use crate::LocatorMode;
 use playright_protocol::{
     LocatorAssertionKind, LocatorChain, LocatorQueryKind, PageAssertionKind,
 };
@@ -1887,30 +1888,33 @@ function __prAriaRender(root) {
 
 pub fn build_resolve_strict_locator_js(
     chain: &LocatorChain,
-    force: bool,
+    mode: LocatorMode,
     timeout_ms: u64,
 ) -> String {
-    build_resolve_strict_locator_js_inner(chain, force, timeout_ms, false)
+    build_resolve_strict_locator_js_inner(chain, mode, timeout_ms, false)
 }
 
 /// Single-shot strict locator resolution that avoids in-page `setTimeout` / `requestAnimationFrame` /
 /// `MutationObserver`, used when page scripts are disabled (`javaScriptEnabled: false`).
-pub fn build_resolve_strict_locator_sync_js(chain: &LocatorChain, force: bool) -> String {
-    build_resolve_strict_locator_js_inner(chain, force, 0, true)
+pub fn build_resolve_strict_locator_sync_js(chain: &LocatorChain, mode: LocatorMode) -> String {
+    build_resolve_strict_locator_js_inner(chain, mode, 0, true)
 }
 
 fn build_resolve_strict_locator_js_inner(
     chain: &LocatorChain,
-    force: bool,
+    mode: LocatorMode,
     timeout_ms: u64,
     skip_frame_wait: bool,
 ) -> String {
     let chain_json = json!(chain);
+    let force = matches!(mode, LocatorMode::Pointer { force: true });
+    let keyboard = matches!(mode, LocatorMode::Keyboard);
     format!(
         r#"(async () => {{
   {LOCATOR_RUNTIME_CORE}
   const CHAIN = {chain_json};
   const FORCE = {force};
+  const KEYBOARD = {keyboard};
   const TIMEOUT_MS = {timeout_ms};
   const SKIP_FRAME_WAIT = {skip_frame_wait};
   const nextFrame = () => new Promise(resolve => {{
@@ -1934,9 +1938,10 @@ fn build_resolve_strict_locator_js_inner(
     }}
     const el = matched[0];
     if (!el.isConnected) return {{ status: 'not_found' }};
-    __prScrollIntoViewChain(el);
+    if (!KEYBOARD) __prScrollIntoViewChain(el);
     if (!__prIsVisible(el)) return {{ status: 'not_visible' }};
-    if (!FORCE) {{
+    if (KEYBOARD && !__prIsEnabled(el)) return {{ status: 'disabled' }};
+    if (!FORCE && !KEYBOARD) {{
       let r1;
       let r2;
       if (SKIP_FRAME_WAIT) {{

@@ -184,6 +184,13 @@ pub enum ActionPointResult {
     },
 }
 
+/// Keyboard actions need a focus target, without pointer scrolling or hit testing.
+#[derive(Debug, Clone, Copy)]
+pub enum LocatorMode {
+    Pointer { force: bool },
+    Keyboard,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CaptureOptions {
     #[serde(default)]
@@ -883,7 +890,7 @@ pub trait EnginePage: Send + Sync {
     async fn resolve_strict_locator_for_action(
         &self,
         chain: &LocatorChain,
-        force: bool,
+        mode: LocatorMode,
         timeout_ms: u64,
     ) -> Result<ActionPointResult, EngineError>;
 

@@ -11,7 +11,7 @@ use playright_engine::{
     ActionPointResult, AssertionOutcome, BrowserEngine, CaptureOptions, CapturedFrame,
     ContextOptions, CookieRecord, ElementBoundingBox, EngineCapabilities, EngineContext,
     EngineError, EngineHealth, EnginePage, EngineRawEvent, FormFieldDraft, HitGuard, HitTarget,
-    InteractiveElementRaw, LifecycleState, NavigationOutcome, NavigationSignal, NavigationSignals,
+    InteractiveElementRaw, LifecycleState, LocatorMode, NavigationOutcome, NavigationSignal, NavigationSignals,
     OriginStorageSnapshot, ScreencastFrame, ScrollSnapshot, SettleStateSnapshot,
 };
 use playright_protocol::{
@@ -4696,11 +4696,11 @@ impl EnginePage for ChromiumPage {
     async fn resolve_strict_locator_for_action(
         &self,
         chain: &LocatorChain,
-        force: bool,
+        mode: LocatorMode,
         timeout_ms: u64,
     ) -> Result<ActionPointResult, EngineError> {
         let val = if !self.javascript_enabled {
-            let script = build_resolve_strict_locator_sync_js(chain, force);
+            let script = build_resolve_strict_locator_sync_js(chain, mode);
             let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
             let mut last_val = json!({ "status": "not_found" });
             loop {
@@ -4727,7 +4727,7 @@ impl EnginePage for ChromiumPage {
         } else {
             match self
                 .eval_with_nav_retry(timeout_ms, |rem| {
-                    build_resolve_strict_locator_js(chain, force, rem)
+                    build_resolve_strict_locator_js(chain, mode, rem)
                 })
                 .await
             {

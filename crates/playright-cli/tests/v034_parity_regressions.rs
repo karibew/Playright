@@ -612,3 +612,46 @@ fn test_codemod_leaves_no_legacy_alias_in_node_modules() {
     );
     assert!(nm2.join("@playright/other/package.json").is_file());
 }
+
+/// Issue #168: keyboard activation should leave a visible link's scroll container in place.
+#[test]
+fn press_uses_keyboard_focus_without_pointer_actions() {
+    let env = RunnerEnv::new("press-scroll");
+    env.write(
+        "tests/scroll.spec.ts",
+        r##"
+import { test, expect } from '@crewkit/playright';
+
+test('Enter activates a visible link without scrolling', async ({ page }) => {
+  await page.setContent(`<div id="list" style="height:200px;overflow:auto">
+    <div style="height:50px"></div>
+    <a href="#" onclick="event.preventDefault(); this.textContent += '!'">Open</a>
+    <div style="height:500px"></div>
+  </div>`);
+  const list = page.locator('#list');
+  await list.evaluate(el => el.scrollTop = 24);
+  const link = page.getByRole('link');
+  await link.press('Enter');
+  expect(await list.evaluate(el => el.scrollTop)).toBe(24);
+  await expect(link).toHaveText('Open!');
+});
+
+test('press never types into the previous input when focus fails', async ({ page }) => {
+  await page.setContent('<input><div>Unfocusable</div>');
+  const input = page.locator('input');
+  await input.focus();
+  const rejected = await page.locator('div').press('x').then(() => false, () => true);
+  expect(await input.inputValue()).toBe('');
+  expect(rejected).toBe(true);
+});
+"##,
+    );
+    let report = env.test_json(&["tests/scroll.spec.ts"]);
+    assert_all_passed(
+        &report,
+        &[
+            "Enter activates a visible link without scrolling",
+            "press never types into the previous input when focus fails",
+        ],
+    );
+}
