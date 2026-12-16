@@ -272,8 +272,13 @@ function redactSecrets(input: string): string {
   out = out.replace(/\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, '[REDACTED_JWT]');
   // Bearer / Basic authorization tokens
   out = out.replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/gi, '$1 [REDACTED]');
+  // PEM private key blocks
+  out = out.replace(
+    /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
+    '[REDACTED_PRIVATE_KEY]'
+  );
   // Known API key formats (Stripe, GitHub, AWS, Google, Slack, OpenAI/Anthropic)
-  out = out.replace(/\b(?:[spr]k_(?:live|test)_[0-9A-Za-z]{12,})\b/g, '[REDACTED_KEY]');
+  out = out.replace(/\b(?:[spr]k_(?:live|test)_[0-9A-Za-z]{12,}|whsec_[0-9A-Za-z]{12,})\b/g, '[REDACTED_KEY]');
   out = out.replace(/\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/g, '[REDACTED_KEY]');
   out = out.replace(/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, '[REDACTED_KEY]');
   out = out.replace(/\bAIza[0-9A-Za-z_-]{35}\b/g, '[REDACTED_KEY]');
@@ -628,7 +633,8 @@ async function atomicWriteFile(targetPath: string, data: Buffer): Promise<void> 
   await fs.mkdir(dir, { recursive: true });
   const tmpPath = path.join(dir, `${path.basename(resolved)}.playright-${process.pid}-${randomUUID()}.tmp`);
   try {
-    await fs.writeFile(tmpPath, data);
+    await fs.writeFile(tmpPath, data, { mode: 0o600 });
+    await fs.chmod(tmpPath, 0o600).catch(() => undefined);
     await fs.rename(tmpPath, resolved);
   } catch (err) {
     await fs.unlink(tmpPath).catch(() => undefined);

@@ -294,11 +294,19 @@ export function redactHeaders(headers: Record<string, string>): Record<string, s
   return out;
 }
 
+const INLINE_JSON_SECRET_KV_RE =
+  /("(?:password|passwd|pwd|secret|token|api_key|apiKey|access_token|accessToken|refresh_token|refreshToken|cvv|ssn|credit_card|creditCard|card_number|cardNumber|authorization|private_key|privateKey|client_secret|clientSecret|cookie)"\s*:\s*")((?:\\.|[^"\\])*)(")/gi;
+
+const INLINE_JSON_SECRET_NUM_RE =
+  /("(?:cvv|ssn|credit_card|creditCard|card_number|cardNumber|pin)"\s*:\s*)(-?\d+(?:\.\d+)?)/gi;
+
 export function redactInlineSecrets(text: string): string {
   let out = text.replace(BEARER_RE, 'Bearer <redacted>');
   for (const re of INLINE_SECRET_PATTERNS) {
     out = out.replace(re, '<redacted>');
   }
+  out = out.replace(INLINE_JSON_SECRET_KV_RE, '$1<redacted>$3');
+  out = out.replace(INLINE_JSON_SECRET_NUM_RE, '$1"<redacted>"');
   return out;
 }
 
@@ -544,7 +552,7 @@ export class MockVaultSession {
 
     const reqHeaders = await request.allHeaders().catch(() => request.headers());
     const redactedPreview = rawBody
-      ? redactBodyText(rawBody.slice(0, 2048), reqHeaders['content-type'])
+      ? redactBodyText(rawBody, reqHeaders['content-type']).slice(0, 2048)
       : undefined;
 
     this.recordedEntries.push({

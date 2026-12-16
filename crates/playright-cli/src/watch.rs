@@ -324,14 +324,24 @@ async function api(path, opts = {}) {
   return await res.json();
 }
 
-function escapeHtml(s) {
-  return String(s ?? "")
-    .replace(/&/g,"&amp;")
-    .replace(/</g,"&lt;")
-    .replace(/>/g,"&gt;")
-    .replace(/"/g,"&quot;")
-    .replace(/'/g,"&#39;")
-    .replace(/\\/g,"&#92;");
+function el(tag, attrs, ...children) {
+  const node = document.createElement(tag);
+  if (attrs) {
+    for (const [k, v] of Object.entries(attrs)) {
+      if (k === "className") node.className = v;
+      else if (k === "style") node.setAttribute("style", v);
+      else if (k === "dataset") {
+        for (const [dk, dv] of Object.entries(v)) node.dataset[dk] = String(dv);
+      } else if (v !== undefined && v !== null) {
+        node.setAttribute(k, String(v));
+      }
+    }
+  }
+  for (const ch of children) {
+    if (ch === undefined || ch === null) continue;
+    node.appendChild(typeof ch === "string" || typeof ch === "number" ? document.createTextNode(String(ch)) : ch);
+  }
+  return node;
 }
 
 async function refreshOverview() {
@@ -353,52 +363,84 @@ function renderOverview() {
   const rssMb = ((st.total_rss_bytes || 0) / (1024 * 1024)).toFixed(1);
   const chr = st.chromium_pid ? ("Chrome #" + st.chromium_pid) : "Chrome idle";
   const wk = st.webkit_pid ? ("WebKit #" + st.webkit_pid) : "WebKit idle";
-  document.getElementById("stats-pills").innerHTML = [
-    `<span class="pill"><strong>${rssMb} MB</strong> Total RSS</span>`,
-    `<span class="pill"><strong style="color:#34d399">${st.hot_tabs || 0}</strong> HOT · <strong style="color:#93c5fd">${st.frozen_tabs || 0}</strong> FROZEN · <strong style="color:#c4b5fd">${st.cold_tabs || 0}</strong> COLD</span>`,
-    `<span class="pill mono">${escapeHtml(chr)} | ${escapeHtml(wk)}</span>`,
-    `<span class="pill">Vaults: <strong>${(currentOverview.profiles || []).length}</strong></span>`
-  ].join("");
+  document.getElementById("stats-pills").replaceChildren(
+    el("span", { className: "pill" }, el("strong", null, rssMb + " MB"), " Total RSS"),
+    el(
+      "span",
+      { className: "pill" },
+      el("strong", { style: "color:#34d399" }, st.hot_tabs || 0),
+      " HOT · ",
+      el("strong", { style: "color:#93c5fd" }, st.frozen_tabs || 0),
+      " FROZEN · ",
+      el("strong", { style: "color:#c4b5fd" }, st.cold_tabs || 0),
+      " COLD"
+    ),
+    el("span", { className: "pill mono" }, chr + " | " + wk),
+    el("span", { className: "pill" }, "Vaults: ", el("strong", null, (currentOverview.profiles || []).length))
+  );
 
   const sel = document.getElementById("new-auth");
   const prevVal = sel.value;
-  sel.innerHTML = `<option value="">No Auth Profile</option>` +
-    (currentOverview.profiles || []).map(p => `<option value="${escapeHtml(p.name)}">--as ${escapeHtml(p.name)} (${p.cookie_count} cookies)</option>`).join("");
+  sel.replaceChildren(
+    el("option", { value: "" }, "No Auth Profile"),
+    ...(currentOverview.profiles || []).map(p =>
+      el("option", { value: p.name }, `--as ${p.name} (${p.cookie_count} cookies)`)
+    )
+  );
   if (prevVal) sel.value = prevVal;
 
   const grid = document.getElementById("session-grid");
   const sessions = currentOverview.sessions || [];
   if (!sessions.length) {
-    grid.innerHTML = `<div class="box" style="grid-column:1/-1;text-align:center;color:var(--muted);padding:36px">No sessions active yet. Launch a session above or run <code>playright open &lt;url&gt;</code> in any agent terminal.</div>`;
+    grid.replaceChildren(
+      el(
+        "div",
+        { className: "box", style: "grid-column:1/-1;text-align:center;color:var(--muted);padding:36px" },
+        "No sessions active yet. Launch a session above or run ",
+        el("code", null, "playright open <url>"),
+        " in any agent terminal."
+      )
+    );
     return;
   }
 
   const ts = Date.now();
-  grid.innerHTML = sessions.map(s => {
-    const badgeCls = "state-" + escapeHtml(s.state);
-    const thumb = s.last_frame_path
-      ? `<img src="/api/frame?id=${encodeURIComponent(s.session_id)}&t=${ts}" alt="${escapeHtml(s.session_id)}" />`
-      : `<span>No frame captured yet</span>`;
-    return `
-      <div class="card" data-session-id="${escapeHtml(s.session_id)}">
-        <div class="card-head">
-          <strong class="mono">${escapeHtml(s.session_id)}${s.pinned ? " [PIN]" : ""}</strong>
-          <div style="display:flex;gap:6px;align-items:center">
-            <span class="mono" style="font-size:11px;color:var(--muted)">${escapeHtml(s.engine)}</span>
-            <span class="state-badge ${badgeCls}">${escapeHtml(s.state)}</span>
-          </div>
-        </div>
-        <div class="thumb-wrap">${thumb}</div>
-        <div class="card-body">
-          <div class="url-line mono">${escapeHtml(s.url)}</div>
-          <div style="display:flex;justify-content:space-between;font-size:11.5px">
-            <span>idle ${s.idle_secs}s</span>
-            <span>${s.auth_profile ? ("as=" + escapeHtml(s.auth_profile)) : "clean ctx"}</span>
-          </div>
-        </div>
-      </div>
-    `;
-  }).join("");
+  grid.replaceChildren(
+    ...sessions.map(s => {
+      const stateStr = String(s.state || "");
+      const badgeCls = "state-" + stateStr.replace(/[^A-Za-z0-9_-]/g, "");
+      const thumbNode = s.last_frame_path
+        ? el("img", { src: `/api/frame?id=${encodeURIComponent(s.session_id)}&t=${ts}`, alt: s.session_id })
+        : el("span", null, "No frame captured yet");
+      return el(
+        "div",
+        { className: "card", dataset: { sessionId: s.session_id } },
+        el(
+          "div",
+          { className: "card-head" },
+          el("strong", { className: "mono" }, s.session_id + (s.pinned ? " [PIN]" : "")),
+          el(
+            "div",
+            { style: "display:flex;gap:6px;align-items:center" },
+            el("span", { className: "mono", style: "font-size:11px;color:var(--muted)" }, s.engine),
+            el("span", { className: "state-badge " + badgeCls }, stateStr)
+          )
+        ),
+        el("div", { className: "thumb-wrap" }, thumbNode),
+        el(
+          "div",
+          { className: "card-body" },
+          el("div", { className: "url-line mono" }, s.url),
+          el(
+            "div",
+            { style: "display:flex;justify-content:space-between;font-size:11.5px" },
+            el("span", null, "idle " + s.idle_secs + "s"),
+            el("span", null, s.auth_profile ? ("as=" + s.auth_profile) : "clean ctx")
+          )
+        )
+      );
+    })
+  );
 }
 
 async function openNewSession() {
@@ -456,15 +498,32 @@ async function refreshStage() {
       activeViewport = { width: det.capsule.viewport_width, height: det.capsule.viewport_height };
     }
     const refs = (det.capsule && det.capsule.refs) ? det.capsule.refs : [];
-    document.getElementById("st-refs").innerHTML = refs.length
-      ? refs.slice(0, 40).map(r => `
-        <div class="ref-row">
-          <span class="mono" style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">
-            <strong style="color:var(--emerald)">@${r.ref_id}</strong> [${escapeHtml(r.role)}] "${escapeHtml(r.name)}"
-          </span>
-          <button style="padding:2px 7px;font-size:11px" data-ref-target="@${r.ref_id}">Click</button>
-        </div>`).join("")
-      : `<div class="mono" style="font-size:11.5px;color:var(--muted)">Run Live Snap to inspect @refs.</div>`;
+    const refsEl = document.getElementById("st-refs");
+    if (refs.length) {
+      refsEl.replaceChildren(
+        ...refs.slice(0, 40).map(r =>
+          el(
+            "div",
+            { className: "ref-row" },
+            el(
+              "span",
+              { className: "mono", style: "overflow:hidden;text-overflow:ellipsis;white-space:nowrap" },
+              el("strong", { style: "color:var(--emerald)" }, "@" + r.ref_id),
+              ` [${r.role}] "${r.name}"`
+            ),
+            el(
+              "button",
+              { style: "padding:2px 7px;font-size:11px", dataset: { refTarget: "@" + r.ref_id } },
+              "Click"
+            )
+          )
+        )
+      );
+    } else {
+      refsEl.replaceChildren(
+        el("div", { className: "mono", style: "font-size:11.5px;color:var(--muted)" }, "Run Live Snap to inspect @refs.")
+      );
+    }
 
     const net = (det.network || []).slice(-18).map(ev => {
       const k = ev.kind || {};
@@ -493,14 +552,14 @@ async function act(action, extra = {}) {
       body: JSON.stringify(Object.assign({ session_id: activeSession, action }, extra))
     });
     if (resp.status === "error") {
-      statusEl.innerHTML = `<span class="err">${escapeHtml(resp.error?.message || "Action failed")}</span>`;
+      statusEl.replaceChildren(el("span", { className: "err" }, resp.error?.message || "Action failed"));
     } else {
       statusEl.textContent = `Completed ${action} in ${resp.elapsed_ms || 0}ms.`;
     }
     await refreshOverview();
     return resp;
   } catch (e) {
-    statusEl.innerHTML = `<span class="err">${escapeHtml(e.message)}</span>`;
+    statusEl.replaceChildren(el("span", { className: "err" }, e.message || String(e)));
   }
 }
 
@@ -943,6 +1002,17 @@ async fn handle_http(
             body,
         } => (method, target, headers, body),
     };
+
+    if !crate::trace_viewer::is_allowed_host_header(&headers, "127.0.0.1", bound_port) {
+        write_json_resp(
+            &mut stream,
+            "403 Forbidden",
+            &json!({ "error": "invalid Host header rejected" }),
+        )
+        .await?;
+        return Ok(());
+    }
+
     let (path, raw_query) = target.split_once('?').unwrap_or((target.as_str(), ""));
     let query = parse_query_params(raw_query);
 
@@ -1501,4 +1571,27 @@ async fn dispatch_watch_action(
     };
 
     send_command(paths, &sid, cmd, true).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn watch_html_contains_zero_inner_html() {
+        assert!(!WATCH_HTML.contains("innerHTML"));
+        assert!(!WATCH_HTML.contains("outerHTML"));
+        assert!(!WATCH_HTML.contains("insertAdjacentHTML"));
+    }
+
+    #[test]
+    fn watch_host_header_guard_blocks_dns_rebinding() {
+        let mut ok = HashMap::new();
+        ok.insert("host".to_string(), "127.0.0.1:9325".to_string());
+        assert!(crate::trace_viewer::is_allowed_host_header(&ok, "127.0.0.1", 9325));
+
+        let mut evil = HashMap::new();
+        evil.insert("host".to_string(), "evil.rebind.example:9325".to_string());
+        assert!(!crate::trace_viewer::is_allowed_host_header(&evil, "127.0.0.1", 9325));
+    }
 }

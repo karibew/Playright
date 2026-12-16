@@ -6573,7 +6573,8 @@ function redactSecrets(input) {
   out = out.replace(/(\bhttps?:\/\/)([^/\s:@]+):([^/\s@]+)@/gi, "$1REDACTED@");
   out = out.replace(/\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, "[REDACTED_JWT]");
   out = out.replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/gi, "$1 [REDACTED]");
-  out = out.replace(/\b(?:[spr]k_(?:live|test)_[0-9A-Za-z]{12,})\b/g, "[REDACTED_KEY]");
+  out = out.replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, "[REDACTED_PRIVATE_KEY]");
+  out = out.replace(/\b(?:[spr]k_(?:live|test)_[0-9A-Za-z]{12,}|whsec_[0-9A-Za-z]{12,})\b/g, "[REDACTED_KEY]");
   out = out.replace(/\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/g, "[REDACTED_KEY]");
   out = out.replace(/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, "[REDACTED_KEY]");
   out = out.replace(/\bAIza[0-9A-Za-z_-]{35}\b/g, "[REDACTED_KEY]");
@@ -6875,7 +6876,10 @@ async function atomicWriteFile2(targetPath, data) {
   await fs6.mkdir(dir, { recursive: true });
   const tmpPath = path5.join(dir, `${path5.basename(resolved)}.playright-${process.pid}-${randomUUID2()}.tmp`);
   try {
-    await fs6.writeFile(tmpPath, data);
+    await fs6.writeFile(tmpPath, data, { mode: 384 });
+    await fs6.chmod(tmpPath, 384).catch(() => {
+      return;
+    });
     await fs6.rename(tmpPath, resolved);
   } catch (err) {
     await fs6.unlink(tmpPath).catch(() => {

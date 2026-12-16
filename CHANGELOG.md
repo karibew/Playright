@@ -6,6 +6,14 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.0.1] - 2026-12-15
+
+### Security & Fixed
+- **Mock Vault secret redaction (`packages/test/src/mock-vault.ts`)**: redacts request bodies before 2 KiB `bodyPreview` slicing and adds JSON key-value fallback regexes (`INLINE_JSON_SECRET_KV_RE`, `INLINE_JSON_SECRET_NUM_RE`) so >2 KiB or malformed JSON payloads never persist plaintext credentials (#158).
+- **Autonomous Explore hardening (`crates/playright-cli/src/explore_cmd.rs`)**: wraps `window.localStorage`/`window.sessionStorage` access in thunks inside `try` so opaque origins (`about:blank`, `data:`, sandboxed CSP) never crash `--audit` probes; hardens `write_file_0600` against symlinks and TOCTOU races using `symlink_metadata` + atomic `OpenOptions::create_new(true).mode(0o600)` + `rename`; and adds strict `<meta http-equiv="Content-Security-Policy">` to static HTML reports (#158).
+- **CLI validation (`crates/playright-cli/src/{main.rs,test_runner.rs}`)**: fails fast on `playright test --engine both` with an actionable hint (`--matrix` or config `projects`), rejects empty/whitespace `--audit=""`, and rejects unsupported `--quarantine`/`--last-failed`/`--only-changed`/`--shard` flags when combined with `--ui` (#158).
+- **Mission Control & Tracing hardening (`crates/playright-cli/src/watch.rs`, `packages/test/src/tracing.ts`)**: adds loopback `Host` header DNS-rebinding guard (`403`) in `watch.rs`, migrates all remaining `innerHTML` sites in `WATCH_HTML` to safe DOM APIs (100% zero-`innerHTML` across all three PlayRight web UIs), writes `trace.zip` with `0o600` permissions, and adds `whsec_` and PEM private-key capture-time redaction (#158).
+
 ## [1.0.0] - 2026-12-15
 
 ### Added

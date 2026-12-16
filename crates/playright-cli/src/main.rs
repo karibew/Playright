@@ -1405,7 +1405,12 @@ async fn real_main() -> anyhow::Result<()> {
             Some(EngineArg::Chromium) => Some(EngineKind::Chromium),
             Some(EngineArg::Webkit) => Some(EngineKind::WebKit),
             Some(EngineArg::IosSafari) => Some(EngineKind::IosSafari),
-            _ => None,
+            Some(EngineArg::Both) => {
+                anyhow::bail!(
+                    "`playright test` does not accept `--engine both`; use `--matrix=\"desktop x light x chromium,webkit\"` or configure multiple `projects` in `playright.config.ts`"
+                );
+            }
+            None => None,
         };
         if let Some(ref raw_matrix) = matrix {
             test_runner::validate_matrix_flag(raw_matrix, engine_override)?;
@@ -1425,6 +1430,18 @@ async fn real_main() -> anyhow::Result<()> {
             }
             if matrix.is_some() {
                 anyhow::bail!("--matrix cannot be combined with --ui");
+            }
+            if quarantine {
+                anyhow::bail!("--quarantine cannot be combined with --ui");
+            }
+            if last_failed {
+                anyhow::bail!("--last-failed cannot be combined with --ui");
+            }
+            if only_changed.is_some() {
+                anyhow::bail!("--only-changed cannot be combined with --ui");
+            }
+            if shard.is_some() {
+                anyhow::bail!("--shard cannot be combined with --ui");
             }
             let code = ui_mode::run_ui_mode(
                 &paths,
