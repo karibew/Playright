@@ -50,7 +50,7 @@ PlayRight gives your session an isolated browser context (`BrowserContext`) insi
    - Every `open` and `snap` prints `Frame: ~/.playright/cache/frames/.../0001.webp` with numbered Set-of-Mark pills (`@1`, `@2`, `@3`) color-coded by role (blue = buttons, emerald = inputs, amber = links, violet = toggles/selects).
    - Each frame also has an unannotated twin on the next line: `Raw: .../0001.raw.webp` (same capture, no pills). Read the `Frame:` to pick a target, the `Raw:` to judge typography, contrast and alignment.
    - `playright snap --full` scrolls the page once first, so lazy / reveal-on-scroll sections are painted in the capture.
-   - Run `playright watch` to inspect all live agent tabs, WebP thumbnails, logs, and remote pointer clicks in a browser dashboard, or pass `--headed` on daemon start to show visible Chromium/WebKit windows.
+   - Run `playright watch` (Mission Control v2) to inspect all live agent tabs, navigate/press/pin/unpin interactively, inspect secret-redacted `Refs`/`Console`/`Network`/`Export Spec` tabs, and copy specs or redacted AI prompts in 1 click, or pass `--headed` on daemon start to show visible Chromium/WebKit windows.
 
 ## Targeting Elements
 
@@ -86,6 +86,14 @@ PlayRight gives your session an isolated browser context (`BrowserContext`) insi
 | Install MCP config | `playright mcp install` (`--target all\|claude\|cursor\|windsurf`, `--config-path <path>`, `--print`) |
 | Export or record E2E spec | `playright export-test tests/flow.spec.ts`, `playright record http://localhost:3000 -o tests/flow.spec.ts` |
 | Run `@crewkit/playright` E2E suite | `playright test --reporter=agent` |
+| Built-in Quality Gates (`v0.6`) | `playright test --audit=all` (`a11y`, `perf`, `security`, or `all`) |
+| Flake quarantine & watch (`v0.6.1`) | `playright flakes`, `playright test --quarantine`, `playright test --watch` |
+| Autonomous QA (`v0.6.2`–`v0.9`) | `playright explore <url> --audit=all --engines=chromium,webkit --capture-bugs --emit-tests`, `playright generate "<prompt>" [--llm] --verify` |
+| Smart selection & mock vault (`v0.7`) | `playright test --impacted --base origin/main --mock=auto`, `playright mock verify` |
+| Viewport/theme matrix & review (`v0.8`) | `playright test --matrix`, `playright review [--json]` (`[5] Matrix Grid`) |
+| Time-Travel trace & AI prompt (`v0.9`) | `playright show-trace <trace.zip>` (frame scrubber + 1-click redacted "Copy Prompt for AI") |
+| Self-healing locators | `playright fix --dry-run`, `playright fix --apply` |
+| Regression diff & CI summary (`v1.1`–`v1.4`) | `playright compare <base> <head> --markdown --fail-on-regression`, `playright ci-summary test-results --step-summary` |
 
 ### Test-runner facts worth knowing
 
@@ -95,9 +103,9 @@ PlayRight gives your session an isolated browser context (`BrowserContext`) insi
 - **First screenshot run fails by design.** A missing `toMatchScreenshot` / `toHaveScreenshot` baseline is written and the test fails; review the image, then re-run or pass `-u` to accept baselines.
 - **`page.goto()` returns the real HTTP status** (`null` for `data:` / `about:` documents) and waits for the `load` event, as Playwright does; a click waits only for the navigation it started to commit. `use: { settleMode: 'smart' }` (or `{ waitUntil: 'smart' }` on one `goto`) also waits for the network and the DOM to go quiet.
 - **A test timeout stops the test body**: pending calls reject and later commands for that test are refused.
-- **WebKit limits**: `locale` / `timezoneId` are emulated for page JavaScript only (not the `Accept-Language` header, not workers); `emulateMedia` supports `colorScheme` only; `page.route` and `extraHTTPHeaders` cover `fetch` / XHR and main-frame navigations, not images, scripts, forms, WebSockets or workers.
+- **WebKit capabilities**: On macOS 14+, WebKit uses a per-context native loopback HTTP/CONNECT/WebSocket proxy covering images, scripts, stylesheets, forms, workers, subframes, `setOffline`, and `httpCredentials` (bare loopback and macOS < 14 fall back seamlessly to the JS wrapper); `emulateMedia` (`media`, `colorScheme`, `reducedMotion`, `forcedColors`, `contrast`) and `locale`/`timezoneId` are supported. `page.pdf()`, `newCDPSession()`, `setGeolocation()`, `userAgent`, `isMobile`, and `hasTouch` reject with `UnsupportedByEngine`.
 
-## Built-In MCP Mode
+## Built-In MCP Mode (23 Tools — MCP v2)
 
 If your environment requires MCP tools rather than shell commands, configure:
 ```json
@@ -110,3 +118,8 @@ If your environment requires MCP tools rather than shell commands, configure:
   }
 }
 ```
+
+Exposes **23 tools** with strict `http://`/`https://` URL validation and automatic secret redaction:
+- **Sessions & Tabs (8)**: `browser_session_{create,list,close,pin}`, `browser_tab_{new,list,select,close}`
+- **Actions, Batching & Waits (10)**: `browser_{navigate,snapshot,click,fill,type,press,batch,wait_for,evaluate,screenshot}`
+- **Telemetry, Audits & Export (5)**: `browser_{console,network,audit,export_test,ai_prompt}`

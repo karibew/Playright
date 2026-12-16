@@ -428,7 +428,7 @@ Each limit in `config.toml` is optional. The collector removes expired items fir
 
 ---
 
-## 7. Post-Phase 3 Subsystems (v0.4.0–v1.3.0)
+## 7. Post-Phase 3 Subsystems (v0.4.0–v1.4.0)
 
 Subsequent releases extend the core daemon, CLI, and `@crewkit/playright` SDK with modular subsystems while preserving the single-daemon architecture, `0600` private storage, and zero-`innerHTML` local UI contracts:
 
@@ -480,3 +480,7 @@ Subsequent releases extend the core daemon, CLI, and `@crewkit/playright` SDK wi
 ### 7.11 Mission Control v2 (`crates/playright-cli/src/watch.rs`)
 - `playright watch` serves a loopback-only, zero-`innerHTML` web dashboard (`Content-Security-Policy`, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`) protected by a loopback `Host` DNS-rebinding guard (`403`), mandatory per-session bearer auth (`X-PlayRight-Token` / `pr_watch_tok` cookie: `401` missing, `403` invalid), same-origin `Origin` checks + `Content-Type: application/json` (`415`) on `POST`, and `validate_session_id` (`400`).
 - Provides live takeover and inspection endpoints: `POST /api/navigate` (strict `http://`/`https://` validation), `POST /api/press` (bounded 1..=64 char key), `POST /api/pin` & `POST /api/unpin` (`Command::SetPinned`), `GET /api/console` & `GET /api/network` (redacted via `redact_ai_prompt_secrets`), and `POST /api/export-test` (`Command::ExportTest`, redacted `@crewkit/playright` spec), alongside existing `/api/overview`, `/api/session`, `/api/frame`, `/api/ai-prompt`, and `/api/action`.
+
+### 7.12 Turnkey CI & PR Summary Generator (`crates/playright-cli/src/ci_summary_cmd.rs`)
+- `playright ci-summary [results_dir]` (offline, default `test-results`) aggregates `results.json`, `playright-audit.json` (root + per-test attachments), `.playright-visual.json`, `.playright-heal.json`, and an optional `--base <base_dir>` regression diff (`compare_cmd::compare_runs`) into a secret-redacted `CiSummaryReport` (`redact_ai_prompt_secrets`).
+- Enforces atomic `0600` writes with symlinked-parent/target rejection for `--out <path>`, symlink rejection (`symlink_metadata` + `O_NOFOLLOW`) when appending to `$GITHUB_STEP_SUMMARY` (`--step-summary`), and `--fail-on-regression` exit-code gating; integrated with `action.yml` v2 (strictly passing all inputs via `env:` with zero `${{ inputs.* }}` shell interpolation).

@@ -6,6 +6,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-15
+
+### Added
+- **Turnkey CI & PR Summary Generator (`playright ci-summary`)**: offline command (no daemon required) aggregating `results.json`, `playright-audit.json` (plus symlink-safe, directory-contained per-test audit attachments), `.playright-visual.json`, `.playright-heal.json`, and optional `--base <dir>` regression diff (`compare_cmd::compare_runs`) into terminal, `--json`, PR-ready `--markdown`, atomic `0o600` symlink-safe `--out`, and `$GITHUB_STEP_SUMMARY` (`--step-summary` with `O_NOFOLLOW` + symlink rejection), with full secret redaction and `--fail-on-regression` CI gating (#166).
+- **Composite GitHub Action `action.yml` v2**: adds first-class `audit`, `impacted`, `base-ref`, `mock`, `matrix`, `quarantine`, and `step-summary` inputs bound via collision-free `PLAYRIGHT_ACTION_*` env vars (zero `${{ ... }}` interpolation inside `run:` blocks) (#166).
+
+### Changed
+- **Agent Skill `skills/playright/SKILL.md` v1.4 & Docs Sync**: updated installed agent skill to cover `v0.6–v1.4` workflows, and synced `README.md` (below L186), `docs/site/cli-and-reporters.md`, `ARCHITECTURE.md` §7.12, and `PROJECT-MAP.md` (#166).
+
 ## [1.3.0] - 2026-12-15
 
 ### Added
