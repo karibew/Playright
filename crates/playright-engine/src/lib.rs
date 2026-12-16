@@ -731,6 +731,11 @@ pub trait EnginePage: Send + Sync {
     ) -> Result<(), EngineError>;
 
     async fn capture_frame(&self, opts: CaptureOptions) -> Result<CapturedFrame, EngineError>;
+    /// Native viewport JPEG for tracing, already base64 encoded. Engines without native
+    /// encoding use the regular capture_frame and image conversion path.
+    async fn capture_trace_jpeg(&self, _quality: u8) -> Result<Option<String>, EngineError> {
+        Ok(None)
+    }
     async fn capture_page_state(&self) -> Result<(Vec<OriginStorageSnapshot>, ScrollSnapshot, Vec<FormFieldDraft>, bool), EngineError>;
     async fn extract_framework_overlay(&self) -> Result<Option<(String, String)>, EngineError>;
     async fn wait_for_raf(&self, count: u8) -> Result<(), EngineError>;

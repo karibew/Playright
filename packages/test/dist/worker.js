@@ -5819,6 +5819,7 @@ function fmtMatcher(m) {
   return JSON.stringify(m.value);
 }
 instrumentApi(LocatorImpl.prototype, "locator", (l) => l.describe(), [
+  "describe",
   "runAction",
   "runQuery",
   "runEvaluate"
@@ -13712,6 +13713,7 @@ ${rawExpr}
       return null;
     try {
       const query = buildScreenshotQuery({ type: "jpeg", quality: 60 });
+      query.trace_frame = true;
       const resp = await this.client.send(this.sessionId, "locator_query", {
         query,
         timeout_ms: 2000

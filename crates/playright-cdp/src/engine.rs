@@ -4085,6 +4085,19 @@ impl EnginePage for ChromiumPage {
         Ok(())
     }
 
+    async fn capture_trace_jpeg(&self, quality: u8) -> Result<Option<String>, EngineError> {
+        self.ensure_active_target().await;
+        let result = self
+            .conn
+            .call(
+                Some(&self.cdp_session_id),
+                "Page.captureScreenshot",
+                Some(json!({ "format": "jpeg", "quality": quality, "fromSurface": true })),
+            )
+            .await?;
+        Ok(result["data"].as_str().map(str::to_owned))
+    }
+
     async fn capture_frame(&self, opts: CaptureOptions) -> Result<CapturedFrame, EngineError> {
         self.ensure_active_target().await;
         let vp = self.viewport.lock().await.clone();

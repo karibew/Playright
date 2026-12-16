@@ -1141,7 +1141,9 @@ function fmtMatcher(m: StringMatcherPayload): string {
 }
 
 // A test timeout names the action or query it interrupted (`locator.click`) and its locator.
+// Tracing calls describe() before entering the API call scope. Wrapping it would recurse.
 instrumentApi(LocatorImpl.prototype, 'locator', (l: LocatorImpl) => l.describe(), [
+  'describe',
   'runAction',
   'runQuery',
   'runEvaluate',

@@ -2838,6 +2838,7 @@ async fn dispatch_command(
                     animations,
                     caret,
                     scale,
+                    trace_frame,
                 } = query
                 {
                     if quality.is_some()
@@ -2922,8 +2923,30 @@ async fn dispatch_command(
                             .await;
                     }
 
-                    let capture_result: Result<(Option<CropRect>, Vec<CropRect>, _), CodedAppError> =
+                    enum Capture {
+                        TraceJpeg(String),
+                        Frame(Option<CropRect>, Vec<CropRect>, playright_engine::CapturedFrame),
+                    }
+                    let capture_result: Result<Capture, CodedAppError> =
                         async {
+                            // Avoid PNG decoding and JPEG re-encoding under the session lock.
+                            // Never bypass transformations such as masking or cropping.
+                            if trace_frame
+                                && image_type == playright_protocol::ScreenshotImageType::Jpeg
+                                && !full_page
+                                && locator.is_none()
+                                && clip.is_none()
+                                && mask.is_empty()
+                                && scale == playright_protocol::ScreenshotScale::Device
+                            {
+                                if let Some(data) = live.page
+                                    .capture_trace_jpeg(quality.unwrap_or(80))
+                                    .await
+                                    .map_err(CodedAppError::from_engine)?
+                                {
+                                    return Ok(Capture::TraceJpeg(data));
+                                }
+                            }
                             let crop = if let Some(ref loc) = locator {
                                 let boxes = live
                                     .page
@@ -2980,7 +3003,7 @@ async fn dispatch_command(
                                 .await
                                 .map_err(CodedAppError::from_engine)?;
 
-                            Ok((crop, masks, raw_frame))
+                            Ok(Capture::Frame(crop, masks, raw_frame))
                         }
                         .await;
 
@@ -3008,7 +3031,14 @@ async fn dispatch_command(
                             .await;
                     }
 
-                    let (crop, masks, raw_frame) = capture_result?;
+                    let (crop, masks, raw_frame) = match capture_result? {
+                        Capture::TraceJpeg(data) => {
+                            return Ok(ResponsePayload::QueryResult(serde_json::json!({
+                                "base64": data,
+                            })));
+                        }
+                        Capture::Frame(crop, masks, frame) => (crop, masks, frame),
+                    };
                     let encoding = match image_type {
                         playright_protocol::ScreenshotImageType::Png => ScreenshotEncoding::Png,
                         playright_protocol::ScreenshotImageType::Jpeg => {

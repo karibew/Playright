@@ -367,6 +367,9 @@ pub enum LocatorQueryKind {
         caret: ScreenshotCaret,
         #[serde(default)]
         scale: ScreenshotScale,
+        /// Internal tracing hint: only the JPEG bytes are needed for a viewport frame.
+        #[serde(default)]
+        trace_frame: bool,
     },
     /// The single match's aria tree as YAML, as Playwright's `locator.ariaSnapshot()` prints it.
     AriaSnapshot,
