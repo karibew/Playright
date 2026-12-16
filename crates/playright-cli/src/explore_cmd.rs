@@ -8,8 +8,12 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+static TMP_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 use anyhow::{Context, Result};
 use globset::{Glob, GlobSet, GlobSetBuilder};
@@ -575,14 +579,45 @@ fn is_safe_bug_rel_path(rel: &str) -> bool {
 }
 
 fn write_file_0600(path: &Path, bytes: &[u8]) -> Result<()> {
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        fs::create_dir_all(parent)?;
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if fs::symlink_metadata(parent).is_ok_and(|m| m.file_type().is_symlink()) {
+        anyhow::bail!("refusing to write through symlink directory `{}`", parent.display());
     }
-    fs::write(path, bytes)?;
+    fs::create_dir_all(parent)?;
+    if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        anyhow::bail!("refusing to overwrite symlink `{}`", path.display());
+    }
+
+    let seq = TMP_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let fname = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("capture.webp");
+    let tmp_path = parent.join(format!(".tmp-{}-{seq}-{fname}", std::process::id()));
+
+    let mut open_opts = fs::OpenOptions::new();
+    open_opts.write(true).create_new(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+        use std::os::unix::fs::OpenOptionsExt;
+        open_opts.mode(0o600);
+    }
+    let write_res: Result<()> = (|| {
+        let mut f = open_opts.open(&tmp_path)?;
+        f.write_all(bytes)?;
+        f.flush()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err.into());
     }
     Ok(())
 }
@@ -813,6 +848,7 @@ fn render_html_report(report: &ExploreReport) -> String {
 <html lang="en">
 <head>
 <meta charset="utf-8" />
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline';" />
 <title>PlayRight Explore Report</title>
 <style>
   body {{ background:#060911; color:#E2E8F0; font-family:ui-sans-serif,-apple-system,sans-serif; margin:32px; }}
@@ -967,8 +1003,10 @@ const AUDIT_PROBE_EXPRESSION: &str = r#"(() => {
     && Boolean(document.querySelector('input[type="password"]'));
   const secretStorageKeys = [];
   const secretKeyRe = /(token|secret|password|apikey|api_key|jwt|bearer|auth)/i;
-  for (const store of [window.localStorage, window.sessionStorage]) {
+  for (const getStore of [() => window.localStorage, () => window.sessionStorage]) {
     try {
+      const store = getStore();
+      if (!store) continue;
       for (let i = 0; i < store.length; i++) {
         const k = store.key(i);
         if (k && secretKeyRe.test(k) && secretStorageKeys.length < 10) {
@@ -1957,5 +1995,33 @@ mod tests {
         assert!(html.contains("bugs/bug-001-admin.webp"));
         assert!(html.contains("Cross-Engine YIQ Visual Drift"));
         assert!(html.contains("12.00%"));
+        assert!(html.contains("Content-Security-Policy"));
+        assert!(AUDIT_PROBE_EXPRESSION.contains("() => window.localStorage"));
+        assert!(AUDIT_PROBE_EXPRESSION.contains("() => window.sessionStorage"));
+    }
+
+    #[test]
+    fn write_file_0600_is_atomic_enforces_mode_and_rejects_symlinks() {
+        let dir = std::env::temp_dir().join(format!("pr-explore-0600-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("create temp dir");
+
+        let regular = dir.join("bug-001-home.webp");
+        write_file_0600(&regular, b"RIFFdemo").expect("write regular");
+        assert_eq!(fs::read(&regular).expect("read back"), b"RIFFdemo");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&regular).expect("meta").permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+
+            let victim = dir.join("victim.txt");
+            fs::write(&victim, b"keep").expect("write victim");
+            let link = dir.join("bug-002-link.webp");
+            std::os::unix::fs::symlink(&victim, &link).expect("create symlink");
+            assert!(write_file_0600(&link, b"overwrite").is_err());
+            assert_eq!(fs::read(&victim).expect("victim intact"), b"keep");
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }

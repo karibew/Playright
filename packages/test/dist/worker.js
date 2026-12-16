@@ -2138,11 +2138,15 @@ function redactHeaders(headers) {
   }
   return out;
 }
+var INLINE_JSON_SECRET_KV_RE = /("(?:password|passwd|pwd|secret|token|api_key|apiKey|access_token|accessToken|refresh_token|refreshToken|cvv|ssn|credit_card|creditCard|card_number|cardNumber|authorization|private_key|privateKey|client_secret|clientSecret|cookie)"\s*:\s*")((?:\\.|[^"\\])*)(")/gi;
+var INLINE_JSON_SECRET_NUM_RE = /("(?:cvv|ssn|credit_card|creditCard|card_number|cardNumber|pin)"\s*:\s*)(-?\d+(?:\.\d+)?)/gi;
 function redactInlineSecrets(text) {
   let out = text.replace(BEARER_RE, "Bearer <redacted>");
   for (const re of INLINE_SECRET_PATTERNS) {
     out = out.replace(re, "<redacted>");
   }
+  out = out.replace(INLINE_JSON_SECRET_KV_RE, "$1<redacted>$3");
+  out = out.replace(INLINE_JSON_SECRET_NUM_RE, '$1"<redacted>"');
   return out;
 }
 function redactJsonValue(val) {
@@ -2341,7 +2345,7 @@ class MockVaultSession {
       bodyEncoding = "base64";
     }
     const reqHeaders = await request.allHeaders().catch(() => request.headers());
-    const redactedPreview = rawBody ? redactBodyText(rawBody.slice(0, 2048), reqHeaders["content-type"]) : undefined;
+    const redactedPreview = rawBody ? redactBodyText(rawBody, reqHeaders["content-type"]).slice(0, 2048) : undefined;
     this.recordedEntries.push({
       key,
       request: {
@@ -8276,7 +8280,8 @@ function redactSecrets(input) {
   out = out.replace(/(\bhttps?:\/\/)([^/\s:@]+):([^/\s@]+)@/gi, "$1REDACTED@");
   out = out.replace(/\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, "[REDACTED_JWT]");
   out = out.replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/gi, "$1 [REDACTED]");
-  out = out.replace(/\b(?:[spr]k_(?:live|test)_[0-9A-Za-z]{12,})\b/g, "[REDACTED_KEY]");
+  out = out.replace(/-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g, "[REDACTED_PRIVATE_KEY]");
+  out = out.replace(/\b(?:[spr]k_(?:live|test)_[0-9A-Za-z]{12,}|whsec_[0-9A-Za-z]{12,})\b/g, "[REDACTED_KEY]");
   out = out.replace(/\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/g, "[REDACTED_KEY]");
   out = out.replace(/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, "[REDACTED_KEY]");
   out = out.replace(/\bAIza[0-9A-Za-z_-]{35}\b/g, "[REDACTED_KEY]");
@@ -8578,7 +8583,10 @@ async function atomicWriteFile2(targetPath, data) {
   await fs7.mkdir(dir, { recursive: true });
   const tmpPath = path6.join(dir, `${path6.basename(resolved)}.playright-${process.pid}-${randomUUID3()}.tmp`);
   try {
-    await fs7.writeFile(tmpPath, data);
+    await fs7.writeFile(tmpPath, data, { mode: 384 });
+    await fs7.chmod(tmpPath, 384).catch(() => {
+      return;
+    });
     await fs7.rename(tmpPath, resolved);
   } catch (err) {
     await fs7.unlink(tmpPath).catch(() => {

@@ -70,7 +70,9 @@ pub struct TestCmdOpts {
 
 /// Validate the comma-separated `--audit` CLI flag early so typos fail fast before spawning workers.
 pub fn validate_audit_flag(raw: &str) -> anyhow::Result<()> {
+    let mut saw_any = false;
     for tok in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        saw_any = true;
         match tok.to_ascii_lowercase().as_str() {
             "all" | "a11y" | "accessibility" | "perf" | "performance" | "security" | "sec" => {}
             other => {
@@ -79,6 +81,9 @@ pub fn validate_audit_flag(raw: &str) -> anyhow::Result<()> {
                 );
             }
         }
+    }
+    if !saw_any {
+        anyhow::bail!("empty --audit gate list; valid gates: a11y, perf, security, all");
     }
     Ok(())
 }
@@ -6781,6 +6786,8 @@ mod tests {
         assert!(validate_audit_flag("a11y,perf,security").is_ok());
         assert!(validate_audit_flag("all").is_ok());
         assert!(validate_audit_flag("a1ly").is_err());
+        assert!(validate_audit_flag("").is_err());
+        assert!(validate_audit_flag(" , ").is_err());
     }
 
     #[test]

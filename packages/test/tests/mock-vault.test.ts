@@ -238,4 +238,81 @@ describe('MockVaultSession record & replay lifecycle', () => {
       await fs.rm(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('redacts >3 KiB JSON POST bodies and malformed JSON before slicing bodyPreview', async () => {
+    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'playright-mock-large-'));
+    try {
+      let routeHandler: ((route: Route, request: Request) => Promise<void>) | null = null;
+      const fakeContext = {
+        async route(_pattern: unknown, handler: (route: Route, request: Request) => Promise<void>) {
+          routeHandler = handler;
+        },
+      } as unknown as BrowserContext;
+
+      const session = await MockVaultSession.attach(
+        fakeContext,
+        'tests/checkout.spec.ts::large payload',
+        tmpDir,
+        {
+          mode: 'record',
+          dir: '.playright/mocks',
+          filter: 'api',
+          strict: true,
+          ignoreQueryParams: [],
+          ignoreBodyFields: [],
+        }
+      );
+      assert.ok(routeHandler);
+
+      const largeBody = JSON.stringify({
+        password: 'super-secret-password-before-2k',
+        cvv: '942',
+        padding: 'x'.repeat(3200),
+        trailingSecret: 'never-seen-past-2k',
+      });
+      assert.ok(largeBody.length > 3072);
+
+      const req = {
+        method: () => 'POST',
+        url: () => 'http://localhost:3000/api/checkout',
+        postData: () => largeBody,
+        resourceType: () => 'fetch',
+        headers: () => ({ 'content-type': 'application/json' }),
+        allHeaders: async () => ({ 'content-type': 'application/json' }),
+      } as unknown as Request;
+      const route = {
+        continue: async () => {},
+        fetch: async () => ({
+          status: () => 200,
+          headers: () => ({ 'content-type': 'application/json' }),
+          body: async () => Buffer.from('{"ok":true}', 'utf8'),
+        }),
+        fulfill: async () => {},
+      } as unknown as Route;
+
+      await routeHandler!(route, req);
+      await session.flush();
+
+      const savedRaw = await fs.readFile(session.vaultPath, 'utf8');
+      assert.ok(!savedRaw.includes('super-secret-password-before-2k'));
+      assert.ok(!savedRaw.includes('"942"'));
+      const vault = JSON.parse(savedRaw) as {
+        entries: Array<{ request: { bodyPreview?: string } }>;
+      };
+      const preview = vault.entries[0]?.request.bodyPreview ?? '';
+      assert.ok(preview.length <= 2048);
+      assert.ok(preview.includes('"password":"<redacted>"'));
+      assert.ok(preview.includes('"cvv":"<redacted>"'));
+
+      // Malformed / truncated JSON still redacts sensitive keys via inline fallback
+      const malformed = '{"password":"raw_pw_123","cvv":888,"ssn":"123-45-6789","credit_card":"4111"';
+      const redactedMalformed = redactBodyText(malformed, 'application/json');
+      assert.ok(!redactedMalformed.includes('raw_pw_123'));
+      assert.ok(!redactedMalformed.includes('888'));
+      assert.ok(!redactedMalformed.includes('123-45-6789'));
+      assert.ok(!redactedMalformed.includes('4111'));
+    } finally {
+      await fs.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
 });
