@@ -221,8 +221,15 @@ const WATCH_HTML: &str = r##"<!doctype html>
     border-radius: 6px;
     background: var(--panel);
   }
-  pre.log { margin: 0; font-size: 11.5px; color: #cbd5e1; white-space: pre-wrap; max-height: 150px; overflow: auto; }
+  pre.log { margin: 0; font-size: 11.5px; color: #cbd5e1; white-space: pre-wrap; max-height: 360px; overflow: auto; }
   .err { color: #fca5a5; }
+  .quick-keys { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+  .quick-keys button { padding: 4px 9px; font-size: 11.5px; }
+  .tabs { display: flex; gap: 4px; border-bottom: 1px solid var(--border); padding-bottom: 8px; }
+  .tab-btn { padding: 5px 10px; font-size: 12px; border-radius: 7px; background: var(--bg); color: var(--muted); border: 1px solid var(--border); }
+  .tab-btn.active { background: #064e3b; border-color: var(--emerald); color: #ecfdf5; }
+  .tab-panel { display: none; }
+  .tab-panel.active { display: block; }
 </style>
 </head>
 <body>
@@ -263,7 +270,7 @@ const WATCH_HTML: &str = r##"<!doctype html>
         <button onclick="act('snap')">Live Snap</button>
         <button onclick="togglePin()" id="btn-pin">Pin</button>
         <button onclick="saveAuthPrompt()">Save Auth Vault</button>
-        <button onclick="exportSpec()">Export .spec.ts</button>
+        <button onclick="copyExportSpec()">Copy Spec</button>
         <button class="primary" onclick="copyAiPrompt()">Copy Prompt for AI</button>
         <button class="danger" onclick="closeTargetSession()">Close Tab</button>
         <button onclick="closeModal()">Close View</button>
@@ -271,17 +278,30 @@ const WATCH_HTML: &str = r##"<!doctype html>
     </div>
     <div class="stage-main">
       <div class="viewport-pane">
-        <div style="display:flex;gap:8px">
-          <input id="stage-url" class="mono" style="flex:1" placeholder="Navigate URL..." />
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <input id="stage-url" class="mono" style="flex:1;min-width:180px" placeholder="https://..." />
           <button class="primary" onclick="navStage()">Go</button>
-          <input id="stage-key" class="mono" placeholder="Key (Enter)" style="width:105px" />
+          <button onclick="reloadStage()">Reload</button>
+        </div>
+        <div class="quick-keys">
+          <input id="stage-key" class="mono" placeholder="Key (Enter)" style="width:120px" />
           <button onclick="sendKey()">Press</button>
+          <button onclick="pressQuickKey('Enter')">Enter</button>
+          <button onclick="pressQuickKey('Tab')">Tab</button>
+          <button onclick="pressQuickKey('Escape')">Escape</button>
+          <button onclick="pressQuickKey('Backspace')">Backspace</button>
         </div>
         <img id="stage-img" class="stage-img" alt="Live session frame" onclick="clickCanvas(event)" />
         <div class="mono" style="font-size:11.5px;color:var(--muted)" id="action-status">Click anywhere on the screenshot to send a remote pointer click.</div>
       </div>
       <div class="side-pane">
-        <div class="box">
+        <div class="tabs" id="stage-tabs">
+          <button class="tab-btn active" data-tab="refs" onclick="setStageTab('refs')">Refs</button>
+          <button class="tab-btn" data-tab="console" onclick="setStageTab('console')">Console</button>
+          <button class="tab-btn" data-tab="network" onclick="setStageTab('network')">Network</button>
+          <button class="tab-btn" data-tab="export" onclick="setStageTab('export')">Export Spec</button>
+        </div>
+        <div class="box tab-panel active" id="panel-refs">
           <h4>Interactive @refs</h4>
           <div style="display:flex;gap:6px;margin-bottom:8px">
             <input id="batch-input" class="mono" style="flex:1" placeholder="do: fill @1 &quot;hi&quot; | click @2" />
@@ -289,16 +309,19 @@ const WATCH_HTML: &str = r##"<!doctype html>
           </div>
           <div class="ref-list" id="st-refs"></div>
         </div>
-        <div class="box">
-          <h4>Network (latest)</h4>
-          <pre class="log" id="st-net"></pre>
-        </div>
-        <div class="box">
-          <h4>Console</h4>
+        <div class="box tab-panel" id="panel-console">
+          <h4>Console (redacted)</h4>
           <pre class="log" id="st-con"></pre>
         </div>
-        <div class="box" id="export-box" style="display:none">
-          <h4>Exported @crewkit/playright Spec</h4>
+        <div class="box tab-panel" id="panel-network">
+          <h4>Network (redacted)</h4>
+          <pre class="log" id="st-net"></pre>
+        </div>
+        <div class="box tab-panel" id="panel-export">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+            <h4 style="margin:0">Exported @crewkit/playright Spec</h4>
+            <button class="primary" style="padding:3px 9px;font-size:11.5px" onclick="copyExportSpec()">Copy Spec</button>
+          </div>
           <pre class="log" id="st-export"></pre>
         </div>
       </div>
@@ -312,6 +335,7 @@ let currentOverview = { status: null, sessions: [], profiles: [] };
 let activeSession = null;
 let activePinned = false;
 let activeViewport = { width: null, height: null };
+let activeStageTab = "refs";
 let refreshInFlight = false;
 
 async function api(path, opts = {}) {
@@ -461,8 +485,71 @@ async function openStage(sid) {
   activeSession = sid;
   activeViewport = { width: null, height: null };
   document.getElementById("stage-modal").classList.add("open");
-  document.getElementById("export-box").style.display = "none";
+  setStageTab("refs");
   await refreshStage();
+}
+
+function setStageTab(tab) {
+  activeStageTab = tab;
+  document.querySelectorAll("#stage-tabs .tab-btn").forEach(btn => {
+    btn.classList.toggle("active", btn.dataset.tab === tab);
+  });
+  ["refs", "console", "network", "export"].forEach(name => {
+    const panel = document.getElementById("panel-" + name);
+    if (panel) panel.classList.toggle("active", name === tab);
+  });
+  if (activeSession) {
+    if (tab === "console") refreshConsoleTab();
+    else if (tab === "network") refreshNetworkTab();
+    else if (tab === "export") refreshExportTab();
+  }
+}
+
+async function refreshConsoleTab() {
+  if (!activeSession) return;
+  try {
+    const data = await api(`/api/console?id=${encodeURIComponent(activeSession)}`);
+    const lines = (data.events || []).map(ev => {
+      const k = ev.kind || {};
+      return `[${k.type || "log"}] ${k.message || ""}`;
+    }).join("\n");
+    document.getElementById("st-con").textContent = lines || "No console output.";
+  } catch (e) {
+    document.getElementById("st-con").textContent = "Console error: " + String(e.message || e);
+  }
+}
+
+async function refreshNetworkTab() {
+  if (!activeSession) return;
+  try {
+    const data = await api(`/api/network?id=${encodeURIComponent(activeSession)}`);
+    const lines = (data.events || []).map(ev => {
+      const k = ev.kind || {};
+      return k.status ? `${k.method} ${k.status} ${k.url}` : `${k.method || ""} ${k.url || ""} ${k.error_text || ""}`;
+    }).join("\n");
+    document.getElementById("st-net").textContent = lines || "No network events.";
+  } catch (e) {
+    document.getElementById("st-net").textContent = "Network error: " + String(e.message || e);
+  }
+}
+
+async function refreshExportTab() {
+  if (!activeSession) return "";
+  const pre = document.getElementById("st-export");
+  pre.textContent = "Generating redacted spec...";
+  try {
+    const data = await api("/api/export-test", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ id: activeSession, name: "mission control flow" })
+    });
+    const spec = data.spec || "";
+    pre.textContent = spec || "No recorded actions yet.";
+    return spec;
+  } catch (e) {
+    pre.textContent = "Export error: " + String(e.message || e);
+    return "";
+  }
 }
 
 function closeModal() {
@@ -601,10 +688,50 @@ function splitBatchSteps(raw) {
   return out;
 }
 
+async function postEndpoint(path, body, label) {
+  if (!activeSession) return null;
+  const statusEl = document.getElementById("action-status");
+  statusEl.textContent = "Running " + label + "...";
+  try {
+    const resp = await api(path, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body)
+    });
+    if (resp && resp.status === "error") {
+      statusEl.replaceChildren(el("span", { className: "err" }, resp.error?.message || (label + " failed")));
+    } else {
+      statusEl.textContent = "Completed " + label + ".";
+    }
+    await refreshOverview();
+    return resp;
+  } catch (e) {
+    statusEl.replaceChildren(el("span", { className: "err" }, e.message || String(e)));
+    return null;
+  }
+}
+
 async function clickRef(target) { await act("click_ref", { target }); }
-async function navStage() { await act("open", { url: document.getElementById("stage-url").value.trim() }); }
-async function sendKey() { await act("press", { key: document.getElementById("stage-key").value.trim() || "Enter" }); }
-async function togglePin() { await act(activePinned ? "unpin" : "pin"); }
+async function navStage() {
+  const url = document.getElementById("stage-url").value.trim();
+  if (!url) return;
+  await postEndpoint("/api/navigate", { id: activeSession, url }, "navigate");
+}
+async function reloadStage() {
+  const url = document.getElementById("stage-url").value.trim();
+  if (!url) return;
+  await postEndpoint("/api/navigate", { id: activeSession, url }, "reload");
+}
+async function sendKey() {
+  const key = document.getElementById("stage-key").value.trim() || "Enter";
+  await postEndpoint("/api/press", { id: activeSession, key }, "press " + key);
+}
+async function pressQuickKey(key) {
+  await postEndpoint("/api/press", { id: activeSession, key }, "press " + key);
+}
+async function togglePin() {
+  await postEndpoint(activePinned ? "/api/unpin" : "/api/pin", { id: activeSession }, activePinned ? "unpin" : "pin");
+}
 async function closeTargetSession() { await act("close"); closeModal(); }
 async function saveAuthPrompt() {
   const name = prompt("Auth Vault profile name (e.g. admin):");
@@ -617,12 +744,20 @@ async function runBatch() {
   if (!steps.length) return;
   await act("do", { steps });
 }
-async function exportSpec() {
-  const resp = await act("export_test", { test_name: "mission control flow" });
-  if (resp && resp.data && resp.data.payload) {
-    document.getElementById("export-box").style.display = "block";
-    document.getElementById("st-export").textContent = resp.data.payload.code || "";
+async function copyExportSpec() {
+  if (!activeSession) return;
+  const statusEl = document.getElementById("action-status");
+  setStageTab("export");
+  const spec = await refreshExportTab();
+  if (!spec) return;
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    try {
+      await navigator.clipboard.writeText(spec);
+      statusEl.textContent = "Copied redacted .spec.ts to clipboard.";
+      return;
+    } catch (_) {}
   }
+  statusEl.textContent = "Redacted .spec.ts rendered in Export Spec tab.";
 }
 async function copyAiPrompt() {
   if (!activeSession) return;
@@ -635,9 +770,9 @@ async function copyAiPrompt() {
       await navigator.clipboard.writeText(md);
       statusEl.textContent = "Copied redacted AI prompt to clipboard.";
     } else {
-      document.getElementById("export-box").style.display = "block";
+      setStageTab("export");
       document.getElementById("st-export").textContent = md;
-      statusEl.textContent = "Redacted AI prompt rendered below (clipboard unavailable).";
+      statusEl.textContent = "Redacted AI prompt rendered in Export tab (clipboard unavailable).";
     }
   } catch (e) {
     statusEl.textContent = "AI prompt error: " + String(e.message || e);
@@ -661,6 +796,84 @@ setInterval(() => {
 </body>
 </html>
 "##;
+
+#[derive(Debug, Deserialize)]
+struct NavigateBody {
+    id: String,
+    url: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct PressBody {
+    id: String,
+    key: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct SessionIdBody {
+    id: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct ExportTestBody {
+    id: String,
+    #[serde(default)]
+    name: Option<String>,
+}
+
+pub(crate) fn validate_watch_navigate_url(raw: &str) -> Result<String, String> {
+    crate::explore_cmd::validate_http_url(raw).map_err(|e| e.to_string())
+}
+
+pub(crate) fn validate_watch_press_key(raw: &str) -> Result<String, String> {
+    if raw.chars().any(|c| c.is_control() || c == '\0') {
+        return Err("key contains invalid control characters".to_string());
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 64 {
+        return Err("key must be between 1 and 64 characters".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+pub(crate) fn redact_json_strings(val: &Value) -> Value {
+    match val {
+        Value::String(s) => Value::String(crate::trace_viewer::redact_ai_prompt_secrets(s)),
+        Value::Array(arr) => Value::Array(arr.iter().map(redact_json_strings).collect()),
+        Value::Object(map) => {
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (k, v) in map {
+                out.insert(k.clone(), redact_json_strings(v));
+            }
+            Value::Object(out)
+        }
+        other => other.clone(),
+    }
+}
+
+fn validate_post_origin_and_ctype(
+    headers: &HashMap<String, String>,
+    bound_port: u16,
+) -> Result<(), (&'static str, &'static str)> {
+    if let Some(origin) = headers.get("origin") {
+        let allowed_ip = format!("http://127.0.0.1:{bound_port}");
+        let allowed_host = format!("http://localhost:{bound_port}");
+        if origin != &allowed_ip && origin != &allowed_host {
+            return Err(("403 Forbidden", "forbidden origin"));
+        }
+    }
+    let ctype_ok = headers
+        .get("content-type")
+        .map(|c| c.trim().to_ascii_lowercase().starts_with("application/json"))
+        .unwrap_or(false);
+    if !ctype_ok {
+        return Err((
+            "415 Unsupported Media Type",
+            "Content-Type must be application/json",
+        ));
+    }
+    Ok(())
+}
 
 #[derive(Debug, Deserialize)]
 struct ActionBody {
@@ -1047,19 +1260,30 @@ async fn handle_http(
         }
 
         let ctok = extract_cookie(&headers, "pr_watch_tok");
-        if !ctok
-            .as_deref()
-            .is_some_and(|c| constant_time_eq(c, token))
-        {
-            write_http_resp(
-                &mut stream,
-                "403 Forbidden",
-                "text/plain; charset=utf-8",
-                &[("Cache-Control", "no-store")],
-                b"Forbidden: open PlayRight Mission Control via the tokenized URL printed in your terminal.",
-            )
-            .await?;
-            return Ok(());
+        match ctok.as_deref() {
+            None => {
+                write_http_resp(
+                    &mut stream,
+                    "401 Unauthorized",
+                    "text/plain; charset=utf-8",
+                    &[("Cache-Control", "no-store")],
+                    b"Unauthorized: open PlayRight Mission Control via the tokenized URL printed in your terminal.",
+                )
+                .await?;
+                return Ok(());
+            }
+            Some(c) if !constant_time_eq(c, token) => {
+                write_http_resp(
+                    &mut stream,
+                    "403 Forbidden",
+                    "text/plain; charset=utf-8",
+                    &[("Cache-Control", "no-store")],
+                    b"Forbidden: invalid Mission Control token.",
+                )
+                .await?;
+                return Ok(());
+            }
+            Some(_) => {}
         }
         let html = WATCH_HTML.replace("__PR_TOKEN__", token);
         write_http_resp(
@@ -1078,6 +1302,9 @@ async fn handle_http(
 
     if (method == "GET" && path == "/api/frame") && has_valid_frame_auth(&headers, token) {
         // Allowed for same-origin <img> tags or header-authenticated requests; handled below.
+    } else if !headers.contains_key("x-playright-token") {
+        write_json_resp(&mut stream, "401 Unauthorized", &json!({ "error": "unauthorized" })).await?;
+        return Ok(());
     } else if !has_valid_header_token(&headers, token) {
         write_json_resp(&mut stream, "403 Forbidden", &json!({ "error": "forbidden" })).await?;
         return Ok(());
@@ -1181,11 +1408,15 @@ async fn handle_http(
             .await?;
 
             let console_val = match con_resp.data {
-                Some(ResponsePayload::TelemetryList(ev)) => serde_json::to_value(ev)?,
+                Some(ResponsePayload::TelemetryList(ev)) => {
+                    redact_json_strings(&serde_json::to_value(ev)?)
+                }
                 _ => json!([]),
             };
             let network_val = match net_resp.data {
-                Some(ResponsePayload::TelemetryList(ev)) => serde_json::to_value(ev)?,
+                Some(ResponsePayload::TelemetryList(ev)) => {
+                    redact_json_strings(&serde_json::to_value(ev)?)
+                }
                 _ => json!([]),
             };
 
@@ -1389,31 +1620,266 @@ async fn handle_http(
             )
             .await?;
         }
-        ("POST", "/api/action") => {
-            if let Some(origin) = headers.get("origin") {
-                let allowed_ip = format!("http://127.0.0.1:{bound_port}");
-                let allowed_host = format!("http://localhost:{bound_port}");
-                if origin != &allowed_ip && origin != &allowed_host {
+        ("GET", "/api/console") => {
+            let Some(sid) = query.get("id") else {
+                write_json_resp(&mut stream, "400 Bad Request", &json!({ "error": "missing id" }))
+                    .await?;
+                return Ok(());
+            };
+            if let Err(msg) = validate_session_id(sid) {
+                write_json_resp(&mut stream, "400 Bad Request", &json!({ "error": msg })).await?;
+                return Ok(());
+            }
+            let con_resp = send_command(
+                paths,
+                sid,
+                Command::GetConsole {
+                    errors_only: false,
+                    clear: false,
+                    limit: 50,
+                },
+                true,
+            )
+            .await?;
+            let events_val = match con_resp.data {
+                Some(ResponsePayload::TelemetryList(ev)) => {
+                    redact_json_strings(&serde_json::to_value(ev)?)
+                }
+                _ => json!([]),
+            };
+            write_json_resp(
+                &mut stream,
+                "200 OK",
+                &json!({
+                    "session_id": sid,
+                    "events": events_val,
+                    "redacted": true,
+                }),
+            )
+            .await?;
+        }
+        ("GET", "/api/network") => {
+            let Some(sid) = query.get("id") else {
+                write_json_resp(&mut stream, "400 Bad Request", &json!({ "error": "missing id" }))
+                    .await?;
+                return Ok(());
+            };
+            if let Err(msg) = validate_session_id(sid) {
+                write_json_resp(&mut stream, "400 Bad Request", &json!({ "error": msg })).await?;
+                return Ok(());
+            }
+            let net_resp = send_command(
+                paths,
+                sid,
+                Command::GetNetwork {
+                    errors_only: false,
+                    clear: false,
+                    limit: 50,
+                    since_seq: 0,
+                    include_started: false,
+                },
+                true,
+            )
+            .await?;
+            let events_val = match net_resp.data {
+                Some(ResponsePayload::TelemetryList(ev)) => {
+                    redact_json_strings(&serde_json::to_value(ev)?)
+                }
+                _ => json!([]),
+            };
+            write_json_resp(
+                &mut stream,
+                "200 OK",
+                &json!({
+                    "session_id": sid,
+                    "events": events_val,
+                    "redacted": true,
+                }),
+            )
+            .await?;
+        }
+        ("POST", "/api/navigate") => {
+            if let Err((status, msg)) = validate_post_origin_and_ctype(&headers, bound_port) {
+                write_json_resp(&mut stream, status, &json!({ "error": msg })).await?;
+                return Ok(());
+            }
+            let req: NavigateBody = match serde_json::from_slice(&body) {
+                Ok(v) => v,
+                Err(e) => {
                     write_json_resp(
                         &mut stream,
-                        "403 Forbidden",
-                        &json!({ "error": "forbidden origin" }),
+                        "400 Bad Request",
+                        &json!({ "error": format!("invalid JSON: {e}") }),
                     )
                     .await?;
                     return Ok(());
                 }
+            };
+            if let Err(msg) = validate_session_id(&req.id) {
+                write_json_resp(&mut stream, "400 Bad Request", &json!({ "error": msg })).await?;
+                return Ok(());
             }
-            let ctype_ok = headers
-                .get("content-type")
-                .map(|c| c.trim().to_ascii_lowercase().starts_with("application/json"))
-                .unwrap_or(false);
-            if !ctype_ok {
-                write_json_resp(
-                    &mut stream,
-                    "415 Unsupported Media Type",
-                    &json!({ "error": "Content-Type must be application/json" }),
-                )
-                .await?;
+            let safe_url = match validate_watch_navigate_url(&req.url) {
+                Ok(u) => u,
+                Err(msg) => {
+                    write_json_resp(&mut stream, "400 Bad Request", &json!({ "error": msg }))
+                        .await?;
+                    return Ok(());
+                }
+            };
+            let resp = send_command(
+                paths,
+                &req.id,
+                Command::Open(OpenOpts {
+                    wait_until: None,
+                    url: safe_url,
+                    engine: None,
+                    as_profile: None,
+                    viewport: None,
+                    snap: true,
+                    strict_settle: false,
+                    timeout_ms: Some(15_000),
+                }),
+                true,
+            )
+            .await?;
+            let val = redact_json_strings(&serde_json::to_value(&resp)?);
+            write_json_resp(&mut stream, "200 OK", &val).await?;
+        }
+        ("POST", "/api/press") => {
+            if let Err((status, msg)) = validate_post_origin_and_ctype(&headers, bound_port) {
+                write_json_resp(&mut stream, status, &json!({ "error": msg })).await?;
+                return Ok(());
+            }
+            let req: PressBody = match serde_json::from_slice(&body) {
+                Ok(v) => v,
+                Err(e) => {
+                    write_json_resp(
+                        &mut stream,
+                        "400 Bad Request",
+                        &json!({ "error": format!("invalid JSON: {e}") }),
+                    )
+                    .await?;
+                    return Ok(());
+                }
+            };
+            if let Err(msg) = validate_session_id(&req.id) {
+                write_json_resp(&mut stream, "400 Bad Request", &json!({ "error": msg })).await?;
+                return Ok(());
+            }
+            let safe_key = match validate_watch_press_key(&req.key) {
+                Ok(k) => k,
+                Err(msg) => {
+                    write_json_resp(&mut stream, "400 Bad Request", &json!({ "error": msg }))
+                        .await?;
+                    return Ok(());
+                }
+            };
+            let resp = send_command(
+                paths,
+                &req.id,
+                Command::Press(PressOpts {
+                    key: safe_key,
+                    target: None,
+                    snap: true,
+                    strict_settle: false,
+                    timeout_ms: None,
+                    settle_mode: None,
+                }),
+                true,
+            )
+            .await?;
+            let val = redact_json_strings(&serde_json::to_value(&resp)?);
+            write_json_resp(&mut stream, "200 OK", &val).await?;
+        }
+        ("POST", "/api/pin") | ("POST", "/api/unpin") => {
+            if let Err((status, msg)) = validate_post_origin_and_ctype(&headers, bound_port) {
+                write_json_resp(&mut stream, status, &json!({ "error": msg })).await?;
+                return Ok(());
+            }
+            let req: SessionIdBody = match serde_json::from_slice(&body) {
+                Ok(v) => v,
+                Err(e) => {
+                    write_json_resp(
+                        &mut stream,
+                        "400 Bad Request",
+                        &json!({ "error": format!("invalid JSON: {e}") }),
+                    )
+                    .await?;
+                    return Ok(());
+                }
+            };
+            if let Err(msg) = validate_session_id(&req.id) {
+                write_json_resp(&mut stream, "400 Bad Request", &json!({ "error": msg })).await?;
+                return Ok(());
+            }
+            let pinned = path == "/api/pin";
+            let resp = send_command(paths, &req.id, Command::SetPinned { pinned }, true).await?;
+            let val = serde_json::to_value(&resp)?;
+            write_json_resp(&mut stream, "200 OK", &val).await?;
+        }
+        ("POST", "/api/export-test") => {
+            if let Err((status, msg)) = validate_post_origin_and_ctype(&headers, bound_port) {
+                write_json_resp(&mut stream, status, &json!({ "error": msg })).await?;
+                return Ok(());
+            }
+            let req: ExportTestBody = match serde_json::from_slice(&body) {
+                Ok(v) => v,
+                Err(e) => {
+                    write_json_resp(
+                        &mut stream,
+                        "400 Bad Request",
+                        &json!({ "error": format!("invalid JSON: {e}") }),
+                    )
+                    .await?;
+                    return Ok(());
+                }
+            };
+            if let Err(msg) = validate_session_id(&req.id) {
+                write_json_resp(&mut stream, "400 Bad Request", &json!({ "error": msg })).await?;
+                return Ok(());
+            }
+            let resp = send_command(
+                paths,
+                &req.id,
+                Command::ExportTest {
+                    output_path: None,
+                    test_name: req.name,
+                    include_assertions: true,
+                },
+                true,
+            )
+            .await?;
+            if resp.status != ResponseStatus::Ok {
+                let err_msg = resp
+                    .error
+                    .map(|e| crate::trace_viewer::redact_ai_prompt_secrets(&e.message))
+                    .unwrap_or_else(|| "export failed".to_string());
+                write_json_resp(&mut stream, "400 Bad Request", &json!({ "error": err_msg }))
+                    .await?;
+                return Ok(());
+            }
+            let (raw_spec, step_count) = match resp.data {
+                Some(ResponsePayload::ExportedTest {
+                    code, step_count, ..
+                }) => (code, step_count),
+                _ => (String::new(), 0),
+            };
+            let safe_spec = crate::trace_viewer::redact_ai_prompt_secrets(&raw_spec);
+            write_json_resp(
+                &mut stream,
+                "200 OK",
+                &json!({
+                    "spec": safe_spec,
+                    "step_count": step_count,
+                    "redacted": true,
+                }),
+            )
+            .await?;
+        }
+        ("POST", "/api/action") => {
+            if let Err((status, msg)) = validate_post_origin_and_ctype(&headers, bound_port) {
+                write_json_resp(&mut stream, status, &json!({ "error": msg })).await?;
                 return Ok(());
             }
 
@@ -1469,9 +1935,14 @@ async fn dispatch_watch_action(
                 }
                 None => None,
             };
+            let raw_url = act
+                .url
+                .unwrap_or_else(|| "https://example.com".to_string());
+            let safe_url = validate_watch_navigate_url(&raw_url)
+                .map_err(|e| anyhow::anyhow!(e))?;
             Command::Open(OpenOpts {
                 wait_until: None,
-                url: act.url.unwrap_or_else(|| "https://example.com".to_string()),
+                url: safe_url,
                 engine,
                 as_profile,
                 viewport: None,
@@ -1582,6 +2053,11 @@ mod tests {
         assert!(!WATCH_HTML.contains("innerHTML"));
         assert!(!WATCH_HTML.contains("outerHTML"));
         assert!(!WATCH_HTML.contains("insertAdjacentHTML"));
+        assert!(WATCH_HTML.contains("Copy Spec"));
+        assert!(WATCH_HTML.contains("Copy Prompt for AI"));
+        assert!(WATCH_HTML.contains("data-tab=\"console\""));
+        assert!(WATCH_HTML.contains("data-tab=\"network\""));
+        assert!(WATCH_HTML.contains("data-tab=\"export\""));
     }
 
     #[test]
@@ -1593,5 +2069,45 @@ mod tests {
         let mut evil = HashMap::new();
         evil.insert("host".to_string(), "evil.rebind.example:9325".to_string());
         assert!(!crate::trace_viewer::is_allowed_host_header(&evil, "127.0.0.1", 9325));
+    }
+
+    #[test]
+    fn watch_url_and_key_validation_rejects_unsafe_schemes_and_bad_keys() {
+        assert!(validate_watch_navigate_url("https://example.com/app").is_ok());
+        assert!(validate_watch_navigate_url("http://127.0.0.1:3000/next").is_ok());
+        assert!(validate_watch_navigate_url("javascript:alert(1)").is_err());
+        assert!(validate_watch_navigate_url("file:///etc/passwd").is_err());
+        assert!(validate_watch_navigate_url("data:text/html,<script>alert(1)</script>").is_err());
+        assert!(validate_watch_navigate_url("https://example.com/\r\nX-Injected: 1").is_err());
+
+        assert_eq!(validate_watch_press_key("Enter").unwrap(), "Enter");
+        assert!(validate_watch_press_key("").is_err());
+        assert!(validate_watch_press_key("   ").is_err());
+        assert!(validate_watch_press_key(&"a".repeat(65)).is_err());
+        assert!(validate_watch_press_key("Enter\n").is_err());
+    }
+
+    #[test]
+    fn watch_csp_header_forbids_framing_and_external_scripts() {
+        assert!(WATCH_CSP.contains("default-src 'self'"));
+        assert!(WATCH_CSP.contains("frame-ancestors 'none'"));
+        assert!(WATCH_CSP.contains("connect-src 'self'"));
+    }
+
+    #[test]
+    fn watch_redacts_secrets_in_telemetry_json() {
+        let secret = concat!("super", "secret123");
+        let payload = json!([
+            {
+                "kind": {
+                    "url": format!("https://app.example.com/cb?token={secret}"),
+                    "message": format!("Authorization: Bearer {secret}")
+                }
+            }
+        ]);
+        let redacted = redact_json_strings(&payload);
+        let serialized = serde_json::to_string(&redacted).unwrap();
+        assert!(!serialized.contains(secret), "secret leaked: {serialized}");
+        assert!(serialized.contains("[REDACTED]"));
     }
 }

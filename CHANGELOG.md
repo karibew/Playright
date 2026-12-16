@@ -6,6 +6,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-15
+
+### Added
+- **Mission Control v2 (`playright watch`)**: live interactive session takeover with URL navigation bar (`POST /api/navigate`, strict `http://`/`https://` validation), keyboard Press quick-bar (`POST /api/press`), live Pin/Unpin (`POST /api/pin`, `POST /api/unpin`), synchronized secret-redacted `Refs` / `Console` / `Network` / `Export Spec` inspector tabs (`GET /api/console`, `GET /api/network`), and 1-click **Copy Spec** (`POST /api/export-test`) alongside **Copy Prompt for AI** (#162).
+- **Defense-in-depth hardening & E2E coverage**: strict `Content-Security-Policy` (`frame-ancestors 'none'`) + `X-Frame-Options: DENY` on `/`, loopback `Host` DNS-rebinding `403` guard, `401`/`403` token auth, same-origin `Origin`/`Content-Type` checks on all POST routes, 100% zero-`innerHTML` safe DOM APIs, and live end-to-end integration tests (`crates/playright-cli/tests/watch_mission_control.rs`) (#162).
+
+### Changed
+- **Docs sync**: documented Mission Control v2 in `README.md` (below L186), `docs/site/agent-workflows.md`, `ARCHITECTURE.md` §7.11, and `PROJECT-MAP.md`.
+
 ## [1.1.0] - 2026-12-15
 
 ### Added

@@ -117,9 +117,12 @@ playright top --json --watch # streaming JSON Lines
 
 Snapshots intentionally omit page titles, URLs, environment values, and command lines.
 
-### `playright watch` — Live Mission Control
+### `playright watch` — Live Mission Control v2
 
-Launch a token-authenticated local web dashboard displaying live WebP thumbnails of all active agent tabs, clickable remote pointer interaction, and streaming console/network logs:
+Launch a token-authenticated, CSP-hardened (`X-Frame-Options: DENY`, zero-`innerHTML`, loopback `Host` DNS-rebinding guard) local web dashboard displaying live WebP thumbnails of all active agent tabs:
+
+- **Interactive Live Takeover**: Click directly on the live frame, navigate via the URL bar (`http://`/`https://` strictly validated, Go/Reload), send keys via the keyboard quick-bar (`Enter`, `Tab`, `Escape`, `Backspace`), and toggle session Pin/Unpin to prevent hibernation eviction.
+- **Synchronized Inspector & 1-Click Export**: Switch between `Refs`, `Console`, `Network`, and `Export Spec` tabs (all console/network telemetry and exported specs are automatically secret-redacted), with 1-click **Copy Spec** and **Copy Prompt for AI** buttons.
 
 ```bash
 playright watch --port 0
