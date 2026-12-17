@@ -128,6 +128,7 @@ export declare const expect: ExpectFn;
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export declare function mergeExpects<T extends readonly ExpectFn<any>[]>(...expects: T): ExpectFn<MergeExpectMatchers<T>>;
 export declare const test: TestType<BuiltinFixtures>;
+export default test;
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export declare function mergeTests<T extends readonly TestType<any>[]>(...tests: T): TestType<MergedTestFixtures<T>>;
 export declare const devices: Record<string, PlayRightUseOptions>;

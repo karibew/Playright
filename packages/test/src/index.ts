@@ -52,7 +52,9 @@ export type {
   ExpectMatcherUtils,
   MatcherReturnType,
 } from './expect.ts';
-export { test, mergeTests } from './runner.ts';
+import { test, mergeTests } from './runner.ts';
+export { test, mergeTests };
+export default test;
 export type { TestType } from './runner.ts';
 export { selectors } from './selectors.ts';
 export type { Selectors } from './selectors.ts';

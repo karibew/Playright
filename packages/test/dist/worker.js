@@ -19585,8 +19585,9 @@ async function main() {
         config
       };
       const activeScopes = [];
+      const scopeCustomFixtures = new Map;
       const failedScopeErrors = new Map;
-      const runHook = async (h, kind, hookTimeoutMs) => {
+      const runHook = async (h, kind, hookTimeoutMs, customDefs) => {
         const bounded = hookTimeoutMs > 0 && Number.isFinite(hookTimeoutMs);
         if (bounded) {
           emitEvent({ type: "test_timeout", timeoutMs: hookTimeoutMs, resetClock: true });
@@ -19595,16 +19596,87 @@ async function main() {
         try {
           const running = (async () => {
             const wanted = fixtureParamNames(h);
-            if (!hookRequest && (wanted === null || wanted.includes("request"))) {
+            const baseHookFixtures = { ...hookFixtures };
+            const layers = [];
+            let needsRequest = wanted === null || wanted.includes("request");
+            if (customDefs && Object.keys(customDefs).length > 0) {
+              for (const [name, def] of Object.entries(customDefs)) {
+                if (def.isOption) {
+                  baseHookFixtures[name] = name in fileUse ? fileUse[name] : def.optionDefault;
+                }
+              }
+              const runnable = Object.keys(customDefs).filter((k) => !customDefs[k].isOption);
+              const roots = wanted === null ? runnable : runnable.filter((k) => wanted.includes(k));
+              const ordered = [];
+              const visited = new Set;
+              const visit = (name) => {
+                if (visited.has(name) || !customDefs[name] || customDefs[name].isOption)
+                  return;
+                visited.add(name);
+                for (let layer = customDefs[name];layer; layer = layer.parent) {
+                  const deps = layer.deps ?? runnable;
+                  if (layer.deps === null || deps.includes("request"))
+                    needsRequest = true;
+                  for (const dep of deps) {
+                    if (dep !== name)
+                      visit(dep);
+                  }
+                }
+                ordered.push(name);
+              };
+              for (const r of roots)
+                visit(r);
+              for (const name of ordered) {
+                const chain = [];
+                for (let layer = customDefs[name];layer; layer = layer.parent) {
+                  chain.push(layer);
+                }
+                chain.reverse();
+                for (const layer of chain) {
+                  if (layer.isOption) {
+                    baseHookFixtures[name] = name in fileUse ? fileUse[name] : layer.optionDefault;
+                  } else if (layer.fn) {
+                    layers.push({ name, fn: layer.fn });
+                  }
+                }
+              }
+            }
+            if (!hookRequest && needsRequest) {
               hookRequest = await newHookRequestContext();
             }
+            baseHookFixtures.request = hookRequest ?? undefined;
             const prevAttr = getTestIdAttribute();
             const appliedFileAttr = fileUse.testIdAttribute;
             if (appliedFileAttr) {
               selectors.setTestIdAttribute(appliedFileAttr);
             }
+            const invokeLayer = async (idx) => {
+              if (idx >= layers.length) {
+                await h(baseHookFixtures, workerInfo);
+                return;
+              }
+              const { name, fn } = layers[idx];
+              let useCalled = false;
+              let innerErr = null;
+              let hasInnerErr = false;
+              await fn(baseHookFixtures, async (val) => {
+                useCalled = true;
+                baseHookFixtures[name] = val;
+                try {
+                  await invokeLayer(idx + 1);
+                } catch (e) {
+                  innerErr = e;
+                  hasInnerErr = true;
+                }
+              }, workerInfo);
+              if (!useCalled) {
+                await invokeLayer(idx + 1);
+              }
+              if (hasInnerErr)
+                throw innerErr;
+            };
             try {
-              await h({ ...hookFixtures, request: hookRequest ?? undefined }, workerInfo);
+              await invokeLayer(0);
             } finally {
               if (appliedFileAttr && getTestIdAttribute() === appliedFileAttr) {
                 selectors.setTestIdAttribute(prevAttr);
@@ -19628,11 +19700,16 @@ async function main() {
       const closeScopesDownTo = async (targetLen, hookTimeoutMs) => {
         while (activeScopes.length > targetLen) {
           const closing = activeScopes.pop();
+          const customDefs = scopeCustomFixtures.get(closing.id);
+          scopeCustomFixtures.delete(closing.id);
+          const beforeAllAlreadyFailed = failedScopeErrors.has(closing.id);
           for (const h of closing.afterAllHooks) {
             try {
-              await runHook(h, "afterAll", hookTimeoutMs);
+              await runHook(h, "afterAll", hookTimeoutMs, customDefs);
             } catch (hookErr) {
-              hookFailures.push(hookErr);
+              if (!beforeAllAlreadyFailed) {
+                hookFailures.push(hookErr);
+              }
             }
           }
         }
@@ -19715,10 +19792,13 @@ async function main() {
           for (let i = commonLen;i < t.scopes.length; i++) {
             const entering = t.scopes[i];
             activeScopes.push(entering);
+            if (t.customFixtures && Object.keys(t.customFixtures).length > 0) {
+              scopeCustomFixtures.set(entering.id, t.customFixtures);
+            }
             if (scopeBeforeAllErr === null) {
               for (const h of entering.beforeAllHooks) {
                 try {
-                  await runHook(h, "beforeAll", testTimeoutMs);
+                  await runHook(h, "beforeAll", testTimeoutMs, t.customFixtures);
                 } catch (hookErr) {
                   scopeBeforeAllErr = hookErr;
                   beforeAllFailedHere = true;
@@ -19807,20 +19887,52 @@ async function main() {
               parallelIndex: job.parallelIndex ?? 0,
               repeatEachIndex: job.repeatEachIndex ?? 0,
               outputDir,
-              snapshotPath: (...segments) => snapshotPathTemplate ? expandSnapshotPathTemplate({
-                template: snapshotPathTemplate,
-                testDir: resolvedTestDir,
-                snapshotDir: resolvedSnapshotDir,
-                absFile,
-                projectName,
-                titlePath: t.titlePath,
-                segments
-              }) : job.matrixCell ? buildMatrixSnapshotPath({
-                absFile,
-                snapshotDir: useOpts.snapshotDir ?? "__screenshots__",
-                projectName,
-                segments
-              }) : path9.join(path9.dirname(absFile), useOpts.snapshotDir ?? "__screenshots__", path9.basename(absFile), ...segments),
+              snapshotPath: (...segments) => {
+                if (snapshotPathTemplate) {
+                  return expandSnapshotPathTemplate({
+                    template: snapshotPathTemplate,
+                    testDir: resolvedTestDir,
+                    snapshotDir: resolvedSnapshotDir,
+                    absFile,
+                    projectName,
+                    titlePath: t.titlePath,
+                    segments
+                  });
+                }
+                if (job.matrixCell) {
+                  return buildMatrixSnapshotPath({
+                    absFile,
+                    snapshotDir: useOpts.snapshotDir ?? "__screenshots__",
+                    projectName,
+                    segments
+                  });
+                }
+                const defaultPath2 = path9.join(path9.dirname(absFile), useOpts.snapshotDir ?? "__screenshots__", path9.basename(absFile), ...segments);
+                if (!rawSnapshotDir && !fsSync3.existsSync(defaultPath2)) {
+                  const pwDir = `${absFile}-snapshots`;
+                  if (fsSync3.existsSync(pwDir)) {
+                    const resolvedPwDir = path9.resolve(pwDir);
+                    const plat = process.platform;
+                    const safeProject = sanitizeForFilePath(projectName);
+                    const last = segments[segments.length - 1] ?? "snapshot.png";
+                    const ext = path9.extname(last);
+                    const stem = ext ? last.slice(0, -ext.length) : last;
+                    const prefix = segments.slice(0, -1);
+                    const candidates = [
+                      path9.join(pwDir, ...prefix, `${stem}-${safeProject}-${plat}${ext}`),
+                      path9.join(pwDir, ...prefix, `${stem}-${plat}${ext}`),
+                      path9.join(pwDir, ...segments)
+                    ];
+                    for (const cand of candidates) {
+                      const resolvedCand = path9.resolve(cand);
+                      if (resolvedCand.startsWith(resolvedPwDir + path9.sep) && fsSync3.existsSync(resolvedCand)) {
+                        return cand;
+                      }
+                    }
+                  }
+                }
+                return defaultPath2;
+              },
               timeout: t.timeoutMs ?? job.timeoutMs ?? config.timeout ?? 30000,
               expectedStatus: "passed",
               annotations: [...t.annotations],
