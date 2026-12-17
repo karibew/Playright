@@ -17949,6 +17949,7 @@ function makeBrowserType(engine) {
 var chromium = makeBrowserType("chromium");
 var webkit = makeBrowserType("webkit");
 var firefox = makeBrowserType("firefox");
+var src_default = test;
 var DEVICE_PRESETS = {
   "Desktop Chrome": { engine: "chromium", viewport: { width: 1280, height: 720 } },
   "Desktop Edge": { engine: "chromium", viewport: { width: 1280, height: 720 } },
@@ -17994,6 +17995,7 @@ export {
   errors,
   devices,
   defineConfig,
+  src_default as default,
   chromium,
   TimeoutError
 };
