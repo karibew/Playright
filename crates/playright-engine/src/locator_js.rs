@@ -1458,7 +1458,13 @@ function __prEvalStep(roots, step, scopeRoots) {
       }));
     }
     case 'text': {
-      const all = candidatesFromRoots(roots);
+      // Include matched element roots themselves (excluding `documentElement`) interleaved in DOM
+      // order so chained locators like `locator('.react-flow__node').getByText('Node A')` match
+      // direct text inside light DOM & Shadow DOM elements without scrambling `.first()` order (#212).
+      const all = dedup(roots.flatMap(r => {
+        const self = (r && r.nodeType === 1 && r !== (r.ownerDocument || document).documentElement) ? [r] : [];
+        return [...self, ...candidatesFromRoots([r])];
+      }));
       const matching = all.filter(el => {
         if (['HEAD', 'SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'TITLE'].includes(el.tagName)) return false;
         if (el.closest && el.closest('head, template')) return false;
@@ -2153,8 +2159,9 @@ pub fn build_query_locator_js(
       case 'evaluate': return __prCallUser(el);
       case 'aria_snapshot': return {{ ok: true, value: __prAriaRender(__prAriaTree(el)) }};
       case 'bounding_box': {{
-        if (!__prIsVisible(el)) return {{ ok: true, value: null }};
+        if (!__prIsVisible(el)) return {{ ok: false, fallback_null: true }};
         const r = __prTopViewportRect(el);
+        if (r.width <= 0 && r.height <= 0) return {{ ok: false, fallback_null: true }};
         return {{ ok: true, value: {{ x: r.left, y: r.top, width: r.width, height: r.height }} }};
       }}
       default: return {{ ok: true, value: null }};
@@ -2162,7 +2169,9 @@ pub fn build_query_locator_js(
   }};
 
   const immediate = evalImmediate();
-  if (immediate.ok || TIMEOUT_MS <= 0) return await __prSettle(immediate);
+  if (immediate.ok || TIMEOUT_MS <= 0) {{
+    return await __prSettle(immediate.fallback_null ? {{ ok: true, value: null }} : immediate);
+  }}
 
   return await __prSettle(await new Promise((resolve) => {{
     let done = false;
@@ -2187,7 +2196,7 @@ pub fn build_query_locator_js(
       obs.observe(document.documentElement, {{ childList: true, subtree: true, attributes: true, characterData: true }});
     }}
     const iv = setInterval(check, 60);
-    const tm = (window.__pr_native ? window.__pr_native.setTimeout : setTimeout)(() => finish(last.strict_violation ? last : {{ not_found: true }}), TIMEOUT_MS);
+    const tm = (window.__pr_native ? window.__pr_native.setTimeout : setTimeout)(() => finish(last.strict_violation ? last : (last.fallback_null ? {{ ok: true, value: null }} : {{ not_found: true }})), TIMEOUT_MS);
   }}));
 }})()"#
     )

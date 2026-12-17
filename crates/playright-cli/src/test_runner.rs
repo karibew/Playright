@@ -1757,14 +1757,14 @@ async fn lease_server(
     let resolved_url = if let Some(u) = ws.url {
         u
     } else if let Some(p) = ws.port {
-        format!("http://127.0.0.1:{p}")
+        format!("http://localhost:{p}")
     } else if let Some(p) = ws
         .env
         .get("PORT")
         .and_then(|v| v.parse::<u16>().ok())
         .filter(|&p| p > 0)
     {
-        format!("http://127.0.0.1:{p}")
+        format!("http://localhost:{p}")
     } else if ws.wait.is_some() {
         "http://127.0.0.1:0".to_string()
     } else {

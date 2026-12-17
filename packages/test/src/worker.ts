@@ -1359,6 +1359,15 @@ async function main(): Promise<void> {
     if (job.projectUse?.baseURL) {
       job.projectUse.baseURL = resolveBaseURL(job.projectUse.baseURL, serverOrigin);
     }
+  } else if (!config.use?.baseURL && config.webServer && !Array.isArray(config.webServer)) {
+    // Playwright derives default `baseURL = http://localhost:<port>` when `webServer.port` is set (#214).
+    const port = config.webServer.port;
+    if (typeof port === 'number' && port > 0) {
+      config = {
+        ...config,
+        use: { ...config.use, baseURL: `http://localhost:${port}` },
+      };
+    }
   }
 
   if (job.globalHooks) {

@@ -7744,7 +7744,7 @@ async fn cdp_event_router(
                     .or_else(|| ev.params["exceptionDetails"]["text"].as_str())
                     .unwrap_or("Uncaught exception")
                     .chars()
-                    .take(512)
+                    .take(4096)
                     .collect::<String>();
                 let _ = state_arc.lock().await.events_tx.send(EngineRawEvent::Telemetry(
                     TelemetryEventKind::UncaughtError { message: desc, frame_origin: None },

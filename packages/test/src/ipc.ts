@@ -278,6 +278,7 @@ const SLOW_MO_COMMANDS = new Set([
   'mouse_down',
   'mouse_up',
   'mouse_click_at',
+  'touchscreen_tap',
   'mouse_wheel',
   'bring_to_front',
   'set_viewport',

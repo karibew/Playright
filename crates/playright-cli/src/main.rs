@@ -146,7 +146,7 @@ impl From<ScrollDirArg> for ScrollDirection {
 #[derive(Args)]
 struct TestArgs {
     targets: Vec<String>,
-    #[arg(long)]
+    #[arg(short = 'c', long)]
     config: Option<String>,
     #[arg(long)]
     workers: Option<usize>,

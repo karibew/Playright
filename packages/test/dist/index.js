@@ -123,6 +123,7 @@ var SLOW_MO_COMMANDS = new Set([
   "mouse_down",
   "mouse_up",
   "mouse_click_at",
+  "touchscreen_tap",
   "mouse_wheel",
   "bring_to_front",
   "set_viewport"
@@ -8755,10 +8756,13 @@ function viewportOf(raw) {
 }
 function pageErrorFrom(description) {
   const body = description.replace(/^Uncaught (?:\(in promise\) )?/, "");
-  const firstLine = body.split(`
-`, 1)[0];
-  const m = /^((?:[A-Za-z_$][\w$]*)?Error): ?(.*)$/.exec(firstLine);
-  const err = new Error(m ? m[2] : firstLine);
+  const lines = body.split(`
+`);
+  const stackStart = lines.findIndex((line, idx) => idx > 0 && /^\s+at\s/.test(line));
+  const messageBlock = stackStart > 0 ? lines.slice(0, stackStart).join(`
+`) : body;
+  const m = /^((?:[A-Za-z_$][\w$]*)?Error): ?([\s\S]*)$/.exec(messageBlock);
+  const err = new Error(m ? m[2] : messageBlock);
   if (m)
     err.name = m[1];
   err.stack = body;
@@ -8828,6 +8832,7 @@ class PageImpl {
   videoStopPromise = null;
   keyboard;
   mouse;
+  touchscreen;
   constructor(client, socketPath, sessionId, options) {
     this.client = client;
     this.socketPath = socketPath;
@@ -8954,6 +8959,16 @@ class PageImpl {
           click_count: 2,
           button
         });
+        const ack = resp.data?.payload;
+        if (ack?.message && /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(ack.message)) {
+          this.currentUrl = ack.message;
+        }
+      }
+    };
+    this.touchscreen = {
+      tap: async (x, y) => {
+        await this.waitDialogReady();
+        const resp = await this.client.send(this.sessionId, "touchscreen_tap", { x, y });
         const ack = resp.data?.payload;
         if (ack?.message && /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(ack.message)) {
           this.currentUrl = ack.message;
@@ -17611,7 +17626,7 @@ function buildTestFn(customFixtures, mode = {}) {
       }
       return;
     }
-    if (typeof titleOrCond === "boolean" || titleOrCond === undefined) {
+    if ((typeof titleOrCond === "boolean" || titleOrCond === undefined) && (mode.skip || mode.fixme || mode.fail)) {
       if (mode.fail) {
         if (titleOrCond !== false) {
           const reason = typeof fnOrReason === "string" ? fnOrReason : undefined;
@@ -17634,8 +17649,21 @@ function buildTestFn(customFixtures, mode = {}) {
         }
         return;
       }
-      if (titleOrCond === true) {
-        throw new Error(`__PR_SKIP__:${typeof fnOrReason === "string" ? fnOrReason : ""}`);
+      if (titleOrCond === true || titleOrCond === undefined) {
+        const reason = typeof fnOrReason === "string" ? fnOrReason : "";
+        const activeInfo = globalThis.__playrightActiveTestInfo;
+        if (activeInfo) {
+          throw new Error(`__PR_SKIP__:${reason}`);
+        }
+        if (mode.fixme)
+          scope.fixme = true;
+        else
+          scope.skip = true;
+        if (reason) {
+          if (!scope.annotations)
+            scope.annotations = [];
+          scope.annotations.push({ type: mode.fixme ? "fixme" : "skip", description: reason });
+        }
       }
       return;
     }
