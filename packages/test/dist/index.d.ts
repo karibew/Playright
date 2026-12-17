@@ -530,12 +530,20 @@ export type PreserveOutputMode = 'always' | 'never' | 'failures-only';
 export interface PlayRightWebServer {
   command: string;
   /** A loopback URL with port 0 asks the daemon to allocate PORT for this command. */
-  url: string;
+  url?: string;
+  port?: number;
+  cwd?: string;
   /** Overrides inherited environment variables for this server only. */
   env?: Record<string, string>;
   /** Accept a user-started listener at a fixed URL (default true). */
   reuseExistingServer?: boolean;
   timeout?: number;
+  stdout?: 'pipe' | 'ignore';
+  stderr?: 'pipe' | 'ignore';
+  wait?: {
+    stdout?: RegExp;
+    stderr?: RegExp;
+  };
 }
 
 export interface PlayRightConfig {
@@ -582,7 +590,7 @@ export interface PlayRightConfig {
       maxDiffPixelRatio?: number;
     };
   };
-  workers?: number;
+  workers?: number | string;
   retries?: number;
   /** Runs each test this many times (default 1); `--repeat-each` overrides it. */
   repeatEach?: number;
@@ -890,6 +898,17 @@ export interface Locator {
   clear(options?: TimeoutOption): Promise<void>;
   press(key: string, options?: PressOptions): Promise<void>;
   pressSequentially(text: string, options?: { delay?: number; timeout?: number }): Promise<void>;
+  /** @deprecated Use `pressSequentially` or `fill` instead. */
+  type(
+    text: string,
+    options?: { delay?: number; noWaitAfter?: boolean; timeout?: number }
+  ): Promise<void>;
+  /** Dispatches a DOM event on the matching element. */
+  dispatchEvent(
+    type: string,
+    eventInit?: unknown,
+    options?: TimeoutOption
+  ): Promise<void>;
   selectOption(
     values: string | string[] | SelectOptionInput | SelectOptionInput[],
     options?: TimeoutOption
@@ -1298,10 +1317,12 @@ export interface Request {
   allHeaders(): Promise<Record<string, string>>;
   headersArray(): Promise<Array<{ name: string; value: string }>>;
   headerValue(name: string): Promise<string | null>;
+  headerValues(name: string): Promise<string[]>;
   postData(): string | null;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   postDataJSON(): any;
   resourceType(): string;
+  isNavigationRequest(): boolean;
   response(): Promise<Response | null>;
   failure(): { errorText: string } | null;
 }
@@ -1315,6 +1336,7 @@ export interface Response {
   allHeaders(): Promise<Record<string, string>>;
   headersArray(): Promise<Array<{ name: string; value: string }>>;
   headerValue(name: string): Promise<string | null>;
+  headerValues(name: string): Promise<string[]>;
   request(): Request;
   /** Raw response body. Rejects if the browser no longer holds it (e.g. after a navigation). */
   body(): Promise<Uint8Array>;
@@ -1603,6 +1625,37 @@ export interface Page {
   off(event: 'framenavigated', listener: (frame: Frame) => void | Promise<void>): void;
   off(event: 'framedetached', listener: (frame: Frame) => void | Promise<void>): void;
   off(event: string, listener: (...args: unknown[]) => void): void;
+  addListener(event: 'dialog', listener: (dialog: Dialog) => void | Promise<void>): void;
+  addListener(event: 'filechooser', listener: (fileChooser: FileChooser) => void | Promise<void>): void;
+  addListener(event: 'worker', listener: (worker: Worker) => void | Promise<void>): void;
+  addListener(event: 'popup', listener: (page: Page) => void | Promise<void>): void;
+  addListener(event: 'download', listener: (download: Download) => void | Promise<void>): void;
+  addListener(event: 'console', listener: (message: ConsoleMessage) => void | Promise<void>): void;
+  addListener(event: 'pageerror', listener: (error: Error) => void | Promise<void>): void;
+  addListener(event: 'request', listener: (request: Request) => void | Promise<void>): void;
+  addListener(event: 'response', listener: (response: Response) => void | Promise<void>): void;
+  addListener(event: 'requestfinished', listener: (request: Request) => void | Promise<void>): void;
+  addListener(event: 'requestfailed', listener: (request: Request) => void | Promise<void>): void;
+  addListener(event: 'frameattached', listener: (frame: Frame) => void | Promise<void>): void;
+  addListener(event: 'framenavigated', listener: (frame: Frame) => void | Promise<void>): void;
+  addListener(event: 'framedetached', listener: (frame: Frame) => void | Promise<void>): void;
+  addListener(event: string, listener: (...args: unknown[]) => void): void;
+  removeListener(event: 'dialog', listener: (dialog: Dialog) => void | Promise<void>): void;
+  removeListener(event: 'filechooser', listener: (fileChooser: FileChooser) => void | Promise<void>): void;
+  removeListener(event: 'worker', listener: (worker: Worker) => void | Promise<void>): void;
+  removeListener(event: 'popup', listener: (page: Page) => void | Promise<void>): void;
+  removeListener(event: 'download', listener: (download: Download) => void | Promise<void>): void;
+  removeListener(event: 'console', listener: (message: ConsoleMessage) => void | Promise<void>): void;
+  removeListener(event: 'pageerror', listener: (error: Error) => void | Promise<void>): void;
+  removeListener(event: 'request', listener: (request: Request) => void | Promise<void>): void;
+  removeListener(event: 'response', listener: (response: Response) => void | Promise<void>): void;
+  removeListener(event: 'requestfinished', listener: (request: Request) => void | Promise<void>): void;
+  removeListener(event: 'requestfailed', listener: (request: Request) => void | Promise<void>): void;
+  removeListener(event: 'frameattached', listener: (frame: Frame) => void | Promise<void>): void;
+  removeListener(event: 'framenavigated', listener: (frame: Frame) => void | Promise<void>): void;
+  removeListener(event: 'framedetached', listener: (frame: Frame) => void | Promise<void>): void;
+  removeListener(event: string, listener: (...args: unknown[]) => void): void;
+  removeAllListeners(event?: string): void;
   waitForEvent(event: 'popup', options?: TimeoutOption): Promise<Page>;
   waitForEvent(event: 'download', options?: TimeoutOption): Promise<Download>;
   waitForEvent(event: 'dialog', options?: TimeoutOption): Promise<Dialog>;
@@ -2133,6 +2186,8 @@ export interface LocatorAssertions extends Omit<ValueAssertions, 'not' | 'resolv
     expected: string | RegExp | Array<string | RegExp>,
     options?: TimeoutOption
   ): Promise<void>;
+  /** Element(s) contain every whitespace-separated CSS class in `expected` (Playwright 1.52+, #203). */
+  toContainClass(expected: string | string[], options?: TimeoutOption): Promise<void>;
   toHaveCount(count: number, options?: TimeoutOption): Promise<void>;
   /** An `<input>` or `<textarea>` without a value, or an element without text content. */
   toBeEmpty(options?: TimeoutOption): Promise<void>;

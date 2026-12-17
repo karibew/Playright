@@ -2260,6 +2260,12 @@ impl MainFrameNavigation<'_> {
                 p["url"].as_str().unwrap_or_default().to_string(),
             )),
             "Page.frameStoppedLoading" if self.started && on_main(&p["frameId"]) => Some(NavigationSignal::Ended),
+            // A JS dialog (especially `beforeunload`) blocks or cancels the scheduled navigation;
+            // Playwright releases the action's navigation wait when a dialog opens or is dismissed (#202).
+            "Page.javascriptDialogOpening" => Some(NavigationSignal::Ended),
+            "Page.javascriptDialogClosed" if p["result"].as_bool() == Some(false) => {
+                Some(NavigationSignal::Ended)
+            }
             "Page.downloadWillBegin" if on_main(&p["frameId"]) => Some(NavigationSignal::Ended),
             "Inspector.detached" | "Inspector.targetCrashed" => Some(NavigationSignal::Ended),
             _ => None,
@@ -3813,22 +3819,56 @@ impl EnginePage for ChromiumPage {
     }
 
     async fn type_text(&self, text: &str, delay_ms: u64) -> Result<(), EngineError> {
+        let mut prev_cr = false;
         for ch in text.chars() {
-            let s = ch.to_string();
-            self.conn
-                .call(
-                    Some(&self.cdp_session_id),
-                    "Input.dispatchKeyEvent",
-                    Some(json!({ "type": "keyDown", "text": s })),
-                )
-                .await?;
-            self.conn
-                .call(
-                    Some(&self.cdp_session_id),
-                    "Input.dispatchKeyEvent",
-                    Some(json!({ "type": "keyUp", "text": s })),
-                )
-                .await?;
+            if ch == '\n' && prev_cr {
+                prev_cr = false;
+                continue;
+            }
+            prev_cr = ch == '\r';
+            if ch == '\r' || ch == '\n' {
+                self.key_press("Enter").await?;
+            } else {
+                let s = ch.to_string();
+                let modifiers = self.mouse.lock().unwrap().modifiers;
+                let (key, code, vk, _) = map_key_descriptor(&s);
+                let mut down_params = json!({
+                    "type": "keyDown",
+                    "modifiers": modifiers,
+                    "key": key,
+                    "text": s,
+                    "unmodifiedText": s,
+                });
+                let mut up_params = json!({
+                    "type": "keyUp",
+                    "modifiers": modifiers,
+                    "key": key,
+                });
+                if !code.is_empty() {
+                    down_params["code"] = json!(code);
+                    up_params["code"] = json!(code);
+                }
+                if vk != 0 {
+                    down_params["windowsVirtualKeyCode"] = json!(vk);
+                    down_params["nativeVirtualKeyCode"] = json!(vk);
+                    up_params["windowsVirtualKeyCode"] = json!(vk);
+                    up_params["nativeVirtualKeyCode"] = json!(vk);
+                }
+                self.conn
+                    .call(
+                        Some(&self.cdp_session_id),
+                        "Input.dispatchKeyEvent",
+                        Some(down_params),
+                    )
+                    .await?;
+                self.conn
+                    .call(
+                        Some(&self.cdp_session_id),
+                        "Input.dispatchKeyEvent",
+                        Some(up_params),
+                    )
+                    .await?;
+            }
             if delay_ms > 0 {
                 tokio::time::sleep(Duration::from_millis(delay_ms)).await;
             }
@@ -8547,15 +8587,53 @@ fn map_key_descriptor(token: &str) -> (String, String, u32, Option<String>) {
             if let Some(vk) = function_key_vk(other) {
                 return (other.to_string(), other.to_string(), vk, None);
             }
-            if other.len() == 1 {
+            if other.chars().count() == 1 {
                 let ch = other.chars().next().unwrap();
-                let vk = ch.to_ascii_uppercase() as u32;
-                (other.to_string(), other.to_string(), vk, Some(other.to_string()))
+                let (code, vk) = us_layout_char_code_vk(ch);
+                (other.to_string(), code, vk, Some(other.to_string()))
             } else {
                 (other.to_string(), other.to_string(), 0, None)
             }
         }
     }
+}
+
+/// Maps a single US-layout character to its DOM `KeyboardEvent.code` and Windows Virtual Key code.
+/// Unmapped characters return `("", 0)` so callers omit `code`/`windowsVirtualKeyCode` instead of
+/// sending colliding ASCII codepoints (e.g. `.` = 46 = `VK_DELETE`) (#197).
+fn us_layout_char_code_vk(ch: char) -> (String, u32) {
+    if ch.is_ascii_alphabetic() {
+        let up = ch.to_ascii_uppercase();
+        return (format!("Key{up}"), up as u32);
+    }
+    if ch.is_ascii_digit() {
+        return (format!("Digit{ch}"), ch as u32);
+    }
+    let mapped = match ch {
+        '!' => ("Digit1", 49),
+        '@' => ("Digit2", 50),
+        '#' => ("Digit3", 51),
+        '$' => ("Digit4", 52),
+        '%' => ("Digit5", 53),
+        '^' => ("Digit6", 54),
+        '&' => ("Digit7", 55),
+        '*' => ("Digit8", 56),
+        '(' => ("Digit9", 57),
+        ')' => ("Digit0", 48),
+        '-' | '_' => ("Minus", 189),
+        '=' | '+' => ("Equal", 187),
+        '[' | '{' => ("BracketLeft", 219),
+        ']' | '}' => ("BracketRight", 221),
+        '\\' | '|' => ("Backslash", 220),
+        ';' | ':' => ("Semicolon", 186),
+        '\'' | '"' => ("Quote", 222),
+        '`' | '~' => ("Backquote", 192),
+        ',' | '<' => ("Comma", 188),
+        '.' | '>' => ("Period", 190),
+        '/' | '?' => ("Slash", 191),
+        _ => return (String::new(), 0),
+    };
+    (mapped.0.to_string(), mapped.1)
 }
 
 /// The virtual key code of `F1`…`F24` (VK_F1 = 112), as in Playwright's US layout.

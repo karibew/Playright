@@ -189,6 +189,8 @@ pub enum ActionPointResult {
 #[derive(Debug, Clone, Copy)]
 pub enum LocatorMode {
     Pointer { force: bool },
+    /// Pointer hover: requires visible, stable, and unobscured, but does NOT reject disabled elements (#205).
+    Hover,
     Keyboard,
     Attached,
 }

@@ -5,6 +5,44 @@ export const request: APIRequest = {
   newContext: createStandaloneRequestContext,
 };
 
+/** Playwright-compatible `TimeoutError` class (`import { errors } from '@playwright/test'`). */
+export class TimeoutError extends Error {
+  constructor(message?: string) {
+    super(message);
+    this.name = 'TimeoutError';
+  }
+}
+
+export const errors = { TimeoutError };
+
+export interface BrowserType {
+  name(): 'chromium' | 'webkit' | 'firefox';
+  launch(options?: Record<string, unknown>): Promise<never>;
+  connect(wsEndpoint: string, options?: Record<string, unknown>): Promise<never>;
+  connectOverCDP(endpointURL: string, options?: Record<string, unknown>): Promise<never>;
+  executablePath(): string;
+}
+
+function makeBrowserType(engine: 'chromium' | 'webkit' | 'firefox'): BrowserType {
+  const unsupported = (method: string) => () =>
+    Promise.reject(
+      new Error(
+        `PlayRight manages browsers via its daemon; ${engine}.${method}() is not supported directly. Use the \`browser\`, \`context\`, or \`page\` test fixtures instead.`
+      )
+    );
+  return {
+    name: () => engine,
+    launch: unsupported('launch'),
+    connect: unsupported('connect'),
+    connectOverCDP: unsupported('connectOverCDP'),
+    executablePath: () => '',
+  };
+}
+
+export const chromium: BrowserType = makeBrowserType('chromium');
+export const webkit: BrowserType = makeBrowserType('webkit');
+export const firefox: BrowserType = makeBrowserType('firefox');
+
 export { expect, mergeExpects } from './expect.ts';
 export type {
   CustomMatcher,

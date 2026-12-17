@@ -1920,6 +1920,7 @@ fn build_resolve_strict_locator_js_inner(
 ) -> String {
     let chain_json = json!(chain);
     let force = matches!(mode, LocatorMode::Pointer { force: true });
+    let hover = matches!(mode, LocatorMode::Hover);
     let keyboard = matches!(mode, LocatorMode::Keyboard);
     let attached = matches!(mode, LocatorMode::Attached);
     format!(
@@ -1927,6 +1928,7 @@ fn build_resolve_strict_locator_js_inner(
   {LOCATOR_RUNTIME_CORE}
   const CHAIN = {chain_json};
   const FORCE = {force};
+  const HOVER = {hover};
   const KEYBOARD = {keyboard};
   const ATTACHED = {attached};
   const TIMEOUT_MS = {timeout_ms};
@@ -1977,7 +1979,7 @@ fn build_resolve_strict_locator_js_inner(
       ) {{
         return {{ status: 'not_stable' }};
       }}
-      if (!__prIsEnabled(el)) return {{ status: 'disabled' }};
+      if (!HOVER && !__prIsEnabled(el)) return {{ status: 'disabled' }};
 
       const hL = r2.visR > r2.visL ? r2.visL : r2.left;
       const hT = r2.visB > r2.visT ? r2.visT : r2.top;

@@ -649,10 +649,54 @@ struct CaptureGitInfoConfig {
     diff: Option<bool>,
 }
 
+/// Parses `workers` in `playwright.config.ts`: accepts `null`, a positive integer (`4`),
+/// or a Playwright percentage string (`"50%"`, resolved against logical CPU count, clamped >= 1) (#201).
+fn parse_workers_value(val: &serde_json::Value) -> Result<Option<usize>, String> {
+    match val {
+        serde_json::Value::Null => Ok(None),
+        serde_json::Value::Number(n) => n
+            .as_u64()
+            .map(|v| Some(v as usize))
+            .ok_or_else(|| format!("expected non-negative integer for workers, got {n}")),
+        serde_json::Value::String(s) => {
+            let trimmed = s.trim();
+            if let Some(pct_str) = trimmed.strip_suffix('%') {
+                let pct: f64 = pct_str
+                    .trim()
+                    .parse()
+                    .map_err(|_| format!("invalid workers percentage: {s:?}"))?;
+                if !pct.is_finite() || pct <= 0.0 {
+                    return Err(format!("workers percentage must be > 0, got {s:?}"));
+                }
+                let cpus = std::thread::available_parallelism()
+                    .map(|n| n.get())
+                    .unwrap_or(2);
+                let computed = ((cpus as f64) * (pct / 100.0)).floor().max(1.0) as usize;
+                Ok(Some(computed))
+            } else {
+                let n: usize = trimmed
+                    .parse()
+                    .map_err(|_| format!("invalid workers string: {s:?}"))?;
+                Ok(Some(n))
+            }
+        }
+        other => Err(format!("invalid type for workers: expected number or percentage string, got {other}")),
+    }
+}
+
+fn deserialize_workers<'de, D>(deserializer: D) -> Result<Option<usize>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = serde_json::Value::deserialize(deserializer)?;
+    parse_workers_value(&val).map_err(serde::de::Error::custom)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct LoadedConfigMeta {
     test_dir: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_workers")]
     workers: Option<usize>,
     #[serde(default)]
     fully_parallel: Option<bool>,
@@ -1219,7 +1263,14 @@ fn order_projects(
 #[serde(rename_all = "camelCase")]
 struct LoadedWebServerMeta {
     command: String,
-    url: String,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    port: Option<u16>,
+    #[serde(default)]
+    cwd: Option<String>,
+    #[serde(default)]
+    wait: Option<serde_json::Value>,
     #[serde(default)]
     env: HashMap<String, String>,
     #[serde(default = "default_true")]
@@ -1700,14 +1751,36 @@ async fn lease_server(
     ] {
         env.remove(std::ffi::OsStr::new(transient));
     }
-    for (key, value) in ws.env {
+    for (key, value) in &ws.env {
         env.insert(key.into(), value.into());
     }
+    let resolved_url = if let Some(u) = ws.url {
+        u
+    } else if let Some(p) = ws.port {
+        format!("http://127.0.0.1:{p}")
+    } else if let Some(p) = ws
+        .env
+        .get("PORT")
+        .and_then(|v| v.parse::<u16>().ok())
+        .filter(|&p| p > 0)
+    {
+        format!("http://127.0.0.1:{p}")
+    } else if ws.wait.is_some() {
+        "http://127.0.0.1:0".to_string()
+    } else {
+        anyhow::bail!("webServer must specify `url`, `port`, or `wait`");
+    };
+    let effective_cwd = match ws.cwd.as_deref() {
+        Some(rel) if !rel.is_empty() => cwd.join(rel),
+        _ => cwd.to_path_buf(),
+    };
     let request = Request {
-        cwd: cwd.canonicalize()?,
+        cwd: effective_cwd
+            .canonicalize()
+            .with_context(|| format!("invalid webServer.cwd {}", effective_cwd.display()))?,
         command: ws.command,
         env,
-        url: ws.url,
+        url: resolved_url,
         reuse_existing: ws.reuse_existing_server,
         timeout_ms: ws.timeout,
         held,
@@ -7128,5 +7201,37 @@ mod tests {
         assert!(std::fs::read_link(&real_dir).is_err());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn loaded_config_meta_accepts_percentage_workers_and_webserver_wait() {
+        let meta: LoadedConfigMeta = serde_json::from_value(serde_json::json!({
+            "workers": "50%",
+            "webServer": {
+                "command": "vite preview --port 4173",
+                "cwd": "./examples/app",
+                "wait": { "stdout": "Local:" },
+                "env": { "PORT": "4173" },
+                "reuseExistingServer": false
+            }
+        }))
+        .expect("deserialize config with percentage workers and webServer.wait");
+
+        assert!(meta.workers.is_some_and(|w| w >= 1));
+        match meta.web_server.expect("web_server") {
+            LoadedWebServerField::Single(ws) => {
+                assert_eq!(ws.url, None);
+                assert_eq!(ws.cwd.as_deref(), Some("./examples/app"));
+                assert!(ws.wait.is_some());
+                assert_eq!(ws.env.get("PORT").map(String::as_str), Some("4173"));
+            }
+            _ => panic!("expected Single webServer"),
+        }
+
+        let numeric: LoadedConfigMeta = serde_json::from_value(serde_json::json!({ "workers": 3 }))
+            .expect("numeric workers");
+        assert_eq!(numeric.workers, Some(3));
+
+        assert!(serde_json::from_value::<LoadedConfigMeta>(serde_json::json!({ "workers": "0%" })).is_err());
     }
 }
