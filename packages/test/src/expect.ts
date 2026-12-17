@@ -643,6 +643,8 @@ export interface LocatorAssertions extends Omit<ValueAssertions, 'not' | 'resolv
     expected: string | RegExp | Array<string | RegExp>,
     options?: TimeoutOption
   ): Promise<void>;
+  /** Element(s) contain every whitespace-separated CSS class in `expected` (Playwright 1.52+, #203). */
+  toContainClass(expected: string | string[], options?: TimeoutOption): Promise<void>;
   toHaveCount(count: number, options?: TimeoutOption): Promise<void>;
   /** An `<input>` or `<textarea>` without a value, or an element without text content. */
   toBeEmpty(options?: TimeoutOption): Promise<void>;
@@ -1006,6 +1008,41 @@ function makeLocatorAssertions(
       );
       return runAssert(
         { assert: 'to_have_class', expected: matchers, match_all: matchAll },
+        opts?.timeout
+      );
+    },
+    toContainClass: (expected, opts) => {
+      if (Array.isArray(expected)) {
+        const requiredLists = expected.map((e) => e.trim().split(/\s+/).filter(Boolean));
+        return runPolled<string[]>(
+          `toContainClass(${fmtValue(expected)})`,
+          fmtValue(expected),
+          () =>
+            loc.evaluateAll<string[]>(
+              '(els) => els.map((el) => typeof el.className === "string" ? el.className : (el.getAttribute("class") ?? ""))'
+            ),
+          (seen) =>
+            seen.length === requiredLists.length &&
+            requiredLists.every((req, i) => {
+              const actual = new Set((seen[i] ?? '').trim().split(/\s+/).filter(Boolean));
+              return req.every((cls) => actual.has(cls));
+            }),
+          opts?.timeout
+        );
+      }
+      const required = expected.trim().split(/\s+/).filter(Boolean);
+      return runPolled<string>(
+        `toContainClass(${fmtValue(expected)})`,
+        fmtValue(expected),
+        () =>
+          loc.evaluateImmediate<string>(
+            '(el) => typeof el.className === "string" ? el.className : (el.getAttribute("class") ?? "")',
+            undefined
+          ),
+        (seen) => {
+          const actual = new Set(seen.trim().split(/\s+/).filter(Boolean));
+          return required.every((cls) => actual.has(cls));
+        },
         opts?.timeout
       );
     },

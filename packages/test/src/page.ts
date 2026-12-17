@@ -114,7 +114,21 @@ import type {
 
 /** Header helpers shared by requests and responses (names are case-insensitive). */
 function headerHelpers(headers: () => Record<string, string>) {
-  const array = () => Object.entries(headers()).map(([name, value]) => ({ name, value }));
+  const array = () => {
+    const out: Array<{ name: string; value: string }> = [];
+    for (const [name, value] of Object.entries(headers())) {
+      // CDP joins multiple Set-Cookie response headers with '\n'; split them so
+      // `headerValues('set-cookie')` and `headersArray()` return each cookie separately (#204).
+      if (name.toLowerCase() === 'set-cookie' && value.includes('\n')) {
+        for (const part of value.split('\n')) {
+          if (part.length > 0) out.push({ name, value: part });
+        }
+      } else {
+        out.push({ name, value });
+      }
+    }
+    return out;
+  };
   const values = (name: string) =>
     array()
       .filter((h) => h.name.toLowerCase() === name.toLowerCase())
@@ -125,8 +139,10 @@ function headerHelpers(headers: () => Record<string, string>) {
     headersArray: async () => array(),
     headerValue: async (name: string) => {
       const found = values(name);
-      return found.length ? found.join(', ') : null;
+      if (!found.length) return null;
+      return found.join(name.toLowerCase() === 'set-cookie' ? '\n' : ', ');
     },
+    headerValues: async (name: string) => values(name),
   };
 }
 
@@ -145,6 +161,7 @@ function makeRequest(parts: {
   headers: () => Record<string, string>;
   postData: () => string | null;
   resourceType: () => string;
+  isNavigationRequest?: () => boolean;
   response?: () => Promise<Response | null>;
   failure?: () => { errorText: string } | null;
 }): Request {
@@ -164,6 +181,8 @@ function makeRequest(parts: {
       }
     },
     resourceType: parts.resourceType,
+    isNavigationRequest:
+      parts.isNavigationRequest ?? (() => parts.resourceType().toLowerCase() === 'document'),
     response: parts.response ?? (async () => null),
     failure: parts.failure ?? (() => null),
   };
@@ -4370,6 +4389,62 @@ ${rawExpr}
       const pc = this.popupClient;
       this.popupClient = null;
       pc?.close();
+    }
+  }
+
+  addListener(event: 'dialog', listener: (dialog: Dialog) => void | Promise<void>): void;
+  addListener(event: 'filechooser', listener: (fileChooser: FileChooser) => void | Promise<void>): void;
+  addListener(event: 'worker', listener: (worker: Worker) => void | Promise<void>): void;
+  addListener(event: 'popup', listener: (page: Page) => void | Promise<void>): void;
+  addListener(event: 'download', listener: (download: Download) => void | Promise<void>): void;
+  addListener(event: 'console', listener: (message: ConsoleMessage) => void | Promise<void>): void;
+  addListener(event: 'pageerror', listener: (error: Error) => void | Promise<void>): void;
+  addListener(event: 'request', listener: (request: Request) => void | Promise<void>): void;
+  addListener(event: 'response', listener: (response: Response) => void | Promise<void>): void;
+  addListener(event: 'requestfinished', listener: (request: Request) => void | Promise<void>): void;
+  addListener(event: 'requestfailed', listener: (request: Request) => void | Promise<void>): void;
+  addListener(event: 'frameattached', listener: (frame: Frame) => void | Promise<void>): void;
+  addListener(event: 'framenavigated', listener: (frame: Frame) => void | Promise<void>): void;
+  addListener(event: 'framedetached', listener: (frame: Frame) => void | Promise<void>): void;
+  addListener(event: string, listener: (...args: unknown[]) => void): void;
+  addListener(event: string, listener: (...args: any[]) => unknown): void {
+    this.on(event, listener);
+  }
+
+  removeListener(event: 'dialog', listener: (dialog: Dialog) => void | Promise<void>): void;
+  removeListener(event: 'filechooser', listener: (fileChooser: FileChooser) => void | Promise<void>): void;
+  removeListener(event: 'worker', listener: (worker: Worker) => void | Promise<void>): void;
+  removeListener(event: 'popup', listener: (page: Page) => void | Promise<void>): void;
+  removeListener(event: 'download', listener: (download: Download) => void | Promise<void>): void;
+  removeListener(event: 'console', listener: (message: ConsoleMessage) => void | Promise<void>): void;
+  removeListener(event: 'pageerror', listener: (error: Error) => void | Promise<void>): void;
+  removeListener(event: 'request', listener: (request: Request) => void | Promise<void>): void;
+  removeListener(event: 'response', listener: (response: Response) => void | Promise<void>): void;
+  removeListener(event: 'requestfinished', listener: (request: Request) => void | Promise<void>): void;
+  removeListener(event: 'requestfailed', listener: (request: Request) => void | Promise<void>): void;
+  removeListener(event: 'frameattached', listener: (frame: Frame) => void | Promise<void>): void;
+  removeListener(event: 'framenavigated', listener: (frame: Frame) => void | Promise<void>): void;
+  removeListener(event: 'framedetached', listener: (frame: Frame) => void | Promise<void>): void;
+  removeListener(event: string, listener: (...args: unknown[]) => void): void;
+  removeListener(event: string, listener: (...args: any[]) => unknown): void {
+    this.off(event, listener);
+  }
+
+  removeAllListeners(event?: string): void {
+    const events =
+      event !== undefined
+        ? [event]
+        : Array.from(new Set([...this.listeners.keys(), ...this.onceListeners.keys()]));
+    for (const ev of events) {
+      const fns = [
+        ...(this.listeners.get(ev) ?? []),
+        ...(this.onceListeners.get(ev) ?? []),
+      ];
+      for (const fn of fns) {
+        this.off(ev, fn);
+      }
+      this.listeners.delete(ev);
+      this.onceListeners.delete(ev);
     }
   }
 

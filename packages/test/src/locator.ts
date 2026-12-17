@@ -1098,6 +1098,79 @@ export class LocatorImpl implements Locator {
     );
   }
 
+  /** @deprecated Use `pressSequentially` or `fill` instead. Kept for Playwright parity (#195). */
+  async type(
+    text: string,
+    options?: { delay?: number; noWaitAfter?: boolean; timeout?: number }
+  ): Promise<void> {
+    await this.pressSequentially(text, {
+      delay: options?.delay,
+      timeout: options?.timeout,
+    });
+  }
+
+  /** Dispatches a DOM event on the matched element (Playwright parity, #198). */
+  async dispatchEvent(
+    type: string,
+    eventInit?: unknown,
+    options?: TimeoutOption
+  ): Promise<void> {
+    await this.evaluate(
+      (el, arg: { type: string; eventInit?: unknown }) => {
+        const { type: evType, eventInit: rawInit } = arg;
+        const win = el.ownerDocument?.defaultView || window;
+        const init: Record<string, unknown> = {
+          bubbles: true,
+          cancelable: true,
+          composed: true,
+          ...(rawInit && typeof rawInit === 'object' ? (rawInit as Record<string, unknown>) : {}),
+        };
+        const lower = evType.toLowerCase();
+        let ev: Event;
+        if (
+          lower === 'click' ||
+          lower === 'dblclick' ||
+          lower === 'mousedown' ||
+          lower === 'mouseup' ||
+          lower === 'mousemove' ||
+          lower === 'mouseover' ||
+          lower === 'mouseout' ||
+          lower === 'mouseenter' ||
+          lower === 'mouseleave' ||
+          lower === 'contextmenu' ||
+          lower === 'auxclick'
+        ) {
+          ev = new win.MouseEvent(evType, init);
+        } else if (lower.startsWith('pointer') || lower === 'gotpointercapture' || lower === 'lostpointercapture') {
+          ev = typeof win.PointerEvent === 'function' ? new win.PointerEvent(evType, init) : new win.MouseEvent(evType, init);
+        } else if (lower === 'wheel') {
+          ev = typeof win.WheelEvent === 'function' ? new win.WheelEvent(evType, init) : new win.MouseEvent(evType, init);
+        } else if (lower === 'keydown' || lower === 'keyup' || lower === 'keypress') {
+          ev = new win.KeyboardEvent(evType, init);
+        } else if (lower === 'focus' || lower === 'blur' || lower === 'focusin' || lower === 'focusout') {
+          ev = new win.FocusEvent(evType, init);
+        } else if (lower === 'input' || lower === 'beforeinput') {
+          ev = typeof win.InputEvent === 'function' ? new win.InputEvent(evType, init) : new win.Event(evType, init);
+        } else if (lower.startsWith('touch')) {
+          ev = typeof win.TouchEvent === 'function' ? new win.TouchEvent(evType, init) : new win.Event(evType, init);
+        } else if (lower.startsWith('drag') || lower === 'drop') {
+          ev = typeof win.DragEvent === 'function' ? new win.DragEvent(evType, init) : new win.Event(evType, init);
+        } else if (lower === 'copy' || lower === 'cut' || lower === 'paste') {
+          ev = typeof win.ClipboardEvent === 'function' ? new win.ClipboardEvent(evType, init) : new win.Event(evType, init);
+        } else if (lower.startsWith('composition')) {
+          ev = typeof win.CompositionEvent === 'function' ? new win.CompositionEvent(evType, init) : new win.Event(evType, init);
+        } else if ('detail' in init) {
+          ev = new win.CustomEvent(evType, init);
+        } else {
+          ev = new win.Event(evType, init);
+        }
+        el.dispatchEvent(ev);
+      },
+      { type, eventInit },
+      options
+    );
+  }
+
   async selectOption(
     values:
       | string

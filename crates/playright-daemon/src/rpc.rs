@@ -2300,6 +2300,7 @@ async fn dispatch_command(
                     LocatorActionKind::Press { .. }
                     | LocatorActionKind::PressSequentially { .. } => LocatorMode::Keyboard,
                     LocatorActionKind::SetInputFiles { .. } => LocatorMode::Attached,
+                    LocatorActionKind::Hover { force: false, .. } => LocatorMode::Hover,
                     LocatorActionKind::Click { force: true, .. }
                     | LocatorActionKind::Check { force: true }
                     | LocatorActionKind::Uncheck { force: true }

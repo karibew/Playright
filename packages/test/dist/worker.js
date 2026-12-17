@@ -6001,6 +6001,52 @@ class LocatorImpl {
   async pressSequentially(text, options) {
     await this.runAction({ action: "press_sequentially", text, delay_ms: options?.delay ?? 0 }, options?.timeout);
   }
+  async type(text, options) {
+    await this.pressSequentially(text, {
+      delay: options?.delay,
+      timeout: options?.timeout
+    });
+  }
+  async dispatchEvent(type, eventInit, options) {
+    await this.evaluate((el, arg) => {
+      const { type: evType, eventInit: rawInit } = arg;
+      const win = el.ownerDocument?.defaultView || window;
+      const init = {
+        bubbles: true,
+        cancelable: true,
+        composed: true,
+        ...rawInit && typeof rawInit === "object" ? rawInit : {}
+      };
+      const lower = evType.toLowerCase();
+      let ev;
+      if (lower === "click" || lower === "dblclick" || lower === "mousedown" || lower === "mouseup" || lower === "mousemove" || lower === "mouseover" || lower === "mouseout" || lower === "mouseenter" || lower === "mouseleave" || lower === "contextmenu" || lower === "auxclick") {
+        ev = new win.MouseEvent(evType, init);
+      } else if (lower.startsWith("pointer") || lower === "gotpointercapture" || lower === "lostpointercapture") {
+        ev = typeof win.PointerEvent === "function" ? new win.PointerEvent(evType, init) : new win.MouseEvent(evType, init);
+      } else if (lower === "wheel") {
+        ev = typeof win.WheelEvent === "function" ? new win.WheelEvent(evType, init) : new win.MouseEvent(evType, init);
+      } else if (lower === "keydown" || lower === "keyup" || lower === "keypress") {
+        ev = new win.KeyboardEvent(evType, init);
+      } else if (lower === "focus" || lower === "blur" || lower === "focusin" || lower === "focusout") {
+        ev = new win.FocusEvent(evType, init);
+      } else if (lower === "input" || lower === "beforeinput") {
+        ev = typeof win.InputEvent === "function" ? new win.InputEvent(evType, init) : new win.Event(evType, init);
+      } else if (lower.startsWith("touch")) {
+        ev = typeof win.TouchEvent === "function" ? new win.TouchEvent(evType, init) : new win.Event(evType, init);
+      } else if (lower.startsWith("drag") || lower === "drop") {
+        ev = typeof win.DragEvent === "function" ? new win.DragEvent(evType, init) : new win.Event(evType, init);
+      } else if (lower === "copy" || lower === "cut" || lower === "paste") {
+        ev = typeof win.ClipboardEvent === "function" ? new win.ClipboardEvent(evType, init) : new win.Event(evType, init);
+      } else if (lower.startsWith("composition")) {
+        ev = typeof win.CompositionEvent === "function" ? new win.CompositionEvent(evType, init) : new win.Event(evType, init);
+      } else if ("detail" in init) {
+        ev = new win.CustomEvent(evType, init);
+      } else {
+        ev = new win.Event(evType, init);
+      }
+      el.dispatchEvent(ev);
+    }, { type, eventInit }, options);
+  }
   async selectOption(values, options) {
     const rawArr = Array.isArray(values) ? values : [values];
     const stringValues = [];
@@ -11258,15 +11304,34 @@ var WS_ROUTE_INIT_SCRIPT = `(() => {
 
 // src/page.ts
 function headerHelpers(headers) {
-  const array = () => Object.entries(headers()).map(([name, value]) => ({ name, value }));
+  const array = () => {
+    const out = [];
+    for (const [name, value] of Object.entries(headers())) {
+      if (name.toLowerCase() === "set-cookie" && value.includes(`
+`)) {
+        for (const part of value.split(`
+`)) {
+          if (part.length > 0)
+            out.push({ name, value: part });
+        }
+      } else {
+        out.push({ name, value });
+      }
+    }
+    return out;
+  };
   const values = (name) => array().filter((h) => h.name.toLowerCase() === name.toLowerCase()).map((h) => h.value);
   return {
     allHeaders: async () => Object.fromEntries(Object.entries(headers()).map(([k, v]) => [k.toLowerCase(), v])),
     headersArray: async () => array(),
     headerValue: async (name) => {
       const found = values(name);
-      return found.length ? found.join(", ") : null;
-    }
+      if (!found.length)
+        return null;
+      return found.join(name.toLowerCase() === "set-cookie" ? `
+` : ", ");
+    },
+    headerValues: async (name) => values(name)
   };
 }
 function headerRecord(raw) {
@@ -11292,6 +11357,7 @@ function makeRequest(parts) {
       }
     },
     resourceType: parts.resourceType,
+    isNavigationRequest: parts.isNavigationRequest ?? (() => parts.resourceType().toLowerCase() === "document"),
     response: parts.response ?? (async () => null),
     failure: parts.failure ?? (() => null)
   };
@@ -14598,6 +14664,26 @@ ${rawExpr}
       pc?.close();
     }
   }
+  addListener(event, listener) {
+    this.on(event, listener);
+  }
+  removeListener(event, listener) {
+    this.off(event, listener);
+  }
+  removeAllListeners(event) {
+    const events = event !== undefined ? [event] : Array.from(new Set([...this.listeners.keys(), ...this.onceListeners.keys()]));
+    for (const ev of events) {
+      const fns = [
+        ...this.listeners.get(ev) ?? [],
+        ...this.onceListeners.get(ev) ?? []
+      ];
+      for (const fn of fns) {
+        this.off(ev, fn);
+      }
+      this.listeners.delete(ev);
+      this.onceListeners.delete(ev);
+    }
+  }
   async waitForEvent(event, optionsOrPredicate) {
     const predicate = typeof optionsOrPredicate === "function" ? optionsOrPredicate : optionsOrPredicate?.predicate;
     const rawTimeout = typeof optionsOrPredicate === "function" ? undefined : optionsOrPredicate?.timeout;
@@ -16621,6 +16707,20 @@ Received: ${received}`), soft);
       const arr = matchAll ? expected : [expected];
       const matchers = arr.map((x) => toStringMatcher(x, true));
       return runAssert({ assert: "to_have_class", expected: matchers, match_all: matchAll }, opts?.timeout);
+    },
+    toContainClass: (expected, opts) => {
+      if (Array.isArray(expected)) {
+        const requiredLists = expected.map((e) => e.trim().split(/\s+/).filter(Boolean));
+        return runPolled(`toContainClass(${fmtValue(expected)})`, fmtValue(expected), () => loc.evaluateAll('(els) => els.map((el) => typeof el.className === "string" ? el.className : (el.getAttribute("class") ?? ""))'), (seen) => seen.length === requiredLists.length && requiredLists.every((req, i) => {
+          const actual = new Set((seen[i] ?? "").trim().split(/\s+/).filter(Boolean));
+          return req.every((cls) => actual.has(cls));
+        }), opts?.timeout);
+      }
+      const required = expected.trim().split(/\s+/).filter(Boolean);
+      return runPolled(`toContainClass(${fmtValue(expected)})`, fmtValue(expected), () => loc.evaluateImmediate('(el) => typeof el.className === "string" ? el.className : (el.getAttribute("class") ?? "")', undefined), (seen) => {
+        const actual = new Set(seen.trim().split(/\s+/).filter(Boolean));
+        return required.every((cls) => actual.has(cls));
+      }, opts?.timeout);
     },
     toHaveCount: (count, opts) => runAssert({ assert: "to_have_count", count }, opts?.timeout),
     toBeEmpty: (opts) => runAssert({ assert: "to_be_empty" }, opts?.timeout),
