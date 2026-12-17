@@ -1366,7 +1366,7 @@ fn scan_reporters_line(
             "Built-in reporters (`html`, `blob`, `junit`, `json`, `github`, `list`)",
             FindingCategory::Reporter,
             SupportStatus::Supported,
-            "Built-in reporters supported (`line` and `dot` map to `terminal`; `html` and `blob` + `merge-reports` are built-in).",
+            "Built-in reporters supported (`line` prints numbered results at completion, `dot` maps to `terminal`, `html` and `blob` + `merge-reports` are built-in).",
             None,
             rel_path,
             line_no,

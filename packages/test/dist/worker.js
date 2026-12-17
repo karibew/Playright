@@ -1,4 +1,152 @@
+// src/workerFixtures.ts
+function start(name, def, fixtures, info) {
+  let resume;
+  const teardown = new Promise((resolve) => {
+    resume = resolve;
+  });
+  let provide;
+  let fail;
+  const ready = new Promise((resolve, reject) => {
+    provide = resolve;
+    fail = reject;
+  });
+  let used = false;
+  const running = (async () => {
+    await def.fn(fixtures, async (value) => {
+      if (used)
+        throw new Error(`use() was called twice in fixture "${name}"`);
+      used = true;
+      provide({ value });
+      await teardown;
+    }, info);
+    if (!used)
+      throw new Error(`use() was not called in fixture "${name}"`);
+  })();
+  running.catch(fail);
+  return {
+    ready,
+    async dispose() {
+      resume();
+      if (used)
+        await running;
+    }
+  };
+}
+
+class WorkerFixtures {
+  ids = new Map;
+  pools = new Map;
+  active;
+  closing = false;
+  firstIndex;
+  stride;
+  resources;
+  constructor(firstIndex, stride, resources) {
+    this.resources = resources;
+    this.firstIndex = firstIndex;
+    this.stride = stride;
+  }
+  id(value) {
+    if (!this.ids.has(value))
+      this.ids.set(value, this.ids.size);
+    return this.ids.get(value);
+  }
+  signature(test) {
+    const options = test.useOptions;
+    const signature = Object.entries(test.customFixtures).filter(([, def]) => def.scope === "worker").map(([name, def]) => {
+      const layers = [];
+      let optionId;
+      for (let layer = def;layer; layer = layer.parent) {
+        layers.push(this.id(layer.origin ?? layer));
+        if (layer.isOption && Object.hasOwn(options, name)) {
+          optionId = this.id(options[name]);
+        }
+      }
+      return [name, layers, optionId];
+    }).sort(([a], [b]) => a.localeCompare(b));
+    return JSON.stringify(signature);
+  }
+  compatible(test) {
+    return this.active !== undefined && this.pools.get(this.signature(test)) === this.active;
+  }
+  forTest(test) {
+    const key = this.signature(test);
+    let pool = this.pools.get(key);
+    if (!pool) {
+      pool = { index: this.firstIndex + this.pools.size * this.stride, instances: new Map };
+      this.pools.set(key, pool);
+    }
+    this.active = pool;
+    process.env.TEST_WORKER_INDEX = String(pool.index);
+    return pool.index;
+  }
+  async resolve(name, def, fixtures, info, builtins) {
+    const key = def.origin ?? def;
+    const instances = this.active.instances;
+    let instance = instances.get(key);
+    if (!instance) {
+      const inputs = { ...fixtures };
+      if (builtins && this.resources) {
+        for (const [key, value] of Object.entries(this.resources(info))) {
+          if (inputs[key] === builtins[key])
+            inputs[key] = value;
+        }
+      }
+      instance = start(name, def, inputs, { ...info });
+      instances.set(key, instance);
+    }
+    let result;
+    try {
+      result = await instance.ready;
+    } catch (error) {
+      if (instances.get(key) === instance)
+        instances.delete(key);
+      throw error;
+    }
+    fixtures[name] = result.value;
+  }
+  hasInstances() {
+    for (const pool of this.pools.values()) {
+      if (pool.instances.size)
+        return true;
+    }
+    return false;
+  }
+  async close(timeoutMs = 30000) {
+    this.closing = true;
+    let timer;
+    const timeout = new Promise((_, reject) => {
+      if (timeoutMs > 0)
+        timer = setTimeout(() => reject(new Error(`Worker fixture teardown timeout of ${timeoutMs}ms exceeded.`)), timeoutMs);
+    });
+    try {
+      await Promise.race([this.disposePools(), timeout]);
+    } finally {
+      if (timer)
+        clearTimeout(timer);
+    }
+  }
+  async disposePools() {
+    const errors = [];
+    for (const pool of [...this.pools.values()].reverse()) {
+      process.env.TEST_WORKER_INDEX = String(pool.index);
+      for (const instance of [...pool.instances.values()].reverse()) {
+        try {
+          await instance.dispose();
+        } catch (error) {
+          errors.push(String(error));
+        }
+      }
+    }
+    this.pools.clear();
+    if (errors.length)
+      throw new Error(errors.join(`
+`));
+  }
+}
+
 // src/worker.ts
+import { once } from "node:events";
 import { createHash as createHash4, randomUUID as randomUUID4 } from "node:crypto";
 import fsSync3 from "node:fs";
 import fs10 from "node:fs/promises";
@@ -279,28 +427,28 @@ class DaemonSocketClient {
       }
       if (remote) {
         const remoteCfg = remote;
-        const sock2 = net.createConnection({ host: remoteCfg.host, port: remoteCfg.port }, () => {
+        const sock = net.createConnection({ host: remoteCfg.host, port: remoteCfg.port }, () => {
           if (this.closed) {
-            sock2.destroy();
+            sock.destroy();
             if (!settled) {
               settled = true;
               reject(new Error("DaemonSocketClient closed"));
             }
             return;
           }
-          sock2.setNoDelay(true);
+          sock.setNoDelay(true);
           const timer = setTimeout(() => {
-            if (this.authPending?.sock === sock2) {
+            if (this.authPending?.sock === sock) {
               this.authPending = null;
             }
             if (!settled) {
               settled = true;
-              sock2.destroy();
+              sock.destroy();
               reject(new Error(`Timed out authenticating with remote playrightd at ${remoteCfg.displayUrl}`));
             }
           }, REMOTE_AUTH_TIMEOUT_MS);
           this.authPending = {
-            sock: sock2,
+            sock,
             timer,
             displayUrl: remoteCfg.displayUrl,
             resolve: () => {
@@ -320,14 +468,14 @@ class DaemonSocketClient {
           const header = Buffer.allocUnsafe(5);
           header[0] = 74;
           header.writeUInt32LE(authBytes.length, 1);
-          sock2.write(Buffer.concat([header, authBytes]));
+          sock.write(Buffer.concat([header, authBytes]));
         });
-        this.connectingSock = sock2;
-        sock2.on("error", (err) => {
-          if (this.connectingSock === sock2) {
+        this.connectingSock = sock;
+        sock.on("error", (err) => {
+          if (this.connectingSock === sock) {
             this.connectingSock = null;
           }
-          if (this.authPending?.sock === sock2) {
+          if (this.authPending?.sock === sock) {
             clearTimeout(this.authPending.timer);
             this.authPending = null;
           }
@@ -338,17 +486,17 @@ class DaemonSocketClient {
           }
           this.rejectAllPending(wrapped);
         });
-        sock2.on("data", (chunk) => this.onData(chunk));
-        sock2.on("close", () => {
-          if (this.connectingSock === sock2) {
+        sock.on("data", (chunk) => this.onData(chunk));
+        sock.on("close", () => {
+          if (this.connectingSock === sock) {
             this.connectingSock = null;
           }
-          if (this.authPending?.sock === sock2) {
+          if (this.authPending?.sock === sock) {
             clearTimeout(this.authPending.timer);
             this.authPending = null;
           }
           this.buffer = Buffer.alloc(0);
-          if (this.socket === sock2) {
+          if (this.socket === sock) {
             this.socket = null;
           }
           if (!settled) {
@@ -461,9 +609,9 @@ class DaemonSocketClient {
         const parseErr = err instanceof Error ? err : new Error(String(err));
         const firstKey = this.pending.keys().next().value;
         if (firstKey !== undefined) {
-          const item2 = this.pending.get(firstKey);
+          const item = this.pending.get(firstKey);
           this.pending.delete(firstKey);
-          item2?.reject(parseErr);
+          item?.reject(parseErr);
         }
         continue;
       }
@@ -1048,8 +1196,8 @@ async function runAccessibilityAudit(target, options = {}) {
       return parts.join(" > ") || el.tagName.toLowerCase();
     };
     const htmlSnippet = (el) => {
-      const raw2 = el.outerHTML || `<${el.tagName.toLowerCase()}>`;
-      const single = raw2.replace(/\s+/g, " ").trim();
+      const raw = el.outerHTML || `<${el.tagName.toLowerCase()}>`;
+      const single = raw.replace(/\s+/g, " ").trim();
       return single.length > 160 ? single.slice(0, 157) + "..." : single;
     };
     const visibleTextOf = (node) => {
@@ -1650,7 +1798,7 @@ async function runSecurityAudit(page, options = {}) {
   const disableChecks = new Set(options.disableChecks ?? []);
   const domScan = await page.evaluate((cfg) => {
     const disabled = new Set(cfg.disabled);
-    const findings2 = [];
+    const findings = [];
     const href = window.location.href;
     const proto = window.location.protocol;
     const host = window.location.hostname.toLowerCase();
@@ -1659,7 +1807,7 @@ async function runSecurityAudit(page, options = {}) {
     const add = (ruleId, severity, message, location, help) => {
       if (disabled.has(ruleId))
         return;
-      findings2.push({ ruleId, severity, message, location, help });
+      findings.push({ ruleId, severity, message, location, help });
     };
     const SECRET_PATTERNS = [
       { name: "Stripe live key", re: /\bsk_live_[A-Za-z0-9]{16,}\b/ },
@@ -1797,7 +1945,7 @@ async function runSecurityAudit(page, options = {}) {
         } catch {}
       }
     }
-    return { findings: findings2, url: href, proto, isLocalhost };
+    return { findings, url: href, proto, isLocalhost };
   }, {
     allowHttpLocalhost,
     allowedThirdPartyHosts,
@@ -3272,8 +3420,8 @@ class YamlReader {
       let anchor;
       let tag;
       while (cursor.line < this.rawLines.length) {
-        const ch2 = peek();
-        if (ch2 === "&") {
+        const ch = peek();
+        if (ch === "&") {
           const ln = this.rawLines[cursor.line];
           const p = readProps(ln, cursor.col, lineNo);
           if (p.anchor !== undefined)
@@ -3284,7 +3432,7 @@ class YamlReader {
           skipWsAndComments();
           continue;
         }
-        if (ch2 === "!") {
+        if (ch === "!") {
           const ln = this.rawLines[cursor.line];
           const p = readProps(ln, cursor.col, lineNo);
           if (p.anchor !== undefined)
@@ -4383,11 +4531,11 @@ class RemoteJSHandleImpl {
         handle_id: this.handleId
       });
       const entries = resp.data?.payload ?? [];
-      const map2 = new Map;
+      const map = new Map;
       for (const entry of entries) {
-        map2.set(entry.name, createHandleFromDescriptor(this.host, entry.descriptor));
+        map.set(entry.name, createHandleFromDescriptor(this.host, entry.descriptor));
       }
-      return map2;
+      return map;
     }
     if (this.localUnserializable) {
       throw new Error("JSHandle.getProperties: value is not JSON-serializable");
@@ -4817,7 +4965,7 @@ class ElementHandleImpl extends RemoteJSHandleImpl {
     this.requireHost("isEditable");
     return Boolean(await this.callSelf(ELEMENT_EDITABLE_FN));
   }
-  async waitForElementState(state2, options) {
+  async waitForElementState(state, options) {
     const { host } = this.requireHost("waitForElementState");
     const timeout = options?.timeout ?? host.defaultTimeout();
     const deadline = timeout === 0 ? Infinity : Date.now() + timeout;
@@ -4825,7 +4973,7 @@ class ElementHandleImpl extends RemoteJSHandleImpl {
     while (true) {
       let satisfied = false;
       try {
-        switch (state2) {
+        switch (state) {
           case "visible":
             satisfied = await this.isVisible();
             break;
@@ -4850,19 +4998,19 @@ class ElementHandleImpl extends RemoteJSHandleImpl {
             break;
           }
           default:
-            throw new Error(`elementHandle.waitForElementState: unknown state ${JSON.stringify(state2)}`);
+            throw new Error(`elementHandle.waitForElementState: unknown state ${JSON.stringify(state)}`);
         }
       } catch (err) {
         if (isTestAbortedError(err))
           throw err;
-        if (state2 === "hidden")
+        if (state === "hidden")
           return;
         throw err;
       }
       if (satisfied)
         return;
       if (Date.now() >= deadline) {
-        throw new Error(`elementHandle.waitForElementState: Timeout ${timeout}ms exceeded waiting for element to be ${state2}`);
+        throw new Error(`elementHandle.waitForElementState: Timeout ${timeout}ms exceeded waiting for element to be ${state}`);
       }
       await new Promise((r) => setTimeout(r, 25));
     }
@@ -5057,9 +5205,9 @@ async function doubleDollarEvalOnHost(host, selector, pageFunction, arg, opts) {
   }
 }
 async function waitForSelectorOnHost(host, selector, options, opts) {
-  const state2 = options?.state ?? "visible";
-  if (state2 !== "attached" && state2 !== "detached" && state2 !== "visible" && state2 !== "hidden") {
-    throw new Error(`waitForSelector: state must be one of "attached", "detached", "visible", "hidden"; got ${JSON.stringify(state2)}`);
+  const state = options?.state ?? "visible";
+  if (state !== "attached" && state !== "detached" && state !== "visible" && state !== "hidden") {
+    throw new Error(`waitForSelector: state must be one of "attached", "detached", "visible", "hidden"; got ${JSON.stringify(state)}`);
   }
   const rawTimeout = options?.timeout ?? host.defaultTimeout();
   const timeout = rawTimeout === 0 ? 300000 : rawTimeout;
@@ -5067,18 +5215,18 @@ async function waitForSelectorOnHost(host, selector, options, opts) {
   while (true) {
     try {
       const handle = await queryHandleOnHost(host, selector, opts);
-      if (state2 === "detached") {
+      if (state === "detached") {
         if (!handle)
           return null;
         await handle.dispose();
-      } else if (state2 === "hidden") {
+      } else if (state === "hidden") {
         if (!handle)
           return null;
         const hidden = await handle.isHidden();
         await handle.dispose();
         if (hidden)
           return null;
-      } else if (state2 === "attached") {
+      } else if (state === "attached") {
         if (handle)
           return handle;
       } else {
@@ -5093,7 +5241,7 @@ async function waitForSelectorOnHost(host, selector, options, opts) {
         throw err;
     }
     if (Date.now() >= deadline) {
-      throw new Error(`waitForSelector: Timeout ${timeout}ms exceeded waiting for selector ${JSON.stringify(selector)} to be ${state2}`);
+      throw new Error(`waitForSelector: Timeout ${timeout}ms exceeded waiting for selector ${JSON.stringify(selector)} to be ${state}`);
     }
     await new Promise((r) => setTimeout(r, 25));
   }
@@ -5365,33 +5513,33 @@ function unquoteSelectorText(raw) {
 }
 function extractTextPseudos(segment) {
   {
-    let br2 = 0;
-    let pr2 = 0;
-    let q2 = "";
-    for (let i2 = 0;i2 < segment.length; i2++) {
-      const c = segment[i2];
-      if (q2) {
+    let br = 0;
+    let pr = 0;
+    let q = "";
+    for (let i = 0;i < segment.length; i++) {
+      const c = segment[i];
+      if (q) {
         if (c === "\\")
-          i2++;
-        else if (c === q2)
-          q2 = "";
+          i++;
+        else if (c === q)
+          q = "";
         continue;
       }
       if (c === "\\") {
-        i2++;
+        i++;
         continue;
       }
       if (c === '"' || c === "'")
-        q2 = c;
+        q = c;
       else if (c === "[")
-        br2++;
-      else if (c === "]" && br2 > 0)
-        br2--;
+        br++;
+      else if (c === "]" && br > 0)
+        br--;
       else if (c === "(")
-        pr2++;
-      else if (c === ")" && pr2 > 0)
-        pr2--;
-      else if (br2 === 0 && pr2 === 0 && c === ",") {
+        pr++;
+      else if (c === ")" && pr > 0)
+        pr--;
+      else if (br === 0 && pr === 0 && c === ",") {
         return { css: segment.trim(), pseudos: [] };
       }
     }
@@ -6192,9 +6340,9 @@ class LocatorImpl {
     return this.runQuery({ query: "is_checked" }, options?.timeout);
   }
   async waitFor(options) {
-    const state2 = options?.state ?? "visible";
+    const state = options?.state ?? "visible";
     let assertion;
-    switch (state2) {
+    switch (state) {
       case "visible":
         assertion = { assert: "to_be_visible" };
         break;
@@ -6208,7 +6356,7 @@ class LocatorImpl {
         assertion = { assert: "to_be_attached", attached: false };
         break;
       default:
-        throw new Error(`locator.waitFor: state must be one of "attached", "detached", "visible", "hidden"; got ${JSON.stringify(state2)}`);
+        throw new Error(`locator.waitFor: state must be one of "attached", "detached", "visible", "hidden"; got ${JSON.stringify(state)}`);
     }
     let rawTimeout = options?.timeout;
     if (rawTimeout === undefined) {
@@ -6227,7 +6375,7 @@ class LocatorImpl {
       timeout_ms: timeout
     }).catch((err) => {
       if (err instanceof PlayRightRpcError && err.code === "ASSERTION_FAILED") {
-        err.message = `locator.waitFor: Timeout ${timeout}ms exceeded waiting for ${this.describe()} to be ${state2}`;
+        err.message = `locator.waitFor: Timeout ${timeout}ms exceeded waiting for ${this.describe()} to be ${state}`;
       }
       return this.noteFailure(err);
     });
@@ -7508,9 +7656,9 @@ class DownloadImpl {
         for (const ev of events) {
           if (ev.kind.download_id !== this.id)
             continue;
-          const state2 = ev.kind.state ?? "";
-          if (state2 === "completed" || state2 === "canceled" || state2 === "failed") {
-            this.final = { state: state2, path: ev.kind.path ?? null, error: ev.kind.error ?? null };
+          const state = ev.kind.state ?? "";
+          if (state === "completed" || state === "canceled" || state === "failed") {
+            this.final = { state, path: ev.kind.path ?? null, error: ev.kind.error ?? null };
             return this.final;
           }
         }
@@ -7647,12 +7795,12 @@ class CookieJar {
   add(cookies) {
     for (const c of cookies ?? []) {
       let domain = c.domain;
-      let path5 = c.path;
+      let path = c.path;
       let secure = c.secure;
       if (c.url) {
         const u = new URL(c.url);
         domain = domain ?? u.hostname;
-        path5 = path5 ?? "/";
+        path = path ?? "/";
         secure = secure ?? u.protocol === "https:";
       }
       if (!domain)
@@ -7661,7 +7809,7 @@ class CookieJar {
         name: c.name,
         value: c.value,
         domain: domain.toLowerCase(),
-        path: path5 ?? "/",
+        path: path ?? "/",
         expires: c.expires ?? -1,
         httpOnly: !!c.httpOnly,
         secure: !!secure,
@@ -7878,11 +8026,11 @@ function readZipArchive(buf) {
   }
   const minPos = Math.max(0, buf.length - 65557);
   let eocdOffset = -1;
-  for (let pos2 = buf.length - 22;pos2 >= minPos; pos2--) {
-    if (buf.readUInt32LE(pos2) === 101010256) {
-      const commentLen = buf.readUInt16LE(pos2 + 20);
-      if (pos2 + 22 + commentLen === buf.length) {
-        eocdOffset = pos2;
+  for (let pos = buf.length - 22;pos >= minPos; pos--) {
+    if (buf.readUInt32LE(pos) === 101010256) {
+      const commentLen = buf.readUInt16LE(pos + 20);
+      if (pos + 22 + commentLen === buf.length) {
+        eocdOffset = pos;
         break;
       }
     }
@@ -9865,14 +10013,14 @@ class FrameImpl {
     this.tree.refresh().catch(() => {});
     return null;
   }
-  async waitForLoadState(state2 = "load", options) {
+  async waitForLoadState(state = "load", options) {
     this.assertAttached("waitForLoadState");
     if (this.isMain && !this.frameId) {
-      await this.page().waitForLoadState(state2, options);
+      await this.page().waitForLoadState(state, options);
       return;
     }
     const timeout = options?.timeout ?? this.tree.host.defaultTimeout();
-    await this.tree.host.waitForFrameLoadState(this.frameId, state2, timeout);
+    await this.tree.host.waitForFrameLoadState(this.frameId, state, timeout);
   }
   scope() {
     if (this.isMain || !this.parent) {
@@ -10889,18 +11037,18 @@ class WsRouteManager {
         existing.dispose();
         this.connections.delete(id);
       }
-      const conn2 = new WsConnection(id, url, rawProtocols, this.ignoreHTTPSErrors);
-      this.connections.set(id, conn2);
+      const conn = new WsConnection(id, url, rawProtocols, this.ignoreHTTPSErrors);
+      this.connections.set(id, conn);
       let handlerPromise;
       try {
-        handlerPromise = Promise.resolve(matched.handler(conn2.pageRoute));
+        handlerPromise = Promise.resolve(matched.handler(conn.pageRoute));
       } catch (err) {
         handlerPromise = Promise.reject(err);
       }
       handlerPromise.then(() => {
-        conn2.onHandlerSettled();
+        conn.onHandlerSettled();
       }).catch(() => {
-        conn2.onHandlerSettled();
+        conn.onHandlerSettled();
       });
       return { matched: true };
     }
@@ -12132,10 +12280,10 @@ class PageImpl {
         const payload = resp.data?.payload;
         return { url: typeof payload?.url === "string" ? payload.url : url };
       },
-      waitForFrameLoadState: async (frameId, state2, timeoutMs) => {
+      waitForFrameLoadState: async (frameId, state, timeoutMs) => {
         await this.client.send(this.sessionId, "wait_for_frame_load_state", {
           frame_id: frameId,
-          state: state2,
+          state,
           ...timeoutMs !== undefined ? { timeout_ms: timeoutMs } : {}
         });
       },
@@ -13267,10 +13415,10 @@ ${rawExpr}
           break;
         }
         if (isNavInterruptedError(err)) {
-          const left2 = hasTimeout ? deadline - Date.now() : 25;
-          if (hasTimeout && left2 <= 0)
+          const left = hasTimeout ? deadline - Date.now() : 25;
+          if (hasTimeout && left <= 0)
             break;
-          await abortableDelay(Math.min(25, Math.max(1, left2)));
+          await abortableDelay(Math.min(25, Math.max(1, left)));
           continue;
         }
         throw err;
@@ -13516,7 +13664,7 @@ ${rawExpr}
       throw new Error("page.addStyleTag: Provide an object with a `url`, `path` or `content` property");
     }
     if (typeof options.url === "string") {
-      const result2 = await this.evaluate(async ({ url }) => {
+      const result = await this.evaluate(async ({ url }) => {
         const link = document.createElement("link");
         link.rel = "stylesheet";
         link.href = url;
@@ -13526,8 +13674,8 @@ ${rawExpr}
           (document.head || document.documentElement).appendChild(link);
         });
       }, { url: options.url });
-      if (!result2.ok) {
-        throw new Error(`page.addStyleTag: ${result2.error}`);
+      if (!result.ok) {
+        throw new Error(`page.addStyleTag: ${result.error}`);
       }
       return;
     }
@@ -13822,10 +13970,10 @@ ${rawExpr}
 `);
     }
   }
-  async waitForLoadState(state2 = "load", options) {
+  async waitForLoadState(state = "load", options) {
     await this.waitDialogReady();
     await this.client.send(this.sessionId, "wait_for_load_state", {
-      state: state2,
+      state,
       timeout_ms: this.resolveNavTimeout(options?.timeout)
     });
   }
@@ -14189,10 +14337,10 @@ ${rawExpr}
                   }
                   const sock = new DaemonSocketClient(this.socketPath);
                   try {
-                    const resp2 = await sock.send(this.sessionId, "context_get_cookies", {
+                    const resp = await sock.send(this.sessionId, "context_get_cookies", {
                       urls: [url]
                     });
-                    const list = resp2.data?.payload ?? [];
+                    const list = resp.data?.payload ?? [];
                     const header = list.map((c) => `${c.name}=${c.value}`).join("; ");
                     return header || undefined;
                   } catch {
@@ -14204,7 +14352,7 @@ ${rawExpr}
                 store: async (url, setCookies) => {
                   contextStore.store(url, setCookies).catch(() => {});
                 },
-                storageState: (opts2) => contextStore.storageState(opts2)
+                storageState: (opts) => contextStore.storageState(opts)
               }
             });
             return fetcher.fetch(opts?.url ?? reqObj.url(), {
@@ -15635,18 +15783,18 @@ class BrowserContextImpl {
   async storageState(options) {
     const resp = await this.primaryPage.client.send(this.primaryPage.sessionId, "context_storage_state", { indexed_db: !!options?.indexedDB });
     const raw = resp.data?.payload ?? {};
-    const state2 = {
+    const state = {
       cookies: this.normalizeCookies(raw.cookies),
       origins: Array.isArray(raw.origins) ? raw.origins : []
     };
     if (options?.path) {
       await fs8.mkdir(path7.dirname(options.path), { recursive: true });
-      await fs8.writeFile(options.path, JSON.stringify(state2, null, 2), { mode: 384 });
+      await fs8.writeFile(options.path, JSON.stringify(state, null, 2), { mode: 384 });
       try {
         await fs8.chmod(options.path, 384);
       } catch {}
     }
-    return state2;
+    return state;
   }
   async newCDPSession(page) {
     if (!(page instanceof PageImpl) || !this.openPages.includes(page)) {
@@ -15804,15 +15952,15 @@ class APIRequestContextImpl {
     if (this.disposed !== null) {
       throw new Error(`apiRequestContext.storageState: ${this.disposed}`);
     }
-    const state2 = await this.cookieStore.storageState(options?.indexedDB !== undefined ? { indexedDB: options.indexedDB } : undefined);
+    const state = await this.cookieStore.storageState(options?.indexedDB !== undefined ? { indexedDB: options.indexedDB } : undefined);
     if (options?.path) {
       await fs8.mkdir(path7.dirname(options.path), { recursive: true });
-      await fs8.writeFile(options.path, JSON.stringify(state2, null, 2), { mode: 384 });
+      await fs8.writeFile(options.path, JSON.stringify(state, null, 2), { mode: 384 });
       try {
         await fs8.chmod(options.path, 384);
       } catch {}
     }
-    return state2;
+    return state;
   }
   async dispose(options) {
     this.disposed = options?.reason ?? "Request context disposed.";
@@ -16786,9 +16934,9 @@ Received: ${received}`), soft);
     toMatchAriaSnapshot: async (expectedOrOpts, opts) => {
       const ctx = getActiveExpectContext();
       if (typeof expectedOrOpts === "string") {
-        let assertion2;
+        let assertion;
         try {
-          assertion2 = ariaSnapshotAssertion(expectedOrOpts);
+          assertion = ariaSnapshotAssertion(expectedOrOpts);
         } catch (err) {
           if (!soft)
             clearTransientErrorMeta(ctx);
@@ -16803,7 +16951,7 @@ Error: ${detail}`);
           }
           return;
         }
-        return runAssert(assertion2, opts?.timeout);
+        return runAssert(assertion, opts?.timeout);
       }
       if (expectedOrOpts !== undefined && (typeof expectedOrOpts !== "object" || expectedOrOpts === null || Array.isArray(expectedOrOpts))) {
         if (!soft)
@@ -17655,8 +17803,8 @@ Matcher error: received value must be a string or Buffer
         clearTransientErrorMeta(ctx);
       const response = actual;
       if (!response || typeof response !== "object" || response._apiName !== "APIResponse" || typeof response.ok !== "function" || typeof response.status !== "function") {
-        const received2 = typeof actual === "object" && actual !== null ? `${actual.constructor?.name ?? "Object"} ${fmtValue(actual)}` : String(actual);
-        handleSoftOrThrow(new Error(`toBeOK can be only used with APIResponse object, was called with ${received2}`), soft);
+        const received = typeof actual === "object" && actual !== null ? `${actual.constructor?.name ?? "Object"} ${fmtValue(actual)}` : String(actual);
+        handleSoftOrThrow(new Error(`toBeOK can be only used with APIResponse object, was called with ${received}`), soft);
         return;
       }
       const ok = !!response.ok();
@@ -17755,8 +17903,8 @@ function makePollAssertions(fn, negate, options, soft = false, customMatchers = 
         await refreshPageUrls();
         const val = await fn();
         lastVal = val;
-        const assertions2 = makeValueAssertions(val, negate, false, true, customMatchers);
-        await op(assertions2);
+        const assertions = makeValueAssertions(val, negate, false, true, customMatchers);
+        await op(assertions);
         return;
       } catch (err) {
         if (isTestAbortedError(err))
@@ -17892,9 +18040,9 @@ function attachCustomMatchers(target, actual, negate, soft, inPoll, customMatche
       if (!soft && !inPoll) {
         clearTransientErrorMeta(getActiveExpectContext());
       }
-      const state2 = makeMatcherState(negate);
+      const state = makeMatcherState(negate);
       try {
-        const raw = matcher.call(state2, actual, ...args);
+        const raw = matcher.call(state, actual, ...args);
         if (raw && (typeof raw === "object" || typeof raw === "function") && typeof raw.then === "function") {
           return Promise.resolve(raw).then((resolved) => {
             handleCustomMatcherResult(resolved, negate, soft, inPoll);
@@ -17982,11 +18130,11 @@ function expectImpl(actual, soft = false, message, customMatchers = {}) {
 }
 function createExpect(customMatchers) {
   const softFn = Object.assign((actual, message) => expectImpl(actual, true, message, customMatchers), {
-    poll: (fn2, options) => trackAssertions(makePollAssertions(fn2, false, options, true, customMatchers), "expect.poll")
+    poll: (fn, options) => trackAssertions(makePollAssertions(fn, false, options, true, customMatchers), "expect.poll")
   });
   const fn = Object.assign((actual, message) => expectImpl(actual, false, message, customMatchers), {
     soft: softFn,
-    poll: (fn2, options) => trackAssertions(makePollAssertions(fn2, false, options, false, customMatchers), "expect.poll"),
+    poll: (fn, options) => trackAssertions(makePollAssertions(fn, false, options, false, customMatchers), "expect.poll"),
     extend: (matchers) => createExpect({ ...customMatchers, ...matchers }),
     ...asymmetricFactories
   });
@@ -18027,21 +18175,30 @@ async function warmEngine(client, engine, boundMs) {
 }
 
 // src/runner.ts
-function fixtureParamNames(fn) {
+import { readFileSync } from "node:fs";
+function fixtureParamNames(fn, invalid) {
   if (typeof fn !== "function")
     return [];
   const src = Function.prototype.toString.call(fn);
   const head = src.match(/^\s*(?:async\s*)?(?:function\s*\*?\s*[\w$]*|[\w$]+)?\s*\(/);
   if (!head) {
-    return /^\s*(?:async\s+)?[\w$]+\s*=>/.test(src) ? null : [];
+    const bare = src.match(/^\s*(?:async\s+)?([\w$]+)\s*=>/);
+    if (!bare)
+      return [];
+    invalid?.("First argument must use the object destructuring pattern: " + bare[1]);
+    return null;
   }
   let i = head[0].length;
   while (i < src.length && /\s/.test(src[i]))
     i++;
   if (src[i] === ")")
     return [];
-  if (src[i] !== "{")
+  if (src[i] !== "{") {
+    const bare = src.slice(i).match(/^([\w$]+)\s*(?=[,)=])/);
+    if (bare)
+      invalid?.("First argument must use the object destructuring pattern: " + bare[1]);
     return null;
+  }
   const names = [];
   let depth = 0;
   let token = "";
@@ -18050,8 +18207,10 @@ function fixtureParamNames(fn) {
     token = "";
     if (!part)
       return true;
-    if (part.startsWith("..."))
+    if (part.startsWith("...")) {
+      invalid?.(`Rest property "${part}" is not supported. List all used fixtures explicitly, separated by comma.`);
       return false;
+    }
     const key = part.split(/[:=]/)[0].trim().replace(/^['"]|['"]$/g, "");
     if (!/^[A-Za-z_$][\w$]*$/.test(key))
       return false;
@@ -18060,6 +18219,15 @@ function fixtureParamNames(fn) {
   };
   for (;i < src.length; i++) {
     const ch = src[i];
+    if (ch === "'" || ch === '"' || ch === "`") {
+      const start = i;
+      while (++i < src.length && src[i] !== ch) {
+        if (src[i] === "\\")
+          i++;
+      }
+      token += src.slice(start, i + 1);
+      continue;
+    }
     if (ch === "/" && src[i + 1] === "/") {
       const eol = src.indexOf(`
 `, i);
@@ -18150,7 +18318,7 @@ function isInternalFrame(rawLine) {
   const norm = rawLine.replace(/\\/g, "/");
   return norm.includes("node:internal") || norm.includes("/node_modules/") || norm.includes("/@crewkit/playright/") || norm.includes("/@playright/test/") || norm.includes("/packages/test/src/") || norm.includes("/packages/test/dist/") || norm.includes("/sdk/test/src/") || norm.includes("/sdk/test/dist/");
 }
-function callerLine() {
+function callerLocation() {
   const stack = new Error().stack ?? "";
   const lines = stack.split(`
 `);
@@ -18161,9 +18329,9 @@ function callerLine() {
       continue;
     const norm = line.replace(/\\/g, "/");
     if (norm.includes(currentFileNorm)) {
-      const m = line.match(/:(\d+)(?::\d+)?\)?$/);
+      const m = line.match(/:(\d+)(?::(\d+))?\)?$/);
       if (m)
-        return parseInt(m[1], 10);
+        return { line: Number(m[1]), column: Number(m[2] ?? 1) };
     }
   }
   for (let i = 1;i < lines.length; i++) {
@@ -18171,13 +18339,141 @@ function callerLine() {
     if (!line || isInternalFrame(line)) {
       continue;
     }
-    const m = line.match(/:(\d+)(?::\d+)?\)?$/);
+    const m = line.match(/:(\d+)(?::(\d+))?\)?$/);
     if (m)
-      return parseInt(m[1], 10);
+      return { line: Number(m[1]), column: Number(m[2] ?? 1) };
   }
-  return 1;
+  return { line: 1, column: 1 };
+}
+function sourceLine(file, line) {
+  try {
+    return readFileSync(file, "utf8").split(`
+`)[line - 1] ?? "";
+  } catch {
+    return "";
+  }
+}
+var HOOK_LOCATIONS = Symbol.for("playright.hookLocations");
+var hookStore = globalThis;
+var hookLocations = hookStore[HOOK_LOCATIONS] ??= new WeakMap;
+function hookLocation(fn) {
+  const loc = hookLocations.get(fn);
+  if (!loc)
+    return;
+  const { file, line, column, kind } = loc;
+  const method = sourceLine(file, line).indexOf("." + kind);
+  return { file, line, column: method === -1 ? column : method + 2 };
+}
+var builtinNames = {
+  page: true,
+  context: true,
+  request: true,
+  baseURL: true,
+  browserName: true,
+  browser: true,
+  playwright: true,
+  storageState: true,
+  extraHTTPHeaders: true,
+  ignoreHTTPSErrors: true,
+  viewport: true,
+  deviceScaleFactor: true,
+  locale: true,
+  timezoneId: true,
+  colorScheme: true,
+  offline: true,
+  geolocation: true,
+  userAgent: true,
+  isMobile: true,
+  hasTouch: true,
+  httpCredentials: true,
+  javaScriptEnabled: true,
+  recordHar: true
+};
+var builtinKeys = new Set([
+  ...Object.keys(builtinNames),
+  "trace",
+  "video",
+  "mock",
+  "screenshot",
+  "defaultBrowserType",
+  "headless",
+  "channel",
+  "launchOptions",
+  "connectOptions",
+  "acceptDownloads",
+  "bypassCSP",
+  "permissions",
+  "proxy",
+  "clientCertificates",
+  "actionTimeout",
+  "testIdAttribute",
+  "navigationTimeout",
+  "serviceWorkers",
+  "contextOptions"
+]);
+var testResources = new Set(["page", "context", "request"]);
+function validateFixtureSignatures(reg) {
+  const errors = new Set;
+  const checkedPools = new Set;
+  for (const test of reg.tests) {
+    const report = (message) => {
+      const line = sourceLine(test.file, test.line);
+      errors.add(`${message}
+  at ${test.file}:${test.line}
+> ${test.line} | ${line}`);
+    };
+    const names = fixtureParamNames(test.fn, report);
+    for (const name of names ?? []) {
+      if (!builtinKeys.has(name) && !Object.hasOwn(test.customFixtures, name)) {
+        report(`Test has unknown parameter "${name}".`);
+      }
+    }
+    const pool = test.customFixtures;
+    if (checkedPools.has(pool))
+      continue;
+    checkedPools.add(pool);
+    for (const [name, def] of Object.entries(pool)) {
+      for (let layer = def;layer; layer = layer.parent) {
+        const deps = fixtureParamNames(layer.fn, report);
+        for (const dep of deps ?? []) {
+          const target = dep === name ? layer.parent : Object.hasOwn(pool, dep) ? pool[dep] : undefined;
+          if (!target && !builtinKeys.has(dep)) {
+            report(`Fixture "${name}" has unknown parameter "${dep}".`);
+          } else if (layer.scope === "worker" && (target?.scope === "test" || testResources.has(dep))) {
+            report(`worker fixture "${name}" cannot depend on a test fixture "${dep}".`);
+          }
+        }
+      }
+    }
+  }
+  return [...errors];
 }
 var CUSTOM_FIXTURES = Symbol.for("playright.customFixtures");
+function fixtureDefinition(raw, parent) {
+  const tuple = Array.isArray(raw) && raw.length === 2 && raw[1] && typeof raw[1] === "object" && (typeof raw[0] === "function" || ["scope", "auto", "timeout", "option", "box", "title"].some((k) => (k in raw[1])));
+  const [value, opts] = tuple ? raw : [raw, undefined];
+  const metadata = {
+    scope: opts?.scope ?? parent?.scope ?? "test",
+    auto: opts?.auto ?? parent?.auto ?? false,
+    timeout: opts?.timeout ?? parent?.timeout,
+    parent
+  };
+  if (opts?.option || typeof value !== "function") {
+    return { ...metadata, optionDefault: value, isOption: true, deps: [] };
+  }
+  return { ...metadata, fn: value, isOption: false, deps: fixtureParamNames(value) };
+}
+function scopedFixtures(base, owners) {
+  if (!owners.some((owner) => owner.fixtures))
+    return base;
+  const result = { ...base };
+  for (const owner of owners) {
+    for (const [name, def] of Object.entries(owner.fixtures ?? {})) {
+      result[name] = mergeFixtureLayers(result[name], def);
+    }
+  }
+  return result;
+}
 function buildTestFn(customFixtures, mode = {}) {
   const register = (titleOrCond, fnOrReasonOrDetails, maybeFn) => {
     let details;
@@ -18253,10 +18549,8 @@ function buildTestFn(customFixtures, mode = {}) {
     if (typeof titleOrCond !== "string" || typeof fnOrReason !== "function") {
       throw new Error("test(title, fn) requires a test title string and a test body function");
     }
-    const allBeforeEach = reg.scopeStack.flatMap((s) => s.beforeEachHooks);
-    const allAfterEach = [...reg.scopeStack].reverse().flatMap((s) => s.afterEachHooks);
-    const allBeforeAll = reg.scopeStack.flatMap((s) => s.beforeAllHooks);
-    const allAfterAll = [...reg.scopeStack].reverse().flatMap((s) => s.afterAllHooks);
+    const owners = [...reg.scopeStack];
+    const reverse = [...owners].reverse();
     const allSkipConditions = reg.scopeStack.flatMap((s) => s.skipConditions ?? []);
     const allFailConditions = reg.scopeStack.flatMap((s) => s.failConditions ?? []);
     const scopeSkip = reg.scopeStack.some((s) => !!s.skip || !!s.fixme);
@@ -18278,7 +18572,7 @@ function buildTestFn(customFixtures, mode = {}) {
       title: titleOrCond,
       titlePath: [...scope.titlePath, titleOrCond],
       file: reg.currentFile,
-      line: callerLine(),
+      line: callerLocation().line,
       skip: !!mode.skip || !!mode.fixme || scopeSkip,
       only: !!mode.only || scopeOnly,
       fixme: !!mode.fixme || scopeFixme,
@@ -18286,11 +18580,19 @@ function buildTestFn(customFixtures, mode = {}) {
       timeoutMs: mergedTimeoutMs(),
       slow: mergedSlow(),
       useOptions: mergedUseOptions(),
-      customFixtures,
-      beforeEachHooks: allBeforeEach,
-      afterEachHooks: allAfterEach,
-      beforeAllHooks: allBeforeAll,
-      afterAllHooks: allAfterAll,
+      customFixtures: scopedFixtures(customFixtures, owners),
+      get beforeEachHooks() {
+        return owners.flatMap((s) => s.beforeEachHooks);
+      },
+      get afterEachHooks() {
+        return reverse.flatMap((s) => s.afterEachHooks);
+      },
+      get beforeAllHooks() {
+        return owners.flatMap((s) => s.beforeAllHooks);
+      },
+      get afterAllHooks() {
+        return reverse.flatMap((s) => s.afterAllHooks);
+      },
       skipConditions: allSkipConditions.length > 0 ? allSkipConditions : undefined,
       failConditions: allFailConditions.length > 0 ? allFailConditions : undefined,
       scopes,
@@ -18368,22 +18670,41 @@ function buildTestFn(customFixtures, mode = {}) {
   describeFn.skip = (title, body) => pushDescribe(title, body, { skip: true });
   describeFn.only = (title, body) => pushDescribe(title, body, { only: true });
   describeFn.fixme = (title, body) => pushDescribe(title, body, { fixme: true });
+  fnObj.expect = expect;
   fnObj.describe = describeFn;
   fnObj.beforeAll = (fn) => {
+    hookLocations.set(fn, { ...callerLocation(), file: getRegistry().currentFile, kind: "beforeAll" });
     topScope().beforeAllHooks.push(fn);
   };
   fnObj.afterAll = (fn) => {
+    hookLocations.set(fn, { ...callerLocation(), file: getRegistry().currentFile, kind: "afterAll" });
     topScope().afterAllHooks.push(fn);
   };
   fnObj.beforeEach = (fn) => {
+    hookLocations.set(fn, { ...callerLocation(), file: getRegistry().currentFile, kind: "beforeEach" });
     topScope().beforeEachHooks.push(fn);
   };
   fnObj.afterEach = (fn) => {
+    hookLocations.set(fn, { ...callerLocation(), file: getRegistry().currentFile, kind: "afterEach" });
     topScope().afterEachHooks.push(fn);
   };
   fnObj.use = (options) => {
     const scope = topScope();
-    scope.useOptions = { ...scope.useOptions, ...options };
+    const values = { ...scope.useOptions };
+    for (const [name, raw] of Object.entries(options)) {
+      if (typeof raw === "function" || Array.isArray(raw) && typeof raw[0] === "function") {
+        const defs = scope.fixtures ??= {};
+        const previous = defs[name];
+        const def = fixtureDefinition(raw, previous);
+        const inherited = previous ?? customFixtures[name];
+        if (inherited && !(Array.isArray(raw) && raw[1]?.scope))
+          def.scope = inherited.scope;
+        defs[name] = def;
+      } else {
+        values[name] = raw;
+      }
+    }
+    scope.useOptions = values;
   };
   fnObj.setTimeout = (ms) => {
     const setter = globalThis.__playrightSetActiveTestTimeout;
@@ -18421,24 +18742,7 @@ function buildTestFn(customFixtures, mode = {}) {
   fnObj.extend = (fixtures) => {
     const added = {};
     for (const [name, raw] of Object.entries(fixtures)) {
-      const [value, opts] = Array.isArray(raw) ? raw : [raw, undefined];
-      if (opts?.option || typeof value !== "function") {
-        added[name] = {
-          optionDefault: value,
-          isOption: true,
-          auto: false,
-          deps: [],
-          parent: customFixtures[name]
-        };
-      } else {
-        added[name] = {
-          fn: value,
-          isOption: false,
-          auto: !!opts?.auto,
-          deps: fixtureParamNames(value),
-          parent: customFixtures[name]
-        };
-      }
+      added[name] = fixtureDefinition(raw, customFixtures[name]);
     }
     return buildTestFn({ ...customFixtures, ...added }, mode);
   };
@@ -18578,13 +18882,13 @@ function expandSnapshotPathTemplate(opts) {
   });
   return path9.resolve(opts.testDir, expanded);
 }
-async function loadStorageState(state2, configDir) {
-  if (state2 === undefined || state2 === null)
+async function loadStorageState(state, configDir) {
+  if (state === undefined || state === null)
     return;
-  if (typeof state2 === "string") {
-    return JSON.parse(await fs10.readFile(path9.resolve(configDir, state2), "utf8"));
+  if (typeof state === "string") {
+    return JSON.parse(await fs10.readFile(path9.resolve(configDir, state), "utf8"));
   }
-  return state2;
+  return state;
 }
 function resolveVideoConfig(raw) {
   if (!raw)
@@ -18903,6 +19207,20 @@ async function writeAttachment(job, target, body) {
     await file.close();
   }
 }
+function hookDiagnostic(message, location) {
+  if (!location)
+    return new Error(message);
+  const { file, line, column } = location;
+  let excerpt = "";
+  try {
+    const source = fsSync3.readFileSync(file, "utf8").split(/\r?\n/)[line - 1];
+    if (source !== undefined)
+      excerpt = `
+> ${line} | ${source}`;
+  } catch {}
+  return new Error(`${message}
+    at ${file}:${line}:${column}${excerpt}`);
+}
 function errorLocationInSpec(err, specFile) {
   if (!(err instanceof Error))
     return;
@@ -19001,6 +19319,12 @@ function selectFixtures(t) {
       visit(k);
   const optionPrefix = ordered.length;
   for (const k of roots)
+    if (defs[k].auto && defs[k].scope === "worker")
+      visit(k);
+  for (const k of roots)
+    if (defs[k].auto)
+      visit(k);
+  for (const k of roots)
     visit(k);
   return { ordered, optionPrefix };
 }
@@ -19023,7 +19347,7 @@ ${frames}`;
     ctx.lastFailedLocator = call.locator;
   return err;
 }
-async function runWithFixtures(t, builtin, testInfo, timeoutMs, onTimeout, useOptions) {
+async function runWithFixtures(t, builtin, testInfo, timeoutMs, onTimeout, useOptions, workerFixtures, workerInfo) {
   const { ordered: keys, optionPrefix } = selectFixtures(t);
   const createBrowserFixtures = builtin.__createBrowserFixtures;
   const resolved = { ...builtin };
@@ -19036,7 +19360,9 @@ async function runWithFixtures(t, builtin, testInfo, timeoutMs, onTimeout, useOp
       }
     }
   }
+  let inAfterEach = false;
   let timedOut = false;
+  let timeoutError;
   const plainDelay = (ms) => new Promise((r) => setTimeout(r, ms));
   let idx = 0;
   let primaryError = null;
@@ -19066,7 +19392,8 @@ async function runWithFixtures(t, builtin, testInfo, timeoutMs, onTimeout, useOp
       const remaining = Math.max(0, startedAt + ms - Date.now());
       setTestDeadline(startedAt + ms);
       timer = setTimeout(() => {
-        const err = testTimeoutError(ms);
+        const err = inAfterEach ? new TestAbortedError(`Test timeout of ${ms}ms exceeded while running "afterEach" hook.`) : testTimeoutError(ms);
+        timeoutError = err;
         timedOut = true;
         emitEvent({ type: "test_teardown", timedOut: true });
         onTimeout(err);
@@ -19120,19 +19447,34 @@ async function runWithFixtures(t, builtin, testInfo, timeoutMs, onTimeout, useOp
     }
     if (idx < steps.length) {
       const { name: k, def } = steps[idx++];
+      if (def.scope === "worker") {
+        try {
+          await workerFixtures.resolve(k, def, resolved, workerInfo, builtin);
+          await invokeNext();
+        } catch (err) {
+          if (primaryError === null)
+            primaryError = err;
+        }
+        return;
+      }
       let used = false;
+      let inner;
       try {
         await def.fn(resolved, async (val) => {
+          if (used)
+            throw new Error(`use() was called twice in fixture "${k}"`);
           used = true;
           resolved[k] = val;
-          await invokeNext();
+          inner = invokeNext();
+          await inner;
         }, testInfo);
+        await inner;
       } catch (err) {
         if (primaryError === null)
           primaryError = err;
       }
       if (!used && primaryError === null) {
-        primaryError = new Error(`Fixture "${k}" finished without calling use().`);
+        primaryError = new Error(`use() was not called in fixture "${k}"`);
       }
       if (!used && timedOut)
         liftAfterInterruptedSetup();
@@ -19171,7 +19513,10 @@ async function runWithFixtures(t, builtin, testInfo, timeoutMs, onTimeout, useOp
       }
       await t.fn(resolved, testInfo);
     })();
-    body.catch(() => {});
+    body.catch((error) => {
+      if (timedOut && workerFixtures.closing)
+        console.log(String(error));
+    });
     try {
       await Promise.race([body, timeoutRace]);
     } catch (err) {
@@ -19203,14 +19548,24 @@ async function runWithFixtures(t, builtin, testInfo, timeoutMs, onTimeout, useOp
           }
         }
       }
+      testInfo.duration = Math.max(1, Date.now() - startedAt);
       testInfo.status = timedOut ? "timedOut" : primaryError === null ? "passed" : isSkipped ? "skipped" : "failed";
       if (!skippedByCondition) {
         for (const hook of t.afterEachHooks) {
+          inAfterEach = true;
           try {
-            await hook(resolved, testInfo);
+            const running = Promise.resolve(hook(resolved, testInfo));
+            if (timedOut)
+              await running;
+            else
+              await Promise.race([running, timeoutRace]);
           } catch (hookErr) {
-            if (primaryError === null)
-              primaryError = hookErr;
+            if (primaryError === null || primaryError instanceof Error && primaryError.message.startsWith("__PR_SKIP__:")) {
+              primaryError = hookErr instanceof Error && !timedOut ? new Error(String(hookErr), { cause: hookErr }) : hookErr;
+              testInfo.status = timedOut ? "timedOut" : "failed";
+            }
+          } finally {
+            inAfterEach = false;
           }
         }
       }
@@ -19221,8 +19576,8 @@ async function runWithFixtures(t, builtin, testInfo, timeoutMs, onTimeout, useOp
     const timeoutFired = timeoutRace.then(() => false, () => true);
     const hitTimeout = await Promise.race([chain.then(() => false), timeoutFired]);
     if (hitTimeout) {
-      if (primaryError === null) {
-        primaryError = testTimeoutError(testInfo.timeout);
+      if (primaryError === null || primaryError instanceof Error && primaryError.message.startsWith("__PR_SKIP__:")) {
+        primaryError = timeoutError ?? testTimeoutError(testInfo.timeout);
       }
       const teardownBudget = Math.min(Math.max(testInfo.timeout, 1000), 1e4);
       const finished = await Promise.race([
@@ -19288,9 +19643,14 @@ function toRegexList(val) {
     return [new RegExp(val)];
   return Array.isArray(val) ? val : [val];
 }
+function projectConfig(job, config) {
+  if (job.projectIndex !== undefined)
+    return config.projects?.[job.projectIndex];
+  const name = job.matrixCell?.baseProject ?? job.projectName;
+  return name ? config.projects?.find((p) => p.name === name) : undefined;
+}
 function selectTests(job, config, reg, absFile, rawFile) {
-  const baseProjectName = job.matrixCell?.baseProject ?? job.projectName;
-  const projectCfg = baseProjectName ? config.projects?.find((p) => p.name === baseProjectName) : undefined;
+  const projectCfg = projectConfig(job, config);
   const grepList = job.grep ? [new RegExp(job.grep)] : toRegexList(projectCfg?.grep ?? config.grep);
   const grepInvertList = job.grepInvert ? [new RegExp(job.grepInvert)] : toRegexList(projectCfg?.grepInvert ?? config.grepInvert);
   const fileLineFilter = job.lineFilters?.[absFile] ?? job.lineFilters?.[rawFile] ?? job.lineFilter;
@@ -19325,8 +19685,7 @@ async function collectTests(job, config) {
   const counts = {};
   const listed = [];
   const units = [];
-  const baseProjectName = job.matrixCell?.baseProject ?? job.projectName;
-  const projectCfg = baseProjectName ? config.projects?.find((p) => p.name === baseProjectName) : undefined;
+  const projectCfg = projectConfig(job, config);
   const fullyParallel = projectCfg?.fullyParallel ?? config.fullyParallel ?? false;
   let loadErrors = 0;
   for (const file of job.specFiles) {
@@ -19334,6 +19693,10 @@ async function collectTests(job, config) {
     const reg = resetRegistry(absFile);
     try {
       await import(`${pathToFileURL(absFile).href}?t=${Date.now()}`);
+      const errors = validateFixtureSignatures(reg);
+      if (errors.length)
+        throw new Error(errors.join(`
+`));
       const selected = selectTests(job, config, reg, absFile, file);
       counts[file] = selected.length;
       if (job.listOnly) {
@@ -19476,9 +19839,12 @@ async function main() {
     await collectTests(job, config);
     return;
   }
+  let rejectHook;
   process.on("unhandledRejection", (reason) => {
     if (isTestAbortedError(reason))
       return;
+    if (rejectHook)
+      return rejectHook(reason);
     console.error(reason);
     process.exit(1);
   });
@@ -19486,7 +19852,65 @@ async function main() {
   const warmedEngines = new Set;
   const client = new DaemonSocketClient(job.socketPath);
   await client.connect();
-  const hookFailures = [];
+  const fileConfigDir = job.configPath ? path9.dirname(job.configPath) : process.cwd();
+  const scopedResources = (use) => {
+    const requests = [];
+    const newContext = async (o = {}) => {
+      const jar = new CookieJar;
+      const state = await loadStorageState("storageState" in o ? o.storageState : use.storageState, fileConfigDir);
+      jar.add(state?.cookies);
+      const rc = new APIRequestContextImpl({
+        baseURL: "baseURL" in o ? o.baseURL : use.baseURL,
+        extraHTTPHeaders: "extraHTTPHeaders" in o ? o.extraHTTPHeaders : use.extraHTTPHeaders,
+        ignoreHTTPSErrors: "ignoreHTTPSErrors" in o ? o.ignoreHTTPSErrors : use.ignoreHTTPSErrors,
+        cookies: jarCookieStore(jar),
+        timeout: o.timeout
+      });
+      requests.push(rc);
+      return rc;
+    };
+    const contexts = [];
+    const sessions = [];
+    const tracing = { active: false };
+    const engine = job.engineOverride ?? use.engine ?? "chromium";
+    const browser = makeBrowser({
+      client,
+      socketPath: job.socketPath,
+      engine,
+      configDir: fileConfigDir,
+      baseUse: () => use,
+      mainContext: () => null,
+      extraContexts: contexts,
+      browserCdpSessions: sessions,
+      browserTracingState: tracing
+    });
+    return {
+      builtins: { browser, playwright: { request: { newContext }, selectors } },
+      async dispose() {
+        if (tracing.active) {
+          await client.send("default", "browser_stop_tracing", { engine }, { privileged: true }).catch(() => {
+            return;
+          });
+        }
+        for (const session of sessions)
+          await session.detach().catch(() => {
+            return;
+          });
+        await closeContexts(contexts);
+        for (const request of requests)
+          await request.dispose();
+      }
+    };
+  };
+  const workerResources = new Map;
+  const workerFixtures = new WorkerFixtures(job.workerIndex ?? 0, job.workerIndexStride ?? 1, (info) => {
+    let resources = workerResources.get(info.workerIndex);
+    if (!resources) {
+      resources = scopedResources(info.project.use);
+      workerResources.set(info.workerIndex, resources);
+    }
+    return resources.builtins;
+  });
   try {
     const loadedSuites = [];
     for (const file of job.specFiles) {
@@ -19512,13 +19936,20 @@ async function main() {
         emitEvent({ type: "file_done", file });
         continue;
       }
+      const errors = validateFixtureSignatures(reg);
+      if (errors.length) {
+        emitEvent({ type: "collection_error", message: errors.join(`
+`) });
+        emitEvent({ type: "file_done", file });
+        continue;
+      }
       if ((job.forbidOnly || config.forbidOnly) && (reg.hasOnly || reg.tests.some((t) => t.only))) {
         throw new Error(`forbidOnly is enabled in configuration, but test.only / describe.only was found in ${absFile}`);
       }
       loadedSuites.push({ absFile, rawFile: file, reg });
       emitEvent({ type: "file_loaded", file });
     }
-    for (const { absFile, rawFile: file, reg } of loadedSuites) {
+    for (const [suiteIndex, { absFile, rawFile: file, reg }] of loadedSuites.entries()) {
       const selected = selectTests(job, config, reg, absFile, file);
       if (selected.length === 0) {
         emitEvent({ type: "file_done", file });
@@ -19529,36 +19960,10 @@ async function main() {
         ...job.projectUse ?? {},
         ...matrixUse
       };
-      const fileConfigDir = job.configPath ? path9.dirname(job.configPath) : process.cwd();
-      const hookRequestContexts = [];
-      const newHookRequestContext = async (o = {}) => {
-        const jar = new CookieJar;
-        const state2 = await loadStorageState("storageState" in o ? o.storageState : fileUse.storageState, fileConfigDir);
-        jar.add(state2?.cookies);
-        const rc = new APIRequestContextImpl({
-          baseURL: "baseURL" in o ? o.baseURL : fileUse.baseURL,
-          extraHTTPHeaders: "extraHTTPHeaders" in o ? o.extraHTTPHeaders : fileUse.extraHTTPHeaders,
-          ignoreHTTPSErrors: "ignoreHTTPSErrors" in o ? o.ignoreHTTPSErrors : fileUse.ignoreHTTPSErrors,
-          cookies: jarCookieStore(jar),
-          timeout: o.timeout
-        });
-        hookRequestContexts.push(rc);
-        return rc;
-      };
-      const hookContexts = [];
-      const hookBrowser = makeBrowser({
-        client,
-        socketPath: job.socketPath,
-        engine: job.engineOverride ?? fileUse.engine ?? "chromium",
-        configDir: fileConfigDir,
-        baseUse: () => fileUse,
-        mainContext: () => null,
-        extraContexts: hookContexts
-      });
+      const hookResources = scopedResources(fileUse);
       let hookRequest = null;
       const hookFixtures = {
-        browser: hookBrowser,
-        playwright: { request: { newContext: newHookRequestContext }, selectors },
+        ...hookResources.builtins,
         browserName: job.engineOverride ?? fileUse.engine ?? "chromium",
         baseURL: fileUse.baseURL,
         storageState: fileUse.storageState,
@@ -19587,12 +19992,38 @@ async function main() {
       const activeScopes = [];
       const scopeCustomFixtures = new Map;
       const failedScopeErrors = new Map;
+      let hookRetry = 0;
+      let hookUse = fileUse;
       const runHook = async (h, kind, hookTimeoutMs, customDefs) => {
-        const bounded = hookTimeoutMs > 0 && Number.isFinite(hookTimeoutMs);
-        if (bounded) {
-          emitEvent({ type: "test_timeout", timeoutMs: hookTimeoutMs, resetClock: true });
-        }
+        const hookInfo = { ...workerInfo, retry: hookRetry };
+        const controller = new AbortController;
+        const hookAbort = controller.signal;
+        const started = Date.now();
+        const globals = globalThis;
+        const previousSetter = globals.__playrightSetActiveTestTimeout;
         let timer;
+        const interrupted = new Promise((interrupt) => {
+          rejectHook = (reason) => {
+            const match = errorLocationInSpec(reason, absFile)?.match(/:(\d+):(\d+)$/);
+            interrupt(hookDiagnostic(String(reason), match ? { file: absFile, line: Number(match[1]), column: Number(match[2]) } : hookLocation(h)));
+          };
+          const arm = (ms) => {
+            if (hookAbort.aborted)
+              return;
+            if (timer)
+              clearTimeout(timer);
+            const bounded = ms > 0 && Number.isFinite(ms);
+            emitEvent({ type: "test_timeout", timeoutMs: bounded ? ms : 0, resetClock: true, retry: hookRetry });
+            if (!bounded)
+              return;
+            const remaining = Math.max(0, ms - (Date.now() - started));
+            timer = setTimeout(() => {
+              interrupt(hookDiagnostic(`"${kind}" hook timeout of ${ms}ms exceeded.`, hookLocation(h)));
+            }, remaining);
+          };
+          globals.__playrightSetActiveTestTimeout = arm;
+          arm(hookTimeoutMs);
+        });
         try {
           const running = (async () => {
             const wanted = fixtureParamNames(h);
@@ -19602,7 +20033,7 @@ async function main() {
             if (customDefs && Object.keys(customDefs).length > 0) {
               for (const [name, def] of Object.entries(customDefs)) {
                 if (def.isOption) {
-                  baseHookFixtures[name] = name in fileUse ? fileUse[name] : def.optionDefault;
+                  baseHookFixtures[name] = name in hookUse ? hookUse[name] : def.optionDefault;
                 }
               }
               const runnable = Object.keys(customDefs).filter((k) => !customDefs[k].isOption);
@@ -19624,6 +20055,14 @@ async function main() {
                 }
                 ordered.push(name);
               };
+              for (const k of runnable) {
+                if (customDefs[k].auto && customDefs[k].scope === "worker")
+                  visit(k);
+              }
+              for (const k of runnable) {
+                if (customDefs[k].auto === "all-hooks-included")
+                  visit(k);
+              }
               for (const r of roots)
                 visit(r);
               for (const name of ordered) {
@@ -19634,15 +20073,15 @@ async function main() {
                 chain.reverse();
                 for (const layer of chain) {
                   if (layer.isOption) {
-                    baseHookFixtures[name] = name in fileUse ? fileUse[name] : layer.optionDefault;
+                    baseHookFixtures[name] = name in hookUse ? hookUse[name] : layer.optionDefault;
                   } else if (layer.fn) {
-                    layers.push({ name, fn: layer.fn });
+                    layers.push({ name, def: layer });
                   }
                 }
               }
             }
             if (!hookRequest && needsRequest) {
-              hookRequest = await newHookRequestContext();
+              hookRequest = await hookResources.builtins.playwright.request.newContext();
             }
             baseHookFixtures.request = hookRequest ?? undefined;
             const prevAttr = getTestIdAttribute();
@@ -19650,30 +20089,46 @@ async function main() {
             if (appliedFileAttr) {
               selectors.setTestIdAttribute(appliedFileAttr);
             }
+            const aborted = new Promise((resolve) => {
+              if (hookAbort.aborted)
+                resolve();
+              else
+                hookAbort.addEventListener("abort", () => resolve(), { once: true });
+            });
             const invokeLayer = async (idx) => {
+              if (hookAbort.aborted)
+                return;
               if (idx >= layers.length) {
-                await h(baseHookFixtures, workerInfo);
+                const body = Promise.resolve(h(baseHookFixtures, hookInfo));
+                body.catch((error) => {
+                  if (hookAbort.aborted && workerFixtures.closing)
+                    console.log(String(error));
+                });
+                await Promise.race([body, aborted]);
                 return;
               }
-              const { name, fn } = layers[idx];
-              let useCalled = false;
-              let innerErr = null;
-              let hasInnerErr = false;
-              await fn(baseHookFixtures, async (val) => {
-                useCalled = true;
-                baseHookFixtures[name] = val;
-                try {
-                  await invokeLayer(idx + 1);
-                } catch (e) {
-                  innerErr = e;
-                  hasInnerErr = true;
-                }
-              }, workerInfo);
-              if (!useCalled) {
+              const { name, def } = layers[idx];
+              if (def.scope === "worker") {
+                await workerFixtures.resolve(name, def, baseHookFixtures, workerInfo, hookFixtures);
                 await invokeLayer(idx + 1);
+                return;
               }
-              if (hasInnerErr)
-                throw innerErr;
+              let inner;
+              let innerError;
+              await def.fn(baseHookFixtures, async (value) => {
+                if (inner)
+                  throw new Error(`use() was called twice in fixture "${name}"`);
+                baseHookFixtures[name] = value;
+                inner = invokeLayer(idx + 1).catch((error) => {
+                  innerError = error;
+                });
+                await inner;
+              }, hookInfo);
+              if (!inner)
+                throw new Error(`use() was not called in fixture "${name}"`);
+              await inner;
+              if (innerError !== undefined)
+                throw innerError;
             };
             try {
               await invokeLayer(0);
@@ -19683,41 +20138,67 @@ async function main() {
               }
             }
           })();
-          if (!bounded)
-            return await running;
-          running.catch(() => {});
-          const expired = new Promise((_, reject) => {
-            timer = setTimeout(() => reject(new Error(`Test timeout of ${hookTimeoutMs}ms exceeded while running "${kind}" hook.`)), hookTimeoutMs);
-          });
-          await Promise.race([running, expired]);
+          const interruption = await Promise.race([running, interrupted]);
+          if (interruption) {
+            if (timer)
+              clearTimeout(timer);
+            controller.abort();
+            const budget = Math.min(Math.max(hookTimeoutMs, 1000), 1e4);
+            emitEvent({ type: "test_timeout", timeoutMs: budget, resetClock: true, retry: hookRetry });
+            const expired = new Promise((_, reject) => {
+              timer = setTimeout(() => reject(new Error(`Fixture teardown exceeded ${budget}ms`)), budget);
+            });
+            try {
+              await Promise.race([running, expired]);
+            } catch (cleanupError) {
+              interruption.message += `
+${String(cleanupError)}`;
+            }
+            throw interruption;
+          }
         } finally {
+          rejectHook = undefined;
           if (timer)
             clearTimeout(timer);
-          if (bounded)
-            emitEvent({ type: "test_timeout", timeoutMs: 0 });
+          if (previousSetter === undefined)
+            delete globals.__playrightSetActiveTestTimeout;
+          else
+            globals.__playrightSetActiveTestTimeout = previousSetter;
+          controller.abort();
+          emitEvent({ type: "test_timeout", timeoutMs: 0 });
         }
       };
       const closeScopesDownTo = async (targetLen, hookTimeoutMs) => {
+        let error;
         while (activeScopes.length > targetLen) {
           const closing = activeScopes.pop();
           const customDefs = scopeCustomFixtures.get(closing.id);
           scopeCustomFixtures.delete(closing.id);
-          const beforeAllAlreadyFailed = failedScopeErrors.has(closing.id);
           for (const h of closing.afterAllHooks) {
             try {
               await runHook(h, "afterAll", hookTimeoutMs, customDefs);
-            } catch (hookErr) {
-              if (!beforeAllAlreadyFailed) {
-                hookFailures.push(hookErr);
+            } catch (cause) {
+              if (!failedScopeErrors.has(closing.id)) {
+                error ??= cause instanceof Error ? cause : new Error(String(cause));
+                targetLen = 0;
               }
             }
           }
         }
+        return error;
+      };
+      const sharedDepth = (next) => {
+        if (next && !workerFixtures.compatible(next))
+          return 0;
+        let depth = 0;
+        while (depth < activeScopes.length && next?.scopes[depth]?.id === activeScopes[depth].id)
+          depth++;
+        return depth;
       };
       const failedSerial = new Set;
       const filePrevTestIdAttr = getTestIdAttribute();
       try {
-        for (const t of selected) {
+        for (const [testIndex, t] of selected.entries()) {
           const useOpts = {
             ...config.use ?? {},
             ...job.projectUse ?? {},
@@ -19729,7 +20210,7 @@ async function main() {
           }
           const engine = job.engineOverride ?? job.matrixCell?.engine ?? useOpts.engine ?? "chromium";
           const projectName = job.projectName ?? engine;
-          if (t.skip || t.serialScopeId !== undefined && failedSerial.has(t.serialScopeId)) {
+          if (t.skip || t.scopes.some((scope) => failedScopeErrors.has(scope.id)) || t.serialScopeId !== undefined && failedSerial.has(t.serialScopeId)) {
             emitEvent({
               type: "test_result",
               file: absFile,
@@ -19766,11 +20247,13 @@ async function main() {
               failedSerial.add(t.serialScopeId);
             continue;
           }
-          let commonLen = 0;
-          while (commonLen < activeScopes.length && commonLen < t.scopes.length && activeScopes[commonLen].id === t.scopes[commonLen].id) {
-            commonLen++;
+          await closeScopesDownTo(sharedDepth(t), testTimeoutMs);
+          hookUse = useOpts;
+          const workerIndex = workerFixtures.forTest(t);
+          if (workerInfo.workerIndex !== workerIndex) {
+            workerInfo.workerIndex = workerIndex;
+            emitEvent({ type: "worker_index", index: workerIndex });
           }
-          await closeScopesDownTo(commonLen, testTimeoutMs);
           emitEvent({
             type: "test_begin",
             file: absFile,
@@ -19781,69 +20264,23 @@ async function main() {
             engine,
             timeoutMs: testTimeoutMs
           });
-          let scopeBeforeAllErr = null;
-          let beforeAllFailedHere = false;
-          for (let i = 0;i < commonLen; i++) {
-            if (failedScopeErrors.has(t.scopes[i].id)) {
-              scopeBeforeAllErr = failedScopeErrors.get(t.scopes[i].id);
-              break;
-            }
-          }
-          for (let i = commonLen;i < t.scopes.length; i++) {
-            const entering = t.scopes[i];
-            activeScopes.push(entering);
-            if (t.customFixtures && Object.keys(t.customFixtures).length > 0) {
+          const enterScopes = async () => {
+            for (let i = activeScopes.length;i < t.scopes.length; i++) {
+              const entering = t.scopes[i];
+              activeScopes.push(entering);
               scopeCustomFixtures.set(entering.id, t.customFixtures);
-            }
-            if (scopeBeforeAllErr === null) {
               for (const h of entering.beforeAllHooks) {
                 try {
                   await runHook(h, "beforeAll", testTimeoutMs, t.customFixtures);
-                } catch (hookErr) {
-                  scopeBeforeAllErr = hookErr;
-                  beforeAllFailedHere = true;
-                  failedScopeErrors.set(entering.id, hookErr);
-                  break;
+                } catch (cause) {
+                  const error = cause instanceof Error ? cause : new Error(String(cause));
+                  if (hookRetry + 1 === maxAttempts)
+                    failedScopeErrors.set(entering.id, error);
+                  return error;
                 }
               }
-            } else {
-              failedScopeErrors.set(entering.id, scopeBeforeAllErr);
             }
-          }
-          if (scopeBeforeAllErr !== null && !beforeAllFailedHere) {
-            emitEvent({
-              type: "test_result",
-              file: absFile,
-              line: t.line,
-              title: t.title,
-              titlePath: t.titlePath,
-              projectName,
-              engine,
-              status: "skipped",
-              durationMs: 0,
-              telemetryEvents: []
-            });
-            continue;
-          }
-          if (scopeBeforeAllErr !== null) {
-            if (t.serialScopeId !== undefined)
-              failedSerial.add(t.serialScopeId);
-            const errMsg = scopeBeforeAllErr instanceof Error ? scopeBeforeAllErr.message : String(scopeBeforeAllErr);
-            emitEvent({
-              type: "test_result",
-              file: absFile,
-              line: t.line,
-              title: t.title,
-              titlePath: t.titlePath,
-              projectName,
-              engine,
-              status: "failed",
-              durationMs: 0,
-              errorMessage: errMsg,
-              telemetryEvents: []
-            });
-            continue;
-          }
+          };
           if (!warmedEngines.has(engine)) {
             const warmBoundMs = Math.max(testTimeoutMs, WARMUP_MIN_BOUND_MS);
             emitEvent({ type: "test_timeout", timeoutMs: warmBoundMs, resetClock: true });
@@ -19862,19 +20299,49 @@ async function main() {
           }
           let finalEvent = null;
           for (let attempt = resumed?.attempt ?? 0;attempt < maxAttempts; attempt++) {
+            hookRetry = attempt;
+            const setupError = await enterScopes();
+            if (setupError) {
+              await closeScopesDownTo(0, testTimeoutMs);
+              finalEvent = {
+                type: "test_result",
+                file: absFile,
+                line: t.line,
+                title: t.title,
+                titlePath: t.titlePath,
+                projectName,
+                engine,
+                status: "failed",
+                retry: attempt,
+                durationMs: 0,
+                errorMessage: setupError.message,
+                telemetryEvents: []
+              };
+              continue;
+            }
             const started = Date.now();
             const slugParts = [path9.basename(absFile, ".ts"), ...t.titlePath, projectName];
+            if (job.projectIndex !== undefined && !projectConfig(job, config)?.name) {
+              slugParts.push(`project-${job.projectIndex + 1}`);
+            }
             if (attempt > 0)
               slugParts.push(`retry${attempt}`);
             const repeatSuffix = job.repeatEachIndex ? `-repeat${job.repeatEachIndex}` : "";
             const outputDir = path9.join(job.resultsDir, slugify(slugParts) + repeatSuffix);
-            const baseProjectName = job.matrixCell?.baseProject ?? job.projectName;
-            const projectCfg = baseProjectName ? config.projects?.find((p) => p.name === baseProjectName) : undefined;
+            const projectCfg = projectConfig(job, config);
             const snapshotPathTemplate = projectCfg?.snapshotPathTemplate ?? config.snapshotPathTemplate;
             const resolvedTestDir = config.testDir ? path9.resolve(fileConfigDir, config.testDir) : fileConfigDir;
             const rawSnapshotDir = projectCfg?.snapshotDir ?? config.snapshotDir ?? useOpts.snapshotDir;
             const resolvedSnapshotDir = rawSnapshotDir ? path9.resolve(fileConfigDir, rawSnapshotDir) : resolvedTestDir;
             const testInfo = {
+              duration: 0,
+              skip(condition = true, description) {
+                if (!condition)
+                  return;
+                testInfo.expectedStatus = "skipped";
+                testInfo.annotations.push({ type: "skip", description });
+                throw new Error(`__PR_SKIP__:${description ?? ""}`);
+              },
               title: t.title,
               titlePath: t.titlePath,
               file: absFile,
@@ -19883,7 +20350,7 @@ async function main() {
               projectName,
               project: { name: projectName, use: { ...useOpts } },
               ...job.matrixCell ? { matrixCell: { ...job.matrixCell } } : {},
-              workerIndex: job.workerIndex ?? 0,
+              workerIndex: workerInfo.workerIndex,
               parallelIndex: job.parallelIndex ?? 0,
               repeatEachIndex: job.repeatEachIndex ?? 0,
               outputDir,
@@ -19907,8 +20374,8 @@ async function main() {
                     segments
                   });
                 }
-                const defaultPath2 = path9.join(path9.dirname(absFile), useOpts.snapshotDir ?? "__screenshots__", path9.basename(absFile), ...segments);
-                if (!rawSnapshotDir && !fsSync3.existsSync(defaultPath2)) {
+                const defaultPath = path9.join(path9.dirname(absFile), useOpts.snapshotDir ?? "__screenshots__", path9.basename(absFile), ...segments);
+                if (!rawSnapshotDir && !fsSync3.existsSync(defaultPath)) {
                   const pwDir = `${absFile}-snapshots`;
                   if (fsSync3.existsSync(pwDir)) {
                     const resolvedPwDir = path9.resolve(pwDir);
@@ -19931,7 +20398,7 @@ async function main() {
                     }
                   }
                 }
-                return defaultPath2;
+                return defaultPath;
               },
               timeout: t.timeoutMs ?? job.timeoutMs ?? config.timeout ?? 30000,
               expectedStatus: "passed",
@@ -19952,8 +20419,8 @@ async function main() {
                 const body = Buffer.isBuffer(options.body) ? options.body : Buffer.from(String(options.body ?? ""), "utf8");
                 await fs10.mkdir(outputDir, { recursive: true });
                 const target = path9.join(outputDir, `attachment-${testInfo.attachments.length + 1}-${slugify([name])}`);
-                const file2 = await writeAttachment(job, target, body);
-                testInfo.attachments.push({ name, contentType, path: file2, body });
+                const file = await writeAttachment(job, target, body);
+                testInfo.attachments.push({ name, contentType, path: file, body });
               }
             };
             beginTestAbortScope();
@@ -20027,8 +20494,8 @@ async function main() {
                   storageState: "storageState" in o ? o.storageState : effectiveUse.storageState
                 };
                 const jar = new CookieJar;
-                const state2 = await loadStorageState(merged.storageState, configDir);
-                jar.add(state2?.cookies);
+                const state = await loadStorageState(merged.storageState, configDir);
+                jar.add(state?.cookies);
                 const rc = new APIRequestContextImpl({
                   baseURL: merged.baseURL,
                   extraHTTPHeaders: merged.extraHTTPHeaders,
@@ -20148,6 +20615,7 @@ async function main() {
                 return { page: leased.page, context: leased.context, request };
               };
               await runWithFixtures(t, {
+                ...useOpts,
                 __createBrowserFixtures: createBrowserFixtures,
                 baseURL: useOpts.baseURL,
                 browserName: engine,
@@ -20181,7 +20649,7 @@ async function main() {
                     ids.add(p.sessionId);
                 }
                 abortRunningTest(err, [...ids]);
-              }, useOpts);
+              }, useOpts, workerFixtures, workerInfo);
             } catch (err) {
               if (err instanceof Error && err.message.startsWith("__PR_SKIP__:")) {
                 skippedDynamic = true;
@@ -20324,6 +20792,15 @@ ${softSummary}`);
             }
             if (failureSomPath && !fsSync3.existsSync(failureSomPath))
               failureSomPath = undefined;
+            let nextIndex = testIndex + 1;
+            while (selected[nextIndex]?.skip)
+              nextIndex++;
+            const depth = failedErr ? 0 : sharedDepth(selected[nextIndex]);
+            const teardownError = await closeScopesDownTo(depth, testTimeoutMs);
+            if (teardownError && !failedErr) {
+              failedErr = teardownError;
+              skippedDynamic = false;
+            }
             const preserveOutput = config.preserveOutput ?? "always";
             const attemptFailed = !skippedDynamic && !!failedErr;
             const madeCtxForVideo = context;
@@ -20417,26 +20894,52 @@ ${softSummary}`);
               break;
           }
           if (finalEvent) {
-            emitEvent(finalEvent);
-            if (finalEvent.status === "failed" && t.serialScopeId !== undefined) {
-              failedSerial.add(t.serialScopeId);
+            if (finalEvent.status === "failed") {
+              if (t.serialScopeId !== undefined)
+                failedSerial.add(t.serialScopeId);
+              if (job.maxFailures) {
+                emitEvent({ ...finalEvent, awaitFailureDecision: true });
+                process.stdin.resume();
+                const [decision] = await once(process.stdin, "data");
+                process.stdin.pause();
+                if (decision[0] === 1) {
+                  let count = selected.length - testIndex - 1;
+                  for (const other of loadedSuites.slice(suiteIndex + 1)) {
+                    count += selectTests(job, config, other.reg, other.absFile, other.rawFile).length;
+                  }
+                  if (count > 0)
+                    emitEvent({ type: "tests_not_run", count });
+                  return;
+                }
+                continue;
+              }
             }
+            emitEvent(finalEvent);
           }
         }
       } finally {
         await closeScopesDownTo(0, job.timeoutMs ?? config.timeout ?? 30000);
         selectors.setTestIdAttribute(filePrevTestIdAttr);
-        await closeContexts(hookContexts);
-        for (const rc of hookRequestContexts)
-          await rc.dispose();
+        await hookResources.dispose();
       }
       emitEvent({ type: "file_done", file });
     }
-    if (hookFailures.length > 0) {
-      throw hookFailures[0];
-    }
   } finally {
-    client.close();
+    try {
+      if (workerFixtures.hasInstances() || workerResources.size) {
+        const timeoutMs = job.timeoutMs || config.timeout || 30000;
+        emitEvent({ type: "worker_teardown", timeoutMs });
+        try {
+          await workerFixtures.close(timeoutMs);
+        } finally {
+          for (const resources of workerResources.values())
+            await resources.dispose();
+          emitEvent({ type: "worker_teardown", timeoutMs: 0 });
+        }
+      }
+    } finally {
+      client.close();
+    }
   }
 }
 var exitWhenFlushed = (code) => {

@@ -472,7 +472,7 @@ export interface HttpCredentials {
 }
 
 export interface PlayRightProject {
-  name: string;
+  name?: string;
   /** Files this project runs (glob or RegExp against the absolute path). */
   testMatch?: string | RegExp | Array<string | RegExp>;
   /** Files this project skips; wins over `testMatch`. */
@@ -1999,6 +1999,8 @@ export interface MatrixCellInfo {
 
 /** Second argument of `beforeAll` / `afterAll` hooks (Playwright's `WorkerInfo`). */
 export interface WorkerInfo {
+  /** Attempt index when invoked as a suite hook. */
+  retry?: number;
   project: { name: string; use: PlayRightUseOptions };
   /** Active matrix cell metadata when running under `--matrix`. */
   matrixCell?: MatrixCellInfo;
@@ -2008,6 +2010,9 @@ export interface WorkerInfo {
 }
 
 export interface TestInfo {
+  /** Elapsed milliseconds, available in afterEach and fixture teardown. */
+  duration: number;
+  skip(condition?: boolean, description?: string): void;
   title: string;
   titlePath: string[];
   file: string;
@@ -2517,10 +2522,10 @@ export type FixtureDef<Fixtures, V> = (
 
 export interface FixtureOptions {
   /** Run for every test, whether or not the test asks for it. */
-  auto?: boolean;
+  auto?: boolean | 'all-hooks-included';
   /** Declares a plain value that `test.use({ name: value })` can override. */
   option?: boolean;
-  /** Accepted for compatibility; worker-scoped fixtures are set up per test. */
+  /** Lifetime of the fixture, defaulting to the overridden scope or one test. */
   scope?: 'test' | 'worker';
   timeout?: number;
 }
@@ -2562,6 +2567,7 @@ export interface TestType<Fixtures = BuiltinFixtures> {
     details: TestDetails,
     fn: (fixtures: Fixtures, testInfo: TestInfo) => Promise<void> | void
   ): void;
+  expect: typeof expect;
   describe: DescribeFn;
   beforeAll(
     fn: (fixtures: Omit<Fixtures, 'page' | 'context'>, workerInfo: WorkerInfo) => Promise<void> | void

@@ -57,6 +57,19 @@ jobs:
         # The --debug acceptance test launches headed Chromium even on CI.
         run: xvfb-run -a cargo test --workspace --no-fail-fast -- --test-threads=1
 
+      - name: Compare upstream Playwright runner cases
+        working-directory: bench/upstream
+        run: |
+          npm ci --ignore-scripts --no-audit --no-fund
+          node --test --test-concurrency=1 report.test.mjs ../../packages/test/tests/runner-registration.test.ts ../../packages/test/tests/worker-fixtures.test.ts
+          nice -n 19 node run.mjs
+      - name: Publish runner compatibility results
+        if: always() && hashFiles('bench/upstream/test-results/compatibility.json') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: runner-compatibility
+          path: bench/upstream/test-results/compatibility.json
+
   macos-apple-silicon:
     runs-on: macos-15
     timeout-minutes: 45

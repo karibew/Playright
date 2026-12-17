@@ -207,3 +207,44 @@ fn crash_while_loading_a_later_file_blames_that_file() {
     find(&report, "tests/b.spec.ts: not run: the test worker exited");
     assert_eq!(find(&report, "b1 passes")["status"], "passed", "{report:#}");
 }
+
+#[test]
+fn zero_exit_during_after_all_fails_last_test_and_preserves_other_files() {
+    let env = RunnerEnv::new("afterallzero");
+    env.write(
+        "tests/a.spec.ts",
+        r#"import { test } from '@crewkit/playright';
+test('first', () => {});
+test('last', () => {});
+test.afterAll(() => process.exit(0));
+"#,
+    );
+    env.write("tests/b.spec.ts", "import { test } from '@crewkit/playright'; test('other', () => {});");
+    let (code, report, text) = env.test_json(&["--workers=1"]);
+    assert_eq!(code, Some(1), "{text}");
+    assert_stats(&report, 2, 1, 0);
+    assert_eq!(find(&report, "first")["status"], "passed");
+    assert_eq!(find(&report, "other")["status"], "passed");
+    let last = find(&report, "last");
+    assert_eq!(last["status"], "failed");
+    assert!(last["errorMessage"].as_str().unwrap().contains("worker process exited unexpectedly"));
+
+    let out = env.run(&["test", "--reporter=list"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.lines().any(|line| line.contains('✘') && line.contains("› last")), "{stdout}");
+    assert!(!stdout.lines().any(|line| line.contains('✓') && line.contains("› last")), "{stdout}");
+
+    let out = env.run(&["test", "--reporter=line", "tests/a.spec.ts"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("[2/2] tests/a.spec.ts:3:5 › last"), "{stdout}");
+}
+
+#[test]
+fn zero_exit_during_test_is_a_failure() {
+    let env = RunnerEnv::new("bodyzero");
+    env.write("tests/a.spec.ts", "import { test } from '@crewkit/playright'; test('early', () => process.exit(0));");
+    let (code, report, text) = env.test_json(&[]);
+    assert_eq!(code, Some(1), "{text}");
+    assert_stats(&report, 0, 1, 0);
+    assert_eq!(find(&report, "early")["status"], "failed");
+}
