@@ -1405,6 +1405,11 @@ export interface Keyboard {
   insertText(text: string): Promise<void>;
 }
 
+export interface Touchscreen {
+  /** Dispatches a `touchstart` and `touchend` event at `(x, y)` (requires `hasTouch: true`). */
+  tap(x: number, y: number): Promise<void>;
+}
+
 export interface Mouse {
   /** `steps` evenly spaced moves from the last position; while a button is down they are drag events. */
   move(x: number, y: number, options?: { steps?: number }): Promise<void>;
@@ -1771,6 +1776,7 @@ export interface Page {
 
   keyboard: Keyboard;
   mouse: Mouse;
+  touchscreen: Touchscreen;
 }
 
 /** Fake time for the pages of a context (Playwright's `Clock`). */

@@ -422,7 +422,7 @@ function buildTestFn<Fixtures>(
       }
       return;
     }
-    if (typeof titleOrCond === 'boolean' || titleOrCond === undefined) {
+    if ((typeof titleOrCond === 'boolean' || titleOrCond === undefined) && (mode.skip || mode.fixme || mode.fail)) {
       if (mode.fail) {
         if (titleOrCond !== false) {
           const reason = typeof fnOrReason === 'string' ? fnOrReason : undefined;
@@ -446,9 +446,21 @@ function buildTestFn<Fixtures>(
         }
         return;
       }
-      if (titleOrCond === true) {
-        // Dynamic skip inside a test body
-        throw new Error(`__PR_SKIP__:${typeof fnOrReason === 'string' ? fnOrReason : ''}`);
+      if (titleOrCond === true || titleOrCond === undefined) {
+        const reason = typeof fnOrReason === 'string' ? fnOrReason : '';
+        const activeInfo = (globalThis as Record<string, unknown>).__playrightActiveTestInfo;
+        if (activeInfo) {
+          // Dynamic skip inside a test body
+          throw new Error(`__PR_SKIP__:${reason}`);
+        }
+        // Called inside a `test.describe(...)` body or file scope (#209):
+        // mark the current scope as skipped so every test in it is skipped cleanly.
+        if (mode.fixme) scope.fixme = true;
+        else scope.skip = true;
+        if (reason) {
+          if (!scope.annotations) scope.annotations = [];
+          scope.annotations.push({ type: mode.fixme ? 'fixme' : 'skip', description: reason });
+        }
       }
       return;
     }

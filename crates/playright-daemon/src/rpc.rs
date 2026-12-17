@@ -4875,6 +4875,39 @@ async fn dispatch_command(
             let delta = drain_session_telemetry(state, &session_id).await;
             (res, delta)
         }
+        Command::TouchscreenTap { x, y } => {
+            let arc = match state.get_or_create_session_checked(&session_id).await {
+                Ok(a) => a,
+                Err(e) => return (Err(e), None),
+            };
+            let mut entry = arc.lock().await;
+            let res = async {
+                if !entry.has_touch {
+                    return Err(CodedAppError::simple(
+                        ErrorCode::InvalidRequest,
+                        "The page does not support tap. Use hasTouch context option to enable touch support.",
+                        false,
+                    ));
+                }
+                let _ = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
+                let live = entry.live.as_ref().unwrap();
+                live.page
+                    .touchscreen_tap(x, y)
+                    .await
+                    .map_err(CodedAppError::from_engine)?;
+                if let Ok(cur_url) = live.page.current_url().await {
+                    entry.url = cur_url;
+                    entry.sync_meta();
+                }
+                Ok(ResponsePayload::Ack {
+                    message: entry.url.clone(),
+                })
+            }
+            .await;
+            drop(entry);
+            let delta = drain_session_telemetry(state, &session_id).await;
+            (res, delta)
+        }
         Command::KeyboardType { text, delay_ms } => {
             let arc = match state.get_or_create_session_checked(&session_id).await {
                 Ok(a) => a,

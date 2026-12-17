@@ -151,6 +151,7 @@ export type {
   StorageStateOptions,
   StorageStateOrigin,
   TestInfo,
+  Touchscreen,
   TraceMode,
   TraceOptions,
   Tracing,

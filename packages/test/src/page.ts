@@ -102,6 +102,7 @@ import type {
   StorageState,
   StorageStateOptions,
   TimeoutOption,
+  Touchscreen,
   Tracing,
   Video,
   ViewportSize,
@@ -867,9 +868,11 @@ export function viewportOf(raw: unknown): ViewportSize | null {
  */
 function pageErrorFrom(description: string): Error {
   const body = description.replace(/^Uncaught (?:\(in promise\) )?/, '');
-  const firstLine = body.split('\n', 1)[0];
-  const m = /^((?:[A-Za-z_$][\w$]*)?Error): ?(.*)$/.exec(firstLine);
-  const err = new Error(m ? m[2] : firstLine);
+  const lines = body.split('\n');
+  const stackStart = lines.findIndex((line, idx) => idx > 0 && /^\s+at\s/.test(line));
+  const messageBlock = stackStart > 0 ? lines.slice(0, stackStart).join('\n') : body;
+  const m = /^((?:[A-Za-z_$][\w$]*)?Error): ?([\s\S]*)$/.exec(messageBlock);
+  const err = new Error(m ? m[2] : messageBlock);
   if (m) err.name = m[1];
   err.stack = body;
   return err;
@@ -965,6 +968,7 @@ export class PageImpl implements Page {
 
   readonly keyboard: Keyboard;
   readonly mouse: Mouse;
+  readonly touchscreen: Touchscreen;
 
   constructor(
     client: DaemonSocketClient,
@@ -1110,6 +1114,16 @@ export class PageImpl implements Page {
           click_count: 2,
           button,
         });
+        const ack = resp.data?.payload as { message?: string } | undefined;
+        if (ack?.message && /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(ack.message)) {
+          this.currentUrl = ack.message;
+        }
+      },
+    };
+    this.touchscreen = {
+      tap: async (x: number, y: number) => {
+        await this.waitDialogReady();
+        const resp = await this.client.send(this.sessionId, 'touchscreen_tap', { x, y });
         const ack = resp.data?.payload as { message?: string } | undefined;
         if (ack?.message && /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(ack.message)) {
           this.currentUrl = ack.message;

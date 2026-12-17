@@ -382,6 +382,8 @@ pub enum Command {
         #[serde(default)]
         button: MouseButton,
     },
+    /// Dispatch a touch tap (`touchstart` + `touchend`) at `(x, y)` (requires `hasTouch: true`) (#211).
+    TouchscreenTap { x: f64, y: f64 },
     KeyboardType {
         text: String,
         #[serde(default)]
