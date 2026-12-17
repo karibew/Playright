@@ -514,7 +514,7 @@ export interface HttpCredentials {
 }
 
 export interface PlayRightProject {
-  name: string;
+  name?: string;
   /** Files this project runs (glob or RegExp against the absolute path). */
   testMatch?: string | RegExp | Array<string | RegExp>;
   /** Files this project skips; wins over `testMatch`. */
@@ -2041,6 +2041,8 @@ export interface MatrixCellInfo {
 
 /** Second argument of `beforeAll` / `afterAll` hooks (Playwright's `WorkerInfo`). */
 export interface WorkerInfo {
+  /** Attempt index when invoked as a suite hook. */
+  retry?: number;
   project: { name: string; use: PlayRightUseOptions };
   /** Active matrix cell metadata when running under `--matrix`. */
   matrixCell?: MatrixCellInfo;
@@ -2050,6 +2052,9 @@ export interface WorkerInfo {
 }
 
 export interface TestInfo {
+  /** Elapsed milliseconds, available in afterEach and fixture teardown. */
+  duration: number;
+  skip(condition?: boolean, description?: string): void;
   title: string;
   titlePath: string[];
   file: string;

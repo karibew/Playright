@@ -468,3 +468,22 @@ export default defineConfig({
         "expected clear error message, got:\n{err_text}"
     );
 }
+
+#[test]
+fn config_helpers_can_extend_tests_but_cannot_register_hooks() {
+    let env = RunnerEnv::new("config-hooks");
+    env.write("playright.config.ts", "import './helper.ts'; export default {};");
+    env.write("example.spec.ts", "import { test } from './helper.ts'; test('example', () => {});");
+    let helper = "import { test as base } from '@crewkit/playright'; export const test = base.extend({});";
+    for hook in ["beforeAll", "afterAll", "beforeEach", "afterEach"] {
+        env.write("helper.ts", &format!("{helper} test.{hook}(() => {{}});"));
+        let output = env.run_with_env(&["test", "--list"], &[]);
+        let text = RunnerEnv::text(&output);
+        assert!(!output.status.success(), "{text}");
+        assert!(text.contains(&format!("did not expect test.{hook}()")), "{text}");
+    }
+    env.write("helper.ts", helper);
+    let output = env.run_with_env(&["test", "--list"], &[]);
+    let text = RunnerEnv::text(&output);
+    assert!(output.status.success() && text.contains("example"), "{text}");
+}

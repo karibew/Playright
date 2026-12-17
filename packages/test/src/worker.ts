@@ -1,3 +1,5 @@
+import { WorkerFixtures } from './workerFixtures.ts';
+import { once } from 'node:events';
 import { createHash, randomUUID } from 'node:crypto';
 import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
@@ -32,6 +34,8 @@ import {
 } from './page.ts';
 import {
   fixtureParamNames,
+  validateFixtureSignatures,
+  hookLocation,
   resetRegistry,
   type RegisteredTest,
   type SuiteRegistry,
@@ -68,6 +72,7 @@ interface WorkerJob {
   lineFilter?: number | null;
   lineFilters?: Record<string, number> | null;
   projectName?: string | null;
+  projectIndex?: number;
   projectUse?: PlayRightUseOptions | null;
   engineOverride?: EngineName | null;
   /** Active `--matrix` cell metadata propagated from the Rust test runner. */
@@ -80,6 +85,8 @@ interface WorkerJob {
   /** When set, this process only runs the config's global setup / teardown modules. */
   globalHooks?: { setup?: string | null; teardown?: string | null } | null;
   workerIndex?: number;
+  workerIndexStride?: number;
+  maxFailures?: number;
   parallelIndex?: number;
   /** Tests a crashed worker already reported: its replacement must not run them again. */
   excludeTests?: Array<{ file: string; line: number; titlePath: string[] }>;
@@ -117,6 +124,7 @@ interface WorkerJob {
 }
 
 interface TestResultEvent {
+  awaitFailureDecision?: boolean;
   type: 'test_result';
   file: string;
   line: number;
@@ -152,6 +160,10 @@ interface TestResultEvent {
  * it was running fails with its error, and the files it had not finished go to a new worker.
  */
 type WorkerProgressEvent =
+  | { type: 'worker_teardown'; timeoutMs: number }
+  | { type: 'worker_index'; index: number }
+  | { type: 'tests_not_run'; count: number }
+  | { type: 'collection_error'; message: string }
   | {
       type: 'test_begin';
       file: string;
@@ -701,6 +713,19 @@ async function writeAttachment(job: WorkerJob, target: string, body: Buffer): Pr
   }
 }
 
+function hookDiagnostic(message: string, location?: { file: string; line: number; column: number }): Error {
+  if (!location) return new Error(message);
+  const { file, line, column } = location;
+  let excerpt = '';
+  try {
+    const source = fsSync.readFileSync(file, 'utf8').split(/\r?\n/)[line - 1];
+    if (source !== undefined) excerpt = `\n> ${line} | ${source}`;
+  } catch {
+    // A source file may no longer be available when the timeout fires.
+  }
+  return new Error(`${message}\n    at ${file}:${line}:${column}${excerpt}`);
+}
+
 /** Position of the spec-file frame closest to where `err` was thrown. */
 function errorLocationInSpec(err: unknown, specFile: string): string | undefined {
   if (!(err instanceof Error)) return undefined;
@@ -806,6 +831,10 @@ function selectFixtures(t: RegisteredTest): { ordered: string[]; optionPrefix: n
   // right after them, before any fixture that uses `page`, `context` or `request`.
   for (const k of CONTEXT_OPTION_KEYS) if (roots.includes(k)) visit(k);
   const optionPrefix = ordered.length;
+  // Automatic worker fixtures wrap automatic test fixtures, which in turn
+  // wrap fixtures requested explicitly by hooks or by the test.
+  for (const k of roots) if (defs[k].auto && defs[k].scope === 'worker') visit(k);
+  for (const k of roots) if (defs[k].auto) visit(k);
   for (const k of roots) visit(k);
   return { ordered, optionPrefix };
 }
@@ -835,7 +864,9 @@ async function runWithFixtures(
   testInfo: TestInfo,
   timeoutMs: number,
   onTimeout: (err: TestAbortedError) => void,
-  useOptions: Record<string, unknown>
+  useOptions: Record<string, unknown>,
+  workerFixtures: WorkerFixtures,
+  workerInfo: WorkerInfo
 ): Promise<void> {
   const { ordered: keys, optionPrefix } = selectFixtures(t);
   const createBrowserFixtures = builtin.__createBrowserFixtures as
@@ -852,7 +883,9 @@ async function runWithFixtures(
       }
     }
   }
+  let inAfterEach = false;
   let timedOut = false;
+  let timeoutError: TestAbortedError | undefined;
   const plainDelay = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
   let idx = 0;
   let primaryError: unknown = null;
@@ -886,7 +919,10 @@ async function runWithFixtures(
       setTestDeadline(startedAt + ms);
       timer = setTimeout(() => {
         // Read now, before the abort rejects the call and it stops being pending.
-        const err = testTimeoutError(ms);
+        const err = inAfterEach
+          ? new TestAbortedError(`Test timeout of ${ms}ms exceeded while running "afterEach" hook.`)
+          : testTimeoutError(ms);
+        timeoutError = err;
         // Stop the body for real: its page refuses further calls and whatever it is waiting
         // on (daemon call, waitForTimeout, poll) rejects now.
         timedOut = true;
@@ -948,22 +984,36 @@ async function runWithFixtures(
     }
     if (idx < steps.length) {
       const { name: k, def } = steps[idx++];
+      if (def.scope === 'worker') {
+        try {
+          await workerFixtures.resolve(k, def, resolved, workerInfo, builtin);
+          await invokeNext();
+        } catch (err) {
+          if (primaryError === null) primaryError = err;
+        }
+        return;
+      }
       let used = false;
+      let inner: Promise<void> | undefined;
       try {
         await def.fn!(
           resolved,
           async (val: unknown) => {
+            if (used) throw new Error(`use() was called twice in fixture "${k}"`);
             used = true;
             resolved[k] = val;
-            await invokeNext();
+            inner = invokeNext();
+            await inner;
           },
           testInfo
         );
+        // A synchronous setup may call use() without returning its promise.
+        await inner;
       } catch (err) {
         if (primaryError === null) primaryError = err;
       }
       if (!used && primaryError === null) {
-        primaryError = new Error(`Fixture "${k}" finished without calling use().`);
+        primaryError = new Error(`use() was not called in fixture "${k}"`);
       }
       // A setup cut short by the timeout: the fixtures already set up tear down next.
       if (!used && timedOut) liftAfterInterruptedSetup();
@@ -1003,7 +1053,9 @@ async function runWithFixtures(
       }
       await t.fn(resolved, testInfo);
     })();
-    body.catch(() => {});
+    body.catch(error => {
+      if (timedOut && workerFixtures.closing) console.log(String(error));
+    });
     try {
       await Promise.race([body, timeoutRace]);
     } catch (err) {
@@ -1042,6 +1094,7 @@ async function runWithFixtures(
           }
         }
       }
+      testInfo.duration = Math.max(1, Date.now() - startedAt);
       testInfo.status = timedOut
         ? 'timedOut'
         : primaryError === null
@@ -1051,10 +1104,21 @@ async function runWithFixtures(
             : 'failed';
       if (!skippedByCondition) {
         for (const hook of t.afterEachHooks) {
+          inAfterEach = true;
           try {
-            await hook(resolved, testInfo);
+            const running = Promise.resolve(hook(resolved, testInfo));
+            // When the body already timed out, teardown has its own outer budget.
+            if (timedOut) await running;
+            else await Promise.race([running, timeoutRace]);
           } catch (hookErr) {
-            if (primaryError === null) primaryError = hookErr;
+            if (primaryError === null || (primaryError instanceof Error && primaryError.message.startsWith('__PR_SKIP__:'))) {
+              primaryError = hookErr instanceof Error && !timedOut
+                ? new Error(String(hookErr), { cause: hookErr })
+                : hookErr;
+              testInfo.status = timedOut ? 'timedOut' : 'failed';
+            }
+          } finally {
+            inAfterEach = false;
           }
         }
       }
@@ -1070,8 +1134,8 @@ async function runWithFixtures(
     );
     const hitTimeout = await Promise.race([chain.then(() => false), timeoutFired]);
     if (hitTimeout) {
-      if (primaryError === null) {
-        primaryError = testTimeoutError(testInfo.timeout);
+      if (primaryError === null || (primaryError instanceof Error && primaryError.message.startsWith('__PR_SKIP__:'))) {
+        primaryError = timeoutError ?? testTimeoutError(testInfo.timeout);
       }
       // afterEach hooks and fixture teardowns still run, awaited, on their own bounded
       // budget, so they neither get cut off nor overlap the next test.
@@ -1152,6 +1216,12 @@ function toRegexList(val: RegExp | RegExp[] | string | null | undefined): RegExp
 }
 
 /** The tests of a loaded spec file that this job runs: `.only`, `--grep`, `--grep-invert`, `file:line`, `--last-failed`. */
+function projectConfig(job: WorkerJob, config: PlayRightConfig) {
+  if (job.projectIndex !== undefined) return config.projects?.[job.projectIndex];
+  const name = job.matrixCell?.baseProject ?? job.projectName;
+  return name ? config.projects?.find(p => p.name === name) : undefined;
+}
+
 function selectTests(
   job: WorkerJob,
   config: PlayRightConfig,
@@ -1159,10 +1229,7 @@ function selectTests(
   absFile: string,
   rawFile: string
 ): RegisteredTest[] {
-  const baseProjectName = job.matrixCell?.baseProject ?? job.projectName;
-  const projectCfg = baseProjectName
-    ? config.projects?.find((p) => p.name === baseProjectName)
-    : undefined;
+  const projectCfg = projectConfig(job, config);
   const grepList = job.grep
     ? [new RegExp(job.grep)]
     : toRegexList(projectCfg?.grep ?? config.grep);
@@ -1218,10 +1285,7 @@ async function collectTests(job: WorkerJob, config: PlayRightConfig): Promise<vo
   const counts: Record<string, number> = {};
   const listed: Array<{ file: string; line: number; title: string; titlePath: string[]; projectName: string }> = [];
   const units: Array<{ file: string; testIds: number[] }> = [];
-  const baseProjectName = job.matrixCell?.baseProject ?? job.projectName;
-  const projectCfg = baseProjectName
-    ? config.projects?.find((p) => p.name === baseProjectName)
-    : undefined;
+  const projectCfg = projectConfig(job, config);
   const fullyParallel = projectCfg?.fullyParallel ?? config.fullyParallel ?? false;
   let loadErrors = 0;
   for (const file of job.specFiles) {
@@ -1229,6 +1293,8 @@ async function collectTests(job: WorkerJob, config: PlayRightConfig): Promise<vo
     const reg = resetRegistry(absFile);
     try {
       await import(`${pathToFileURL(absFile).href}?t=${Date.now()}`);
+      const errors = validateFixtureSignatures(reg);
+      if (errors.length) throw new Error(errors.join('\n'));
       const selected = selectTests(job, config, reg, absFile, file);
       counts[file] = selected.length;
       if (job.listOnly) {
@@ -1382,9 +1448,11 @@ async function main(): Promise<void> {
 
   // A timed-out test body cannot be cancelled; whatever it throws later must not take the
   // rest of the file down with it.
+  let rejectHook: ((error: unknown) => void) | undefined;
   process.on('unhandledRejection', (reason) => {
     // A timed-out body that was not awaiting its calls: expected, and already reported.
     if (isTestAbortedError(reason)) return;
+    if (rejectHook) return rejectHook(reason);
     console.error(reason);
     process.exit(1);
   });
@@ -1395,8 +1463,65 @@ async function main(): Promise<void> {
   const client = new DaemonSocketClient(job.socketPath);
   await client.connect();
 
-  const hookFailures: unknown[] = [];
-
+  // A hook's detached contexts live until file teardown. Worker fixture
+  // contexts instead span files and remain usable during fixture teardown.
+  const fileConfigDir = job.configPath ? path.dirname(job.configPath) : process.cwd();
+  const scopedResources = (use: PlayRightUseOptions) => {
+    const requests: APIRequestContextImpl[] = [];
+    const newContext = async (o: APIRequestNewContextOptions = {}) => {
+      const jar = new CookieJar();
+      const state = await loadStorageState(
+        ('storageState' in o ? o.storageState : use.storageState) as string | StorageStateLike | undefined,
+        fileConfigDir
+      );
+      jar.add(state?.cookies);
+      const rc = new APIRequestContextImpl({
+        baseURL: 'baseURL' in o ? o.baseURL : use.baseURL,
+        extraHTTPHeaders: 'extraHTTPHeaders' in o ? o.extraHTTPHeaders : use.extraHTTPHeaders,
+        ignoreHTTPSErrors: 'ignoreHTTPSErrors' in o ? o.ignoreHTTPSErrors : use.ignoreHTTPSErrors,
+        cookies: jarCookieStore(jar),
+        timeout: o.timeout,
+      });
+      requests.push(rc);
+      return rc;
+    };
+    const contexts: BrowserContextImpl[] = [];
+    const sessions: BrowserCDPSessionImpl[] = [];
+    const tracing = { active: false };
+    const engine = job.engineOverride ?? use.engine ?? 'chromium';
+    const browser = makeBrowser({
+      client,
+      socketPath: job.socketPath,
+      engine,
+      configDir: fileConfigDir,
+      baseUse: () => use,
+      mainContext: () => null,
+      extraContexts: contexts,
+      browserCdpSessions: sessions,
+      browserTracingState: tracing,
+    });
+    return {
+      builtins: { browser, playwright: { request: { newContext }, selectors } },
+      async dispose() {
+        if (tracing.active) {
+          await client.send('default', 'browser_stop_tracing', { engine }, { privileged: true })
+            .catch(() => undefined);
+        }
+        for (const session of sessions) await session.detach().catch(() => undefined);
+        await closeContexts(contexts);
+        for (const request of requests) await request.dispose();
+      },
+    };
+  };
+  const workerResources = new Map<number, ReturnType<typeof scopedResources>>();
+  const workerFixtures = new WorkerFixtures(job.workerIndex ?? 0, job.workerIndexStride ?? 1, info => {
+    let resources = workerResources.get(info.workerIndex);
+    if (!resources) {
+      resources = scopedResources(info.project.use);
+      workerResources.set(info.workerIndex, resources);
+    }
+    return resources.builtins;
+  });
   try {
     const loadedSuites: Array<{ absFile: string; rawFile: string; reg: SuiteRegistry }> = [];
     for (const file of job.specFiles) {
@@ -1429,6 +1554,12 @@ async function main(): Promise<void> {
         emitEvent({ type: 'file_done', file });
         continue;
       }
+      const errors = validateFixtureSignatures(reg);
+      if (errors.length) {
+        emitEvent({ type: 'collection_error', message: errors.join('\n') });
+        emitEvent({ type: 'file_done', file });
+        continue;
+      }
       if ((job.forbidOnly || config.forbidOnly) && (reg.hasOnly || reg.tests.some((t) => t.only))) {
         throw new Error(
           `forbidOnly is enabled in configuration, but test.only / describe.only was found in ${absFile}`
@@ -1440,7 +1571,7 @@ async function main(): Promise<void> {
       emitEvent({ type: 'file_loaded', file });
     }
 
-    for (const { absFile, rawFile: file, reg } of loadedSuites) {
+    for (const [suiteIndex, { absFile, rawFile: file, reg }] of loadedSuites.entries()) {
       const selected = selectTests(job, config, reg, absFile, file);
 
       if (selected.length === 0) {
@@ -1455,42 +1586,12 @@ async function main(): Promise<void> {
         ...(job.projectUse ?? {}),
         ...matrixUse,
       };
-      const fileConfigDir = job.configPath ? path.dirname(job.configPath) : process.cwd();
-      const hookRequestContexts: APIRequestContextImpl[] = [];
-      const newHookRequestContext = async (o: APIRequestNewContextOptions = {}) => {
-        const jar = new CookieJar();
-        const state = await loadStorageState(
-          ('storageState' in o ? o.storageState : fileUse.storageState) as string | StorageStateLike | undefined,
-          fileConfigDir
-        );
-        jar.add(state?.cookies);
-        const rc = new APIRequestContextImpl({
-          baseURL: 'baseURL' in o ? o.baseURL : fileUse.baseURL,
-          extraHTTPHeaders: 'extraHTTPHeaders' in o ? o.extraHTTPHeaders : fileUse.extraHTTPHeaders,
-          ignoreHTTPSErrors: 'ignoreHTTPSErrors' in o ? o.ignoreHTTPSErrors : fileUse.ignoreHTTPSErrors,
-          cookies: jarCookieStore(jar),
-          timeout: o.timeout,
-        });
-        hookRequestContexts.push(rc);
-        return rc;
-      };
-      // Contexts made by `browser.newContext()` in `beforeAll` live until the file is done.
-      const hookContexts: BrowserContextImpl[] = [];
-      const hookBrowser = makeBrowser({
-        client,
-        socketPath: job.socketPath,
-        engine: job.engineOverride ?? fileUse.engine ?? 'chromium',
-        configDir: fileConfigDir,
-        baseUse: () => fileUse,
-        mainContext: () => null,
-        extraContexts: hookContexts,
-      });
+      const hookResources = scopedResources(fileUse);
       // The hooks' `request`, made on first use so that a hook that does not ask for it cannot
       // fail on it (e.g. a `storageState` file a setup has yet to write).
       let hookRequest: APIRequestContextImpl | null = null;
       const hookFixtures: Record<string, unknown> = {
-        browser: hookBrowser,
-        playwright: { request: { newContext: newHookRequestContext }, selectors },
+        ...hookResources.builtins,
         browserName: job.engineOverride ?? fileUse.engine ?? 'chromium',
         baseURL: fileUse.baseURL,
         storageState: fileUse.storageState,
@@ -1520,6 +1621,8 @@ async function main(): Promise<void> {
       const scopeCustomFixtures = new Map<number, Record<string, RegisteredFixture>>();
       const failedScopeErrors = new Map<number, unknown>();
 
+      let hookRetry = 0;
+      let hookUse = fileUse;
       // `beforeAll` / `afterAll` run on their own budget, the test timeout, as in Playwright. A hook
       // that outlasts it fails with a clear error; one that blocks the event loop is killed by the
       // coordinator's watchdog, which is armed for the hook whether a test is in flight or not.
@@ -1529,25 +1632,48 @@ async function main(): Promise<void> {
         hookTimeoutMs: number,
         customDefs?: Record<string, RegisteredFixture>
       ): Promise<void> => {
-        const bounded = hookTimeoutMs > 0 && Number.isFinite(hookTimeoutMs);
-        if (bounded) {
-          emitEvent({ type: 'test_timeout', timeoutMs: hookTimeoutMs, resetClock: true });
-        }
+        const hookInfo = { ...workerInfo, retry: hookRetry };
+        const controller = new AbortController();
+        const hookAbort = controller.signal;
+        const started = Date.now();
+        const globals = globalThis as Record<string, unknown>;
+        const previousSetter = globals.__playrightSetActiveTestTimeout;
         let timer: ReturnType<typeof setTimeout> | undefined;
+        const interrupted = new Promise<Error>((interrupt) => {
+          rejectHook = (reason) => {
+            const match = errorLocationInSpec(reason, absFile)?.match(/:(\d+):(\d+)$/);
+            interrupt(hookDiagnostic(String(reason), match
+              ? { file: absFile, line: Number(match[1]), column: Number(match[2]) }
+              : hookLocation(h)));
+          };
+          const arm = (ms: number) => {
+            if (hookAbort.aborted) return;
+            if (timer) clearTimeout(timer);
+            const bounded = ms > 0 && Number.isFinite(ms);
+            emitEvent({ type: 'test_timeout', timeoutMs: bounded ? ms : 0, resetClock: true, retry: hookRetry });
+            if (!bounded) return;
+            const remaining = Math.max(0, ms - (Date.now() - started));
+            timer = setTimeout(() => {
+              interrupt(hookDiagnostic(`"${kind}" hook timeout of ${ms}ms exceeded.`, hookLocation(h)));
+            }, remaining);
+          };
+          globals.__playrightSetActiveTestTimeout = arm;
+          arm(hookTimeoutMs);
+        });
         try {
           const running = (async () => {
             const wanted = fixtureParamNames(h);
             const baseHookFixtures: Record<string, unknown> = { ...hookFixtures };
             // Resolve any custom fixtures & option fixtures requested by `beforeAll`/`afterAll` (#218).
-            const layers: Array<{ name: string; fn: NonNullable<RegisteredFixture['fn']> }> = [];
+            const layers: Array<{ name: string; def: RegisteredFixture }> = [];
             let needsRequest = wanted === null || wanted.includes('request');
             if (customDefs && Object.keys(customDefs).length > 0) {
               // Seed option fixtures (`isOption: true`) from `fileUse` or option defaults.
               for (const [name, def] of Object.entries(customDefs)) {
                 if (def.isOption) {
                   baseHookFixtures[name] =
-                    name in fileUse
-                      ? (fileUse as Record<string, unknown>)[name]
+                    name in hookUse
+                      ? (hookUse as Record<string, unknown>)[name]
                       : def.optionDefault;
                 }
               }
@@ -1568,6 +1694,12 @@ async function main(): Promise<void> {
                 }
                 ordered.push(name);
               };
+              for (const k of runnable) {
+                if (customDefs[k].auto && customDefs[k].scope === 'worker') visit(k);
+              }
+              for (const k of runnable) {
+                if (customDefs[k].auto === 'all-hooks-included') visit(k);
+              }
               for (const r of roots) visit(r);
               for (const name of ordered) {
                 const chain: RegisteredFixture[] = [];
@@ -1578,17 +1710,17 @@ async function main(): Promise<void> {
                 for (const layer of chain) {
                   if (layer.isOption) {
                     baseHookFixtures[name] =
-                      name in fileUse
-                        ? (fileUse as Record<string, unknown>)[name]
+                      name in hookUse
+                        ? (hookUse as Record<string, unknown>)[name]
                         : layer.optionDefault;
                   } else if (layer.fn) {
-                    layers.push({ name, fn: layer.fn });
+                    layers.push({ name, def: layer });
                   }
                 }
               }
             }
             if (!hookRequest && needsRequest) {
-              hookRequest = await newHookRequestContext();
+              hookRequest = await hookResources.builtins.playwright.request.newContext();
             }
             baseHookFixtures.request = hookRequest ?? undefined;
 
@@ -1597,33 +1729,43 @@ async function main(): Promise<void> {
             if (appliedFileAttr) {
               selectors.setTestIdAttribute(appliedFileAttr);
             }
+            const aborted = new Promise<void>(resolve => {
+              if (hookAbort.aborted) resolve();
+              else hookAbort.addEventListener('abort', () => resolve(), { once: true });
+            });
             const invokeLayer = async (idx: number): Promise<void> => {
+              if (hookAbort.aborted) return;
               if (idx >= layers.length) {
-                await h(baseHookFixtures, workerInfo);
+                // Release test-scoped fixtures on timeout. A worker fixture may
+                // reject a value awaited by a timed-out hook during shutdown.
+                const body = Promise.resolve(h(baseHookFixtures, hookInfo));
+                body.catch(error => {
+                  if (hookAbort.aborted && workerFixtures.closing) console.log(String(error));
+                });
+                await Promise.race([body, aborted]);
                 return;
               }
-              const { name, fn } = layers[idx];
-              let useCalled = false;
-              let innerErr: unknown = null;
-              let hasInnerErr = false;
-              await fn(
-                baseHookFixtures,
-                async (val: unknown) => {
-                  useCalled = true;
-                  baseHookFixtures[name] = val;
-                  try {
-                    await invokeLayer(idx + 1);
-                  } catch (e) {
-                    innerErr = e;
-                    hasInnerErr = true;
-                  }
-                },
-                workerInfo as unknown as TestInfo
-              );
-              if (!useCalled) {
+              const { name, def } = layers[idx];
+              if (def.scope === 'worker') {
+                await workerFixtures.resolve(name, def, baseHookFixtures, workerInfo, hookFixtures);
                 await invokeLayer(idx + 1);
+                return;
               }
-              if (hasInnerErr) throw innerErr;
+              let inner: Promise<void> | undefined;
+              let innerError: unknown;
+              await def.fn!(
+                baseHookFixtures,
+                async (value: unknown) => {
+                  if (inner) throw new Error(`use() was called twice in fixture "${name}"`);
+                  baseHookFixtures[name] = value;
+                  inner = invokeLayer(idx + 1).catch(error => { innerError = error; });
+                  await inner;
+                },
+                hookInfo as unknown as TestInfo
+              );
+              if (!inner) throw new Error(`use() was not called in fixture "${name}"`);
+              await inner;
+              if (innerError !== undefined) throw innerError;
             };
             try {
               await invokeLayer(0);
@@ -1633,50 +1775,70 @@ async function main(): Promise<void> {
               }
             }
           })();
-          if (!bounded) return await running;
-          running.catch(() => {});
-          const expired = new Promise<never>((_, reject) => {
-            timer = setTimeout(
-              () =>
-                reject(
-                  new Error(`Test timeout of ${hookTimeoutMs}ms exceeded while running "${kind}" hook.`)
-                ),
-              hookTimeoutMs
-            );
-          });
-          await Promise.race([running, expired]);
+          const interruption = await Promise.race([running, interrupted]);
+          if (interruption) {
+            // Release hook-local use() calls and drain their teardown before
+            // advancing scopes or closing worker fixtures. Bound this wait
+            // even if an interrupted fixture never reaches use().
+            if (timer) clearTimeout(timer);
+            controller.abort();
+            const budget = Math.min(Math.max(hookTimeoutMs, 1000), 10_000);
+            emitEvent({ type: 'test_timeout', timeoutMs: budget, resetClock: true, retry: hookRetry });
+            const expired = new Promise<never>((_, reject) => {
+              timer = setTimeout(() => reject(new Error(`Fixture teardown exceeded ${budget}ms`)), budget);
+            });
+            try {
+              await Promise.race([running, expired]);
+            } catch (cleanupError) {
+              interruption.message += `\n${String(cleanupError)}`;
+            }
+            throw interruption;
+          }
         } finally {
+          rejectHook = undefined;
           if (timer) clearTimeout(timer);
-          if (bounded) emitEvent({ type: 'test_timeout', timeoutMs: 0 });
+          if (previousSetter === undefined) delete globals.__playrightSetActiveTestTimeout;
+          else globals.__playrightSetActiveTestTimeout = previousSetter;
+          controller.abort();
+          emitEvent({ type: 'test_timeout', timeoutMs: 0 });
         }
       };
 
-      const closeScopesDownTo = async (targetLen: number, hookTimeoutMs: number): Promise<void> => {
+      // Close the scopes while their last test is still in flight. A teardown
+      // failure belongs to that test, but must not prevent the remaining cleanup.
+      const closeScopesDownTo = async (targetLen: number, hookTimeoutMs: number) => {
+        let error: Error | undefined;
         while (activeScopes.length > targetLen) {
           const closing = activeScopes.pop()!;
           const customDefs = scopeCustomFixtures.get(closing.id);
           scopeCustomFixtures.delete(closing.id);
-          const beforeAllAlreadyFailed = failedScopeErrors.has(closing.id);
           for (const h of closing.afterAllHooks) {
             try {
               await runHook(h, 'afterAll', hookTimeoutMs, customDefs);
-            } catch (hookErr) {
-              // When `beforeAll` already failed and reported the scope failure, don't let a
-              // cascading `afterAll` cleanup error (e.g. `devServer.stop()` on undefined) crash
-              // the worker process (#219).
-              if (!beforeAllAlreadyFailed) {
-                hookFailures.push(hookErr);
+            } catch (cause) {
+              if (!failedScopeErrors.has(closing.id)) {
+                error ??= cause instanceof Error ? cause : new Error(String(cause));
+                // Restart the outer scopes before the next test after a failed teardown.
+                targetLen = 0;
               }
             }
           }
         }
+        return error;
+      };
+
+      const sharedDepth = (next?: RegisteredTest) => {
+        if (next && !workerFixtures.compatible(next)) return 0;
+        let depth = 0;
+        while (depth < activeScopes.length && next?.scopes[depth]?.id === activeScopes[depth].id) depth++;
+        return depth;
       };
 
       // Serial groups whose test failed: the rest of the group is skipped, as in Playwright.
       const failedSerial = new Set<number>();
       const filePrevTestIdAttr = getTestIdAttribute();
       try {
-        for (const t of selected) {
+        for (const [testIndex, t] of selected.entries()) {
           const useOpts: PlayRightUseOptions = {
             ...(config.use ?? {}),
             ...(job.projectUse ?? {}),
@@ -1689,7 +1851,7 @@ async function main(): Promise<void> {
           const engine = job.engineOverride ?? job.matrixCell?.engine ?? useOpts.engine ?? 'chromium';
           const projectName = job.projectName ?? engine;
 
-          if (t.skip || (t.serialScopeId !== undefined && failedSerial.has(t.serialScopeId))) {
+          if (t.skip || t.scopes.some(scope => failedScopeErrors.has(scope.id)) || (t.serialScopeId !== undefined && failedSerial.has(t.serialScopeId))) {
             emitEvent({
               type: 'test_result',
               file: absFile,
@@ -1735,17 +1897,13 @@ async function main(): Promise<void> {
             continue;
           }
 
-          // The previous group's afterAll runs before this test begins, so that a hook that hangs
-          // is not blamed on this test, nor takes one of its attempts.
-          let commonLen = 0;
-          while (
-            commonLen < activeScopes.length &&
-            commonLen < t.scopes.length &&
-            activeScopes[commonLen].id === t.scopes[commonLen].id
-          ) {
-            commonLen++;
+          await closeScopesDownTo(sharedDepth(t), testTimeoutMs);
+          hookUse = useOpts;
+          const workerIndex = workerFixtures.forTest(t);
+          if (workerInfo.workerIndex !== workerIndex) {
+            workerInfo.workerIndex = workerIndex;
+            emitEvent({ type: 'worker_index', index: workerIndex });
           }
-          await closeScopesDownTo(commonLen, testTimeoutMs);
 
           // No watchdog yet: it is armed by the `test_timeout` events of each hook and attempt, so
           // this group's beforeAll and the engine warm-up do not count against the test.
@@ -1760,75 +1918,22 @@ async function main(): Promise<void> {
             timeoutMs: testTimeoutMs,
           });
 
-          let scopeBeforeAllErr: unknown = null;
-          // As in Playwright, a failed `beforeAll` fails the test that ran it; the other tests
-          // of its group are skipped.
-          let beforeAllFailedHere = false;
-          for (let i = 0; i < commonLen; i++) {
-            if (failedScopeErrors.has(t.scopes[i].id)) {
-              scopeBeforeAllErr = failedScopeErrors.get(t.scopes[i].id);
-              break;
-            }
-          }
-
-          for (let i = commonLen; i < t.scopes.length; i++) {
-            const entering = t.scopes[i];
-            activeScopes.push(entering);
-            if (t.customFixtures && Object.keys(t.customFixtures).length > 0) {
+          const enterScopes = async () => {
+            for (let i = activeScopes.length; i < t.scopes.length; i++) {
+              const entering = t.scopes[i];
+              activeScopes.push(entering);
               scopeCustomFixtures.set(entering.id, t.customFixtures);
-            }
-            if (scopeBeforeAllErr === null) {
               for (const h of entering.beforeAllHooks) {
                 try {
                   await runHook(h, 'beforeAll', testTimeoutMs, t.customFixtures);
-                } catch (hookErr) {
-                  scopeBeforeAllErr = hookErr;
-                  beforeAllFailedHere = true;
-                  failedScopeErrors.set(entering.id, hookErr);
-                  break;
+                } catch (cause) {
+                  const error = cause instanceof Error ? cause : new Error(String(cause));
+                  if (hookRetry + 1 === maxAttempts) failedScopeErrors.set(entering.id, error);
+                  return error;
                 }
               }
-            } else {
-              failedScopeErrors.set(entering.id, scopeBeforeAllErr);
             }
-          }
-
-          if (scopeBeforeAllErr !== null && !beforeAllFailedHere) {
-            emitEvent({
-              type: 'test_result',
-              file: absFile,
-              line: t.line,
-              title: t.title,
-              titlePath: t.titlePath,
-              projectName,
-              engine,
-              status: 'skipped',
-              durationMs: 0,
-              telemetryEvents: [],
-            });
-            continue;
-          }
-          if (scopeBeforeAllErr !== null) {
-            if (t.serialScopeId !== undefined) failedSerial.add(t.serialScopeId);
-            const errMsg =
-              scopeBeforeAllErr instanceof Error
-                ? scopeBeforeAllErr.message
-                : String(scopeBeforeAllErr);
-            emitEvent({
-              type: 'test_result',
-              file: absFile,
-              line: t.line,
-              title: t.title,
-              titlePath: t.titlePath,
-              projectName,
-              engine,
-              status: 'failed',
-              durationMs: 0,
-              errorMessage: errMsg,
-              telemetryEvents: [],
-            });
-            continue;
-          }
+          };
 
           if (!warmedEngines.has(engine)) {
             // A cold engine can take long to start, so the warm-up has its own generous bound,
@@ -1856,16 +1961,27 @@ async function main(): Promise<void> {
           let finalEvent: TestResultEvent | null = null;
 
           for (let attempt = resumed?.attempt ?? 0; attempt < maxAttempts; attempt++) {
+            hookRetry = attempt;
+            const setupError = await enterScopes();
+            if (setupError) {
+              await closeScopesDownTo(0, testTimeoutMs);
+              finalEvent = {
+                type: 'test_result', file: absFile, line: t.line, title: t.title,
+                titlePath: t.titlePath, projectName, engine, status: 'failed',
+                retry: attempt, durationMs: 0, errorMessage: setupError.message, telemetryEvents: [],
+              };
+              continue;
+            }
             const started = Date.now();
             const slugParts = [path.basename(absFile, '.ts'), ...t.titlePath, projectName];
+            if (job.projectIndex !== undefined && !projectConfig(job, config)?.name) {
+              slugParts.push(`project-${job.projectIndex + 1}`);
+            }
             if (attempt > 0) slugParts.push(`retry${attempt}`);
             // As in Playwright, each repetition has its own directory (the suffix is never cut).
             const repeatSuffix = job.repeatEachIndex ? `-repeat${job.repeatEachIndex}` : '';
             const outputDir = path.join(job.resultsDir, slugify(slugParts) + repeatSuffix);
-            const baseProjectName = job.matrixCell?.baseProject ?? job.projectName;
-            const projectCfg = baseProjectName
-              ? config.projects?.find((p) => p.name === baseProjectName)
-              : undefined;
+            const projectCfg = projectConfig(job, config);
             const snapshotPathTemplate =
               projectCfg?.snapshotPathTemplate ?? config.snapshotPathTemplate;
             const resolvedTestDir = config.testDir
@@ -1877,6 +1993,13 @@ async function main(): Promise<void> {
               ? path.resolve(fileConfigDir, rawSnapshotDir)
               : resolvedTestDir;
             const testInfo: TestInfo = {
+              duration: 0,
+              skip(condition = true, description) {
+                if (!condition) return;
+                testInfo.expectedStatus = 'skipped';
+                testInfo.annotations.push({ type: 'skip', description });
+                throw new Error(`__PR_SKIP__:${description ?? ''}`);
+              },
               title: t.title,
               titlePath: t.titlePath,
               file: absFile,
@@ -1885,7 +2008,7 @@ async function main(): Promise<void> {
               projectName,
               project: { name: projectName, use: { ...useOpts } },
               ...(job.matrixCell ? { matrixCell: { ...job.matrixCell } } : {}),
-              workerIndex: job.workerIndex ?? 0,
+              workerIndex: workerInfo.workerIndex,
               parallelIndex: job.parallelIndex ?? 0,
               repeatEachIndex: job.repeatEachIndex ?? 0,
               outputDir,
@@ -2199,6 +2322,7 @@ async function main(): Promise<void> {
               await runWithFixtures(
                 t,
                 {
+                  ...useOpts,
                   __createBrowserFixtures: createBrowserFixtures,
                   baseURL: useOpts.baseURL,
                   browserName: engine,
@@ -2234,7 +2358,9 @@ async function main(): Promise<void> {
                   }
                   abortRunningTest(err, [...ids]);
                 },
-                useOpts as Record<string, unknown>
+                useOpts as Record<string, unknown>,
+                workerFixtures,
+                workerInfo
               );
             } catch (err) {
               if (err instanceof Error && err.message.startsWith('__PR_SKIP__:')) {
@@ -2420,6 +2546,17 @@ async function main(): Promise<void> {
             }
 
             if (failureSomPath && !fsSync.existsSync(failureSomPath)) failureSomPath = undefined;
+            // Keep shared scopes open across successful tests. A retry starts
+            // with fresh beforeAll hooks, and a failure must finish afterAll
+            // before the coordinator can stop us at the failure limit.
+            let nextIndex = testIndex + 1;
+            while (selected[nextIndex]?.skip) nextIndex++;
+            const depth = failedErr ? 0 : sharedDepth(selected[nextIndex]);
+            const teardownError = await closeScopesDownTo(depth, testTimeoutMs);
+            if (teardownError && !failedErr) {
+              failedErr = teardownError;
+              skippedDynamic = false;
+            }
             const preserveOutput = config.preserveOutput ?? 'always';
             const attemptFailed = !skippedDynamic && !!failedErr;
             const madeCtxForVideo = context as BrowserContextImpl | null;
@@ -2533,25 +2670,51 @@ async function main(): Promise<void> {
           }
 
           if (finalEvent) {
-            emitEvent(finalEvent);
-            if (finalEvent.status === 'failed' && t.serialScopeId !== undefined) {
-              failedSerial.add(t.serialScopeId);
+            if (finalEvent.status === 'failed') {
+              if (t.serialScopeId !== undefined) failedSerial.add(t.serialScopeId);
+              // Only the coordinator knows the aggregate count across slots
+              // and whether this result is quarantined.
+              if (job.maxFailures) {
+                emitEvent({ ...finalEvent, awaitFailureDecision: true });
+                process.stdin.resume();
+                const [decision] = await once(process.stdin, 'data');
+                process.stdin.pause();
+                if (decision[0] === 1) {
+                  let count = selected.length - testIndex - 1;
+                  for (const other of loadedSuites.slice(suiteIndex + 1)) {
+                    count += selectTests(job, config, other.reg, other.absFile, other.rawFile).length;
+                  }
+                  if (count > 0) emitEvent({ type: 'tests_not_run', count });
+                  return;
+                }
+                continue;
+              }
             }
+            emitEvent(finalEvent);
           }
         }
       } finally {
         await closeScopesDownTo(0, job.timeoutMs ?? config.timeout ?? 30_000);
         selectors.setTestIdAttribute(filePrevTestIdAttr);
-        await closeContexts(hookContexts);
-        for (const rc of hookRequestContexts) await rc.dispose();
+        await hookResources.dispose();
       }
       emitEvent({ type: 'file_done', file });
     }
-    if (hookFailures.length > 0) {
-      throw hookFailures[0];
-    }
   } finally {
-    client.close();
+    try {
+      if (workerFixtures.hasInstances() || workerResources.size) {
+        const timeoutMs = job.timeoutMs || config.timeout || 30_000;
+        emitEvent({ type: 'worker_teardown', timeoutMs });
+        try {
+          await workerFixtures.close(timeoutMs);
+        } finally {
+          for (const resources of workerResources.values()) await resources.dispose();
+          emitEvent({ type: 'worker_teardown', timeoutMs: 0 });
+        }
+      }
+    } finally {
+      client.close();
+    }
   }
 }
 
