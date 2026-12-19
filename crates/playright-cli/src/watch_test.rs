@@ -163,18 +163,35 @@ pub fn is_spec_file(path: &Path) -> bool {
     name.contains(".spec.") || name.contains(".test.")
 }
 
+fn normalize_lexical_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !out.pop() {
+                    out.push(comp.as_os_str());
+                }
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
 fn insert_skip_path_variants(set: &mut HashSet<PathBuf>, cwd: &Path, raw: &Path) {
-    let joined = if raw.is_absolute() {
+    let joined = normalize_lexical_path(&if raw.is_absolute() {
         raw.to_path_buf()
     } else {
         cwd.join(raw)
-    };
+    });
     if let Ok(canon) = fs::canonicalize(&joined) {
         set.insert(canon);
     }
     if let Ok(canon_cwd) = fs::canonicalize(cwd) {
         if !raw.is_absolute() {
-            set.insert(canon_cwd.join(raw));
+            set.insert(normalize_lexical_path(&canon_cwd.join(raw)));
         }
     }
     set.insert(joined);
@@ -1407,6 +1424,11 @@ mod tests {
 
         let mut extra = HashSet::new();
         insert_skip_path_variants(&mut extra, &root, Path::new("custom-out"));
+        // Also register a `./`-prefixed output dir BEFORE it exists on disk (as happens on
+        // watch startup when `--output ./lazy-out` hasn't been created by the first run yet).
+        insert_skip_path_variants(&mut extra, &root, Path::new("./lazy-out"));
+        fs::create_dir_all(root.join("lazy-out")).unwrap();
+        fs::write(root.join("lazy-out/results.json"), "{}").unwrap();
 
         let snap = snapshot_mtimes(&root, &extra);
         assert_eq!(snap.len(), 1, "unexpected watched files: {snap:?}");

@@ -2158,8 +2158,13 @@ async fn execute_ui_run(
         let _ = tokio::time::timeout(Duration::from_millis(200), st_handle).await;
     }
 
-    let stdout = stdout_task.await.unwrap_or_default();
-    let stderr = stderr_task.await.unwrap_or_default();
+    let drain_timeout = if cancelled {
+        Duration::from_millis(150)
+    } else {
+        Duration::from_secs(2)
+    };
+    let stdout = drain_output_task(stdout_task, drain_timeout).await;
+    let stderr = drain_output_task(stderr_task, drain_timeout).await;
     let report = extract_json_report(&stdout);
 
     let (fallback_stats, fallback_tests, captured_steps) = {
@@ -2240,6 +2245,21 @@ async fn execute_ui_run(
             "htmlReportAvailable": html_ready,
         }),
     });
+}
+
+async fn drain_output_task(
+    mut handle: tokio::task::JoinHandle<String>,
+    timeout: Duration,
+) -> String {
+    match tokio::time::timeout(timeout, &mut handle).await {
+        Ok(Ok(s)) => s,
+        Ok(Err(_)) => String::new(),
+        Err(_) => {
+            handle.abort();
+            let _ = handle.await;
+            String::new()
+        }
+    }
 }
 
 fn extract_json_object(raw: &str) -> Option<Value> {
@@ -2581,6 +2601,18 @@ mod tests {
         assert!(!UI_HTML.contains("outerHTML"));
         assert!(!UI_HTML.contains("insertAdjacentHTML"));
         assert!(!UI_HTML.contains("document.write"));
+    }
+
+    #[tokio::test]
+    async fn drain_output_task_aborts_stuck_pipe_task_after_timeout() {
+        let stuck = tokio::spawn(async move {
+            std::future::pending::<()>().await;
+            "never".to_string()
+        });
+        let started = Instant::now();
+        let out = drain_output_task(stuck, Duration::from_millis(50)).await;
+        assert_eq!(out, "");
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 
     #[test]
