@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::io::unix::AsyncFd;
 use tokio::io::Interest;
-use tokio::sync::{broadcast, mpsc, oneshot, Mutex};
+use tokio::sync::{mpsc, oneshot, Mutex};
 use tracing::{debug, warn};
 
 use crate::launcher::{build_chromium_args, ChromiumLaunchConfig};
@@ -69,12 +69,13 @@ struct MainFrameUrl {
 type UrlMap = Arc<std::sync::Mutex<HashMap<String, MainFrameUrl>>>;
 
 fn record_main_frame_url(urls: &UrlMap, session_id: Option<&str>, method: &str, params: &Value) {
-    let Some(sid) = session_id else {
-        if method == "Target.detachedFromTarget" {
-            if let Some(gone) = params["sessionId"].as_str() {
-                urls.lock().unwrap_or_else(|e| e.into_inner()).remove(gone);
-            }
+    if method == "Target.detachedFromTarget" {
+        if let Some(gone) = params["sessionId"].as_str() {
+            urls.lock().unwrap_or_else(|e| e.into_inner()).remove(gone);
         }
+        return;
+    }
+    let Some(sid) = session_id else {
         return;
     };
     let set = |entry: &mut MainFrameUrl, url: String| {
@@ -105,11 +106,232 @@ fn record_main_frame_url(urls: &UrlMap, session_id: Option<&str>, method: &str, 
     }
 }
 
+const INITIAL_READ_BUF_CAP: usize = 64 * 1024;
+const MAX_RETAINED_READ_BUF_CAP: usize = 1024 * 1024;
+const MAX_EARLY_SESSION_EVENTS: usize = 512;
+const MAX_UNSUBSCRIBED_SESSIONS: usize = 64;
+
+#[derive(Default)]
+struct SessionSubscribers {
+    subscribers: Vec<mpsc::UnboundedSender<CdpEvent>>,
+    /// Events buffered for a freshly attached session before its first subscriber attaches.
+    early_events: VecDeque<CdpEvent>,
+    /// Set once at least one subscriber has attached; once all subscribers later drop, the
+    /// session bucket is pruned rather than re-accumulating `early_events`.
+    ever_subscribed: bool,
+}
+
+#[derive(Default)]
+struct DemuxInner {
+    sessions: HashMap<String, SessionSubscribers>,
+    unsubscribed_order: VecDeque<String>,
+    browser_subscribers: Vec<mpsc::UnboundedSender<CdpEvent>>,
+}
+
+/// Per-`sessionId` CDP event demultiplexer with a separate browser-level (`sessionId: None`)
+/// stream. Uses `std::sync::Mutex` held strictly for O(1) map lookup + lock-free `mpsc` enqueue,
+/// never across `.await`.
+#[derive(Default)]
+pub(crate) struct CdpEventDemux {
+    inner: std::sync::Mutex<DemuxInner>,
+}
+
+fn fan_out_event(subscribers: &mut Vec<mpsc::UnboundedSender<CdpEvent>>, ev: CdpEvent) {
+    subscribers.retain(|tx| !tx.is_closed());
+    match subscribers.as_slice() {
+        [] => {}
+        [only] => {
+            if only.send(ev).is_err() {
+                subscribers.clear();
+            }
+        }
+        _ => {
+            let last_idx = subscribers.len() - 1;
+            let mut idx = 0;
+            let mut ev_opt = Some(ev);
+            subscribers.retain(|tx| {
+                let item = if idx == last_idx {
+                    ev_opt.take().expect("last subscriber event")
+                } else {
+                    ev_opt.as_ref().expect("subscriber event").clone()
+                };
+                idx += 1;
+                tx.send(item).is_ok()
+            });
+        }
+    }
+}
+
+impl CdpEventDemux {
+    fn ensure_pre_registered_locked(inner: &mut DemuxInner, session_id: &str) {
+        if session_id.is_empty() || inner.sessions.contains_key(session_id) {
+            return;
+        }
+        while inner.unsubscribed_order.len() >= MAX_UNSUBSCRIBED_SESSIONS {
+            let Some(oldest) = inner.unsubscribed_order.pop_front() else {
+                break;
+            };
+            if inner
+                .sessions
+                .get(&oldest)
+                .is_some_and(|b| !b.ever_subscribed && b.subscribers.is_empty())
+            {
+                inner.sessions.remove(&oldest);
+            }
+        }
+        inner
+            .sessions
+            .insert(session_id.to_string(), SessionSubscribers::default());
+        inner.unsubscribed_order.push_back(session_id.to_string());
+    }
+
+    pub(crate) fn pre_register_session(&self, session_id: &str) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        Self::ensure_pre_registered_locked(&mut inner, session_id);
+    }
+
+    pub(crate) fn subscribe_session(&self, session_id: &str) -> mpsc::UnboundedReceiver<CdpEvent> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let bucket = inner
+            .sessions
+            .entry(session_id.to_string())
+            .or_default();
+        bucket.subscribers.retain(|existing| !existing.is_closed());
+        if !bucket.ever_subscribed {
+            bucket.ever_subscribed = true;
+            for ev in bucket.early_events.drain(..) {
+                let _ = tx.send(ev);
+            }
+        }
+        bucket.subscribers.push(tx);
+        rx
+    }
+
+    pub(crate) fn subscribe_browser(&self) -> mpsc::UnboundedReceiver<CdpEvent> {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner
+            .browser_subscribers
+            .retain(|existing| !existing.is_closed());
+        inner.browser_subscribers.push(tx);
+        rx
+    }
+
+    pub(crate) fn remove_session(&self, session_id: &str) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.sessions.remove(session_id);
+    }
+
+    pub(crate) fn close_all(&self) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.sessions.clear();
+        inner.unsubscribed_order.clear();
+        inner.browser_subscribers.clear();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tracked_session_count(&self) -> usize {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.sessions.len()
+    }
+
+    pub(crate) fn route_event(&self, ev: CdpEvent) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+
+        if ev.method == "Target.attachedToTarget"
+            && ev.params["targetInfo"]["type"].as_str() != Some("worker")
+        {
+            if let Some(new_sid) = ev.params["sessionId"].as_str() {
+                Self::ensure_pre_registered_locked(&mut inner, new_sid);
+            }
+        }
+
+        let detached_child_sid = if ev.method == "Target.detachedFromTarget" {
+            ev.params["sessionId"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string)
+        } else {
+            None
+        };
+
+        match ev.session_id.as_deref() {
+            Some(sid) => {
+                let sid_owned = sid.to_string();
+                let detached_notice = detached_child_sid
+                    .as_deref()
+                    .filter(|gone| *gone != sid_owned.as_str())
+                    .map(|gone| (gone.to_string(), ev.clone()));
+
+                let should_prune = if let Some(bucket) = inner.sessions.get_mut(&sid_owned) {
+                    if !bucket.ever_subscribed {
+                        if bucket.early_events.len() < MAX_EARLY_SESSION_EVENTS {
+                            bucket.early_events.push_back(ev);
+                        }
+                        false
+                    } else {
+                        fan_out_event(&mut bucket.subscribers, ev);
+                        bucket.subscribers.is_empty()
+                    }
+                } else {
+                    false
+                };
+                if should_prune {
+                    inner.sessions.remove(&sid_owned);
+                }
+
+                if let Some((gone_sid, detach_ev)) = detached_notice {
+                    if let Some(mut child_bucket) = inner.sessions.remove(&gone_sid) {
+                        let browser_form = CdpEvent {
+                            session_id: None,
+                            method: detach_ev.method,
+                            params: detach_ev.params,
+                        };
+                        fan_out_event(&mut child_bucket.subscribers, browser_form);
+                    }
+                }
+            }
+            None => {
+                if let Some(ref gone_sid) = detached_child_sid {
+                    if let Some(mut gone_bucket) = inner.sessions.remove(gone_sid) {
+                        fan_out_event(&mut gone_bucket.subscribers, ev.clone());
+                    }
+                } else if ev.method == "Browser.downloadWillBegin" {
+                    // Navigation barriers (`MainFrameNavigation`) listen on their page session
+                    // stream and treat a main-frame download start as ending the pending nav.
+                    let mut empty_sids = Vec::new();
+                    for (sid, bucket) in inner.sessions.iter_mut() {
+                        if bucket.ever_subscribed {
+                            fan_out_event(&mut bucket.subscribers, ev.clone());
+                            if bucket.subscribers.is_empty() {
+                                empty_sids.push(sid.clone());
+                            }
+                        }
+                    }
+                    for sid in empty_sids {
+                        inner.sessions.remove(&sid);
+                    }
+                }
+
+                fan_out_event(&mut inner.browser_subscribers, ev);
+            }
+        }
+    }
+}
+
+fn reset_frame_buffer(buf: &mut Vec<u8>) {
+    buf.clear();
+    if buf.capacity() > MAX_RETAINED_READ_BUF_CAP {
+        buf.shrink_to(INITIAL_READ_BUF_CAP);
+    }
+}
+
 pub struct CdpConnection {
     next_id: AtomicU64,
     write_tx: mpsc::UnboundedSender<Vec<u8>>,
     pending: PendingMap,
-    events_tx: broadcast::Sender<CdpEvent>,
+    demux: Arc<CdpEventDemux>,
     main_frame_urls: UrlMap,
     alive: Arc<AtomicBool>,
     child_pid: u32,
@@ -215,7 +437,7 @@ impl CdpConnection {
                 .map_err(|e| EngineError::Internal(format!("AsyncFd write setup failed: {e}")))?;
 
         let (write_tx, write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-        let (events_tx, _) = broadcast::channel::<CdpEvent>(2048);
+        let demux = Arc::new(CdpEventDemux::default());
         let pending = Arc::new(Mutex::new(HashMap::new()));
         let main_frame_urls: UrlMap = Arc::default();
         let alive = Arc::new(AtomicBool::new(true));
@@ -224,7 +446,7 @@ impl CdpConnection {
             next_id: AtomicU64::new(1),
             write_tx,
             pending: pending.clone(),
-            events_tx: events_tx.clone(),
+            demux: demux.clone(),
             main_frame_urls: main_frame_urls.clone(),
             alive: alive.clone(),
             child_pid,
@@ -235,11 +457,149 @@ impl CdpConnection {
             write_async,
             write_rx,
             pending.clone(),
+            demux.clone(),
             alive.clone(),
         ));
-        tokio::spawn(reader_loop(read_async, pending, events_tx, main_frame_urls, alive));
+        tokio::spawn(reader_loop(read_async, pending, demux, main_frame_urls, alive));
 
         Ok(conn)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn spawn_mock_for_test() -> (
+        Arc<Self>,
+        mpsc::UnboundedReceiver<Value>,
+        mpsc::UnboundedSender<Value>,
+    ) {
+        let (client_read_fd, server_write_fd) = create_pipe().expect("pipe 1");
+        let (server_read_fd, client_write_fd) = create_pipe().expect("pipe 2");
+
+        set_nonblocking(client_read_fd.as_raw_fd()).expect("nb 1");
+        set_nonblocking(client_write_fd.as_raw_fd()).expect("nb 2");
+        set_nonblocking(server_read_fd.as_raw_fd()).expect("nb 3");
+        set_nonblocking(server_write_fd.as_raw_fd()).expect("nb 4");
+
+        let read_async =
+            unsafe { AsyncFd::register_with_interest(client_read_fd, Interest::READABLE) }
+                .expect("client read async");
+        let write_async =
+            unsafe { AsyncFd::register_with_interest(client_write_fd, Interest::WRITABLE) }
+                .expect("client write async");
+        let srv_read_async =
+            unsafe { AsyncFd::register_with_interest(server_read_fd, Interest::READABLE) }
+                .expect("server read async");
+        let srv_write_async =
+            unsafe { AsyncFd::register_with_interest(server_write_fd, Interest::WRITABLE) }
+                .expect("server write async");
+
+        let (write_tx, write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let demux = Arc::new(CdpEventDemux::default());
+        let pending = Arc::new(Mutex::new(HashMap::new()));
+        let main_frame_urls: UrlMap = Arc::default();
+        let alive = Arc::new(AtomicBool::new(true));
+
+        let conn = Arc::new(Self {
+            next_id: AtomicU64::new(1),
+            write_tx,
+            pending: pending.clone(),
+            demux: demux.clone(),
+            main_frame_urls: main_frame_urls.clone(),
+            alive: alive.clone(),
+            child_pid: 0,
+            child: Mutex::new(None),
+        });
+
+        tokio::spawn(writer_loop(
+            write_async,
+            write_rx,
+            pending.clone(),
+            demux.clone(),
+            alive.clone(),
+        ));
+        tokio::spawn(reader_loop(read_async, pending, demux, main_frame_urls, alive));
+
+        let (incoming_cmd_tx, incoming_cmd_rx) = mpsc::unbounded_channel::<Value>();
+        let (outgoing_msg_tx, mut outgoing_msg_rx) = mpsc::unbounded_channel::<Value>();
+
+        tokio::spawn(async move {
+            let mut buf = Vec::new();
+            let mut chunk = vec![0u8; 16 * 1024];
+            loop {
+                let Ok(mut guard) = srv_read_async.readable().await else {
+                    break;
+                };
+                loop {
+                    let n = unsafe {
+                        libc::read(
+                            guard.get_inner().as_raw_fd(),
+                            chunk.as_mut_ptr() as *mut libc::c_void,
+                            chunk.len(),
+                        )
+                    };
+                    if n > 0 {
+                        let mut unread = &chunk[..n as usize];
+                        while let Some(end) = unread.iter().position(|&b| b == 0) {
+                            buf.extend_from_slice(&unread[..end]);
+                            if let Ok(val) = serde_json::from_slice::<Value>(&buf) {
+                                let _ = incoming_cmd_tx.send(val);
+                            }
+                            buf.clear();
+                            unread = &unread[end + 1..];
+                        }
+                        buf.extend_from_slice(unread);
+                    } else if n == 0 {
+                        return;
+                    } else {
+                        let err = std::io::Error::last_os_error();
+                        if err.kind() == std::io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        if err.kind() == std::io::ErrorKind::WouldBlock {
+                            guard.clear_ready();
+                            break;
+                        }
+                        return;
+                    }
+                }
+            }
+        });
+
+        tokio::spawn(async move {
+            while let Some(val) = outgoing_msg_rx.recv().await {
+                let Ok(mut bytes) = serde_json::to_vec(&val) else {
+                    continue;
+                };
+                bytes.push(0);
+                let mut offset = 0usize;
+                while offset < bytes.len() {
+                    let Ok(mut guard) = srv_write_async.writable().await else {
+                        return;
+                    };
+                    let n = unsafe {
+                        libc::write(
+                            guard.get_inner().as_raw_fd(),
+                            bytes[offset..].as_ptr() as *const libc::c_void,
+                            bytes.len() - offset,
+                        )
+                    };
+                    if n > 0 {
+                        offset += n as usize;
+                    } else {
+                        let err = std::io::Error::last_os_error();
+                        if err.kind() == std::io::ErrorKind::Interrupted {
+                            continue;
+                        }
+                        if err.kind() == std::io::ErrorKind::WouldBlock {
+                            guard.clear_ready();
+                        } else {
+                            return;
+                        }
+                    }
+                }
+            }
+        });
+
+        (conn, incoming_cmd_rx, outgoing_msg_tx)
     }
 
     pub fn pid(&self) -> u32 {
@@ -282,8 +642,32 @@ impl CdpConnection {
             .and_then(|e| e.url.clone())
     }
 
-    pub fn subscribe_events(&self) -> broadcast::Receiver<CdpEvent> {
-        self.events_tx.subscribe()
+    /// Subscribes to CDP events scoped to `session_id` (plus `Target.detachedFromTarget` for
+    /// `session_id` and `Browser.downloadWillBegin`). Never drops events under parallel tab bursts.
+    pub fn subscribe_session(&self, session_id: &str) -> mpsc::UnboundedReceiver<CdpEvent> {
+        if !self.alive.load(Ordering::Acquire) {
+            let (_tx, rx) = mpsc::unbounded_channel();
+            return rx;
+        }
+        self.demux.subscribe_session(session_id)
+    }
+
+    /// Subscribes to browser-level CDP events (`sessionId: None`).
+    pub fn subscribe_browser_events(&self) -> mpsc::UnboundedReceiver<CdpEvent> {
+        if !self.alive.load(Ordering::Acquire) {
+            let (_tx, rx) = mpsc::unbounded_channel();
+            return rx;
+        }
+        self.demux.subscribe_browser()
+    }
+
+    /// Removes `session_id` from the event demultiplexer and closes any receivers for it.
+    pub fn remove_session(&self, session_id: &str) {
+        self.demux.remove_session(session_id);
+        self.main_frame_urls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(session_id);
     }
 
     pub async fn call(
@@ -321,7 +705,13 @@ impl CdpConnection {
 
         let (tx, rx) = oneshot::channel();
         {
-            self.pending.lock().await.insert(id, tx);
+            let mut guard = self.pending.lock().await;
+            if !self.alive.load(Ordering::Acquire) {
+                return Err(EngineError::Disconnected(
+                    "Chromium CDP pipe is closed".to_string(),
+                ));
+            }
+            guard.insert(id, tx);
         }
 
         if self.write_tx.send(bytes).is_err() {
@@ -352,13 +742,14 @@ impl CdpConnection {
             })
             .await;
         }
-        fail_all_pending(&self.pending).await;
+        fail_all_pending(&self.pending, &self.demux).await;
     }
 }
 
 impl Drop for CdpConnection {
     fn drop(&mut self) {
         self.alive.store(false, Ordering::Relaxed);
+        self.demux.close_all();
         if let Ok(mut guard) = self.child.try_lock() {
             if let Some(mut child) = guard.take() {
                 let _ = child.kill();
@@ -372,6 +763,7 @@ async fn writer_loop(
     write_fd: AsyncFd<OwnedFd>,
     mut rx: mpsc::UnboundedReceiver<Vec<u8>>,
     pending: PendingMap,
+    demux: Arc<CdpEventDemux>,
     alive: Arc<AtomicBool>,
 ) {
     while let Some(msg) = rx.recv().await {
@@ -381,7 +773,7 @@ async fn writer_loop(
                 Ok(g) => g,
                 Err(_) => {
                     alive.store(false, Ordering::Relaxed);
-                    fail_all_pending(&pending).await;
+                    fail_all_pending(&pending, &demux).await;
                     return;
                 }
             };
@@ -404,7 +796,7 @@ async fn writer_loop(
                 } else {
                     warn!("CDP pipe write failed: {err}");
                     alive.store(false, Ordering::Relaxed);
-                    fail_all_pending(&pending).await;
+                    fail_all_pending(&pending, &demux).await;
                     return;
                 }
             }
@@ -415,11 +807,11 @@ async fn writer_loop(
 async fn reader_loop(
     read_fd: AsyncFd<OwnedFd>,
     pending: PendingMap,
-    events_tx: broadcast::Sender<CdpEvent>,
+    demux: Arc<CdpEventDemux>,
     main_frame_urls: UrlMap,
     alive: Arc<AtomicBool>,
 ) {
-    let mut buf = Vec::with_capacity(64 * 1024);
+    let mut buf = Vec::with_capacity(INITIAL_READ_BUF_CAP);
     let mut chunk = vec![0u8; 32 * 1024];
 
     loop {
@@ -442,8 +834,8 @@ async fn reader_loop(
                 while let Some(end) = unread.iter().position(|&b| b == 0) {
                     buf.extend_from_slice(&unread[..end]);
                     if !buf.is_empty() {
-                        dispatch_incoming(&buf, &pending, &events_tx, &main_frame_urls).await;
-                        buf.clear();
+                        dispatch_incoming(&buf, &pending, &demux, &main_frame_urls).await;
+                        reset_frame_buffer(&mut buf);
                     }
                     unread = &unread[end + 1..];
                 }
@@ -451,7 +843,7 @@ async fn reader_loop(
             } else if n == 0 {
                 debug!("CDP pipe reached EOF");
                 alive.store(false, Ordering::Relaxed);
-                fail_all_pending(&pending).await;
+                fail_all_pending(&pending, &demux).await;
                 return;
             } else {
                 let err = std::io::Error::last_os_error();
@@ -464,16 +856,17 @@ async fn reader_loop(
                 }
                 warn!("CDP pipe read error: {err}");
                 alive.store(false, Ordering::Relaxed);
-                fail_all_pending(&pending).await;
+                fail_all_pending(&pending, &demux).await;
                 return;
             }
         }
     }
     alive.store(false, Ordering::Relaxed);
-    fail_all_pending(&pending).await;
+    fail_all_pending(&pending, &demux).await;
 }
 
-async fn fail_all_pending(pending: &PendingMap) {
+async fn fail_all_pending(pending: &PendingMap, demux: &CdpEventDemux) {
+    demux.close_all();
     let mut map = pending.lock().await;
     for (_, tx) in map.drain() {
         let _ = tx.send(Err(EngineError::Disconnected(
@@ -485,7 +878,7 @@ async fn fail_all_pending(pending: &PendingMap) {
 async fn dispatch_incoming(
     slice: &[u8],
     pending: &PendingMap,
-    events_tx: &broadcast::Sender<CdpEvent>,
+    demux: &CdpEventDemux,
     main_frame_urls: &UrlMap,
 ) {
     let Ok(msg) = serde_json::from_slice::<CdpIncoming>(slice) else {
@@ -493,6 +886,17 @@ async fn dispatch_incoming(
     };
 
     if let Some(id) = msg.id {
+        if msg.error.is_none() {
+            if let Some(new_sid) = msg
+                .result
+                .as_ref()
+                .and_then(|r| r.get("sessionId"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            {
+                demux.pre_register_session(new_sid);
+            }
+        }
         let tx = pending.lock().await.remove(&id);
         if let Some(tx) = tx {
             let res = if let Some(err) = msg.error {
@@ -505,7 +909,7 @@ async fn dispatch_incoming(
     } else if let Some(method) = msg.method {
         let params = msg.params.unwrap_or(Value::Null);
         record_main_frame_url(main_frame_urls, msg.session_id.as_deref(), &method, &params);
-        let _ = events_tx.send(CdpEvent {
+        demux.route_event(CdpEvent {
             session_id: msg.session_id,
             method,
             params,
@@ -561,5 +965,174 @@ unsafe fn dup_above_4(fd: RawFd) -> Result<RawFd, std::io::Error> {
         Err(std::io::Error::last_os_error())
     } else {
         Ok(new_fd)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn per_session_demux_delivers_all_events_under_heavy_burst_without_lag() {
+        let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
+        let demux = CdpEventDemux::default();
+        let urls: UrlMap = Arc::default();
+
+        const SESSIONS: usize = 8;
+        const EVENTS_PER_SESSION: usize = 1024; // 8,192 total (> 4,096 old 2x cap)
+
+        let mut receivers: Vec<(String, mpsc::UnboundedReceiver<CdpEvent>)> = (0..SESSIONS)
+            .map(|i| {
+                let sid = format!("sess-{i}");
+                let rx = demux.subscribe_session(&sid);
+                (sid, rx)
+            })
+            .collect();
+        let mut browser_rx = demux.subscribe_browser();
+
+        // Interleave >8,192 events across all 8 sessions + browser-level tracing chunks
+        // BEFORE reading a single receiver (which would have overflowed the old 2048 broadcast 4x over).
+        for seq in 0..EVENTS_PER_SESSION {
+            for i in 0..SESSIONS {
+                let raw = serde_json::to_vec(&json!({
+                    "sessionId": format!("sess-{i}"),
+                    "method": "Fetch.requestPaused",
+                    "params": { "requestId": format!("req-{i}-{seq}"), "seq": seq }
+                }))
+                .unwrap();
+                dispatch_incoming(&raw, &pending, &demux, &urls).await;
+            }
+            if seq % 4 == 0 {
+                let raw_browser = serde_json::to_vec(&json!({
+                    "method": "Tracing.dataCollected",
+                    "params": { "chunk": seq }
+                }))
+                .unwrap();
+                dispatch_incoming(&raw_browser, &pending, &demux, &urls).await;
+            }
+        }
+
+        for (i, (sid, rx)) in receivers.iter_mut().enumerate() {
+            let mut count = 0usize;
+            while let Ok(ev) = rx.try_recv() {
+                assert_eq!(ev.session_id.as_deref(), Some(sid.as_str()));
+                assert_eq!(ev.method, "Fetch.requestPaused");
+                assert_eq!(ev.params["seq"].as_u64(), Some(count as u64));
+                assert_eq!(
+                    ev.params["requestId"].as_str(),
+                    Some(format!("req-{i}-{count}").as_str())
+                );
+                count += 1;
+            }
+            assert_eq!(
+                count, EVENTS_PER_SESSION,
+                "session {sid} dropped events under burst load"
+            );
+        }
+
+        let mut browser_count = 0usize;
+        while let Ok(ev) = browser_rx.try_recv() {
+            assert!(ev.session_id.is_none());
+            assert_eq!(ev.method, "Tracing.dataCollected");
+            browser_count += 1;
+        }
+        assert_eq!(browser_count, EVENTS_PER_SESSION / 4);
+    }
+
+    #[tokio::test]
+    async fn early_oopif_and_attach_events_are_buffered_and_cleaned_up_on_detach() {
+        let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
+        let demux = CdpEventDemux::default();
+        let urls: UrlMap = Arc::default();
+
+        let mut parent_rx = demux.subscribe_session("parent-sid");
+
+        // 1. OOPIF attaches via parent session event, immediately followed by an OOPIF event
+        //    BEFORE any task has called `subscribe_session("oopif-sid")`.
+        let attached = serde_json::to_vec(&json!({
+            "sessionId": "parent-sid",
+            "method": "Target.attachedToTarget",
+            "params": {
+                "sessionId": "oopif-sid",
+                "targetInfo": { "type": "iframe", "targetId": "frame-1", "url": "https://b.test/" },
+                "waitingForDebugger": true
+            }
+        }))
+        .unwrap();
+        dispatch_incoming(&attached, &pending, &demux, &urls).await;
+
+        let early_dialog = serde_json::to_vec(&json!({
+            "sessionId": "oopif-sid",
+            "method": "Page.javascriptDialogOpening",
+            "params": { "type": "alert", "message": "from-oopif" }
+        }))
+        .unwrap();
+        dispatch_incoming(&early_dialog, &pending, &demux, &urls).await;
+
+        assert_eq!(parent_rx.try_recv().unwrap().method, "Target.attachedToTarget");
+
+        // First subscriber on `oopif-sid` receives the buffered early event.
+        let mut oopif_rx1 = demux.subscribe_session("oopif-sid");
+        // Second (late) subscriber only receives events arriving after it subscribed.
+        let mut oopif_rx2 = demux.subscribe_session("oopif-sid");
+
+        let ev1 = oopif_rx1.try_recv().expect("early OOPIF event buffered");
+        assert_eq!(ev1.method, "Page.javascriptDialogOpening");
+        assert_eq!(ev1.params["message"], "from-oopif");
+        assert!(oopif_rx2.try_recv().is_err());
+
+        // 2. Detaching `oopif-sid` notifies `oopif_rx*` and removes `oopif-sid` from the demux map.
+        let detached = serde_json::to_vec(&json!({
+            "sessionId": "parent-sid",
+            "method": "Target.detachedFromTarget",
+            "params": { "sessionId": "oopif-sid" }
+        }))
+        .unwrap();
+        dispatch_incoming(&detached, &pending, &demux, &urls).await;
+
+        assert_eq!(parent_rx.try_recv().unwrap().method, "Target.detachedFromTarget");
+        assert_eq!(oopif_rx1.try_recv().unwrap().method, "Target.detachedFromTarget");
+        assert!(
+            matches!(
+                oopif_rx1.try_recv(),
+                Err(mpsc::error::TryRecvError::Disconnected)
+            ),
+            "detached session channel must be closed"
+        );
+
+        // Dropping the remaining `parent_rx` and sending an event (or calling remove_session)
+        // leaves zero tracked sessions in the demux map.
+        drop(parent_rx);
+        let after_drop = serde_json::to_vec(&json!({
+            "sessionId": "parent-sid",
+            "method": "Page.loadEventFired",
+            "params": {}
+        }))
+        .unwrap();
+        dispatch_incoming(&after_drop, &pending, &demux, &urls).await;
+        assert_eq!(demux.tracked_session_count(), 0);
+    }
+
+    #[test]
+    fn oversized_read_buffer_shrinks_back_to_64kib_after_large_frame() {
+        let mut buf = Vec::with_capacity(INITIAL_READ_BUF_CAP);
+        buf.extend(std::iter::repeat_n(b'x', 4 * 1024 * 1024));
+        assert!(buf.capacity() >= 4 * 1024 * 1024);
+
+        reset_frame_buffer(&mut buf);
+        assert!(buf.is_empty());
+        assert!(
+            buf.capacity() <= MAX_RETAINED_READ_BUF_CAP && buf.capacity() >= INITIAL_READ_BUF_CAP,
+            "unexpected post-shrink capacity: {}",
+            buf.capacity()
+        );
+
+        // Normal frames (<= 1 MiB) retain their buffer without reallocating on every message.
+        buf.extend(std::iter::repeat_n(b'y', 128 * 1024));
+        let cap_before = buf.capacity();
+        assert!(cap_before <= MAX_RETAINED_READ_BUF_CAP);
+        reset_frame_buffer(&mut buf);
+        assert_eq!(buf.capacity(), cap_before);
     }
 }
