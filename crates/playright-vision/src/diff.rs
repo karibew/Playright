@@ -621,7 +621,7 @@ mod tests {
     #[test]
     fn encode_rgba_slice_lossless_webp_roundtrips_without_copy() {
         let mut rgba = vec![0u8; 16 * 12 * 4];
-        for (i, px) in rgba.chunks_exact_mut(4).enumerate() {
+        for (i, px) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             px[0] = (i * 7 % 256) as u8;
             px[1] = (i * 13 % 256) as u8;
             px[2] = (i * 29 % 256) as u8;
