@@ -402,3 +402,79 @@ fn ci_summary_markdown_out_and_step_summary_enforce_0600_and_reject_symlinks() {
         );
     }
 }
+
+#[test]
+fn ci_summary_markdown_emits_verified_pr_suggestion_fences_vs_unverified_badges() {
+    let ws = TempWorkspace::new("verified-pr-suggestions");
+    ws.write_json(
+        "head/results.json",
+        &json!({
+            "stats": { "passed": 0, "failed": 1, "skipped": 0 },
+            "tests": [{
+                "file": "tests/checkout.spec.ts",
+                "title": "pays order",
+                "titlePath": ["Checkout", "pays order"],
+                "projectName": "chromium",
+                "engine": "chromium",
+                "status": "failed",
+                "retry": 0,
+                "durationMs": 120
+            }]
+        }),
+    );
+    ws.write_json(
+        "head/.playright-heal-verified.json",
+        &json!({
+            "schema_version": 1,
+            "entries": [
+                {
+                    "file": "tests/checkout.spec.ts",
+                    "line": 14,
+                    "test_title": "Checkout > pays order",
+                    "original_locator": "getByRole('button', { name: 'Submit' })",
+                    "verified": true,
+                    "verified_locator": "getByRole('button', { name: 'Pay Now' })",
+                    "verified_after_line": "  await page.getByRole('button', { name: 'Pay Now' }).click();",
+                    "verification_attempts": 1,
+                    "suggestions": [{
+                        "locator_expr": "getByRole('button', { name: 'Pay Now' })",
+                        "confidence": 0.96,
+                        "reason": "role+name",
+                        "verified": true
+                    }]
+                },
+                {
+                    "file": "tests/legacy.spec.ts",
+                    "line": 22,
+                    "test_title": "legacy banner",
+                    "original_locator": "getByText('Old')",
+                    "suggestions": [{
+                        "locator_expr": "getByText('New')",
+                        "confidence": 0.81,
+                        "reason": "text"
+                    }]
+                }
+            ]
+        }),
+    );
+
+    let out = ws
+        .cli()
+        .args(["ci-summary", "head", "--markdown"])
+        .output()
+        .expect("run ci-summary --markdown");
+    assert!(out.status.success());
+    let md = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        md.contains("**[Verified PASS]** `tests/checkout.spec.ts` (`L14-L14`)"),
+        "expected [Verified PASS] badge in:\n{md}"
+    );
+    assert!(
+        md.contains("```suggestion\n  await page.getByRole('button', { name: 'Pay Now' }).click();\n```"),
+        "expected GitHub suggestion block in:\n{md}"
+    );
+    assert!(
+        md.contains("**[Unverified]** `tests/legacy.spec.ts` (`L22-L22`)"),
+        "expected [Unverified] badge in:\n{md}"
+    );
+}

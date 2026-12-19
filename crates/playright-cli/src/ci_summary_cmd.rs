@@ -19,7 +19,10 @@ use crate::compare_cmd::{
     compare_runs, write_compare_output_0600, A11yViolationEntry, CompareOpts, CompareReport,
     SecurityFindingEntry, VisualDiffSummaryEntry,
 };
-use crate::fix_cmd::{HealReport, HEAL_FILENAME};
+use crate::fix_cmd::{
+    rewrite_locator_on_line, validate_workspace_spec_path, HealEntry, HealReport, HEAL_FILENAME,
+    HEAL_VERIFIED_FILENAME,
+};
 use crate::trace_viewer::redact_ai_prompt_secrets;
 
 const DEFAULT_TITLE: &str = "PlayRight CI Summary";
@@ -83,6 +86,7 @@ pub struct VisualSummarySection {
 pub struct HealSummaryItem {
     pub file: String,
     pub line: u32,
+    pub end_line: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub test_title: Option<String>,
     pub original_locator: String,
@@ -90,12 +94,20 @@ pub struct HealSummaryItem {
     pub top_suggestion: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confidence: Option<f64>,
+    #[serde(default)]
+    pub verified: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggested_line: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verification_attempts: Option<usize>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct HealSummarySection {
     pub entries: usize,
+    #[serde(default)]
+    pub verified_entries: usize,
     pub suggestions: usize,
     pub items: Vec<HealSummaryItem>,
 }
@@ -603,23 +615,123 @@ fn load_visual_summary(results_dir: &Path) -> VisualSummarySection {
     }
 }
 
-fn load_heal_summary(results_dir: &Path) -> HealSummarySection {
-    let heal_path = results_dir.join(HEAL_FILENAME);
-    let Ok(bytes) = read_bounded_file(&heal_path) else {
-        return HealSummarySection::default();
-    };
-    let Ok(report) = serde_json::from_slice::<HealReport>(&bytes) else {
-        return HealSummarySection::default();
+fn resolve_verified_suggested_line(
+    workspace_root: Option<&Path>,
+    entry: &HealEntry,
+    chosen_locator: &str,
+) -> Option<String> {
+    let raw_candidate = if let Some(after) = entry
+        .verified_after_line
+        .as_ref()
+        .filter(|s| !s.trim().is_empty())
+    {
+        after.clone()
+    } else {
+        let ws = workspace_root?;
+        let spec_path = validate_workspace_spec_path(ws, &entry.file).ok()?;
+        let bytes = read_bounded_file(&spec_path).ok()?;
+        let content = String::from_utf8(bytes).ok()?;
+        let lines: Vec<&str> = content
+            .split('\n')
+            .map(|l| l.strip_suffix('\r').unwrap_or(l))
+            .collect();
+        let idx = entry.line.saturating_sub(1) as usize;
+        if entry.line < 1 || idx >= lines.len() {
+            return None;
+        }
+        let (_, rewritten) =
+            rewrite_locator_on_line(lines[idx], &entry.original_locator, chosen_locator).ok()?;
+        rewritten
     };
 
+    let cleaned = redact_ai_prompt_secrets(&raw_candidate.replace(['\r', '\n'], " "));
+    if cleaned.trim().is_empty() || contains_redacted_placeholder(&cleaned) {
+        None
+    } else {
+        Some(cleaned)
+    }
+}
+
+fn contains_redacted_placeholder(s: &str) -> bool {
+    s.contains("[REDACTED]") || s.contains("[REDACTED_")
+}
+
+fn load_heal_summary(results_dir: &Path) -> HealSummarySection {
+    let heal_path = results_dir.join(HEAL_FILENAME);
+    let verified_path = results_dir.join(HEAL_VERIFIED_FILENAME);
+
+    let base_report = read_bounded_file(&heal_path)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<HealReport>(&b).ok());
+    let verified_report = read_bounded_file(&verified_path)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<HealReport>(&b).ok());
+
+    let mut report = match (base_report, verified_report) {
+        (Some(mut base), Some(ver)) => {
+            let mut by_key: BTreeMap<(String, u32, String), HealEntry> = BTreeMap::new();
+            for v_entry in ver.entries {
+                by_key.insert(
+                    (
+                        v_entry.file.clone(),
+                        v_entry.line,
+                        v_entry.original_locator.clone(),
+                    ),
+                    v_entry,
+                );
+            }
+            for entry in &mut base.entries {
+                let key = (
+                    entry.file.clone(),
+                    entry.line,
+                    entry.original_locator.clone(),
+                );
+                if let Some(v_entry) = by_key.remove(&key) {
+                    *entry = v_entry;
+                }
+            }
+            for (_, extra) in by_key {
+                base.entries.push(extra);
+            }
+            base
+        }
+        (Some(base), None) => base,
+        (None, Some(ver)) => ver,
+        (None, None) => return HealSummarySection::default(),
+    };
+
+    let workspace_root = std::env::current_dir()
+        .ok()
+        .and_then(|p| fs::canonicalize(p).ok());
+
     let mut suggestions_total = 0usize;
+    let mut verified_entries = 0usize;
     let mut items = Vec::with_capacity(report.entries.len());
-    for entry in report.entries {
+    for entry in report.entries.drain(..) {
         suggestions_total = suggestions_total.saturating_add(entry.suggestions.len());
-        let top = entry.suggestions.first();
+        let verified_sugg = entry.suggestions.iter().find(|s| s.verified == Some(true));
+        let is_verified = entry.verified == Some(true) || verified_sugg.is_some();
+        let chosen_sugg = verified_sugg.or_else(|| entry.suggestions.first());
+        let chosen_expr = entry
+            .verified_locator
+            .as_deref()
+            .filter(|_| is_verified)
+            .or_else(|| chosen_sugg.map(|s| s.locator_expr.as_str()));
+
+        let line_1based = entry.line.max(1);
+        let suggested_line = if is_verified {
+            verified_entries += 1;
+            chosen_expr.and_then(|expr| {
+                resolve_verified_suggested_line(workspace_root.as_deref(), &entry, expr)
+            })
+        } else {
+            None
+        };
+
         items.push(HealSummaryItem {
             file: redact_ai_prompt_secrets(&entry.file.replace('\\', "/")),
-            line: entry.line,
+            line: line_1based,
+            end_line: line_1based,
             test_title: entry
                 .test_title
                 .as_deref()
@@ -627,13 +739,17 @@ fn load_heal_summary(results_dir: &Path) -> HealSummarySection {
                 .filter(|s| !s.is_empty())
                 .map(redact_ai_prompt_secrets),
             original_locator: redact_ai_prompt_secrets(&entry.original_locator),
-            top_suggestion: top.map(|s| redact_ai_prompt_secrets(&s.locator_expr)),
-            confidence: top.map(|s| round2(s.confidence)),
+            top_suggestion: chosen_expr.map(redact_ai_prompt_secrets),
+            confidence: chosen_sugg.map(|s| round2(s.confidence)),
+            verified: is_verified,
+            suggested_line,
+            verification_attempts: entry.verification_attempts,
         });
     }
 
     HealSummarySection {
         entries: items.len(),
+        verified_entries,
         suggestions: suggestions_total,
         items,
     }
@@ -745,6 +861,41 @@ fn md_escape(s: &str) -> String {
     s.replace('|', "\\|").replace(['\r', '\n'], " ")
 }
 
+fn max_backtick_run(s: &str) -> usize {
+    let mut max_run = 0usize;
+    let mut cur = 0usize;
+    for ch in s.chars() {
+        if ch == '`' {
+            cur += 1;
+            if cur > max_run {
+                max_run = cur;
+            }
+        } else {
+            cur = 0;
+        }
+    }
+    max_run
+}
+
+fn md_inline_code(raw: &str) -> String {
+    let single_line = raw.replace(['\r', '\n'], " ");
+    let fence = "`".repeat(max_backtick_run(&single_line) + 1);
+    let needs_pad = single_line.starts_with('`')
+        || single_line.ends_with('`')
+        || single_line.starts_with(' ') && single_line.ends_with(' ');
+    if needs_pad {
+        format!("{fence} {single_line} {fence}")
+    } else {
+        format!("{fence}{single_line}{fence}")
+    }
+}
+
+fn render_github_suggestion_block(code_line: &str) -> String {
+    let clean = code_line.trim_end_matches(['\r', '\n']);
+    let fence = "`".repeat(max_backtick_run(clean).max(2) + 1);
+    format!("{fence}suggestion\n{clean}\n{fence}\n")
+}
+
 /// Render PR-ready Markdown (also appended to `$GITHUB_STEP_SUMMARY`).
 pub fn render_ci_summary_markdown(report: &CiSummaryReport) -> String {
     let mut md = String::new();
@@ -776,8 +927,8 @@ pub fn render_ci_summary_markdown(report: &CiSummaryReport) -> String {
         report.visual.pending_diffs
     ));
     md.push_str(&format!(
-        "| Self-Healing Suggestions | {} ({} entries) |\n",
-        report.heal.suggestions, report.heal.entries
+        "| Self-Healing Suggestions | {} ({} entries, {} verified) |\n",
+        report.heal.suggestions, report.heal.entries, report.heal.verified_entries
     ));
 
     // Failed tests
@@ -854,7 +1005,7 @@ pub fn render_ci_summary_markdown(report: &CiSummaryReport) -> String {
         }
     }
 
-    // Self-healing suggestions
+    // Self-healing suggestions (distinguishing live-verified patches from unverified offline heuristics)
     if !report.heal.items.is_empty() {
         md.push_str("\n### Self-Healing Locator Suggestions\n\n");
         for item in report.heal.items.iter().take(15) {
@@ -863,14 +1014,31 @@ pub fn render_ci_summary_markdown(report: &CiSummaryReport) -> String {
                 .confidence
                 .map(|c| format!(" ({:.0}%)", c * 100.0))
                 .unwrap_or_default();
-            md.push_str(&format!(
-                "- `{}:{}` `{}` → `{}`{}\n",
-                md_escape(&item.file),
-                item.line,
-                md_escape(&item.original_locator),
-                md_escape(suggestion),
-                conf,
-            ));
+            let start_line = item.line.max(1);
+            let end_line = item.end_line.max(start_line);
+
+            if item.verified {
+                md.push_str(&format!(
+                    "- **[Verified PASS]** {} (`L{start_line}-L{end_line}`) — {} → {}{}\n",
+                    md_inline_code(&item.file),
+                    md_inline_code(&item.original_locator),
+                    md_inline_code(suggestion),
+                    conf,
+                ));
+                if let Some(ref code_line) = item.suggested_line {
+                    md.push('\n');
+                    md.push_str(&render_github_suggestion_block(code_line));
+                    md.push('\n');
+                }
+            } else {
+                md.push_str(&format!(
+                    "- **[Unverified]** {} (`L{start_line}-L{end_line}`) — {} → {}{} _(offline suggestion; run `playright fix --verify` to verify live)_\n",
+                    md_inline_code(&item.file),
+                    md_inline_code(&item.original_locator),
+                    md_inline_code(suggestion),
+                    conf,
+                ));
+            }
         }
     }
 
@@ -920,8 +1088,11 @@ pub fn render_ci_summary_terminal(report: &CiSummaryReport) -> String {
         report.audits.perf_metrics.len(),
     ));
     out.push_str(&format!(
-        "  Visual: {} pending diff(s) | Heal: {} suggestion(s) across {} entry(s)\n",
-        report.visual.pending_diffs, report.heal.suggestions, report.heal.entries,
+        "  Visual: {} pending diff(s) | Heal: {} suggestion(s) across {} entry(s) ({} verified)\n",
+        report.visual.pending_diffs,
+        report.heal.suggestions,
+        report.heal.entries,
+        report.heal.verified_entries,
     ));
     if let Some(ref cmp) = report.comparison {
         out.push_str(&format!(
@@ -1183,6 +1354,122 @@ mod tests {
         write_compare_output_0600(&clean_out, b"ok").unwrap();
         let out_mode = fs::metadata(&clean_out).unwrap().permissions().mode() & 0o777;
         assert_eq!(out_mode, 0o600);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ci_summary_renders_verified_github_suggestion_blocks_and_escapes_backticks() {
+        let dir = make_temp_dir("verified-suggestions");
+        fs::write(
+            dir.join("results.json"),
+            r#"{"tests":[
+                {"file":"tests/auth.spec.ts","title":"login","projectName":"chromium","status":"failed","durationMs":110}
+            ]}"#,
+        )
+        .unwrap();
+
+        fs::write(
+            dir.join(".playright-heal.json"),
+            r#"{"schemaVersion":1,"entries":[
+                {
+                    "file":"tests/auth.spec.ts",
+                    "line":18,
+                    "testTitle":"login",
+                    "originalLocator":"getByRole('button', { name: 'Submit' })",
+                    "verified":true,
+                    "verifiedLocator":"getByRole('button', { name: 'Sign in' })",
+                    "verifiedAfterLine":"  await page.getByRole('button', { name: 'Sign in' }).click();",
+                    "verificationAttempts":1,
+                    "suggestions":[
+                        {"locatorExpr":"getByRole('button', { name: 'Sign in' })","confidence":0.95,"reason":"role+name","verified":true}
+                    ]
+                },
+                {
+                    "file":"tests/tpl.spec.ts",
+                    "line":9,
+                    "testTitle":"template literal",
+                    "originalLocator":"locator(`#old`)",
+                    "verified":true,
+                    "verifiedLocator":"getByText(`hello ``` world`)",
+                    "verifiedAfterLine":"  await page.getByText(`hello ``` world`).click();",
+                    "suggestions":[
+                        {"locatorExpr":"getByText(`hello ``` world`)","confidence":0.91,"reason":"text","verified":true}
+                    ]
+                },
+                {
+                    "file":"tests/no-after-line.spec.ts",
+                    "line":12,
+                    "testTitle":"missing source line",
+                    "originalLocator":"locator('#old-frag')",
+                    "verified":true,
+                    "verifiedLocator":"getByTestId('new-frag')",
+                    "suggestions":[
+                        {"locatorExpr":"getByTestId('new-frag')","confidence":0.93,"reason":"testid","verified":true}
+                    ]
+                },
+                {
+                    "file":"tests/offline.spec.ts",
+                    "line":42,
+                    "testTitle":"unverified",
+                    "originalLocator":"locator('#legacy')",
+                    "suggestions":[
+                        {"locatorExpr":"getByTestId('legacy-btn')","confidence":0.84,"reason":"testid"}
+                    ]
+                }
+            ]}"#,
+        )
+        .unwrap();
+
+        let report = build_ci_summary(&CiSummaryOpts {
+            results_dir: dir.clone(),
+            base: None,
+            title: Some("Verified Heal PR".to_string()),
+            json: false,
+            markdown: true,
+            out: None,
+            step_summary: false,
+            fail_on_regression: false,
+        })
+        .unwrap();
+
+        assert_eq!(report.heal.entries, 4);
+        assert_eq!(report.heal.verified_entries, 3);
+        assert!(report.heal.items[0].verified);
+        assert_eq!(report.heal.items[0].line, 18);
+        assert_eq!(report.heal.items[0].end_line, 18);
+        // Verified entry without verifiedAfterLine & without readable workspace spec MUST NOT emit partial-line fragment!
+        assert!(report.heal.items[2].verified);
+        assert!(report.heal.items[2].suggested_line.is_none());
+        assert!(!report.heal.items[3].verified);
+        assert!(report.heal.items[3].suggested_line.is_none());
+
+        let md = render_ci_summary_markdown(&report);
+        assert!(
+            md.contains("**[Verified PASS]** `tests/auth.spec.ts` (`L18-L18`)"),
+            "missing verified badge and 1-based line range:\n{md}"
+        );
+        assert!(
+            md.contains("```suggestion\n  await page.getByRole('button', { name: 'Sign in' }).click();\n```"),
+            "missing GitHub suggestion fenced block:\n{md}"
+        );
+        // Triple backticks inside suggested line must escalate outer fence to 4 backticks!
+        assert!(
+            md.contains("````suggestion\n  await page.getByText(`hello ``` world`).click();\n````"),
+            "backtick run inside suggested code must escalate fence length:\n{md}"
+        );
+        // Verified entry without full line must still render badge but NOT emit partial locator fence!
+        assert!(md.contains("**[Verified PASS]** `tests/no-after-line.spec.ts` (`L12-L12`)"));
+        assert!(!md.contains("```suggestion\ngetByTestId('new-frag')"));
+        // Unverified offline suggestion must NOT emit a suggestion commit block and must show [Unverified].
+        assert!(
+            md.contains("**[Unverified]** `tests/offline.spec.ts` (`L42-L42`)"),
+            "missing unverified badge:\n{md}"
+        );
+        assert!(
+            !md.contains("```suggestion\ngetByTestId('legacy-btn')"),
+            "unverified suggestion must not emit GitHub commit suggestion block:\n{md}"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

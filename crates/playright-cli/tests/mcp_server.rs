@@ -308,8 +308,8 @@ fn mcp_stdio_initialize_tools_list_and_multi_session_tabs() {
         .expect("tools/list must return an array");
     assert_eq!(
         tools.len(),
-        23,
-        "expected 23 MCP v2 tools, got {}",
+        26,
+        "expected 26 MCP v2 tools, got {}",
         tools.len()
     );
     let tool_names: Vec<&str> = tools
@@ -340,6 +340,9 @@ fn mcp_stdio_initialize_tools_list_and_multi_session_tabs() {
         "browser_ai_prompt",
         "browser_session_pin",
         "browser_wait_for",
+        "test_run",
+        "test_get_failure_capsule",
+        "test_heal_and_verify",
     ] {
         assert!(
             tool_names.contains(&required),
@@ -587,4 +590,133 @@ fn mcp_v2_batch_audit_export_test_ai_prompt_pin_wait_for_and_security() {
 
     let status = client.close_and_wait();
     assert!(status.success(), "playright mcp should exit 0 on stdio EOF");
+}
+
+#[test]
+fn mcp_stdio_failure_capsule_redacts_secrets_and_blocks_traversal_without_browser() {
+    let env = McpTestEnv::new("capsule-stdio");
+    let ws_dir = env.runtime_dir.join("workspace");
+    std::fs::create_dir_all(ws_dir.join("tests")).unwrap();
+    std::fs::create_dir_all(ws_dir.join("test-results")).unwrap();
+    std::fs::create_dir_all(ws_dir.join("trials/app/.auth")).unwrap();
+    std::fs::write(
+        ws_dir.join("trials/app/.auth/admin.json"),
+        "{\"cookie\":\"auth_vault_secret\"}",
+    )
+    .unwrap();
+
+    let bearer = concat!("tok_live_", "McpStdioSecret987");
+    let cookie = concat!("session=", "McpCookieSecret654");
+    let spec_path = ws_dir.join("tests/order.spec.ts");
+    std::fs::write(
+        &spec_path,
+        format!(
+            "import {{ test }} from '@crewkit/playright';\n\
+             test('places order', async ({{ page }}) => {{\n\
+               await page.goto('https://shop.example.com?token={bearer}');\n\
+               await page.getByRole('button', {{ name: 'Buy' }}).click();\n\
+             }});\n"
+        ),
+    )
+    .unwrap();
+
+    let results_payload = json!({
+        "stats": { "passed": 0, "failed": 1, "skipped": 0, "interrupted": 0, "durationMs": 55 },
+        "tests": [{
+            "type": "test_result",
+            "file": spec_path.to_string_lossy(),
+            "line": 2,
+            "title": "places order",
+            "titlePath": ["Order", "places order"],
+            "projectName": "chromium",
+            "engine": "chromium",
+            "status": "failed",
+            "durationMs": 55,
+            "errorMessage": format!("Authorization: Bearer {bearer}\nCookie: {cookie}; a=1\n    at {}:4:14", spec_path.display()),
+            "errorLocation": format!("{}:4:14", spec_path.display()),
+            "locator": "getByRole('button', { name: 'Buy' })",
+            "nearMatches": [{
+                "ref_id": 1,
+                "role": "button",
+                "name": "Buy Now",
+                "test_id": "buy-now"
+            }],
+            "telemetryEvents": [{
+                "timestamp_ms": 40,
+                "kind": {
+                    "type": "http_failure",
+                    "status": 500,
+                    "method": "POST",
+                    "url": format!("https://shop.example.com/api/order?api_key={bearer}")
+                }
+            }]
+        }]
+    });
+    std::fs::write(
+        ws_dir.join("test-results/results.json"),
+        serde_json::to_string_pretty(&results_payload).unwrap(),
+    )
+    .unwrap();
+
+    let mut cmd = StdCommand::new(McpTestEnv::bin());
+    cmd.arg("mcp")
+        .arg("--stdio")
+        .current_dir(&ws_dir)
+        .env("PLAYRIGHT_RUNTIME_DIR", env.runtime_dir.join(".rt"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = cmd.spawn().expect("spawn playright mcp --stdio");
+    let stdin = child.stdin.take().unwrap();
+    let stdout = BufReader::new(child.stdout.take().unwrap());
+    let mut client = McpClient {
+        child,
+        stdin: Some(stdin),
+        stdout,
+        next_id: 1,
+    };
+
+    let _ = client.request(
+        "initialize",
+        json!({
+            "protocolVersion": "2025-03-26",
+            "capabilities": {},
+            "clientInfo": { "name": "capsule-test", "version": "1.0" }
+        }),
+    );
+
+    // Path traversal & .auth access must be rejected
+    client.call_tool_expect_error(
+        "test_get_failure_capsule",
+        json!({ "results_dir": "../outside" }),
+    );
+    client.call_tool_expect_error(
+        "test_get_failure_capsule",
+        json!({ "spec": "trials/app/.auth/admin.json" }),
+    );
+    client.call_tool_expect_error(
+        "test_run",
+        json!({ "spec": "--option-injection" }),
+    );
+
+    let cap = client.call_tool_json(
+        "test_get_failure_capsule",
+        json!({ "spec": "tests/order.spec.ts" }),
+    );
+    assert_eq!(cap["redacted"], true);
+    assert_eq!(cap["spec"], "tests/order.spec.ts");
+    assert_eq!(cap["line"], 4);
+    assert!(!cap["heal_suggestions"].as_array().unwrap().is_empty());
+    assert_eq!(cap["flake_diagnosis"]["category"], "network");
+
+    let raw_cap = serde_json::to_string(&cap).unwrap();
+    assert!(!raw_cap.contains("McpStdioSecret987"), "leaked bearer: {raw_cap}");
+    assert!(!raw_cap.contains("McpCookieSecret654"), "leaked cookie: {raw_cap}");
+    assert!(
+        !env.runtime_dir.join(".rt/playrightd.sock").exists(),
+        "offline capsule inspection must not boot playrightd"
+    );
+
+    let status = client.close_and_wait();
+    assert!(status.success());
 }
