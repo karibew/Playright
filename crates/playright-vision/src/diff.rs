@@ -134,14 +134,14 @@ pub fn diff_rgba_slices(
             continue;
         }
 
-        for (x, ((e, a), d)) in exp_row
-            .chunks_exact(4)
-            .zip(act_row.chunks_exact(4))
-            .zip(diff_row.chunks_exact_mut(4))
+        for (x, ((&e_px, &a_px), d)) in exp_row
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(act_row.as_chunks::<4>().0.iter())
+            .zip(diff_row.as_chunks_mut::<4>().0.iter_mut())
             .enumerate()
         {
-            let e_px = [e[0], e[1], e[2], e[3]];
-            let a_px = [a[0], a[1], a[2], a[3]];
             // Exact 4-byte pixel equality fast-path skips YIQ + 3x3 AA check completely.
             if u32::from_ne_bytes(e_px) == u32::from_ne_bytes(a_px) {
                 d[0] = a_px[0] / 3;
@@ -155,10 +155,10 @@ pub fn diff_rgba_slices(
                     && (is_antialiased_slice(expected_rgba, actual_rgba, w, h, x, y)
                         || is_antialiased_slice(actual_rgba, expected_rgba, w, h, x, y))
                 {
-                    d.copy_from_slice(&AA_MARKER_PIXEL);
+                    *d = AA_MARKER_PIXEL;
                 } else {
                     diff_pixels += 1;
-                    d.copy_from_slice(&DIFF_MARKER_PIXEL);
+                    *d = DIFF_MARKER_PIXEL;
                 }
             } else {
                 d[0] = a_px[0] / 3;
@@ -211,7 +211,12 @@ pub(crate) fn diff_rgba_images(
 
 #[inline]
 fn dim_row(actual_row: &[u8], diff_row: &mut [u8]) {
-    for (a, d) in actual_row.chunks_exact(4).zip(diff_row.chunks_exact_mut(4)) {
+    for (a, d) in actual_row
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(diff_row.as_chunks_mut::<4>().0.iter_mut())
+    {
         d[0] = a[0] / 3;
         d[1] = a[1] / 3;
         d[2] = a[2] / 3;
