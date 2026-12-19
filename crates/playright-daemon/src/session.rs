@@ -185,6 +185,7 @@ pub struct SessionMetaSnapshot {
 pub struct SessionFastHandle {
     pub meta: Arc<StdRwLock<SessionMetaSnapshot>>,
     pub telemetry: Arc<Mutex<TelemetryBuffer>>,
+    pub flight_recorder: crate::flight_recorder::FlightRecorderHandle,
 }
 
 pub struct SessionEntry {
@@ -241,6 +242,7 @@ pub struct SessionEntry {
     pub batch_explicit_nav: bool,
     pub last_elements: Vec<InteractiveElementRaw>,
     pub telemetry: Arc<Mutex<TelemetryBuffer>>,
+    pub flight_recorder: crate::flight_recorder::FlightRecorderHandle,
     pub meta: Arc<StdRwLock<SessionMetaSnapshot>>,
     pub action_log: Vec<ActionLogEntry>,
     pub frame_counter: u64,
@@ -320,6 +322,8 @@ impl SessionEntry {
             auth_profile: None,
             last_frame_path: None,
         }));
+        let flight_recorder =
+            crate::flight_recorder::FlightRecorderHandle::new_inactive(&session_id);
         Self {
             hibernated_file: retention::checkpoint(paths, &session_id),
             session_id,
@@ -357,6 +361,7 @@ impl SessionEntry {
             batch_explicit_nav: false,
             last_elements: Vec::new(),
             telemetry: Arc::new(Mutex::new(TelemetryBuffer::new())),
+            flight_recorder,
             meta,
             action_log: Vec::new(),
             frame_counter: 0,
@@ -374,6 +379,7 @@ impl SessionEntry {
         SessionFastHandle {
             meta: Arc::clone(&self.meta),
             telemetry: Arc::clone(&self.telemetry),
+            flight_recorder: self.flight_recorder.clone(),
         }
     }
 
@@ -396,6 +402,14 @@ impl SessionEntry {
     }
 
     pub fn record_action(&mut self, kind: RecordedActionKind, url_before: String, url_after: String) {
+        if matches!(
+            kind,
+            RecordedActionKind::Fill { secret: true, .. }
+                | RecordedActionKind::Type { secret: true, .. }
+                | RecordedActionKind::Select { secret: true, .. }
+        ) {
+            self.flight_recorder.mark_current_action_secret();
+        }
         if !self.session_id.starts_with("test-") {
             self.action_log.push(ActionLogEntry {
                 kind,
@@ -975,6 +989,11 @@ impl DaemonState {
             // Non-blocking try_lock guarantees no deadlock if a caller already holds `entry` lock;
             // callers re-check `live.engine_epoch != self.engine_epoch_for(...)` when re-entering.
             let Ok(mut entry) = arc.try_lock() else {
+                if let Some(fast) = self.fast_sessions.read().await.get(&sid) {
+                    if fast.meta.read().is_ok_and(|m| m.engine == kind) {
+                        fast.flight_recorder.evict_on_hibernation();
+                    }
+                }
                 self.route_pages.write().await.remove(&sid);
                 self.route_contexts.write().await.remove(&sid);
                 continue;
@@ -986,6 +1005,7 @@ impl DaemonState {
                 self.route_pages.write().await.remove(&sid);
                 self.route_contexts.write().await.remove(&sid);
                 entry.state = TabLifecycleState::Cold;
+                entry.flight_recorder.evict_on_hibernation();
                 entry.sync_meta();
             }
         }
@@ -1236,12 +1256,14 @@ impl DaemonState {
         self.route_pages.write().await.remove(&entry.session_id);
         self.route_contexts.write().await.remove(&entry.session_id);
         entry.state = TabLifecycleState::Cold;
+        entry.flight_recorder.evict_on_hibernation();
         entry.sync_meta();
     }
 
     pub async fn spawn_live_handles(
         ctx: Arc<dyn EngineContext>,
         telemetry: Arc<Mutex<TelemetryBuffer>>,
+        flight_recorder: crate::flight_recorder::FlightRecorderHandle,
         engine_epoch: u64,
     ) -> Result<LiveSessionHandles, CodedAppError> {
         let page: Arc<dyn EnginePage> = Arc::from(
@@ -1255,18 +1277,22 @@ impl DaemonState {
             loop {
                 match rx.recv().await {
                     Ok(EngineRawEvent::Telemetry(kind)) => {
+                        flight_recorder.record_telemetry(&kind);
                         tel.lock().await.push(kind);
                     }
                     Ok(EngineRawEvent::FrameNavigated { url }) => {
+                        flight_recorder.record_frame_navigated(&url);
                         tel.lock().await.current_url = Some(url);
                     }
                     Ok(EngineRawEvent::TargetCrashed { reason }) => {
-                        let mut guard = tel.lock().await;
-                        guard.crashed = true;
-                        guard.push(TelemetryEventKind::UncaughtError {
+                        let crash_ev = TelemetryEventKind::UncaughtError {
                             message: format!("Target crashed: {reason}"),
                             frame_origin: None,
-                        });
+                        };
+                        flight_recorder.record_telemetry(&crash_ev);
+                        let mut guard = tel.lock().await;
+                        guard.crashed = true;
+                        guard.push(crash_ev);
                     }
                     // Navigation signals serve input actions' barriers only.
                     Ok(
@@ -1398,15 +1424,18 @@ impl DaemonState {
         entry.javascript_enabled = javascript_enabled;
         entry.record_video = record_video.clone();
 
+        entry.flight_recorder.activate(&child_sid, engine, &entry.viewport);
         let live = match Self::spawn_live_handles(
             Arc::clone(&ctx_arc),
             entry.telemetry.clone(),
+            entry.flight_recorder.clone(),
             engine_epoch,
         )
         .await
         {
             Ok(l) => l,
             Err(e) => {
+                entry.flight_recorder.evict_on_hibernation();
                 drop(entry);
                 drop(cap_guard);
                 let _ = ctx_arc.dispose().await;
@@ -1486,6 +1515,7 @@ impl DaemonState {
                     self.route_pages.write().await.remove(&entry.session_id);
                     self.route_contexts.write().await.remove(&entry.session_id);
                     entry.state = TabLifecycleState::Cold;
+                    entry.flight_recorder.evict_on_hibernation();
                     // Capacity checks read the shared metadata: this session is not hot anymore.
                     entry.sync_meta();
                 }
@@ -1509,6 +1539,7 @@ impl DaemonState {
                 self.route_pages.write().await.remove(&entry.session_id);
                 self.route_contexts.write().await.remove(&entry.session_id);
                 entry.state = TabLifecycleState::Cold;
+                entry.flight_recorder.evict_on_hibernation();
                 entry.sync_meta();
             }
         }
@@ -1518,6 +1549,11 @@ impl DaemonState {
                 let _ = live.page.set_lifecycle_state(LifecycleState::Active).await;
                 entry.state = TabLifecycleState::Hot;
             }
+            entry.flight_recorder.activate(
+                &entry.session_id,
+                entry.engine_kind,
+                &entry.viewport,
+            );
             if let Some(vp) = override_viewport {
                 let _ = live.page.set_viewport(vp.clone()).await;
             }
@@ -1600,12 +1636,25 @@ impl DaemonState {
         }
 
         let ctx_arc: Arc<dyn EngineContext> = Arc::from(ctx);
-        let live = Self::spawn_live_handles(
+        entry.flight_recorder.activate(
+            &entry.session_id,
+            entry.engine_kind,
+            &entry.viewport,
+        );
+        let live = match Self::spawn_live_handles(
             Arc::clone(&ctx_arc),
             entry.telemetry.clone(),
+            entry.flight_recorder.clone(),
             engine_epoch,
         )
-        .await?;
+        .await
+        {
+            Ok(l) => l,
+            Err(e) => {
+                entry.flight_recorder.evict_on_hibernation();
+                return Err(e);
+            }
+        };
         self.route_pages
             .write()
             .await
@@ -1723,6 +1772,13 @@ impl DaemonState {
                 width: item.width,
                 height: item.height,
             });
+        }
+        if entry.flight_recorder.is_active() {
+            if let Some(aria) = crate::flight_recorder::summarize_elements_as_aria(&raw) {
+                entry
+                    .flight_recorder
+                    .record_snapshot(&entry.url, None, Some(&aria));
+            }
         }
         entry.last_elements = raw;
         Ok(summaries)
@@ -1856,6 +1912,12 @@ impl DaemonState {
             entry.last_frame_w = Some(annotated.width);
             entry.last_frame_h = Some(annotated.height);
             entry.last_frame_bytes = Some(annotated.webp_bytes.len() as u64);
+            entry.flight_recorder.record_keyframe(
+                &annotated.webp_bytes,
+                annotated.width,
+                annotated.height,
+                None,
+            );
         }
 
         entry.sync_meta();
@@ -1909,6 +1971,12 @@ impl DaemonState {
         entry.last_frame_w = Some(encoded.width);
         entry.last_frame_h = Some(encoded.height);
         entry.last_frame_bytes = Some(encoded.webp_bytes.len() as u64);
+        entry.flight_recorder.record_keyframe(
+            &encoded.webp_bytes,
+            encoded.width,
+            encoded.height,
+            None,
+        );
         entry.sync_meta();
         Some(path)
     }
@@ -2739,6 +2807,7 @@ impl DaemonState {
                     live._event_task.abort();
                     let _ = live.context.dispose().await;
                 }
+                entry.flight_recorder.evict_on_hibernation();
                 retention::consume_checkpoint(&self.paths, &mut entry);
                 retention::close_frames(&self.paths, target_id);
                 drop(entry);
@@ -3018,6 +3087,7 @@ impl DaemonState {
                     live._event_task.abort();
                     let _ = live.context.dispose().await;
                 }
+                entry.flight_recorder.evict_on_hibernation();
                 retention::consume_checkpoint(&self.paths, &mut entry);
                 retention::close_frames(&self.paths, &entry.session_id);
             } else if entry.live.is_some() {
@@ -3100,6 +3170,7 @@ pub async fn sweeper_loop(state: Arc<DaemonState>) {
                 if let Some(ref live) = entry.live {
                     let _ = live.page.set_lifecycle_state(LifecycleState::Frozen).await;
                     entry.state = TabLifecycleState::Frozen;
+                    entry.flight_recorder.evict_on_hibernation();
                     entry.sync_meta();
                     debug!("Froze idle session '{}'", entry.session_id);
                 }
