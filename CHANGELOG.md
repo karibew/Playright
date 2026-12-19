@@ -6,6 +6,24 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+### Added
+- **Playwright Parity Waves 1–4 — SDK & Runner APIs (`#172`–`#220`, PRs `#186`, `#193`, `#208`, `#216`, `#221`)**:
+  - Top-level `request` (`APIRequest`), `export default test`, and `chromium`/`webkit`/`firefox`/`errors`/`TimeoutError` exports from `@playwright/test` / `@crewkit/playright` (`#172`, `#200`, `#217`).
+  - Structured argument serialization (`RegExp`, `Date`, `URL`, `Map`, `Set`, `BigInt`, `NaN`, `±Infinity`, `-0`, `undefined`, `Uint8Array`, `Error`) in `evaluate`, `waitForFunction`, and `addInitScript` (`#173`).
+  - `locator.page()`, `locator.type()`, `locator.dispatchEvent()` (iframe realm-safe), `request.isNavigationRequest()`, `response.headerValues()`, `page.touchscreen.tap()`, `expect(promise).resolves`/`.rejects`, and `expect(locator).toContainClass()` (`#187`, `#191`, `#195`, `#198`, `#199`, `#203`, `#204`, `#211`).
+  - `Page` EventEmitter aliases (`addListener`, `removeListener`, `removeAllListeners`), non-strict `Page`/`Frame` selector-shorthand methods, Playwright selector engine desugaring (`>>`, `:nth-match`, `:has-text`, `:text`, `:text-is`, `text=/regex/`, `nth=`, `id=`, `data-testid=`), and Shadow DOM piercing for `$`/`$$`/`waitForSelector` (`#175`, `#180`, `#182`, `#196`).
+  - Suite/describe-level `test.skip(...)`, `test.fixme(...)`, and `test.fail(...)` variants; custom/option/overridden fixtures inside `beforeAll`/`afterAll` with LIFO teardown; standard `<spec>-snapshots/` fallback in `testInfo.snapshotPath`; percentage `workers` (`"50%"`), `-c` config flag alias, and extended `webServer` (`url`, `port`, `cwd`, `wait`) + default `use.baseURL` derivation (`#174`, `#192`, `#201`, `#206`, `#209`, `#213`, `#214`, `#218`, `#220`).
+
+### Fixed
+- **Chromium CDP, Tracing & Engine Reliability (`#168`–`#170`, PR `#171`)**: focus `locator.press` targets without pointer scrolling or double-clicking (`#168`); preserve mouse clicks in touch-enabled Chromium contexts (`#169`); avoid recursive locator descriptions and encode Chromium viewport trace frames directly as JPEG (`#170`); scan only incoming pipe bytes when framing large CDP response bodies; recognize native `<label>` click forwarding; deliver `page` events before polling for additional popups; and avoid document probes after a no-wait keyboard press.
+- **Battle-Test Parity & Actionability Fixes (`#176`–`#190`, `#197`, `#202`, `#205`, `#210`, `#212`, `#215`, `#219`, PRs `#186`, `#193`, `#208`, `#216`, `#221`)**:
+  - Non-blocking `waitForURL`/`waitForNavigation` polling (eliminating daemon deadlocks), bounded query timeouts, and `waitUntil: 'commit'` handling (`#178`); treat `beforeunload` dialog opening/dismissal as navigation end so `click()` never stalls for 5s (`#202`).
+  - `LocatorMode::Attached` for hidden `<input type="file">` in `setInputFiles()` (`#190`), `LocatorMode::Hover` allowing hover on disabled elements (`#205`), `LocatorMode::Keyboard` preserving text selection in `pressSequentially()` (`#188`), `locator.waitFor()` defaulting to `actionTimeout`/test timeout (`#189`), and `locator.boundingBox()` auto-waiting for visible non-zero layout (`#210`).
+  - Full US-layout `key`/`code`/`virtualKeyCode` dispatch in `type_text` (`#197`) and macOS `Input.dispatchKeyEvent` editing commands with Ctrl/Meta text suppression (`#184`).
+  - Exclude `<head>`/`<template>`/`<title>` from `getByText()` (`#181`), match direct root text in chained `getByText()` (`#212`), support `<label>`-associated checkbox fallback in `__prIsChecked` (`#183`), coerce numeric strings in `locator.nth()` (`#176`), retain synchronous matchers on `expect(locator)`/`expect(page)` (`#177`), surface spec load errors in `playright test --list` (`#179`), preserve multi-line `pageerror` messages up to 4096 chars (`#215`), and prevent cascading `afterAll` errors from crashing workers when `beforeAll` already failed (`#219`).
+- **Concurrent Runner Startup (`#185`, PR `#194`)**: make `PLAYRIGHT_RUNTIME_DIR` SDK symlink and Bun preload setup atomic via unique temp files + `rename`, eliminating `EEXIST` races when launching concurrent `playright test` processes.
+- **Node.js `build.mjs` Fallback & Migration Hygiene (`#253`, `#259`)**: recursively walk nested `packages/test/src/` subdirectories (such as `src/audits/*.ts`) in `compileViaNodeStrip()` and clean nested `.js` files/empty dirs in `packages/test/scripts/build.mjs`, and remove the stale `context.tracing.` unsupported warning from `crates/playright-cli/src/init_cmd.rs`.
+
 ## [1.4.0] - 2026-12-15
 
 ### Added

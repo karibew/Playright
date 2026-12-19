@@ -10,12 +10,22 @@ const pkgRoot = path.resolve(__dirname, '..');
 const srcDir = path.join(pkgRoot, 'src');
 const distDir = path.join(pkgRoot, 'dist');
 
-fs.mkdirSync(distDir, { recursive: true });
-for (const entry of fs.readdirSync(distDir)) {
-  if (entry.endsWith('.js')) {
-    fs.unlinkSync(path.join(distDir, entry));
+function cleanDistJs(dir) {
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const fullPath = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      cleanDistJs(fullPath);
+      if (fs.readdirSync(fullPath).length === 0) {
+        fs.rmdirSync(fullPath);
+      }
+    } else if (entry.isFile() && entry.name.endsWith('.js')) {
+      fs.unlinkSync(fullPath);
+    }
   }
 }
+
+fs.mkdirSync(distDir, { recursive: true });
+cleanDistJs(distDir);
 
 function findBunBinary() {
   if (process.env.BUN_BIN) {
@@ -44,14 +54,20 @@ function bundleWithBun(bunBin, entryFile, outFile) {
   }
 }
 
-function compileViaNodeStrip() {
-  for (const name of fs.readdirSync(srcDir)) {
-    if (!name.endsWith('.ts')) continue;
-    const raw = fs.readFileSync(path.join(srcDir, name), 'utf8');
+function compileViaNodeStrip(currentSrc = srcDir, currentDist = distDir) {
+  fs.mkdirSync(currentDist, { recursive: true });
+  for (const entry of fs.readdirSync(currentSrc, { withFileTypes: true })) {
+    const srcPath = path.join(currentSrc, entry.name);
+    if (entry.isDirectory()) {
+      compileViaNodeStrip(srcPath, path.join(currentDist, entry.name));
+      continue;
+    }
+    if (!entry.isFile() || !entry.name.endsWith('.ts')) continue;
+    const raw = fs.readFileSync(srcPath, 'utf8');
     const js = stripTypeScriptTypes(raw, { mode: 'strip' })
       .replace(/(['"])(\.\.?\/[^'"]+)\.ts\1/g, '$1$2.js$1');
-    const outName = name.replace(/\.ts$/, '.js');
-    fs.writeFileSync(path.join(distDir, outName), js, 'utf8');
+    const outName = entry.name.replace(/\.ts$/, '.js');
+    fs.writeFileSync(path.join(currentDist, outName), js, 'utf8');
   }
 }
 
