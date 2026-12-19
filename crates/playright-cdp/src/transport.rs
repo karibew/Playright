@@ -123,6 +123,7 @@ struct SessionSubscribers {
 
 #[derive(Default)]
 struct DemuxInner {
+    closed: bool,
     sessions: HashMap<String, SessionSubscribers>,
     unsubscribed_order: VecDeque<String>,
     browser_subscribers: Vec<mpsc::UnboundedSender<CdpEvent>>,
@@ -164,7 +165,7 @@ fn fan_out_event(subscribers: &mut Vec<mpsc::UnboundedSender<CdpEvent>>, ev: Cdp
 
 impl CdpEventDemux {
     fn ensure_pre_registered_locked(inner: &mut DemuxInner, session_id: &str) {
-        if session_id.is_empty() || inner.sessions.contains_key(session_id) {
+        if inner.closed || session_id.is_empty() || inner.sessions.contains_key(session_id) {
             return;
         }
         while inner.unsubscribed_order.len() >= MAX_UNSUBSCRIBED_SESSIONS {
@@ -193,6 +194,9 @@ impl CdpEventDemux {
     pub(crate) fn subscribe_session(&self, session_id: &str) -> mpsc::UnboundedReceiver<CdpEvent> {
         let (tx, rx) = mpsc::unbounded_channel();
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.closed {
+            return rx;
+        }
         let bucket = inner
             .sessions
             .entry(session_id.to_string())
@@ -211,6 +215,9 @@ impl CdpEventDemux {
     pub(crate) fn subscribe_browser(&self) -> mpsc::UnboundedReceiver<CdpEvent> {
         let (tx, rx) = mpsc::unbounded_channel();
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.closed {
+            return rx;
+        }
         inner
             .browser_subscribers
             .retain(|existing| !existing.is_closed());
@@ -225,6 +232,7 @@ impl CdpEventDemux {
 
     pub(crate) fn close_all(&self) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.closed = true;
         inner.sessions.clear();
         inner.unsubscribed_order.clear();
         inner.browser_subscribers.clear();
@@ -238,6 +246,9 @@ impl CdpEventDemux {
 
     pub(crate) fn route_event(&self, ev: CdpEvent) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.closed {
+            return;
+        }
 
         if ev.method == "Target.attachedToTarget"
             && ev.params["targetInfo"]["type"].as_str() != Some("worker")
@@ -734,7 +745,7 @@ impl CdpConnection {
     }
 
     pub async fn shutdown(&self) {
-        self.alive.store(false, Ordering::Relaxed);
+        self.alive.store(false, Ordering::Release);
         if let Some(mut child) = self.child.lock().await.take() {
             let _ = child.kill();
             let _ = tokio::task::spawn_blocking(move || {
@@ -748,7 +759,7 @@ impl CdpConnection {
 
 impl Drop for CdpConnection {
     fn drop(&mut self) {
-        self.alive.store(false, Ordering::Relaxed);
+        self.alive.store(false, Ordering::Release);
         self.demux.close_all();
         if let Ok(mut guard) = self.child.try_lock() {
             if let Some(mut child) = guard.take() {
@@ -772,7 +783,7 @@ async fn writer_loop(
             let mut guard = match write_fd.writable().await {
                 Ok(g) => g,
                 Err(_) => {
-                    alive.store(false, Ordering::Relaxed);
+                    alive.store(false, Ordering::Release);
                     fail_all_pending(&pending, &demux).await;
                     return;
                 }
@@ -795,7 +806,7 @@ async fn writer_loop(
                     guard.clear_ready();
                 } else {
                     warn!("CDP pipe write failed: {err}");
-                    alive.store(false, Ordering::Relaxed);
+                    alive.store(false, Ordering::Release);
                     fail_all_pending(&pending, &demux).await;
                     return;
                 }
@@ -842,7 +853,7 @@ async fn reader_loop(
                 buf.extend_from_slice(unread);
             } else if n == 0 {
                 debug!("CDP pipe reached EOF");
-                alive.store(false, Ordering::Relaxed);
+                alive.store(false, Ordering::Release);
                 fail_all_pending(&pending, &demux).await;
                 return;
             } else {
@@ -855,13 +866,13 @@ async fn reader_loop(
                     break;
                 }
                 warn!("CDP pipe read error: {err}");
-                alive.store(false, Ordering::Relaxed);
+                alive.store(false, Ordering::Release);
                 fail_all_pending(&pending, &demux).await;
                 return;
             }
         }
     }
-    alive.store(false, Ordering::Relaxed);
+    alive.store(false, Ordering::Release);
     fail_all_pending(&pending, &demux).await;
 }
 
@@ -1134,5 +1145,39 @@ mod tests {
         assert!(cap_before <= MAX_RETAINED_READ_BUF_CAP);
         reset_frame_buffer(&mut buf);
         assert_eq!(buf.capacity(), cap_before);
+    }
+
+    #[test]
+    fn subscribe_after_close_all_returns_disconnected_without_leaking() {
+        let demux = CdpEventDemux::default();
+        let mut pre_sess = demux.subscribe_session("s1");
+        let mut pre_browser = demux.subscribe_browser();
+        assert_eq!(demux.tracked_session_count(), 1);
+
+        demux.close_all();
+        assert_eq!(demux.tracked_session_count(), 0);
+        assert!(matches!(
+            pre_sess.try_recv(),
+            Err(mpsc::error::TryRecvError::Disconnected)
+        ));
+        assert!(matches!(
+            pre_browser.try_recv(),
+            Err(mpsc::error::TryRecvError::Disconnected)
+        ));
+
+        // Late subscriptions and pre-registrations after `close_all` must immediately
+        // return disconnected receivers and insert zero entries into `DemuxInner`.
+        demux.pre_register_session("s2");
+        let mut late_sess = demux.subscribe_session("s2");
+        let mut late_browser = demux.subscribe_browser();
+        assert!(matches!(
+            late_sess.try_recv(),
+            Err(mpsc::error::TryRecvError::Disconnected)
+        ));
+        assert!(matches!(
+            late_browser.try_recv(),
+            Err(mpsc::error::TryRecvError::Disconnected)
+        ));
+        assert_eq!(demux.tracked_session_count(), 0);
     }
 }
