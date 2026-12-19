@@ -627,30 +627,22 @@ fn resolve_verified_suggested_line(
     {
         after.clone()
     } else if let Some(ws) = workspace_root {
-        if let Ok(spec_path) = validate_workspace_spec_path(ws, &entry.file) {
-            if let Ok(bytes) = read_bounded_file(&spec_path) {
-                if let Ok(content) = String::from_utf8(bytes) {
-                    let lines: Vec<&str> = content
-                        .split('\n')
-                        .map(|l| l.strip_suffix('\r').unwrap_or(l))
-                        .collect();
-                    let idx = entry.line.saturating_sub(1) as usize;
-                    if entry.line >= 1 && idx < lines.len() {
-                        if let Ok((_, rewritten)) = rewrite_locator_on_line(
-                            lines[idx],
-                            &entry.original_locator,
-                            chosen_locator,
-                        ) {
-                            let redacted = redact_ai_prompt_secrets(&rewritten);
-                            return (!contains_redacted_placeholder(&redacted)).then_some(redacted);
-                        }
-                    }
-                }
-            }
+        let spec_path = validate_workspace_spec_path(ws, &entry.file).ok()?;
+        let bytes = read_bounded_file(&spec_path).ok()?;
+        let content = String::from_utf8(bytes).ok()?;
+        let lines: Vec<&str> = content
+            .split('\n')
+            .map(|l| l.strip_suffix('\r').unwrap_or(l))
+            .collect();
+        let idx = entry.line.saturating_sub(1) as usize;
+        if entry.line < 1 || idx >= lines.len() {
+            return None;
         }
-        chosen_locator.replace(['\r', '\n'], " ")
+        let (_, rewritten) =
+            rewrite_locator_on_line(lines[idx], &entry.original_locator, chosen_locator).ok()?;
+        rewritten
     } else {
-        chosen_locator.replace(['\r', '\n'], " ")
+        return None;
     };
 
     let cleaned = redact_ai_prompt_secrets(&raw_candidate.replace(['\r', '\n'], " "));
@@ -1407,6 +1399,17 @@ mod tests {
                     ]
                 },
                 {
+                    "file":"tests/no-after-line.spec.ts",
+                    "line":12,
+                    "testTitle":"missing source line",
+                    "originalLocator":"locator('#old-frag')",
+                    "verified":true,
+                    "verifiedLocator":"getByTestId('new-frag')",
+                    "suggestions":[
+                        {"locatorExpr":"getByTestId('new-frag')","confidence":0.93,"reason":"testid","verified":true}
+                    ]
+                },
+                {
                     "file":"tests/offline.spec.ts",
                     "line":42,
                     "testTitle":"unverified",
@@ -1431,13 +1434,16 @@ mod tests {
         })
         .unwrap();
 
-        assert_eq!(report.heal.entries, 3);
-        assert_eq!(report.heal.verified_entries, 2);
+        assert_eq!(report.heal.entries, 4);
+        assert_eq!(report.heal.verified_entries, 3);
         assert!(report.heal.items[0].verified);
         assert_eq!(report.heal.items[0].line, 18);
         assert_eq!(report.heal.items[0].end_line, 18);
-        assert!(!report.heal.items[2].verified);
+        // Verified entry without verifiedAfterLine & without readable workspace spec MUST NOT emit partial-line fragment!
+        assert!(report.heal.items[2].verified);
         assert!(report.heal.items[2].suggested_line.is_none());
+        assert!(!report.heal.items[3].verified);
+        assert!(report.heal.items[3].suggested_line.is_none());
 
         let md = render_ci_summary_markdown(&report);
         assert!(
@@ -1453,6 +1459,9 @@ mod tests {
             md.contains("````suggestion\n  await page.getByText(`hello ``` world`).click();\n````"),
             "backtick run inside suggested code must escalate fence length:\n{md}"
         );
+        // Verified entry without full line must still render badge but NOT emit partial locator fence!
+        assert!(md.contains("**[Verified PASS]** `tests/no-after-line.spec.ts` (`L12-L12`)"));
+        assert!(!md.contains("```suggestion\ngetByTestId('new-frag')"));
         // Unverified offline suggestion must NOT emit a suggestion commit block and must show [Unverified].
         assert!(
             md.contains("**[Unverified]** `tests/offline.spec.ts` (`L42-L42`)"),

@@ -2357,20 +2357,17 @@ fn redact_inline_headers_on_line(line: &str) -> String {
             }
         }
         if let Some(hlen) = matched_hdr {
-            // Skip JSON quoted `"cookie": "..."` which `redact_ai_prompt_secrets` handles cleanly.
-            let is_json_key = i > 0 && bytes[i - 1] == b'"';
-            if !is_json_key {
-                let after_colon = i + hlen + 1;
-                out.push_str(&line[i..after_colon]);
-                out.push_str(" [REDACTED]");
-                // Consume until closing quote, newline, or brace/bracket delimiter (including `;` cookie chains!).
-                let mut j = after_colon;
-                while j < bytes.len() && !matches!(bytes[j], b'\r' | b'\n' | b'"' | b'\'' | b'}' | b']') {
-                    j += 1;
-                }
-                i = j;
-                continue;
+            let after_colon = i + hlen + 1;
+            out.push_str(&line[i..after_colon]);
+            out.push_str(" [REDACTED]");
+            // Consume until closing quote, newline, or brace/bracket delimiter (including `;` cookie chains!).
+            let mut j = after_colon;
+            while j < bytes.len() && !matches!(bytes[j], b'\r' | b'\n' | b'"' | b'\'' | b'}' | b']')
+            {
+                j += 1;
             }
+            i = j;
+            continue;
         }
         let ch = line[i..].chars().next().unwrap();
         out.push(ch);
@@ -3465,14 +3462,36 @@ fn extract_capsule_telemetry(events: &[Value]) -> Value {
     })
 }
 
+fn detect_strict_image_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("image/jpeg")
+    } else {
+        None
+    }
+}
+
 fn collect_capsule_artifacts(
     cwd_canon: &Path,
     runtime_canon: &Path,
     ev: &TestResultEvent,
     include_som_base64: bool,
 ) -> Value {
-    let allowed_roots = [cwd_canon, runtime_canon];
-    let resolve_artifact = |raw: &str| -> Option<PathBuf> {
+    // Only `cache/frames` under `runtime_canon` is permitted for daemon-captured SoM WebP frames;
+    // never expose `~/.playright/remote.token` or `~/.playright/profiles/*.json`!
+    let frames_dir_canon = fs::canonicalize(runtime_canon.join("cache/frames")).ok();
+    let workspace_only_roots = [cwd_canon];
+    let mut som_allowed_roots: Vec<&Path> = vec![cwd_canon];
+    if let Some(ref fdir) = frames_dir_canon {
+        if fdir.starts_with(runtime_canon) && !path_contains_auth_dir(fdir) {
+            som_allowed_roots.push(fdir.as_path());
+        }
+    }
+
+    let resolve_artifact = |roots: &[&Path], raw: &str| -> Option<PathBuf> {
         if raw.trim().is_empty() || raw.contains('\0') {
             return None;
         }
@@ -3493,7 +3512,7 @@ fn collect_capsule_artifacts(
         if path_contains_auth_dir(&canon) {
             return None;
         }
-        allowed_roots
+        roots
             .iter()
             .any(|root| canon.starts_with(root))
             .then_some(canon)
@@ -3512,16 +3531,18 @@ fn collect_capsule_artifacts(
     let mut som_webp_base64: Option<String> = None;
 
     if let Some(ref raw_som) = ev.failure_som_path {
-        if let Some(canon_som) = resolve_artifact(raw_som) {
+        if let Some(canon_som) = resolve_artifact(&som_allowed_roots, raw_som) {
             som_webp_path = Some(format_artifact_path(&canon_som));
             if include_som_base64 {
                 if let Ok((_, bytes)) = read_confined_regular_file(
-                    &allowed_roots,
+                    &som_allowed_roots,
                     &canon_som,
                     MAX_CAPSULE_SOM_BASE64_BYTES,
                 ) {
-                    som_mime_type = Some(detect_image_mime(&bytes));
-                    som_webp_base64 = Some(encode_base64(&bytes));
+                    if let Some(mime) = detect_strict_image_mime(&bytes) {
+                        som_mime_type = Some(mime);
+                        som_webp_base64 = Some(encode_base64(&bytes));
+                    }
                 }
             }
         }
@@ -3536,7 +3557,7 @@ fn collect_capsule_artifacts(
         let Some(ref raw_p) = att.path else {
             continue;
         };
-        let Some(canon_att) = resolve_artifact(raw_p) else {
+        let Some(canon_att) = resolve_artifact(&workspace_only_roots, raw_p) else {
             continue;
         };
         let formatted_p = format_artifact_path(&canon_att);
@@ -3546,9 +3567,11 @@ fn collect_capsule_artifacts(
         }
         if (name_lc.contains("aria") || name_lc.contains("dom")) && aria_snapshot_path.is_none() {
             aria_snapshot_path = Some(formatted_p.clone());
-            if let Ok((_, bytes)) =
-                read_confined_regular_file(&allowed_roots, &canon_att, MAX_CAPSULE_ARIA_TEXT_BYTES)
-            {
+            if let Ok((_, bytes)) = read_confined_regular_file(
+                &workspace_only_roots,
+                &canon_att,
+                MAX_CAPSULE_ARIA_TEXT_BYTES,
+            ) {
                 if let Ok(txt) = String::from_utf8(bytes) {
                     aria_snapshot_text = Some(redact_capsule_text(&txt));
                 }
@@ -3570,7 +3593,7 @@ fn collect_capsule_artifacts(
             let mut safe = serde_json::Map::new();
             for (k, val) in obj {
                 if let Some(s) = val.as_str() {
-                    if let Some(c) = resolve_artifact(s) {
+                    if let Some(c) = resolve_artifact(&workspace_only_roots, s) {
                         safe.insert(k.clone(), Value::String(format_artifact_path(&c)));
                     }
                 }
@@ -4869,8 +4892,11 @@ mod tests {
         fs::create_dir_all(ws.join("tests")).unwrap();
         fs::create_dir_all(ws.join("test-results")).unwrap();
         fs::create_dir_all(ws.join("trials/demo/.auth")).unwrap();
-        fs::create_dir_all(&rt).unwrap();
+        fs::create_dir_all(rt.join("cache/frames")).unwrap();
+        fs::create_dir_all(rt.join("profiles")).unwrap();
         fs::write(&outside, "TOP_SECRET_OUTSIDE").unwrap();
+        fs::write(rt.join("remote.token"), "deadbeef256bitsecrettoken0123456789").unwrap();
+        fs::write(rt.join("profiles/admin.json"), "{\"cookies\":[{\"value\":\"PROFILE_SECRET\"}]}").unwrap();
         fs::write(ws.join("trials/demo/.auth/user.json"), "{\"cookie\":\"raw_auth_secret\"}").unwrap();
 
         let ws_canon = fs::canonicalize(&ws).unwrap();
@@ -4880,6 +4906,13 @@ mod tests {
         assert!(validate_confined_subpath_no_escape(&ws_canon, "../outside-secret.txt").is_err());
         assert!(validate_confined_subpath_no_escape(&ws_canon, "--flag-injection").is_err());
         assert!(validate_confined_subpath_no_escape(&ws_canon, "trials/demo/.auth/user.json").is_err());
+
+        // Quoted multi-cookie redaction regression test (Finding #2)
+        let quoted_cookie = redact_capsule_text(
+            "\"Cookie: a=1; session=SECRET_COOKIE_VAL\" and \"Set-Cookie: a=1; sid=SECRET_SID_VAL\"",
+        );
+        assert!(!quoted_cookie.contains("SECRET_COOKIE_VAL"), "leaked quoted cookie: {quoted_cookie}");
+        assert!(!quoted_cookie.contains("SECRET_SID_VAL"), "leaked quoted set-cookie: {quoted_cookie}");
 
         let bearer_tok = concat!("tok_live_", "SuperSecretBearer999");
         let cookie_secret = concat!("sid=", "UltraSecretSessionCookie777");
@@ -4898,8 +4931,10 @@ mod tests {
         let spec_file = ws_canon.join("tests/checkout.spec.ts");
         fs::write(&spec_file, spec_src).unwrap();
 
-        let som_path = rt_canon.join("som-1.webp");
+        let som_path = rt_canon.join("cache/frames/som-1.webp");
         fs::write(&som_path, b"RIFF\x10\x00\x00\x00WEBPVP8 ").unwrap();
+        let non_image_in_frames = rt_canon.join("cache/frames/not-an-image.txt");
+        fs::write(&non_image_in_frames, b"NOT_AN_IMAGE_SECRET").unwrap();
         let aria_path = ws_canon.join("test-results/aria.txt");
         fs::write(
             &aria_path,
@@ -4976,6 +5011,12 @@ mod tests {
                     content_type: "text/plain".to_string(),
                     path: Some(outside.to_string_lossy().to_string()),
                 },
+                // Attempted runtime secret exfiltration (remote.token / profiles/*.json) MUST be blocked!
+                crate::test_runner::TestAttachmentMeta {
+                    name: "aria-remote-token".to_string(),
+                    content_type: "text/plain".to_string(),
+                    path: Some(rt_canon.join("remote.token").to_string_lossy().to_string()),
+                },
                 crate::test_runner::TestAttachmentMeta {
                     name: "auth-leak".to_string(),
                     content_type: "application/json".to_string(),
@@ -5016,8 +5057,41 @@ mod tests {
         assert_eq!(cap["telemetry"]["console_errors"].as_array().unwrap().len(), 1);
         assert!(cap["artifacts"]["som_webp_base64"].as_str().is_some_and(|s| !s.is_empty()));
         assert!(cap["artifacts"]["aria_snapshot"].as_str().is_some_and(|s| s.contains("Pay Now")));
-        // Outside-workspace and .auth attachments must have been filtered out!
+        // Outside-workspace, runtime root (remote.token), and .auth attachments must have been filtered out!
         assert_eq!(cap["artifacts"]["attachments"].as_array().unwrap().len(), 1);
+
+        // Verify failure_som_path pointing at remote.token, profiles/admin.json, or non-image file NEVER leaks base64!
+        for bad_som in [
+            rt_canon.join("remote.token"),
+            rt_canon.join("profiles/admin.json"),
+            non_image_in_frames.clone(),
+        ] {
+            events[0].failure_som_path = Some(bad_som.to_string_lossy().to_string());
+            let bad_cap = build_failure_capsule_from_events(
+                &ws_canon,
+                &rt_canon,
+                &ws_canon.join("test-results"),
+                &mut events,
+                None,
+                Some("tests/checkout.spec.ts"),
+                None,
+                true,
+            )
+            .unwrap();
+            assert!(
+                bad_cap["artifacts"]["som_webp_base64"].is_null(),
+                "must refuse base64 encoding for {}: {}",
+                bad_som.display(),
+                bad_cap["artifacts"]
+            );
+            if bad_som != non_image_in_frames {
+                assert!(
+                    bad_cap["artifacts"]["som_webp_path"].is_null(),
+                    "must reject runtime secret path {}",
+                    bad_som.display()
+                );
+            }
+        }
 
         let serialized = serde_json::to_string_pretty(&cap).unwrap();
         for forbidden in [
@@ -5031,6 +5105,8 @@ mod tests {
             "QuerySecret555",
             "trials/demo/.auth/user.json",
             "TOP_SECRET_OUTSIDE",
+            "deadbeef256bitsecrettoken0123456789",
+            "PROFILE_SECRET",
         ] {
             assert!(
                 !serialized.contains(forbidden),

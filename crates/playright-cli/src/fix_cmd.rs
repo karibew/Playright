@@ -124,6 +124,8 @@ pub(crate) struct FixSummaryOutput {
     pub(crate) report_path: String,
     pub(crate) applied: bool,
     #[serde(default)]
+    pub(crate) dry_run: bool,
+    #[serde(default)]
     pub(crate) verify: bool,
     pub(crate) min_confidence: f64,
     pub(crate) total_entries: usize,
@@ -2146,6 +2148,7 @@ pub(crate) fn execute_fix_in_dir(
     let summary = FixSummaryOutput {
         report_path: report_path.to_string_lossy().to_string(),
         applied: (!opts.verify || applied_count > 0) && should_apply,
+        dry_run: opts.dry_run,
         verify: opts.verify,
         min_confidence: opts.min_confidence,
         total_entries: selected_indices.len(),
@@ -2184,7 +2187,7 @@ fn persist_verified_heal_metadata(
         .is_some_and(|n| n.ends_with("heal.json"))
         && fs::canonicalize(raw_report_dir)
             .ok()
-            .is_some_and(|c| c.starts_with(cwd_canon))
+            .is_some_and(|c| c.starts_with(cwd_canon) && !path_contains_auth_dir(&c))
     {
         report_path.to_path_buf()
     } else {
@@ -2297,7 +2300,14 @@ fn print_human_fix_summary(summary: &FixSummaryOutput, cwd: &Path, files_modifie
     }
 
     if summary.verify {
-        if summary.applied {
+        if summary.dry_run {
+            println!(
+                "Verified {} fix(es) (dry-run — original files restored; {} verification_failed, {} skipped).",
+                summary.verified_count,
+                summary.verification_failed_count,
+                summary.skipped_count
+            );
+        } else if summary.applied {
             println!(
                 "Verified and applied {} fix(es) across {} file(s) ({} verification_failed, {} skipped).",
                 summary.applied_count,
@@ -2307,8 +2317,7 @@ fn print_human_fix_summary(summary: &FixSummaryOutput, cwd: &Path, files_modifie
             );
         } else {
             println!(
-                "Verified {} fix(es) (dry-run — original files restored; {} verification_failed, {} skipped).",
-                summary.verified_count,
+                "No fixes verified ({} verification_failed, {} skipped; original files untouched).",
                 summary.verification_failed_count,
                 summary.skipped_count
             );
