@@ -4137,10 +4137,17 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
 
                 let tileCssH = min(baseH, maxCssH - y)
                 let scrollJs = """
-                new Promise(resolve => {
+                return await new Promise(resolve => {
                     window.scrollTo(\(origScrollX), \(y));
-                    requestAnimationFrame(() => resolve(window.scrollY || window.pageYOffset || 0));
-                })
+                    let done = false;
+                    const finish = () => {
+                        if (done) return;
+                        done = true;
+                        resolve(window.scrollY || window.pageYOffset || 0);
+                    };
+                    requestAnimationFrame(finish);
+                    setTimeout(finish, 50);
+                });
                 """
                 self.webView.callAsyncJavaScript(
                     scrollJs,
