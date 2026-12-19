@@ -201,9 +201,8 @@ impl FrameSpoolWriter {
 
 fn create_retention_spool_dir(paths: &RuntimePaths) -> std::io::Result<PathBuf> {
     ensure_private_dir_exists(&paths.runtime_dir)?;
-    let scratch = ScratchDir::new(paths, &paths.runtime_dir)?;
-    let scratch = ManuallyDrop::new(scratch);
-    Ok(scratch.path.clone())
+    let mut scratch = ManuallyDrop::new(ScratchDir::new(paths, &paths.runtime_dir)?);
+    Ok(std::mem::take(&mut scratch.path))
 }
 
 fn ensure_private_dir_exists(dir: &Path) -> std::io::Result<()> {

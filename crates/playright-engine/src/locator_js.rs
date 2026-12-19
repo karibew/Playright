@@ -2908,7 +2908,6 @@ pub fn build_query_locator_js(
       done = true;
       deepObs.disconnect();
       clearInterval(iv);
-      setTimeout( clearTimeout.bind(null, tm), 0 );
       clearTimeout(tm);
       resolve(v);
     }};
