@@ -282,7 +282,13 @@ impl Record {
                             | "actual.webp"
                             | "expected.webp"
                             | "diff.webp"
-                    ) || name.starts_with("attachment-"))
+                            | "trace.zip"
+                            | "flight-trace.zip"
+                            | "failure-capsule.json"
+                    ) || base.starts_with("attachment-")
+                        || name.starts_with("attachment-")
+                        || base.ends_with("-trace.zip")
+                        || base.ends_with("-failure-capsule.json"))
             }
             _ => false,
         }

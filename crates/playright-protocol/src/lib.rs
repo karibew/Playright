@@ -283,6 +283,24 @@ pub enum Command {
     ReleaseTestContext {
         #[serde(default)]
         capture_failure_snap: Option<String>,
+        /// Optional flag indicating whether the test attempt failed (inferred as `true` when
+        /// `capture_failure_snap` is provided).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        failed: Option<bool>,
+        /// Optional directory for Attempt-0 flight recorder artifacts (`flight-trace.zip` and
+        /// `failure-capsule.json`). Derived from `capture_failure_snap`'s parent directory when omitted.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        flight_output_dir: Option<String>,
+        /// Optional explicit destination path for the flight recorder `.zip` trace archive.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        flight_trace_path: Option<String>,
+        /// Zero-based retry attempt index (`0` = Attempt-0 first failure).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        attempt: Option<u32>,
+        /// Explicit override to force (`Some(true)`) or suppress (`Some(false)`) Attempt-0
+        /// flight recorder materialization on release.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dump_flight_record: Option<bool>,
     },
     LocatorAction {
         locator: LocatorChain,
@@ -706,6 +724,50 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         locator: Option<LocatorChain>,
     },
+    /// Materializes the session's in-memory Black-Box Flight Recorder into a `show-trace`-compatible
+    /// `.zip` bundle + redacted JSON AI Failure Capsule (`0600` permissions, `retention-v1` tracked).
+    #[serde(alias = "dump_flight_trace")]
+    ExportFlightRecord(ExportFlightRecordOpts),
+}
+
+/// Options for [`Command::ExportFlightRecord`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ExportFlightRecordOpts {
+    /// Target directory where `trace.zip` and `failure-capsule.json` are written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_dir: Option<String>,
+    /// Optional explicit destination path for the `show-trace`-compatible `.zip` bundle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trace_path: Option<String>,
+    /// Optional explicit destination path for the redacted JSON AI Failure Capsule.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capsule_path: Option<String>,
+    /// Optional human-readable test or trace title.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Retry attempt index (defaults to `0` for Attempt-0 first failure).
+    #[serde(default)]
+    pub attempt: u32,
+    /// Optional failure summary when the failure originated outside a daemon RPC error.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_message: Option<String>,
+    /// Capture a live bounded DOM/ARIA/WebP snapshot from the HOT page if available (default `true`).
+    #[serde(default = "default_true")]
+    pub capture_final_state: bool,
+}
+
+impl Default for ExportFlightRecordOpts {
+    fn default() -> Self {
+        Self {
+            output_dir: None,
+            trace_path: None,
+            capsule_path: None,
+            title: None,
+            attempt: 0,
+            failure_message: None,
+            capture_final_state: true,
+        }
+    }
 }
 
 /// An argument passed to `EvalHandle` or `CallOnHandle`: a JSON value, a remote handle ID, or `undefined`.
@@ -1753,5 +1815,60 @@ mod frame_origin_tests {
             }
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    #[test]
+    fn flight_recorder_protocol_roundtrip_and_compat() {
+        // Legacy ReleaseTestContext with empty args and single-field args still deserialize cleanly.
+        let legacy_empty: Command = serde_json::from_value(serde_json::json!({
+            "type": "release_test_context",
+            "args": {}
+        }))
+        .unwrap();
+        assert!(matches!(
+            legacy_empty,
+            Command::ReleaseTestContext {
+                capture_failure_snap: None,
+                failed: None,
+                flight_output_dir: None,
+                flight_trace_path: None,
+                attempt: None,
+                dump_flight_record: None,
+            }
+        ));
+
+        let legacy_snap: Command = serde_json::from_value(serde_json::json!({
+            "type": "release_test_context",
+            "args": { "capture_failure_snap": "/tmp/out/failure-som.webp" }
+        }))
+        .unwrap();
+        assert!(matches!(
+            legacy_snap,
+            Command::ReleaseTestContext {
+                capture_failure_snap: Some(ref p),
+                failed: None,
+                ..
+            } if p == "/tmp/out/failure-som.webp"
+        ));
+
+        // ExportFlightRecord JSON + alias + MessagePack roundtrip
+        let alias_cmd: Command = serde_json::from_value(serde_json::json!({
+            "type": "dump_flight_trace",
+            "args": { "output_dir": "/tmp/flight", "title": "login spec" }
+        }))
+        .unwrap();
+        match &alias_cmd {
+            Command::ExportFlightRecord(opts) => {
+                assert_eq!(opts.output_dir.as_deref(), Some("/tmp/flight"));
+                assert_eq!(opts.title.as_deref(), Some("login spec"));
+                assert_eq!(opts.attempt, 0);
+                assert!(opts.capture_final_state);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        let mp = rmp_serde::to_vec_named(&alias_cmd).unwrap();
+        let decoded_mp: Command = rmp_serde::from_slice(&mp).unwrap();
+        assert!(matches!(decoded_mp, Command::ExportFlightRecord(_)));
     }
 }
