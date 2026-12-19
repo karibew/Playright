@@ -867,6 +867,11 @@ async fn h4_shadow_dom_scoped_combinators_and_autowait() {
             &sid,
             Command::ReleaseTestContext {
                 capture_failure_snap: None,
+                failed: None,
+                flight_output_dir: None,
+                flight_trace_path: None,
+                attempt: None,
+                dump_flight_record: None,
             },
         )
         .await;
@@ -1334,6 +1339,11 @@ async fn h7_leased_test_sessions_are_unguessable_and_isolated() {
         &leased_id,
         Command::ReleaseTestContext {
             capture_failure_snap: None,
+            failed: None,
+            flight_output_dir: None,
+            flight_trace_path: None,
+            attempt: None,
+            dump_flight_record: None,
         },
     )
     .await;
