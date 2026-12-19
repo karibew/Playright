@@ -3434,11 +3434,22 @@ mod tests {
 }})().catch((e) => {{ console.error(e); process.exit(1); }});"#
         );
 
-        let output = Command::new("node")
-            .arg("-e")
-            .arg(&harness)
-            .output()
+        let mut child = Command::new("node")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
             .expect("node must be available to run locator_js runtime tests");
+        {
+            use std::io::Write as _;
+            let mut stdin = child.stdin.take().expect("node stdin");
+            stdin
+                .write_all(harness.as_bytes())
+                .expect("write harness to node stdin");
+        }
+        let output = child
+            .wait_with_output()
+            .expect("wait for node locator_js runtime harness");
         assert!(
             output.status.success(),
             "node harness failed: stdout={}, stderr={}",

@@ -370,6 +370,14 @@ impl VideoRecorder {
         spec: &RecordVideoSpec,
         viewport: &ViewportConfig,
     ) -> std::io::Result<Self> {
+        Box::pin(Self::start_inner(page, spec, viewport)).await
+    }
+
+    async fn start_inner(
+        page: Arc<dyn EnginePage>,
+        spec: &RecordVideoSpec,
+        viewport: &ViewportConfig,
+    ) -> std::io::Result<Self> {
         let dir = Path::new(&spec.dir);
         let output_path = allocate_video_path(dir)?;
 
@@ -493,6 +501,10 @@ impl VideoRecorder {
     /// `output_path`, and unlinks the temporary disk spool immediately.
     /// Idempotent: calling multiple times returns the same path without re-encoding.
     pub async fn finalize(&mut self) -> PathBuf {
+        Box::pin(self.finalize_inner()).await
+    }
+
+    async fn finalize_inner(&mut self) -> PathBuf {
         if self.finalized {
             return self.output_path.clone();
         }

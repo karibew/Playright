@@ -43,13 +43,14 @@ pub async fn register_target_bootstraps(
     conn: &CdpConnection,
     cdp_session_id: &str,
 ) -> Result<(), EngineError> {
-    let sid = Some(cdp_session_id);
-    let (main_res, isolated_res) = tokio::join!(
+    Box::pin(async move {
+        let sid = Some(cdp_session_id);
         conn.call(
             sid,
             "Page.addScriptToEvaluateOnNewDocument",
             Some(json!({ "source": MAIN_WORLD_SECRET_TRACK_JS })),
-        ),
+        )
+        .await?;
         conn.call(
             sid,
             "Page.addScriptToEvaluateOnNewDocument",
@@ -57,11 +58,11 @@ pub async fn register_target_bootstraps(
                 "source": playright_world_new_document_js(),
                 "worldName": PLAYRIGHT_WORLD_NAME,
             })),
-        ),
-    );
-    main_res?;
-    isolated_res?;
-    Ok(())
+        )
+        .await?;
+        Ok(())
+    })
+    .await
 }
 
 /// Per-page tracking table mapping `frame_id -> (cdp_session_id, execution_context_id)` for
@@ -249,6 +250,27 @@ pub(crate) async fn eval_in_playright_world<S: HasIsolatedWorldState>(
     await_promise: bool,
     timeout_ms: u64,
 ) -> Result<Value, EngineError> {
+    Box::pin(eval_in_playright_world_inner(
+        conn,
+        state,
+        cdp_session_id,
+        frame_id,
+        script,
+        await_promise,
+        timeout_ms,
+    ))
+    .await
+}
+
+async fn eval_in_playright_world_inner<S: HasIsolatedWorldState>(
+    conn: &CdpConnection,
+    state: &Mutex<S>,
+    cdp_session_id: &str,
+    frame_id: &str,
+    script: &str,
+    await_promise: bool,
+    timeout_ms: u64,
+) -> Result<Value, EngineError> {
     let rpc_timeout = Duration::from_millis(timeout_ms)
         .saturating_add(Duration::from_secs(5))
         .max(Duration::from_secs(30));
@@ -400,6 +422,27 @@ pub(crate) async fn eval_in_playright_world<S: HasIsolatedWorldState>(
 /// `DOM.resolveNode({ backendNodeId, executionContextId })` or by evaluating `fallback_expr` in
 /// the isolated world), returning `(object_id, backend_node_id)`.
 pub(crate) async fn resolve_node_in_playright_world<S: HasIsolatedWorldState>(
+    conn: &CdpConnection,
+    state: &Mutex<S>,
+    cdp_session_id: &str,
+    frame_id: &str,
+    backend_node_id: Option<i64>,
+    fallback_expr: Option<&str>,
+    budget_fn: impl Fn() -> Duration,
+) -> Result<Option<(String, Option<i64>)>, EngineError> {
+    Box::pin(resolve_node_in_playright_world_inner(
+        conn,
+        state,
+        cdp_session_id,
+        frame_id,
+        backend_node_id,
+        fallback_expr,
+        budget_fn,
+    ))
+    .await
+}
+
+async fn resolve_node_in_playright_world_inner<S: HasIsolatedWorldState>(
     conn: &CdpConnection,
     state: &Mutex<S>,
     cdp_session_id: &str,
@@ -674,6 +717,23 @@ pub(crate) async fn bind_last_nodes_backend_ids<S: HasIsolatedWorldState>(
 /// Runs `focused_field_probe_for_cdp_js` inside the `"playright"` isolated world, inspecting any
 /// returned potential shadow host via `DOM.describeNode({ pierce: true })` and releasing its handle.
 pub(crate) async fn probe_focused_field_is_secret<S: HasIsolatedWorldState>(
+    conn: &CdpConnection,
+    state: &Mutex<S>,
+    cdp_session_id: &str,
+    frame_id: &str,
+    after_press: bool,
+) -> Result<bool, EngineError> {
+    Box::pin(probe_focused_field_is_secret_inner(
+        conn,
+        state,
+        cdp_session_id,
+        frame_id,
+        after_press,
+    ))
+    .await
+}
+
+async fn probe_focused_field_is_secret_inner<S: HasIsolatedWorldState>(
     conn: &CdpConnection,
     state: &Mutex<S>,
     cdp_session_id: &str,
