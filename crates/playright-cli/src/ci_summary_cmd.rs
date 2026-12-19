@@ -626,7 +626,8 @@ fn resolve_verified_suggested_line(
         .filter(|s| !s.trim().is_empty())
     {
         after.clone()
-    } else if let Some(ws) = workspace_root {
+    } else {
+        let ws = workspace_root?;
         let spec_path = validate_workspace_spec_path(ws, &entry.file).ok()?;
         let bytes = read_bounded_file(&spec_path).ok()?;
         let content = String::from_utf8(bytes).ok()?;
@@ -641,8 +642,6 @@ fn resolve_verified_suggested_line(
         let (_, rewritten) =
             rewrite_locator_on_line(lines[idx], &entry.original_locator, chosen_locator).ok()?;
         rewritten
-    } else {
-        return None;
     };
 
     let cleaned = redact_ai_prompt_secrets(&raw_candidate.replace(['\r', '\n'], " "));
