@@ -1,9 +1,11 @@
 use std::io::Cursor;
 
-use image::codecs::webp::WebPEncoder;
 use image::{ImageEncoder, ImageFormat, Rgba, RgbaImage};
 use playright_engine::{CapturedFrame, InteractiveElementRaw};
 use thiserror::Error;
+
+mod diff;
+pub use diff::{diff_rgba_slices, encode_rgba_slice_lossless_webp};
 
 #[derive(Debug, Error)]
 pub enum VisionError {
@@ -290,32 +292,10 @@ fn annotate_rgba_and_encode_webp(
     })
 }
 
-const WEBP_MAX_DIM: u32 = 16_383;
+pub(crate) const WEBP_MAX_DIM: u32 = 16_383;
 
 fn encode_lossless_webp(img: &RgbaImage) -> Result<Vec<u8>, VisionError> {
-    let (w, h) = img.dimensions();
-    if w == 0 || h == 0 {
-        return Err(VisionError::InvalidRawBuffer {
-            width: w,
-            height: h,
-            len: img.as_raw().len(),
-        });
-    }
-    if w > WEBP_MAX_DIM || h > WEBP_MAX_DIM {
-        return Err(VisionError::DimensionsExceedWebpLimit {
-            width: w,
-            height: h,
-        });
-    }
-    let mut out = Cursor::new(Vec::new());
-    let encoder = WebPEncoder::new_lossless(&mut out);
-    encoder.write_image(
-        img.as_raw(),
-        w,
-        h,
-        image::ExtendedColorType::Rgba8,
-    )?;
-    Ok(out.into_inner())
+    encode_rgba_slice_lossless_webp(img.as_raw(), img.width(), img.height())
 }
 
 /// Picks where the numbered badge of element `self_idx` goes.
@@ -936,7 +916,7 @@ pub fn diff_webp_images_normalized(
             image::imageops::FilterType::Triangle,
         );
     }
-    diff_rgba_images(&expected, &actual, threshold, true)
+    diff::diff_rgba_images(&expected, &actual, threshold, true)
 }
 
 /// Perceptual YIQ color difference between two WebP frames with optional 3x3 anti-aliasing suppression.
@@ -957,162 +937,11 @@ pub fn diff_webp_images_with_aa(
         });
     }
 
-    diff_rgba_images(&expected, &actual, threshold, ignore_antialiasing)
+    diff::diff_rgba_images(&expected, &actual, threshold, ignore_antialiasing)
 }
 
-fn diff_rgba_images(
-    expected: &RgbaImage,
-    actual: &RgbaImage,
-    threshold: f64,
-    ignore_antialiasing: bool,
-) -> Result<VisualDiffReport, VisionError> {
-
-    let (w, h) = expected.dimensions();
-    let mut diff_img = RgbaImage::new(w, h);
-    let mut diff_pixels = 0u64;
-    let max_delta = 35215.0 * threshold.clamp(0.0, 1.0) * threshold.clamp(0.0, 1.0);
-
-    for y in 0..h {
-        for x in 0..w {
-            let p1 = expected.get_pixel(x, y);
-            let p2 = actual.get_pixel(x, y);
-            if p1 == p2 {
-                diff_img.put_pixel(
-                    x,
-                    y,
-                    Rgba([p2.0[0] / 3, p2.0[1] / 3, p2.0[2] / 3, 255]),
-                );
-                continue;
-            }
-            let delta = yiq_delta_sq(p1, p2);
-            if delta > max_delta {
-                if ignore_antialiasing
-                    && (is_antialiased(expected, actual, x, y)
-                        || is_antialiased(actual, expected, x, y))
-                {
-                    diff_img.put_pixel(
-                        x,
-                        y,
-                        Rgba([250, 204, 21, 255]),
-                    );
-                } else {
-                    diff_pixels += 1;
-                    diff_img.put_pixel(x, y, Rgba([239, 68, 68, 255]));
-                }
-            } else {
-                diff_img.put_pixel(
-                    x,
-                    y,
-                    Rgba([p2.0[0] / 3, p2.0[1] / 3, p2.0[2] / 3, 255]),
-                );
-            }
-        }
-    }
-
-    let total_pixels = (w as u64) * (h as u64);
-    let diff_ratio = if total_pixels == 0 {
-        0.0
-    } else {
-        diff_pixels as f64 / total_pixels as f64
-    };
-    let diff_webp_bytes = encode_lossless_webp(&diff_img)?;
-
-    Ok(VisualDiffReport {
-        total_pixels,
-        diff_pixels,
-        diff_ratio,
-        diff_webp_bytes,
-    })
-}
-
-fn is_antialiased(img: &RgbaImage, img2: &RgbaImage, x: u32, y: u32) -> bool {
-    let (w, h) = img.dimensions();
-    if x == 0 || y == 0 || x + 1 >= w || y + 1 >= h {
-        return false;
-    }
-    let center = img.get_pixel(x, y);
-    let mut min_lum_diff = 0.0f64;
-    let mut max_lum_diff = 0.0f64;
-    let mut min_coord = (x, y);
-    let mut max_coord = (x, y);
-    let mut zero_count = 0u8;
-
-    for ny in (y - 1)..=(y + 1) {
-        for nx in (x - 1)..=(x + 1) {
-            if nx == x && ny == y {
-                continue;
-            }
-            let n = img.get_pixel(nx, ny);
-            let dl = signed_luminance_delta(center, n);
-            if dl == 0.0 {
-                zero_count += 1;
-                if zero_count > 2 {
-                    return false;
-                }
-            } else if dl < min_lum_diff {
-                min_lum_diff = dl;
-                min_coord = (nx, ny);
-            } else if dl > max_lum_diff {
-                max_lum_diff = dl;
-                max_coord = (nx, ny);
-            }
-        }
-    }
-
-    if min_lum_diff == 0.0 || max_lum_diff == 0.0 {
-        return false;
-    }
-    if (max_lum_diff - min_lum_diff) <= 30.0 {
-        return false;
-    }
-    (has_many_siblings(img, min_coord.0, min_coord.1)
-        && has_many_siblings(img2, min_coord.0, min_coord.1))
-        || (has_many_siblings(img, max_coord.0, max_coord.1)
-            && has_many_siblings(img2, max_coord.0, max_coord.1))
-}
-
-fn has_many_siblings(img: &RgbaImage, x: u32, y: u32) -> bool {
-    let (w, h) = img.dimensions();
-    let x0 = x.saturating_sub(1);
-    let y0 = y.saturating_sub(1);
-    let x1 = (x + 1).min(w - 1);
-    let y1 = (y + 1).min(h - 1);
-    let target = img.get_pixel(x, y);
-    let mut zeroes = if x == x0 || x == x1 || y == y0 || y == y1 { 1 } else { 0 };
-    for ny in y0..=y1 {
-        for nx in x0..=x1 {
-            if nx == x && ny == y {
-                continue;
-            }
-            if img.get_pixel(nx, ny) == target {
-                zeroes += 1;
-                if zeroes > 2 {
-                    return true;
-                }
-            }
-        }
-    }
-    false
-}
-
-fn signed_luminance_delta(a: &Rgba<u8>, b: &Rgba<u8>) -> f64 {
-    let la = 0.29889531 * a.0[0] as f64 + 0.58662247 * a.0[1] as f64 + 0.11448223 * a.0[2] as f64;
-    let lb = 0.29889531 * b.0[0] as f64 + 0.58662247 * b.0[1] as f64 + 0.11448223 * b.0[2] as f64;
-    la - lb
-}
-
-fn yiq_delta_sq(a: &Rgba<u8>, b: &Rgba<u8>) -> f64 {
-    let aa = a.0[3] as f64 / 255.0;
-    let ab = b.0[3] as f64 / 255.0;
-    let dr = (a.0[0] as f64) * aa - (b.0[0] as f64) * ab;
-    let dg = (a.0[1] as f64) * aa - (b.0[1] as f64) * ab;
-    let db = (a.0[2] as f64) * aa - (b.0[2] as f64) * ab;
-    let da = (a.0[3] as f64) - (b.0[3] as f64);
-    let y = dr * 0.29889531 + dg * 0.58662247 + db * 0.11448223;
-    let i = dr * 0.59597799 - dg * 0.27417610 - db * 0.32180189;
-    let q = dr * 0.21147017 - dg * 0.52261711 + db * 0.31114694;
-    0.5053 * y * y + 0.299 * i * i + 0.1957 * q * q + 0.5053 * da * da * 0.5
-}
+#[cfg(test)]
+use diff::yiq_delta_sq;
 
 #[cfg(test)]
 mod tests {

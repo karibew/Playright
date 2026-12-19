@@ -6,7 +6,13 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.5.0] - 2026-12-19
+
 ### Added
+- **Zero-Copy SHM → Fixed-Point SIMD YIQ Visual Diff & Coalesced Protocol Framing (`#252`, `#257`, `#258`)**:
+  - `playright-vision`: added zero-copy `diff_rgba_slices` and `encode_rgba_slice_lossless_webp` raw `RGBA8` entrypoints, plus safe-Rust row-level `memcmp`, per-pixel `u32` fast-paths, and Q16 fixed-point integer YIQ + 3×3 anti-aliasing checks.
+  - `playright-webkit`: added `MappedSlot::as_slice` and `ShmRingReader::borrow_locked_slot` returning `&'a [u8]` tied to the locked slot lifetime with `1..=SHM_SLOT_BYTES` bounds validation.
+  - `playright-protocol`: coalesced 4-byte LE header + payload into a single contiguous `write_all` in `write_frame`, added vectored `write_raw_frame` (`IoSlice`, partial-write-safe), and added `FrameReader` / `read_frame_with_buf` / `read_raw_frame_into` / `shrink_read_buffer` to shrink `>1 MiB` read buffer spikes back to `64 KiB` immediately after decoding.
 - **Playwright Parity Waves 1–4 — SDK & Runner APIs (`#172`–`#220`, PRs `#186`, `#193`, `#208`, `#216`, `#221`)**:
   - Top-level `request` (`APIRequest`), `export default test`, and `chromium`/`webkit`/`firefox`/`errors`/`TimeoutError` exports from `@playwright/test` / `@crewkit/playright` (`#172`, `#200`, `#217`).
   - Structured argument serialization (`RegExp`, `Date`, `URL`, `Map`, `Set`, `BigInt`, `NaN`, `±Infinity`, `-0`, `undefined`, `Uint8Array`, `Error`) in `evaluate`, `waitForFunction`, and `addInitScript` (`#173`).
