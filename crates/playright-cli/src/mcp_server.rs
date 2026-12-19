@@ -1,20 +1,33 @@
-use std::collections::BTreeMap;
-use std::io;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::collections::{BTreeMap, HashSet};
+use std::fs;
+use std::io::{self, Read as _};
+use std::path::{Component, Path, PathBuf};
+use std::process::Stdio;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use anyhow::Context;
 use playright_daemon::config::RuntimePaths;
+use playright_protocol::framing::{read_frame, write_frame, WireFormat};
 use playright_protocol::{
-    parse_batch_step, BatchStep, ClickOpts, Command, EngineKind, EvalOpts, FillOpts, MouseButton,
-    OpenOpts, PressOpts, ResponsePayload, ResponseStatus, RpcResponse, SnapOpts,
-    TelemetryEventKind, TypeOpts, ViewportConfig, WaitOpts,
+    parse_batch_step, BatchStep, ClickOpts, Command, EngineKind, ErrorCode, EvalOpts, FillOpts,
+    MouseButton, OpenOpts, PressOpts, ResponsePayload, ResponseStatus, RpcRequest, RpcResponse,
+    SnapOpts, TelemetryEventKind, TypeOpts, ViewportConfig, WaitOpts, PROTOCOL_VERSION,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader};
+use sha2::{Digest, Sha256};
+use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::process::Command as TokioCommand;
 
-use crate::client::{send_command, send_command_no_retry};
+use crate::client::ClientStream;
 use crate::explore_cmd::{parse_explore_audit_gates, validate_http_url};
+use crate::fix_cmd::{
+    execute_fix_in_dir, parse_error_location, path_contains_auth_dir, rank_suggestions,
+    validate_workspace_spec_path, FixCmdOpts, HealReport, HealSuggestion, LivePlayrightVerifier,
+    DEFAULT_MIN_CONFIDENCE, HEAL_FILENAME, HEAL_VERIFIED_FILENAME,
+};
 use crate::format::{format_response_human, redact_url_secrets};
+use crate::test_runner::TestResultEvent;
 use crate::trace_viewer::redact_ai_prompt_secrets;
 
 /// Maximum number of steps allowed in a single `browser_batch` MCP tool call.
@@ -196,6 +209,7 @@ struct SessionManager {
     headed: bool,
     prefix: String,
     next_session_seq: u64,
+    last_results_dir: Option<PathBuf>,
 }
 
 impl SessionManager {
@@ -213,6 +227,7 @@ impl SessionManager {
             headed: config.headed,
             prefix,
             next_session_seq: 1,
+            last_results_dir: None,
         }
     }
 
@@ -708,11 +723,187 @@ async fn read_bounded_line<R: AsyncBufRead + Unpin>(
     }
 }
 
+/// Persistent reusable UDS/TCP connection to `playrightd` across MCP tool calls.
+///
+/// Uses cancellation-safe `take()`-then-restore ownership so any I/O error, EOF, framing
+/// mismatch, or cancelled future immediately drops the stream instead of leaving unread bytes
+/// in the socket buffer, and transparently performs a 1-retry reconnect if a cached idle
+/// connection was closed by daemon restart or broken pipe.
+struct DaemonConn {
+    paths: RuntimePaths,
+    stream: Option<ClientStream>,
+    next_request_id: u64,
+    connects_count: u64,
+}
+
+impl DaemonConn {
+    fn new(paths: RuntimePaths) -> Self {
+        Self {
+            paths,
+            stream: None,
+            next_request_id: 1,
+            connects_count: 0,
+        }
+    }
+
+    fn paths(&self) -> &RuntimePaths {
+        &self.paths
+    }
+
+    #[cfg(test)]
+    fn connects_count(&self) -> u64 {
+        self.connects_count
+    }
+
+    fn stream_looks_stale(stream: &ClientStream) -> bool {
+        let mut probe = [0u8; 1];
+        match stream {
+            // Ok(0) = peer EOF; Ok(n>0) = unexpected unread bytes (out of sync); other Err = broken socket
+            ClientStream::Unix(s) => {
+                !matches!(s.try_read(&mut probe), Err(ref e) if e.kind() == io::ErrorKind::WouldBlock)
+            }
+            ClientStream::Tcp(s) => {
+                !matches!(s.try_read(&mut probe), Err(ref e) if e.kind() == io::ErrorKind::WouldBlock)
+            }
+        }
+    }
+
+    async fn send_once(
+        &mut self,
+        session_id: &str,
+        command: Command,
+        auto_spawn: bool,
+    ) -> Result<(RpcResponse, bool), (anyhow::Error, bool)> {
+        let (mut stream, reused) = match self.stream.take() {
+            Some(cached) if !Self::stream_looks_stale(&cached) => (cached, true),
+            _ => match crate::client::connect(&self.paths, auto_spawn).await {
+                Ok(fresh) => {
+                    self.connects_count += 1;
+                    (fresh, false)
+                }
+                Err(e) => return Err((e, false)),
+            },
+        };
+
+        let req_id = self.next_request_id;
+        self.next_request_id = self.next_request_id.wrapping_add(1).max(1);
+
+        let req = RpcRequest {
+            protocol_version: PROTOCOL_VERSION,
+            request_id: req_id,
+            session_id: session_id.to_string(),
+            client_pid: Some(std::process::id()),
+            command,
+        };
+
+        if let Err(e) = write_frame(&mut stream, WireFormat::MsgPack, &req).await {
+            return Err((e.into(), reused));
+        }
+
+        let resp_opt: Option<RpcResponse> = match read_frame(&mut stream, WireFormat::MsgPack).await
+        {
+            Ok(r) => r,
+            Err(e) => return Err((e.into(), reused)),
+        };
+
+        let Some(resp) = resp_opt else {
+            return Err((
+                anyhow::anyhow!("playrightd closed connection without response"),
+                reused,
+            ));
+        };
+
+        if resp.request_id != req_id {
+            return Err((
+                anyhow::anyhow!(
+                    "daemon RPC framing request_id mismatch (expected {req_id}, got {})",
+                    resp.request_id
+                ),
+                false,
+            ));
+        }
+
+        self.stream = Some(stream);
+        Ok((resp, reused))
+    }
+
+    async fn send(&mut self, session_id: &str, command: Command, auto_spawn: bool) -> anyhow::Result<RpcResponse> {
+        let remote = crate::client::is_remote_configured();
+        let effective_spawn = auto_spawn && !remote;
+        let first = self.send_once(session_id, command.clone(), effective_spawn).await;
+        match first {
+            Ok((resp, _)) => {
+                if effective_spawn
+                    && resp.status == ResponseStatus::Error
+                    && resp
+                        .error
+                        .as_ref()
+                        .is_some_and(|e| e.code == ErrorCode::ProtocolVersionMismatch)
+                {
+                    self.stream = None;
+                    let _ = crate::stop_daemon_cleanly(&self.paths).await;
+                    return self
+                        .send_once(session_id, command, true)
+                        .await
+                        .map(|(r, _)| r)
+                        .map_err(|(e, _)| e);
+                }
+                Ok(resp)
+            }
+            // Cached persistent socket dropped between calls (daemon restart / EOF / broken pipe):
+            // perform exactly 1 clean reconnect without losing framing sync.
+            Err((_err, true)) => self
+                .send_once(session_id, command, effective_spawn)
+                .await
+                .map(|(r, _)| r)
+                .map_err(|(e, _)| e),
+            Err((err, false)) => Err(err),
+        }
+    }
+
+    async fn send_no_retry(
+        &mut self,
+        session_id: &str,
+        command: Command,
+        auto_spawn: bool,
+    ) -> anyhow::Result<RpcResponse> {
+        match self.send_once(session_id, command.clone(), auto_spawn).await {
+            Ok((resp, _)) => Ok(resp),
+            // If our cached socket hit EOF because the daemon restarted, reconnect once (still with auto_spawn=false).
+            Err((_err, true)) => self
+                .send_once(session_id, command, auto_spawn)
+                .await
+                .map(|(r, _)| r)
+                .map_err(|(e, _)| e),
+            Err((err, false)) => Err(err),
+        }
+    }
+}
+
+async fn send_command(
+    conn: &mut DaemonConn,
+    session_id: &str,
+    command: Command,
+    auto_spawn: bool,
+) -> anyhow::Result<RpcResponse> {
+    conn.send(session_id, command, auto_spawn).await
+}
+
+async fn send_command_no_retry(
+    conn: &mut DaemonConn,
+    session_id: &str,
+    command: Command,
+    auto_spawn: bool,
+) -> anyhow::Result<RpcResponse> {
+    conn.send_no_retry(session_id, command, auto_spawn).await
+}
+
 pub async fn run_mcp_stdio(paths: RuntimePaths, config: McpServerConfig) -> anyhow::Result<()> {
     let stdin = tokio::io::stdin();
     let mut reader = BufReader::new(stdin);
     let mut stdout = tokio::io::stdout();
     let mut sessions = SessionManager::new(config);
+    let mut conn = DaemonConn::new(paths);
 
     let loop_res: anyhow::Result<()> = async {
         loop {
@@ -746,7 +937,7 @@ pub async fn run_mcp_stdio(paths: RuntimePaths, config: McpServerConfig) -> anyh
                         }
                     };
                     if let Some(resp) =
-                        dispatch_jsonrpc_request(&paths, &mut sessions, &req).await
+                        dispatch_jsonrpc_request(&mut conn, &mut sessions, &req).await
                     {
                         write_jsonrpc_line(&mut stdout, &resp).await?;
                     }
@@ -762,7 +953,7 @@ pub async fn run_mcp_stdio(paths: RuntimePaths, config: McpServerConfig) -> anyh
     .await;
 
     // Always clean up all sessions owned by this MCP server on EOF / shutdown.
-    cleanup_all_sessions(&paths, &mut sessions).await;
+    cleanup_all_sessions(&mut conn, &mut sessions).await;
     loop_res
 }
 
@@ -777,7 +968,7 @@ async fn write_jsonrpc_line<W: AsyncWriteExt + Unpin>(
     Ok(())
 }
 
-async fn cleanup_all_sessions(paths: &RuntimePaths, sessions: &mut SessionManager) {
+async fn cleanup_all_sessions(conn: &mut DaemonConn, sessions: &mut SessionManager) {
     let daemon_ids = sessions.drain_all_daemon_sessions();
     if daemon_ids.is_empty() {
         return;
@@ -794,7 +985,7 @@ async fn cleanup_all_sessions(paths: &RuntimePaths, sessions: &mut SessionManage
         match tokio::time::timeout(
             step_timeout,
             send_command_no_retry(
-                paths,
+                conn,
                 &daemon_sid,
                 Command::CloseSession {
                     target_session: Some(daemon_sid.clone()),
@@ -965,7 +1156,7 @@ fn classify_jsonrpc_request(req: &Value) -> ControlDispatch {
 }
 
 async fn dispatch_jsonrpc_request(
-    paths: &RuntimePaths,
+    conn: &mut DaemonConn,
     sessions: &mut SessionManager,
     req: &Value,
 ) -> Option<Value> {
@@ -976,13 +1167,13 @@ async fn dispatch_jsonrpc_request(
             id,
             name,
             arguments,
-        } => match handle_tool_call(paths, sessions, &name, &arguments).await {
+        } => match handle_tool_call(conn, sessions, &name, &arguments).await {
             Ok(content) => Some(jsonrpc_ok(id, json!({ "content": content }))),
             Err(e) => Some(jsonrpc_ok(
                 id,
                 json!({
                     "isError": true,
-                    "content": [{ "type": "text", "text": e.to_string() }]
+                    "content": [{ "type": "text", "text": redact_capsule_text(&e.to_string()) }]
                 }),
             )),
         },
@@ -1100,14 +1291,14 @@ fn update_tab_from_response(
 }
 
 async fn ensure_root_materialized(
-    paths: &RuntimePaths,
+    conn: &mut DaemonConn,
     sessions: &mut SessionManager,
     session_name: &str,
 ) -> anyhow::Result<String> {
     let (root_sid, engine, viewport, initialized) = sessions.root_init_info(session_name)?;
     if !initialized {
         let resp = send_command(
-            paths,
+            conn,
             &root_sid,
             Command::Open(OpenOpts {
                 url: "about:blank".to_string(),
@@ -1131,7 +1322,7 @@ async fn ensure_root_materialized(
 }
 
 async fn handle_tool_call(
-    paths: &RuntimePaths,
+    paths: &mut DaemonConn,
     sessions: &mut SessionManager,
     name: &str,
     args: &Value,
@@ -2018,6 +2209,17 @@ async fn handle_tool_call(
             Ok(text_content(rendered))
         }
 
+        // --- Native MCP E2E Test & Self-Healing Capsule Tools (#248 / #250) ---
+        "test_run" => handle_mcp_test_run(paths.paths(), sessions, args).await,
+
+        "test_get_failure_capsule" => {
+            handle_mcp_get_failure_capsule(paths.paths(), sessions, args).await
+        }
+
+        "test_heal_and_verify" => {
+            handle_mcp_test_heal_and_verify(paths.paths(), sessions, args).await
+        }
+
         other => anyhow::bail!("unknown tool '{other}'"),
     }
 }
@@ -2033,6 +2235,1525 @@ fn redact_mcp_json_value(v: Value) -> Value {
         ),
         other => other,
     }
+}
+
+const MAX_CAPSULE_REPORT_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_CAPSULE_SOURCE_BYTES: u64 = 4 * 1024 * 1024;
+const MAX_CAPSULE_SOM_BASE64_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_CAPSULE_ARIA_TEXT_BYTES: u64 = 64 * 1024;
+const MAX_MCP_TEST_SPECS: usize = 64;
+
+fn strip_ansi_sequences(input: &str) -> String {
+    if !input.contains('\x1b') {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' && chars.peek() == Some(&'[') {
+            chars.next();
+            for c in chars.by_ref() {
+                if ('@'..='~').contains(&c) {
+                    break;
+                }
+            }
+            continue;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn redact_auth_dir_paths(input: &str) -> String {
+    let lower = input.to_ascii_lowercase();
+    if !lower.contains(".auth") {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_whitespace()
+            || matches!(
+                bytes[i],
+                b'"' | b'\'' | b'`' | b'(' | b')' | b'[' | b']' | b'<' | b'>' | b',' | b';'
+            )
+        {
+            out.push(bytes[i] as char);
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && !matches!(
+                bytes[i],
+                b'"' | b'\'' | b'`' | b'(' | b')' | b'[' | b']' | b'<' | b'>' | b',' | b';'
+            )
+        {
+            i += 1;
+        }
+        if i == start {
+            let ch = input[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        let token = &input[start..i];
+        let tok_lower = token.to_ascii_lowercase();
+        let has_auth_seg = tok_lower.starts_with(".auth/")
+            || tok_lower.starts_with(".auth\\")
+            || tok_lower == ".auth"
+            || tok_lower.contains("/.auth/")
+            || tok_lower.contains("\\.auth\\")
+            || tok_lower.ends_with("/.auth")
+            || tok_lower.ends_with("\\.auth");
+        if has_auth_seg {
+            out.push_str("[REDACTED_AUTH_PATH]");
+        } else {
+            out.push_str(token);
+        }
+    }
+    out
+}
+
+/// Redacts inline multi-segment `Cookie: ...`, `Set-Cookie: ...`, `Authorization: ...`,
+/// and `X-API-Key: ...` header values even when embedded mid-line.
+fn redact_inline_cookie_and_auth_headers(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for (idx, line) in input.split('\n').enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        out.push_str(&redact_inline_headers_on_line(line));
+    }
+    out
+}
+
+fn redact_inline_headers_on_line(line: &str) -> String {
+    const HEADERS: &[&str] = &[
+        "proxy-authorization",
+        "authorization",
+        "set-cookie",
+        "x-api-key",
+        "cookie",
+    ];
+    let bytes = line.as_bytes();
+    let mut out = String::with_capacity(line.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let boundary_ok = i == 0
+            || !(bytes[i - 1].is_ascii_alphanumeric() || matches!(bytes[i - 1], b'-' | b'_'));
+        let mut matched_hdr: Option<usize> = None;
+        if boundary_ok {
+            for &hdr in HEADERS {
+                if bytes[i..].len() > hdr.len()
+                    && bytes[i..i + hdr.len()].eq_ignore_ascii_case(hdr.as_bytes())
+                    && bytes[i + hdr.len()] == b':'
+                {
+                    matched_hdr = Some(hdr.len());
+                    break;
+                }
+            }
+        }
+        if let Some(hlen) = matched_hdr {
+            // Skip JSON quoted `"cookie": "..."` which `redact_ai_prompt_secrets` handles cleanly.
+            let is_json_key = i > 0 && bytes[i - 1] == b'"';
+            if !is_json_key {
+                let after_colon = i + hlen + 1;
+                out.push_str(&line[i..after_colon]);
+                out.push_str(" [REDACTED]");
+                // Consume until closing quote, newline, or brace/bracket delimiter (including `;` cookie chains!).
+                let mut j = after_colon;
+                while j < bytes.len() && !matches!(bytes[j], b'\r' | b'\n' | b'"' | b'\'' | b'}' | b']') {
+                    j += 1;
+                }
+                i = j;
+                continue;
+            }
+        }
+        let ch = line[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn is_capsule_sensitive_key(key: &str) -> bool {
+    let lower = key.trim().to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "authorization"
+            | "proxy-authorization"
+            | "cookie"
+            | "cookies"
+            | "set-cookie"
+            | "x-api-key"
+            | "api-key"
+            | "api_key"
+            | "apikey"
+            | "secret"
+            | "client_secret"
+            | "clientsecret"
+            | "password"
+            | "passwd"
+            | "passphrase"
+            | "token"
+            | "auth_token"
+            | "authtoken"
+            | "access_token"
+            | "accesstoken"
+            | "refresh_token"
+            | "refreshtoken"
+            | "id_token"
+            | "private_key"
+            | "privatekey"
+            | "session_token"
+            | "bearer"
+    )
+}
+
+/// Redacts standard `sk-...` API keys (`>= 16` token chars after `sk-`) in addition to
+/// vendor prefixes handled by `redact_ai_prompt_secrets`.
+fn redact_generic_sk_keys(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let boundary_ok =
+            i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || matches!(bytes[i - 1], b'_' | b'-'));
+        if boundary_ok && bytes[i..].starts_with(b"sk-") {
+            let mut j = i + 3;
+            while j < bytes.len()
+                && (bytes[j].is_ascii_alphanumeric() || matches!(bytes[j], b'_' | b'-'))
+            {
+                j += 1;
+            }
+            if j - (i + 3) >= 16 {
+                out.push_str("[REDACTED_KEY]");
+                i = j;
+                continue;
+            }
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Mandatory `ADR-006` defense-in-depth secret redactor for MCP test & self-healing capsules.
+pub(crate) fn redact_capsule_text(text: &str) -> String {
+    let s0 = strip_ansi_sequences(text);
+    let s1 = redact_auth_dir_paths(&s0);
+    let s2 = redact_inline_cookie_and_auth_headers(&s1);
+    let s3 = redact_generic_sk_keys(&s2);
+    let s4 = redact_ai_prompt_secrets(&s3);
+    redact_auth_dir_paths(&s4)
+}
+
+pub(crate) fn redact_capsule_json(v: Value) -> Value {
+    match v {
+        Value::String(s) => Value::String(redact_capsule_text(&s)),
+        Value::Array(arr) => Value::Array(arr.into_iter().map(redact_capsule_json).collect()),
+        Value::Object(map) => {
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (k, val) in map {
+                if is_capsule_sensitive_key(&k) {
+                    out.insert(k, Value::String("[REDACTED]".to_string()));
+                } else {
+                    out.insert(k, redact_capsule_json(val));
+                }
+            }
+            Value::Object(out)
+        }
+        other => other,
+    }
+}
+
+fn split_spec_target_suffix(raw: &str) -> (&str, Option<&str>) {
+    if let Some((left, right)) = raw.rsplit_once(':') {
+        if !right.is_empty() && right.chars().all(|c| c.is_ascii_digit()) {
+            if let Some((left2, mid)) = left.rsplit_once(':') {
+                if !mid.is_empty() && mid.chars().all(|c| c.is_ascii_digit()) {
+                    let suffix_start = left2.len();
+                    return (left2, Some(&raw[suffix_start..]));
+                }
+            }
+            let suffix_start = left.len();
+            return (left, Some(&raw[suffix_start..]));
+        }
+    }
+    (raw, None)
+}
+
+fn validate_confined_subpath_no_escape(cwd_canon: &Path, raw: &str) -> anyhow::Result<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("path argument cannot be empty");
+    }
+    if trimmed.starts_with('-') || trimmed.contains('\0') {
+        anyhow::bail!("invalid path '{trimmed}': must not start with '-' or contain NUL");
+    }
+    let rel_or_abs = Path::new(trimmed);
+    if path_contains_auth_dir(rel_or_abs) {
+        anyhow::bail!("refusing to access protected .auth directory");
+    }
+
+    let joined = if rel_or_abs.is_absolute() {
+        rel_or_abs.to_path_buf()
+    } else {
+        cwd_canon.join(rel_or_abs)
+    };
+
+    // Lexical normalization rejecting `..` escape past `cwd_canon`, plus symlink checks on every existing prefix.
+    let mut normalized = PathBuf::new();
+    for comp in joined.components() {
+        match comp {
+            Component::Prefix(p) => normalized.push(p.as_os_str()),
+            Component::RootDir => normalized.push(comp.as_os_str()),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !normalized.pop() {
+                    anyhow::bail!("path escapes workspace root");
+                }
+            }
+            Component::Normal(seg) => {
+                if seg.to_str().is_some_and(|s| s.eq_ignore_ascii_case(".auth")) {
+                    anyhow::bail!("refusing to access protected .auth directory");
+                }
+                normalized.push(seg);
+            }
+        }
+        if normalized.starts_with(cwd_canon) && normalized != cwd_canon {
+            if let Ok(meta) = fs::symlink_metadata(&normalized) {
+                if meta.file_type().is_symlink() {
+                    anyhow::bail!("refusing to access symlink path '{}'", normalized.display());
+                }
+            }
+        }
+    }
+
+    if !normalized.starts_with(cwd_canon) {
+        anyhow::bail!("refusing to access path outside workspace root");
+    }
+    if normalized.exists() {
+        let canon = fs::canonicalize(&normalized)
+            .with_context(|| format!("failed to canonicalize '{}'", normalized.display()))?;
+        if !canon.starts_with(cwd_canon) || path_contains_auth_dir(&canon) {
+            anyhow::bail!("refusing to access path outside workspace root");
+        }
+        return Ok(canon);
+    }
+    Ok(normalized)
+}
+
+fn validate_mcp_spec_target(cwd_canon: &Path, raw: &str) -> anyhow::Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') || trimmed.contains('\0') {
+        anyhow::bail!("invalid spec target '{trimmed}'");
+    }
+    let (file_part, line_suffix) = split_spec_target_suffix(trimmed);
+    let checked = validate_confined_subpath_no_escape(cwd_canon, file_part)?;
+    let meta = fs::symlink_metadata(&checked)
+        .with_context(|| format!("spec target '{}' does not exist", redact_capsule_text(file_part)))?;
+    if meta.file_type().is_symlink() {
+        anyhow::bail!("refusing symlinked spec target");
+    }
+    if !meta.file_type().is_file() && !meta.file_type().is_dir() {
+        anyhow::bail!("spec target must be a regular file or directory inside workspace");
+    }
+    if meta.file_type().is_dir() && line_suffix.is_some() {
+        anyhow::bail!("line filter cannot be applied to a directory target");
+    }
+    Ok(match line_suffix {
+        Some(sfx) => format!("{}{sfx}", checked.display()),
+        None => checked.display().to_string(),
+    })
+}
+
+fn read_confined_regular_file(
+    allowed_roots: &[&Path],
+    raw_path: &Path,
+    max_bytes: u64,
+) -> anyhow::Result<(PathBuf, Vec<u8>)> {
+    if path_contains_auth_dir(raw_path) {
+        anyhow::bail!("refusing to read protected .auth path");
+    }
+    let meta = fs::symlink_metadata(raw_path)
+        .with_context(|| format!("failed to stat '{}'", raw_path.display()))?;
+    if meta.file_type().is_symlink() {
+        anyhow::bail!("refusing to read symlink '{}'", raw_path.display());
+    }
+    if !meta.file_type().is_file() {
+        anyhow::bail!("'{}' is not a regular file", raw_path.display());
+    }
+    if meta.len() > max_bytes {
+        anyhow::bail!(
+            "file '{}' exceeds max size of {max_bytes} bytes",
+            raw_path.display()
+        );
+    }
+    let canon = fs::canonicalize(raw_path)?;
+    if path_contains_auth_dir(&canon) {
+        anyhow::bail!("refusing to read protected .auth path");
+    }
+    if !allowed_roots.iter().any(|root| canon.starts_with(root)) {
+        anyhow::bail!("refusing to read file outside workspace/runtime boundaries");
+    }
+
+    let mut open_opts = fs::OpenOptions::new();
+    open_opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        open_opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let f = open_opts.open(&canon)?;
+    let mut buf = Vec::with_capacity(meta.len().min(max_bytes) as usize);
+    f.take(max_bytes + 1).read_to_end(&mut buf)?;
+    if buf.len() as u64 > max_bytes {
+        anyhow::bail!("file exceeds max size of {max_bytes} bytes");
+    }
+    Ok((canon, buf))
+}
+
+fn rel_workspace_display(cwd_canon: &Path, raw: &str) -> String {
+    let p = Path::new(raw);
+    let resolved = if p.is_absolute() {
+        fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
+    } else {
+        fs::canonicalize(cwd_canon.join(p)).unwrap_or_else(|_| cwd_canon.join(p))
+    };
+    let disp = resolved
+        .strip_prefix(cwd_canon)
+        .map(|rel| rel.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_else(|_| raw.replace('\\', "/"));
+    redact_capsule_text(&disp)
+}
+
+pub(crate) fn compute_capsule_id(cwd_canon: &Path, ev: &TestResultEvent) -> String {
+    let (fail_file, fail_line) =
+        parse_error_location(ev.error_location.as_deref(), &ev.file, ev.line.max(1));
+    let rel_file = rel_workspace_display(cwd_canon, &fail_file);
+    let full_title = if ev.title_path.is_empty() {
+        ev.title.clone()
+    } else {
+        ev.title_path.join(" > ")
+    };
+    let mut hasher = Sha256::new();
+    hasher.update(rel_file.as_bytes());
+    hasher.update(b"::");
+    hasher.update(fail_line.to_string().as_bytes());
+    hasher.update(b"::");
+    hasher.update(full_title.as_bytes());
+    hasher.update(b"::");
+    hasher.update(ev.project_name.as_bytes());
+    let digest = hasher.finalize();
+    format!(
+        "cap-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5]
+    )
+}
+
+#[derive(Deserialize)]
+struct RawResultsEnvelope {
+    #[serde(default)]
+    tests: Vec<TestResultEvent>,
+}
+
+fn parse_test_events_from_bytes(bytes: &[u8]) -> anyhow::Result<Vec<TestResultEvent>> {
+    if let Ok(env) = serde_json::from_slice::<RawResultsEnvelope>(bytes) {
+        if !env.tests.is_empty() || std::str::from_utf8(bytes).is_ok_and(|s| s.contains("\"tests\""))
+        {
+            return Ok(env.tests);
+        }
+    }
+    if let Ok(arr) = serde_json::from_slice::<Vec<TestResultEvent>>(bytes) {
+        return Ok(arr);
+    }
+    let text = std::str::from_utf8(bytes).context("results output is not valid UTF-8")?;
+    if let (Some(start), Some(end)) = (text.find('{'), text.rfind('}')) {
+        if end >= start {
+            if let Ok(env) = serde_json::from_str::<RawResultsEnvelope>(&text[start..=end]) {
+                return Ok(env.tests);
+            }
+        }
+    }
+    anyhow::bail!("could not parse PlayRight JSON test results")
+}
+
+async fn handle_mcp_test_run(
+    paths: &RuntimePaths,
+    sessions: &mut SessionManager,
+    args: &Value,
+) -> anyhow::Result<Vec<Value>> {
+    let cwd = std::env::current_dir()?;
+    let cwd_canon = fs::canonicalize(&cwd).unwrap_or(cwd);
+
+    let mut targets: Vec<String> = Vec::new();
+    if let Some(single) = args
+        .get("spec")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        targets.push(validate_mcp_spec_target(&cwd_canon, single)?);
+    }
+    if let Some(arr) = args.get("specs").and_then(Value::as_array) {
+        if arr.len() > MAX_MCP_TEST_SPECS {
+            anyhow::bail!("'specs' exceeds maximum of {MAX_MCP_TEST_SPECS} targets");
+        }
+        for item in arr {
+            let s = item
+                .as_str()
+                .ok_or_else(|| anyhow::anyhow!("every item in 'specs' must be a string"))?;
+            targets.push(validate_mcp_spec_target(&cwd_canon, s)?);
+        }
+    }
+
+    let raw_out_dir = args
+        .get("output_dir")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("test-results");
+    let output_dir = validate_confined_subpath_no_escape(&cwd_canon, raw_out_dir)?;
+
+    let impacted = args
+        .get("impacted")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let base_ref = match args
+        .get("base")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(b) => {
+            if !impacted {
+                anyhow::bail!("'base' requires 'impacted': true");
+            }
+            crate::impact::validate_git_base_ref(b)?;
+            Some(b.to_string())
+        }
+        None => None,
+    };
+
+    let grep = match args
+        .get("grep")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        Some(g) => {
+            if g.len() > 512 || g.contains('\0') {
+                anyhow::bail!("invalid 'grep': must be <= 512 chars and contain no NUL bytes");
+            }
+            Some(g.to_string())
+        }
+        None => None,
+    };
+
+    let project = match args
+        .get("project")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(p) => {
+            if p.starts_with('-') || p.contains('\0') {
+                anyhow::bail!("invalid 'project': must not start with '-' or contain NUL");
+            }
+            Some(p.to_string())
+        }
+        None => None,
+    };
+
+    let workers = match args.get("workers").and_then(Value::as_u64) {
+        Some(w) if (1..=16).contains(&w) => Some(w),
+        Some(w) => anyhow::bail!("'workers' must be between 1 and 16 (got {w})"),
+        None => None,
+    };
+    let retries = match args.get("retries").and_then(Value::as_u64) {
+        Some(r) if r <= 5 => Some(r),
+        Some(r) => anyhow::bail!("'retries' must be between 0 and 5 (got {r})"),
+        None => None,
+    };
+    let timeout_ms = match args.get("timeout_ms").and_then(Value::as_u64) {
+        Some(t) if (100..=300_000).contains(&t) => Some(t),
+        Some(t) => anyhow::bail!("'timeout_ms' must be between 100 and 300000 (got {t})"),
+        None => None,
+    };
+
+    let exe = std::env::current_exe().context("failed to resolve playright executable")?;
+    let mut cmd = TokioCommand::new(&exe);
+    cmd.current_dir(&cwd_canon)
+        .env("PLAYRIGHT_RUNTIME_DIR", &paths.runtime_dir)
+        .arg("test")
+        .arg("--json")
+        .arg("--output")
+        .arg(&output_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    if let Some(ref g) = grep {
+        cmd.arg(format!("--grep={g}"));
+    }
+    if let Some(ref p) = project {
+        cmd.arg(format!("--project={p}"));
+    }
+    if impacted {
+        cmd.arg("--impacted");
+    }
+    if let Some(ref b) = base_ref {
+        cmd.arg(format!("--base={b}"));
+    }
+    if let Some(w) = workers {
+        cmd.arg(format!("--workers={w}"));
+    }
+    if let Some(r) = retries {
+        cmd.arg(format!("--retries={r}"));
+    }
+    if let Some(t) = timeout_ms {
+        cmd.arg(format!("--timeout={t}"));
+    }
+    if !targets.is_empty() {
+        cmd.arg("--");
+        for t in &targets {
+            cmd.arg(t);
+        }
+    }
+
+    let started = Instant::now();
+    let mut child = cmd.spawn().context("failed to spawn `playright test`")?;
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let stdout_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(ref mut p) = stdout_pipe {
+            let _ = p.read_to_end(&mut buf).await;
+        }
+        buf
+    });
+    let stderr_task = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(ref mut p) = stderr_pipe {
+            let _ = p.read_to_end(&mut buf).await;
+        }
+        buf
+    });
+
+    let wall_budget =
+        Duration::from_millis(timeout_ms.unwrap_or(60_000).saturating_add(30_000).clamp(5_000, 300_000));
+    let exit_code = match tokio::time::timeout(wall_budget, child.wait()).await {
+        Ok(Ok(status)) => status.code().unwrap_or(1),
+        Ok(Err(e)) => anyhow::bail!("failed waiting on `playright test`: {e}"),
+        Err(_) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            anyhow::bail!("`playright test` timed out after {}ms", wall_budget.as_millis());
+        }
+    };
+
+    let stdout_bytes = stdout_task.await.unwrap_or_default();
+    let stderr_bytes = stderr_task.await.unwrap_or_default();
+    let duration_ms = started.elapsed().as_millis() as u64;
+    sessions.last_results_dir = Some(output_dir.clone());
+
+    let results_json_path = output_dir.join("results.json");
+    let mut events = if results_json_path.is_file() {
+        read_confined_regular_file(&[&cwd_canon], &results_json_path, MAX_CAPSULE_REPORT_BYTES)
+            .and_then(|(_, b)| parse_test_events_from_bytes(&b))
+            .or_else(|_| parse_test_events_from_bytes(&stdout_bytes))
+            .unwrap_or_default()
+    } else {
+        parse_test_events_from_bytes(&stdout_bytes).unwrap_or_default()
+    };
+
+    for ev in &mut events {
+        if ev.diagnosis.is_none() {
+            ev.diagnosis = crate::flake_diagnosis::diagnose(ev);
+        }
+    }
+    crate::fix_cmd::enrich_test_results(&mut events);
+
+    // Aggregate retries per canonical test identity so flaky vs final failed counts are exact.
+    let mut by_test: BTreeMap<(String, u32, Vec<String>, String), Vec<TestResultEvent>> =
+        BTreeMap::new();
+    for ev in events {
+        let key = (
+            ev.file.clone(),
+            ev.line,
+            ev.title_path.clone(),
+            ev.project_name.clone(),
+        );
+        by_test.entry(key).or_default().push(ev);
+    }
+
+    let mut passed_cnt = 0usize;
+    let mut failed_cnt = 0usize;
+    let mut flaky_cnt = 0usize;
+    let mut skipped_cnt = 0usize;
+    let mut interrupted_cnt = 0usize;
+    let mut failure_items: Vec<Value> = Vec::new();
+
+    for (_, mut attempts) in by_test {
+        attempts.sort_by_key(|a| a.retry);
+        let saw_fail = attempts.iter().any(|a| a.status == "failed");
+        let Some(last) = attempts.pop() else {
+            continue;
+        };
+        let is_flaky = last.status == "flaky" || (saw_fail && last.status == "passed");
+        if is_flaky {
+            flaky_cnt += 1;
+        } else if last.status == "passed" {
+            passed_cnt += 1;
+        } else if last.status == "skipped" {
+            skipped_cnt += 1;
+        } else if last.status == "interrupted" {
+            interrupted_cnt += 1;
+        } else {
+            failed_cnt += 1;
+        }
+
+        if last.status == "failed" || is_flaky {
+            let fail_source = if last.status == "failed" {
+                &last
+            } else {
+                attempts
+                    .iter()
+                    .rev()
+                    .find(|a| a.status == "failed")
+                    .unwrap_or(&last)
+            };
+            let (fail_file, fail_line) = parse_error_location(
+                fail_source.error_location.as_deref(),
+                &fail_source.file,
+                fail_source.line.max(1),
+            );
+            let rel_spec = rel_workspace_display(&cwd_canon, &fail_file);
+            let title = if fail_source.title_path.is_empty() {
+                fail_source.title.clone()
+            } else {
+                fail_source.title_path.join(" > ")
+            };
+            let cap_id = compute_capsule_id(&cwd_canon, fail_source);
+            let err_first_line = fail_source
+                .error_message
+                .as_deref()
+                .map(strip_ansi_sequences)
+                .and_then(|m| m.lines().find(|l| !l.trim().is_empty()).map(str::to_string));
+            let top_heal = fail_source.heal_suggestions.first();
+
+            failure_items.push(json!({
+                "capsule_id": cap_id,
+                "spec": rel_spec,
+                "line": fail_line,
+                "pointer": format!("{rel_spec}:{fail_line}"),
+                "test_title": title,
+                "project": fail_source.project_name,
+                "engine": fail_source.engine,
+                "status": if is_flaky { "flaky" } else { last.status.as_str() },
+                "retry": last.retry,
+                "duration_ms": last.duration_ms,
+                "error_summary": err_first_line,
+                "diagnosis_category": fail_source.diagnosis.as_ref().map(|d| d.category.as_str()),
+                "diagnosis_confidence": fail_source.diagnosis.as_ref().map(|d| d.confidence),
+                "heal_suggestion_count": fail_source.heal_suggestions.len(),
+                "top_heal_suggestion": top_heal.map(|s| s.locator_expr.as_str()),
+            }));
+        }
+    }
+
+    let total_cnt = passed_cnt + failed_cnt + flaky_cnt + skipped_cnt + interrupted_cnt;
+    let stderr_note = if exit_code != 0 && total_cnt == 0 {
+        let s = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
+        (!s.is_empty()).then_some(s)
+    } else {
+        None
+    };
+
+    let payload = redact_capsule_json(json!({
+        "ok": exit_code == 0 && failed_cnt == 0,
+        "exit_code": exit_code,
+        "duration_ms": duration_ms,
+        "results_dir": rel_workspace_display(&cwd_canon, &output_dir.to_string_lossy()),
+        "counts": {
+            "total": total_cnt,
+            "passed": passed_cnt,
+            "failed": failed_cnt,
+            "flaky": flaky_cnt,
+            "skipped": skipped_cnt,
+            "interrupted": interrupted_cnt
+        },
+        "failures": failure_items,
+        "runner_error": stderr_note,
+        "redacted": true
+    }));
+
+    Ok(text_content(serde_json::to_string_pretty(&payload)?))
+}
+
+async fn handle_mcp_get_failure_capsule(
+    paths: &RuntimePaths,
+    sessions: &SessionManager,
+    args: &Value,
+) -> anyhow::Result<Vec<Value>> {
+    let cwd = std::env::current_dir()?;
+    let cwd_canon = fs::canonicalize(&cwd).unwrap_or(cwd);
+    let runtime_canon = fs::canonicalize(&paths.runtime_dir)
+        .unwrap_or_else(|_| paths.runtime_dir.clone());
+
+    let results_dir = match args
+        .get("results_dir")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => validate_confined_subpath_no_escape(&cwd_canon, raw)?,
+        None => match sessions.last_results_dir.as_ref() {
+            Some(prev) if prev.starts_with(&cwd_canon) && !path_contains_auth_dir(prev) => {
+                prev.clone()
+            }
+            _ => validate_confined_subpath_no_escape(&cwd_canon, "test-results")?,
+        },
+    };
+
+    let results_path = results_dir.join("results.json");
+    let (_, raw_bytes) =
+        read_confined_regular_file(&[&cwd_canon], &results_path, MAX_CAPSULE_REPORT_BYTES)
+            .with_context(|| {
+                format!(
+                    "could not read test results at '{}' (run `test_run` first)",
+                    rel_workspace_display(&cwd_canon, &results_path.to_string_lossy())
+                )
+            })?;
+    let mut events = parse_test_events_from_bytes(&raw_bytes)?;
+    let include_som_base64 = args
+        .get("include_som_base64")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+
+    let capsule = build_failure_capsule_from_events(
+        &cwd_canon,
+        &runtime_canon,
+        &results_dir,
+        &mut events,
+        args.get("capsule_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+        args.get("spec")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+        args.get("test_title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+        include_som_base64,
+    )?;
+
+    Ok(text_content(serde_json::to_string_pretty(&capsule)?))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_failure_capsule_from_events(
+    cwd_canon: &Path,
+    runtime_canon: &Path,
+    results_dir: &Path,
+    events: &mut [TestResultEvent],
+    want_capsule_id: Option<&str>,
+    want_spec: Option<&str>,
+    want_title: Option<&str>,
+    include_som_base64: bool,
+) -> anyhow::Result<Value> {
+    if let Some(raw_spec) = want_spec {
+        if raw_spec.starts_with('-') || raw_spec.contains('\0') {
+            anyhow::bail!("invalid 'spec' argument");
+        }
+        let (file_part, _) = split_spec_target_suffix(raw_spec);
+        let _ = validate_confined_subpath_no_escape(cwd_canon, file_part)?;
+    }
+
+    for ev in events.iter_mut() {
+        if ev.diagnosis.is_none() {
+            ev.diagnosis = crate::flake_diagnosis::diagnose(ev);
+        }
+    }
+    crate::fix_cmd::enrich_test_results(events);
+
+    let failed_candidates: Vec<&TestResultEvent> = events
+        .iter()
+        .filter(|e| matches!(e.status.as_str(), "failed" | "flaky" | "timedOut" | "timed_out"))
+        .collect();
+    if failed_candidates.is_empty() {
+        anyhow::bail!("no failed or flaky tests found in results.json");
+    }
+
+    let (want_spec_rel, want_spec_line) = match want_spec {
+        Some(raw) => {
+            let (fp, sfx) = split_spec_target_suffix(raw);
+            let line_num = sfx
+                .and_then(|s| s.strip_prefix(':'))
+                .and_then(|s| s.split(':').next())
+                .and_then(|s| s.parse::<u32>().ok());
+            (Some(rel_workspace_display(cwd_canon, fp)), line_num)
+        }
+        None => (None, None),
+    };
+
+    let chosen = failed_candidates
+        .iter()
+        .copied()
+        .rev() // Prefer latest attempt when multiple retries exist
+        .find(|ev| {
+            if let Some(cid) = want_capsule_id {
+                if compute_capsule_id(cwd_canon, ev) != cid {
+                    return false;
+                }
+            }
+            let (ev_file, ev_line) =
+                parse_error_location(ev.error_location.as_deref(), &ev.file, ev.line.max(1));
+            let ev_rel = rel_workspace_display(cwd_canon, &ev_file);
+            if let Some(ref target_rel) = want_spec_rel {
+                if &ev_rel != target_rel && !ev_rel.ends_with(target_rel.as_str()) {
+                    return false;
+                }
+            }
+            if let Some(target_ln) = want_spec_line {
+                if ev_line != target_ln && ev.line != target_ln {
+                    return false;
+                }
+            }
+            if let Some(title_filter) = want_title {
+                let full_title = if ev.title_path.is_empty() {
+                    ev.title.clone()
+                } else {
+                    ev.title_path.join(" > ")
+                };
+                if !full_title
+                    .to_ascii_lowercase()
+                    .contains(&title_filter.to_ascii_lowercase())
+                {
+                    return false;
+                }
+            }
+            true
+        })
+        .ok_or_else(|| anyhow::anyhow!("no failed test matched the requested capsule selector"))?;
+
+    let capsule_id = compute_capsule_id(cwd_canon, chosen);
+    let (fail_file, fail_line) =
+        parse_error_location(chosen.error_location.as_deref(), &chosen.file, chosen.line.max(1));
+    let rel_spec = rel_workspace_display(cwd_canon, &fail_file);
+    let full_title = if chosen.title_path.is_empty() {
+        chosen.title.clone()
+    } else {
+        chosen.title_path.join(" > ")
+    };
+
+    // 1. +/-5 lines of spec source context (strictly confined inside workspace root, non-symlink, no .auth)
+    let source_context = build_spec_source_context(cwd_canon, &fail_file, fail_line);
+
+    // 2. Clean ANSI-stripped error message & stack frames
+    let (clean_error_msg, clean_stack) =
+        split_clean_error_and_stack(chosen.error_message.as_deref().unwrap_or(""));
+
+    // 3. Structured FlakeDiagnosis
+    let diagnosis_val = chosen
+        .diagnosis
+        .as_ref()
+        .map(|d| {
+            json!({
+                "category": d.category.as_str(),
+                "confidence": d.confidence,
+                "confidence_pct": d.confidence_pct(),
+                "summary": d.summary,
+                "evidence": d.evidence,
+                "suggestion": d.suggestion,
+            })
+        })
+        .unwrap_or(Value::Null);
+
+    // 4. Ranked HealSuggestions (preferring persisted verified metadata from .playright-heal-verified.json / .playright-heal.json)
+    let heal_suggestions = resolve_capsule_heal_suggestions(
+        cwd_canon,
+        results_dir,
+        &fail_file,
+        fail_line,
+        chosen,
+    );
+
+    // 5. Redacted failed/pending network requests & console/runtime errors
+    let telemetry = extract_capsule_telemetry(&chosen.telemetry_events);
+
+    // 6. Confined Set-of-Mark WebP / ARIA snapshot / visual diff / trace artifacts
+    let artifacts = collect_capsule_artifacts(
+        cwd_canon,
+        runtime_canon,
+        chosen,
+        include_som_base64,
+    );
+
+    Ok(redact_capsule_json(json!({
+        "capsule_id": capsule_id,
+        "spec": rel_spec,
+        "line": fail_line,
+        "test_line": chosen.line,
+        "pointer": format!("{rel_spec}:{fail_line}"),
+        "test_title": full_title,
+        "project": chosen.project_name,
+        "engine": chosen.engine,
+        "status": chosen.status,
+        "retry": chosen.retry,
+        "duration_ms": chosen.duration_ms,
+        "locator": chosen.locator,
+        "expected": chosen.expected,
+        "actual": chosen.actual,
+        "source_context": source_context,
+        "error": {
+            "message": clean_error_msg,
+            "stack": clean_stack,
+        },
+        "flake_diagnosis": diagnosis_val,
+        "heal_suggestions": heal_suggestions,
+        "telemetry": telemetry,
+        "artifacts": artifacts,
+        "redacted": true
+    })))
+}
+
+fn build_spec_source_context(cwd_canon: &Path, raw_file: &str, target_line: u32) -> Value {
+    let Ok(spec_path) = validate_workspace_spec_path(cwd_canon, raw_file) else {
+        return Value::Null;
+    };
+    let Ok((_, bytes)) = read_confined_regular_file(&[cwd_canon], &spec_path, MAX_CAPSULE_SOURCE_BYTES)
+    else {
+        return Value::Null;
+    };
+    let Ok(content) = String::from_utf8(bytes) else {
+        return Value::Null;
+    };
+    let all_lines: Vec<&str> = content
+        .split('\n')
+        .map(|l| l.strip_suffix('\r').unwrap_or(l))
+        .collect();
+    if all_lines.is_empty() {
+        return Value::Null;
+    }
+    let total = all_lines.len() as u32;
+    let clamped_target = target_line.clamp(1, total);
+    let start_line = clamped_target.saturating_sub(5).max(1);
+    let end_line = (clamped_target + 5).min(total);
+
+    let mut window = Vec::with_capacity((end_line - start_line + 1) as usize);
+    for ln in start_line..=end_line {
+        let code = redact_capsule_text(all_lines[(ln - 1) as usize]);
+        window.push(json!({
+            "line": ln,
+            "code": code,
+            "is_target": ln == clamped_target,
+        }));
+    }
+
+    json!({
+        "file": rel_workspace_display(cwd_canon, &spec_path.to_string_lossy()),
+        "target_line": clamped_target,
+        "start_line": start_line,
+        "end_line": end_line,
+        "lines": window,
+    })
+}
+
+fn split_clean_error_and_stack(raw_error: &str) -> (String, Vec<String>) {
+    let clean = strip_ansi_sequences(raw_error);
+    let mut msg_lines = Vec::new();
+    let mut stack_lines = Vec::new();
+    let mut in_stack = false;
+
+    for raw_line in clean.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() && !in_stack && msg_lines.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with("at ") {
+            in_stack = true;
+            // Filter internal Node/Bun runtime noise while keeping user spec/helper stack frames.
+            if !trimmed.contains("node:internal") {
+                stack_lines.push(redact_capsule_text(trimmed));
+            }
+        } else if !in_stack {
+            msg_lines.push(redact_capsule_text(raw_line.trim_end()));
+        }
+    }
+
+    stack_lines.truncate(20);
+    let message = redact_capsule_text(msg_lines.join("\n").trim());
+    (message, stack_lines)
+}
+
+fn resolve_capsule_heal_suggestions(
+    cwd_canon: &Path,
+    results_dir: &Path,
+    fail_file: &str,
+    fail_line: u32,
+    ev: &TestResultEvent,
+) -> Vec<HealSuggestion> {
+    let target_rel = rel_workspace_display(cwd_canon, fail_file);
+    for candidate_name in [HEAL_VERIFIED_FILENAME, HEAL_FILENAME] {
+        let p = results_dir.join(candidate_name);
+        if let Ok((_, bytes)) = read_confined_regular_file(&[cwd_canon], &p, MAX_CAPSULE_REPORT_BYTES)
+        {
+            if let Ok(report) = serde_json::from_slice::<HealReport>(&bytes) {
+                if let Some(entry) = report.entries.into_iter().find(|e| {
+                    e.line == fail_line && rel_workspace_display(cwd_canon, &e.file) == target_rel
+                }) {
+                    if !entry.suggestions.is_empty() {
+                        return entry.suggestions;
+                    }
+                }
+            }
+        }
+    }
+
+    if !ev.heal_suggestions.is_empty() {
+        return ev.heal_suggestions.clone();
+    }
+    if let (Some(ref loc), Some(ref near)) = (&ev.locator, &ev.near_matches) {
+        return rank_suggestions(loc, near);
+    }
+    Vec::new()
+}
+
+fn extract_capsule_telemetry(events: &[Value]) -> Value {
+    let mut network_failures: Vec<Value> = Vec::new();
+    let mut started: Vec<(Option<String>, String, String)> = Vec::new();
+    let mut completed_ids: HashSet<String> = HashSet::new();
+    let mut completed_urls: HashSet<(String, String)> = HashSet::new();
+    let mut console_errors: Vec<Value> = Vec::new();
+
+    for ev in events {
+        let ts = ev.get("timestamp_ms").and_then(Value::as_u64);
+        let kind = &ev["kind"];
+        let kind_type = kind.get("type").and_then(Value::as_str).unwrap_or("");
+        match kind_type {
+            "http_failure" => {
+                let status = kind.get("status").and_then(Value::as_u64).unwrap_or(0);
+                let method = kind
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .unwrap_or("GET")
+                    .to_string();
+                let url = kind
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                if let Some(id) = kind.get("request_id").and_then(Value::as_str) {
+                    completed_ids.insert(id.to_string());
+                }
+                completed_urls.insert((method.clone(), url.clone()));
+                if network_failures.len() < 25 {
+                    network_failures.push(json!({
+                        "type": "http_failure",
+                        "status": status,
+                        "method": method,
+                        "url": redact_capsule_text(&url),
+                        "body_preview": kind.get("body_preview").and_then(Value::as_str).map(redact_capsule_text),
+                        "timestamp_ms": ts,
+                    }));
+                }
+            }
+            "request_failed" => {
+                let method = kind
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .unwrap_or("GET")
+                    .to_string();
+                let url = kind
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let error_text = kind
+                    .get("error_text")
+                    .and_then(Value::as_str)
+                    .unwrap_or("network error");
+                if let Some(id) = kind.get("request_id").and_then(Value::as_str) {
+                    completed_ids.insert(id.to_string());
+                }
+                completed_urls.insert((method.clone(), url.clone()));
+                if network_failures.len() < 25 {
+                    network_failures.push(json!({
+                        "type": "request_failed",
+                        "method": method,
+                        "url": redact_capsule_text(&url),
+                        "error_text": redact_capsule_text(error_text),
+                        "timestamp_ms": ts,
+                    }));
+                }
+            }
+            "http_request" => {
+                let method = kind
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .unwrap_or("GET")
+                    .to_string();
+                let url = kind
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                if let Some(id) = kind.get("request_id").and_then(Value::as_str) {
+                    completed_ids.insert(id.to_string());
+                }
+                completed_urls.insert((method, url));
+            }
+            "request_started" => {
+                let method = kind
+                    .get("method")
+                    .and_then(Value::as_str)
+                    .unwrap_or("GET")
+                    .to_string();
+                let url = kind
+                    .get("url")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let req_id = kind
+                    .get("request_id")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string);
+                started.push((req_id, method, url));
+            }
+            "console_error" | "uncaught_error" | "framework_error_overlay"
+                if console_errors.len() < 25 =>
+            {
+                let msg = kind.get("message").and_then(Value::as_str).unwrap_or("");
+                console_errors.push(json!({
+                    "type": kind_type,
+                    "message": redact_capsule_text(msg),
+                    "framework": kind.get("framework").and_then(Value::as_str).map(redact_capsule_text),
+                    "timestamp_ms": ts,
+                }));
+            }
+            _ => {}
+        }
+    }
+
+    let mut pending_requests: Vec<Value> = Vec::new();
+    for (req_id, method, url) in started {
+        let done = match req_id {
+            Some(ref id) => completed_ids.contains(id),
+            None => completed_urls.contains(&(method.clone(), url.clone())),
+        };
+        if !done && !url.is_empty() && pending_requests.len() < 15 {
+            pending_requests.push(json!({
+                "method": method,
+                "url": redact_capsule_text(&url),
+            }));
+        }
+    }
+
+    json!({
+        "network_failures": network_failures,
+        "pending_requests": pending_requests,
+        "console_errors": console_errors,
+    })
+}
+
+fn collect_capsule_artifacts(
+    cwd_canon: &Path,
+    runtime_canon: &Path,
+    ev: &TestResultEvent,
+    include_som_base64: bool,
+) -> Value {
+    let allowed_roots = [cwd_canon, runtime_canon];
+    let resolve_artifact = |raw: &str| -> Option<PathBuf> {
+        if raw.trim().is_empty() || raw.contains('\0') {
+            return None;
+        }
+        let p = Path::new(raw);
+        let joined = if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            cwd_canon.join(p)
+        };
+        if path_contains_auth_dir(&joined) {
+            return None;
+        }
+        let meta = fs::symlink_metadata(&joined).ok()?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return None;
+        }
+        let canon = fs::canonicalize(&joined).ok()?;
+        if path_contains_auth_dir(&canon) {
+            return None;
+        }
+        allowed_roots
+            .iter()
+            .any(|root| canon.starts_with(root))
+            .then_some(canon)
+    };
+
+    let format_artifact_path = |canon: &Path| -> String {
+        if let Ok(rel) = canon.strip_prefix(cwd_canon) {
+            redact_capsule_text(&rel.to_string_lossy().replace('\\', "/"))
+        } else {
+            redact_capsule_text(&canon.to_string_lossy())
+        }
+    };
+
+    let mut som_webp_path: Option<String> = None;
+    let mut som_mime_type: Option<&'static str> = None;
+    let mut som_webp_base64: Option<String> = None;
+
+    if let Some(ref raw_som) = ev.failure_som_path {
+        if let Some(canon_som) = resolve_artifact(raw_som) {
+            som_webp_path = Some(format_artifact_path(&canon_som));
+            if include_som_base64 {
+                if let Ok((_, bytes)) = read_confined_regular_file(
+                    &allowed_roots,
+                    &canon_som,
+                    MAX_CAPSULE_SOM_BASE64_BYTES,
+                ) {
+                    som_mime_type = Some(detect_image_mime(&bytes));
+                    som_webp_base64 = Some(encode_base64(&bytes));
+                }
+            }
+        }
+    }
+
+    let mut aria_snapshot_path: Option<String> = None;
+    let mut aria_snapshot_text: Option<String> = None;
+    let mut trace_path: Option<String> = None;
+    let mut safe_attachments: Vec<Value> = Vec::new();
+
+    for att in &ev.attachments {
+        let Some(ref raw_p) = att.path else {
+            continue;
+        };
+        let Some(canon_att) = resolve_artifact(raw_p) else {
+            continue;
+        };
+        let formatted_p = format_artifact_path(&canon_att);
+        let name_lc = att.name.to_ascii_lowercase();
+        if name_lc.contains("trace") && trace_path.is_none() {
+            trace_path = Some(formatted_p.clone());
+        }
+        if (name_lc.contains("aria") || name_lc.contains("dom")) && aria_snapshot_path.is_none() {
+            aria_snapshot_path = Some(formatted_p.clone());
+            if let Ok((_, bytes)) =
+                read_confined_regular_file(&allowed_roots, &canon_att, MAX_CAPSULE_ARIA_TEXT_BYTES)
+            {
+                if let Ok(txt) = String::from_utf8(bytes) {
+                    aria_snapshot_text = Some(redact_capsule_text(&txt));
+                }
+            }
+        }
+        safe_attachments.push(json!({
+            "name": redact_capsule_text(&att.name),
+            "content_type": redact_capsule_text(&att.content_type),
+            "path": formatted_p,
+        }));
+    }
+
+    let visual_diff_paths = ev
+        .diff_paths
+        .as_ref()
+        .and_then(|dp| serde_json::to_value(dp).ok())
+        .and_then(|v| {
+            let obj = v.as_object()?;
+            let mut safe = serde_json::Map::new();
+            for (k, val) in obj {
+                if let Some(s) = val.as_str() {
+                    if let Some(c) = resolve_artifact(s) {
+                        safe.insert(k.clone(), Value::String(format_artifact_path(&c)));
+                    }
+                }
+            }
+            (!safe.is_empty()).then_some(Value::Object(safe))
+        })
+        .unwrap_or(Value::Null);
+
+    json!({
+        "som_webp_path": som_webp_path,
+        "som_mime_type": som_mime_type,
+        "som_webp_base64": som_webp_base64,
+        "aria_snapshot_path": aria_snapshot_path,
+        "aria_snapshot": aria_snapshot_text,
+        "trace_path": trace_path,
+        "visual_diff_paths": visual_diff_paths,
+        "attachments": safe_attachments,
+    })
+}
+
+async fn handle_mcp_test_heal_and_verify(
+    paths: &RuntimePaths,
+    sessions: &mut SessionManager,
+    args: &Value,
+) -> anyhow::Result<Vec<Value>> {
+    let cwd = std::env::current_dir()?;
+    let cwd_canon = fs::canonicalize(&cwd).unwrap_or(cwd);
+
+    let dry_run = args
+        .get("dry_run")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let min_confidence = match args.get("min_confidence").and_then(Value::as_f64) {
+        Some(c) if c.is_finite() && (0.0..=1.0).contains(&c) => c,
+        Some(c) => anyhow::bail!("'min_confidence' must be between 0.0 and 1.0 (got {c})"),
+        None => DEFAULT_MIN_CONFIDENCE,
+    };
+    let timeout_ms = match args.get("timeout_ms").and_then(Value::as_u64) {
+        Some(t) if (500..=120_000).contains(&t) => Some(t),
+        Some(t) => anyhow::bail!("'timeout_ms' must be between 500 and 120000 (got {t})"),
+        None => Some(30_000),
+    };
+
+    let results_dir = match args
+        .get("results_dir")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => validate_confined_subpath_no_escape(&cwd_canon, raw)?,
+        None => match sessions.last_results_dir.as_ref() {
+            Some(prev) if prev.starts_with(&cwd_canon) && !path_contains_auth_dir(prev) => {
+                prev.clone()
+            }
+            _ => validate_confined_subpath_no_escape(&cwd_canon, "test-results")?,
+        },
+    };
+
+    let raw_spec = args
+        .get("spec")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let (report_arg, filter_spec): (Option<String>, Option<PathBuf>) = match raw_spec {
+        Some(raw) => {
+            if raw.starts_with('-') || raw.contains('\0') {
+                anyhow::bail!("invalid 'spec' argument");
+            }
+            let (file_part, _) = split_spec_target_suffix(raw);
+            let checked = validate_confined_subpath_no_escape(&cwd_canon, file_part)?;
+            let meta = fs::symlink_metadata(&checked)
+                .with_context(|| format!("target '{}' does not exist", redact_capsule_text(file_part)))?;
+            if meta.file_type().is_symlink() {
+                anyhow::bail!("refusing symlinked target");
+            }
+            let is_json = checked
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("json"));
+            if is_json {
+                (Some(checked.to_string_lossy().to_string()), None)
+            } else {
+                // If no heal entry exists yet for this spec, run an automatic bootstrap test pass
+                // so an AI agent can heal + verify a regression in ONE MCP tool call!
+                let heal_path = results_dir.join(HEAL_FILENAME);
+                let has_entry_for_spec = read_confined_regular_file(
+                    &[&cwd_canon],
+                    &heal_path,
+                    MAX_CAPSULE_REPORT_BYTES,
+                )
+                .ok()
+                .and_then(|(_, b)| serde_json::from_slice::<HealReport>(&b).ok())
+                .is_some_and(|rep| {
+                    let target_rel = rel_workspace_display(&cwd_canon, &checked.to_string_lossy());
+                    rep.entries
+                        .iter()
+                        .any(|e| rel_workspace_display(&cwd_canon, &e.file) == target_rel)
+                });
+                if !has_entry_for_spec {
+                    let _ = handle_mcp_test_run(
+                        paths,
+                        sessions,
+                        &json!({
+                            "spec": rel_workspace_display(&cwd_canon, &checked.to_string_lossy()),
+                            "retries": 0,
+                            "workers": 1,
+                            "timeout_ms": timeout_ms.unwrap_or(30_000),
+                            "output_dir": rel_workspace_display(&cwd_canon, &results_dir.to_string_lossy()),
+                        }),
+                    )
+                    .await;
+                }
+                (
+                    Some(heal_path.to_string_lossy().to_string()),
+                    Some(checked),
+                )
+            }
+        }
+        None => (
+            Some(results_dir.join(HEAL_FILENAME).to_string_lossy().to_string()),
+            None,
+        ),
+    };
+
+    let fix_opts = FixCmdOpts {
+        path: report_arg,
+        filter_spec,
+        apply: !dry_run,
+        dry_run,
+        verify: true,
+        timeout_ms,
+        min_confidence,
+        json: true,
+    };
+
+    let cwd_for_fix = cwd_canon.clone();
+    let rt_dir = paths.runtime_dir.clone();
+    let (summary, _) = tokio::task::spawn_blocking(move || {
+        let mut verifier = LivePlayrightVerifier {
+            runtime_dir: Some(rt_dir),
+        };
+        execute_fix_in_dir(&cwd_for_fix, &fix_opts, &mut verifier)
+    })
+    .await
+    .context("heal verification worker panicked")??;
+
+    let mut diff = String::new();
+    let mut total_attempts = 0usize;
+    for item in &summary.fixes {
+        total_attempts = total_attempts.saturating_add(item.attempts.unwrap_or(0));
+        if item.verified == Some(true) {
+            let rel = rel_workspace_display(&cwd_canon, &item.file);
+            diff.push_str(&format!("--- {rel}\n+++ {rel}\n@@ -{},1 +{},1 @@\n", item.line, item.line));
+            if let Some(ref before) = item.before_line {
+                diff.push('-');
+                diff.push_str(before);
+                diff.push('\n');
+            }
+            if let Some(ref after) = item.after_line {
+                diff.push('+');
+                diff.push_str(after);
+                diff.push('\n');
+            }
+        }
+    }
+
+    let payload = redact_capsule_json(json!({
+        "healed": summary.verified_count > 0,
+        "verified": summary.verified_count > 0 && summary.verification_failed_count == 0,
+        "applied": summary.applied,
+        "dry_run": dry_run,
+        "diff": diff,
+        "attempts": total_attempts,
+        "verified_count": summary.verified_count,
+        "applied_count": summary.applied_count,
+        "verification_failed_count": summary.verification_failed_count,
+        "skipped_count": summary.skipped_count,
+        "fixes": summary.fixes,
+        "redacted": true
+    }));
+
+    Ok(text_content(serde_json::to_string_pretty(&payload)?))
 }
 
 fn parse_mcp_wait_opts(args: &Value) -> anyhow::Result<WaitOpts> {
@@ -2582,6 +4303,58 @@ pub fn tool_definitions() -> Value {
                     "timeout_ms": { "type": "integer", "minimum": 1, "maximum": 30000 }
                 }
             }
+        },
+        {
+            "name": "test_run",
+            "description": "Run @crewkit/playright E2E specs (targeted spec/spec:line, --grep, or --impacted) against warm playrightd and return a secret-redacted JSON summary with pass/fail/flaky counts and per-failure capsule_id pointers.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "spec": { "type": "string", "description": "Optional workspace-relative spec path or spec.ts:line target" },
+                    "specs": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "maxItems": 64,
+                        "description": "Optional list of workspace-relative spec paths or spec.ts:line targets"
+                    },
+                    "grep": { "type": "string", "description": "Optional regex filter matching test titles" },
+                    "project": { "type": "string", "description": "Optional PlayRight config project name" },
+                    "impacted": { "type": "boolean", "description": "Run only specs impacted by current git changes" },
+                    "base": { "type": "string", "description": "Optional git base ref when impacted=true" },
+                    "workers": { "type": "integer", "minimum": 1, "maximum": 16 },
+                    "retries": { "type": "integer", "minimum": 0, "maximum": 5 },
+                    "timeout_ms": { "type": "integer", "minimum": 100, "maximum": 300000 },
+                    "output_dir": { "type": "string", "description": "Optional workspace-relative output directory (default: 'test-results')" }
+                }
+            }
+        },
+        {
+            "name": "test_get_failure_capsule",
+            "description": "Retrieve a secret-redacted (ADR-006) structured Failure Capsule for a failed or flaky test, including +/-5 lines of spec source context, clean error/stack, FlakeDiagnosis, ranked HealSuggestions, network/console telemetry, and Set-of-Mark WebP / ARIA snapshot artifact references.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "capsule_id": { "type": "string", "description": "Capsule ID ('cap-...') returned by test_run" },
+                    "spec": { "type": "string", "description": "Optional workspace-relative spec path or spec.ts:line filter when capsule_id is omitted" },
+                    "test_title": { "type": "string", "description": "Optional test title filter when capsule_id is omitted" },
+                    "results_dir": { "type": "string", "description": "Optional workspace-relative results directory (defaults to last test_run output_dir or 'test-results')" },
+                    "include_som_base64": { "type": "boolean", "description": "Include base64-encoded Set-of-Mark WebP screenshot when present and <= 2 MiB (default: false)" }
+                }
+            }
+        },
+        {
+            "name": "test_heal_and_verify",
+            "description": "Run closed-loop self-healing (`playright fix --verify`) on a failing spec or heal report against warm playrightd, atomically rolling back unverified candidates and returning { healed, verified, applied, diff, attempts }.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "spec": { "type": "string", "description": "Optional workspace-relative spec file or heal report JSON path" },
+                    "dry_run": { "type": "boolean", "description": "Verify candidate heals live against playrightd and restore original file bytes afterward (default: false)" },
+                    "min_confidence": { "type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Minimum confidence threshold (default: 0.75)" },
+                    "timeout_ms": { "type": "integer", "minimum": 500, "maximum": 120000, "description": "Per-test verification timeout in milliseconds (default: 30000)" },
+                    "results_dir": { "type": "string", "description": "Optional workspace-relative results directory containing .playright-heal.json" }
+                }
+            }
         }
     ])
 }
@@ -2680,6 +4453,9 @@ mod tests {
             "browser_ai_prompt",
             "browser_session_pin",
             "browser_wait_for",
+            "test_run",
+            "test_get_failure_capsule",
+            "test_heal_and_verify",
         ];
         for name in expected {
             assert!(
@@ -2986,5 +4762,282 @@ mod tests {
         let ok_wait = parse_mcp_wait_opts(&json!({ "text": "Ready", "timeout_ms": 5000 })).unwrap();
         assert_eq!(ok_wait.text.as_deref(), Some("Ready"));
         assert_eq!(ok_wait.timeout_ms, Some(5000));
+    }
+
+    #[tokio::test]
+    async fn persistent_uds_connection_reuses_socket_and_reconnects_on_drop() {
+        use playright_protocol::framing::read_handshake;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::net::UnixListener;
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "pr-mcp-uds-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&tmp_dir);
+        fs::create_dir_all(&tmp_dir).unwrap();
+
+        let paths = RuntimePaths::from_root(tmp_dir.clone());
+        let listener = UnixListener::bind(&paths.socket_path).unwrap();
+        let accepted_conns = Arc::new(AtomicUsize::new(0));
+        let accepted_clone = Arc::clone(&accepted_conns);
+
+        let server_task = tokio::spawn(async move {
+            // Connection #1: handle 2 sequential RPCs on the SAME socket, then close to simulate daemon restart!
+            let (mut s1, _) = listener.accept().await.unwrap();
+            accepted_clone.fetch_add(1, Ordering::SeqCst);
+            let fmt1 = read_handshake(&mut s1).await.unwrap();
+            assert_eq!(fmt1, WireFormat::MsgPack);
+            for _ in 0..2 {
+                let req: RpcRequest = read_frame(&mut s1, fmt1).await.unwrap().unwrap();
+                let resp = RpcResponse {
+                    protocol_version: PROTOCOL_VERSION,
+                    request_id: req.request_id,
+                    session_id: req.session_id,
+                    status: ResponseStatus::Ok,
+                    elapsed_ms: 1,
+                    data: Some(ResponsePayload::Pong),
+                    telemetry_delta: None,
+                    error: None,
+                    telemetry_total_recorded: None,
+                    page_url: None,
+                };
+                write_frame(&mut s1, fmt1, &resp).await.unwrap();
+            }
+            drop(s1);
+
+            // Connection #2: accept transparent reconnect and serve RPC #3 cleanly!
+            let (mut s2, _) = listener.accept().await.unwrap();
+            accepted_clone.fetch_add(1, Ordering::SeqCst);
+            let fmt2 = read_handshake(&mut s2).await.unwrap();
+            let req3: RpcRequest = read_frame(&mut s2, fmt2).await.unwrap().unwrap();
+            let resp3 = RpcResponse {
+                protocol_version: PROTOCOL_VERSION,
+                request_id: req3.request_id,
+                session_id: req3.session_id,
+                status: ResponseStatus::Ok,
+                elapsed_ms: 1,
+                data: Some(ResponsePayload::Pong),
+                telemetry_delta: None,
+                error: None,
+                telemetry_total_recorded: None,
+                page_url: None,
+            };
+            write_frame(&mut s2, fmt2, &resp3).await.unwrap();
+        });
+
+        let mut conn = DaemonConn::new(paths);
+        // RPC 1 opens connection #1
+        let r1 = conn.send("s1", Command::Ping, false).await.unwrap();
+        assert_eq!(r1.status, ResponseStatus::Ok);
+        assert_eq!(conn.connects_count(), 1);
+
+        // RPC 2 reuses connection #1 (connects_count remains 1!)
+        let r2 = conn.send("s1", Command::Ping, false).await.unwrap();
+        assert_eq!(r2.status, ResponseStatus::Ok);
+        assert_eq!(conn.connects_count(), 1);
+
+        // Wait briefly for server to drop s1 so idle socket sees EOF, then verify RPC 3 reconnects cleanly!
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        let r3 = conn.send("s1", Command::Ping, false).await.unwrap();
+        assert_eq!(r3.status, ResponseStatus::Ok);
+        assert_eq!(conn.connects_count(), 2);
+
+        server_task.await.unwrap();
+        assert_eq!(accepted_conns.load(Ordering::SeqCst), 2);
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn failure_capsule_redacts_adr006_secrets_and_enforces_workspace_confinement() {
+        let base = std::env::temp_dir().join(format!(
+            "pr-mcp-cap-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let ws = base.join("ws");
+        let rt = base.join("rt");
+        let outside = base.join("outside-secret.txt");
+        fs::create_dir_all(ws.join("tests")).unwrap();
+        fs::create_dir_all(ws.join("test-results")).unwrap();
+        fs::create_dir_all(ws.join("trials/demo/.auth")).unwrap();
+        fs::create_dir_all(&rt).unwrap();
+        fs::write(&outside, "TOP_SECRET_OUTSIDE").unwrap();
+        fs::write(ws.join("trials/demo/.auth/user.json"), "{\"cookie\":\"raw_auth_secret\"}").unwrap();
+
+        let ws_canon = fs::canonicalize(&ws).unwrap();
+        let rt_canon = fs::canonicalize(&rt).unwrap();
+
+        // Confinement checks: reject traversal, leading '-', and `.auth` paths
+        assert!(validate_confined_subpath_no_escape(&ws_canon, "../outside-secret.txt").is_err());
+        assert!(validate_confined_subpath_no_escape(&ws_canon, "--flag-injection").is_err());
+        assert!(validate_confined_subpath_no_escape(&ws_canon, "trials/demo/.auth/user.json").is_err());
+
+        let bearer_tok = concat!("tok_live_", "SuperSecretBearer999");
+        let cookie_secret = concat!("sid=", "UltraSecretSessionCookie777");
+        let api_key = concat!("sk-", "LiveApiKeySecret1234567890");
+        let url_secret = concat!("url_tok_", "QuerySecret555");
+
+        let spec_src = format!(
+            "import {{ test }} from '@crewkit/playright';\n\
+             // line 2\n\
+             test('checkout auth', async ({{ page }}) => {{\n\
+               await page.goto('https://app.example.com/pay?api_key={url_secret}');\n\
+               await page.getByRole('button', {{ name: 'Old Pay' }}).click();\n\
+               // line 6 after\n\
+             }});\n"
+        );
+        let spec_file = ws_canon.join("tests/checkout.spec.ts");
+        fs::write(&spec_file, spec_src).unwrap();
+
+        let som_path = rt_canon.join("som-1.webp");
+        fs::write(&som_path, b"RIFF\x10\x00\x00\x00WEBPVP8 ").unwrap();
+        let aria_path = ws_canon.join("test-results/aria.txt");
+        fs::write(
+            &aria_path,
+            format!("- button \"Pay Now\"\n- note \"Authorization: Bearer {bearer_tok}\""),
+        )
+        .unwrap();
+
+        let mut events = vec![TestResultEvent {
+            event_type: "test_result".to_string(),
+            file: spec_file.to_string_lossy().to_string(),
+            line: 3,
+            title: "checkout auth".to_string(),
+            title_path: vec!["Checkout".to_string(), "checkout auth".to_string()],
+            project_name: "chromium".to_string(),
+            engine: "chromium".to_string(),
+            status: "failed".to_string(),
+            retry: 0,
+            duration_ms: 95,
+            error_message: Some(format!(
+                "\x1b[31mError: Element not found using Authorization: Bearer {bearer_tok} and Cookie: {cookie_secret}; theme=dark (loaded trials/demo/.auth/user.json) key={api_key}\x1b[0m\n    at {spec_file_disp}:5:14",
+                spec_file_disp = spec_file.display()
+            )),
+            error_location: Some(format!("{}:5:14", spec_file.display())),
+            locator: Some("getByRole('button', { name: 'Old Pay' })".to_string()),
+            expected: None,
+            actual: None,
+            near_matches: Some(vec![crate::test_runner::NearMatchMeta {
+                ref_id: 1,
+                role: "button".to_string(),
+                name: "Pay Now".to_string(),
+                test_id: Some("pay-now".to_string()),
+                placeholder: None,
+            }]),
+            heal_suggestions: Vec::new(),
+            failure_som_path: Some(som_path.to_string_lossy().to_string()),
+            diff_paths: None,
+            telemetry_events: vec![
+                json!({
+                    "timestamp_ms": 100,
+                    "kind": {
+                        "type": "http_failure",
+                        "status": 401,
+                        "method": "POST",
+                        "url": format!("https://api.example.com/charge?token={url_secret}"),
+                        "body_preview": format!("Set-Cookie: {cookie_secret}; HttpOnly")
+                    }
+                }),
+                json!({
+                    "timestamp_ms": 105,
+                    "kind": {
+                        "type": "request_started",
+                        "request_id": "req-pending-1",
+                        "method": "GET",
+                        "url": format!("https://api.example.com/poll?access_token={url_secret}")
+                    }
+                }),
+                json!({
+                    "timestamp_ms": 110,
+                    "kind": {
+                        "type": "console_error",
+                        "message": format!("API failed with key {api_key} and Bearer {bearer_tok}")
+                    }
+                }),
+            ],
+            attachments: vec![
+                crate::test_runner::TestAttachmentMeta {
+                    name: "aria-snapshot".to_string(),
+                    content_type: "text/plain".to_string(),
+                    path: Some(aria_path.to_string_lossy().to_string()),
+                },
+                // Attempted outside-workspace & .auth attachments MUST be dropped!
+                crate::test_runner::TestAttachmentMeta {
+                    name: "outside-leak".to_string(),
+                    content_type: "text/plain".to_string(),
+                    path: Some(outside.to_string_lossy().to_string()),
+                },
+                crate::test_runner::TestAttachmentMeta {
+                    name: "auth-leak".to_string(),
+                    content_type: "application/json".to_string(),
+                    path: Some(
+                        ws_canon
+                            .join("trials/demo/.auth/user.json")
+                            .to_string_lossy()
+                            .to_string(),
+                    ),
+                },
+            ],
+            repeat_each_index: 0,
+            diagnosis: None,
+            visited_routes: Vec::new(),
+        }];
+
+        let cap = build_failure_capsule_from_events(
+            &ws_canon,
+            &rt_canon,
+            &ws_canon.join("test-results"),
+            &mut events,
+            None,
+            Some("tests/checkout.spec.ts"),
+            None,
+            true,
+        )
+        .unwrap();
+
+        assert_eq!(cap["redacted"], true);
+        assert_eq!(cap["spec"], "tests/checkout.spec.ts");
+        assert_eq!(cap["line"], 5);
+        assert_eq!(cap["pointer"], "tests/checkout.spec.ts:5");
+        assert!(cap["source_context"]["lines"].as_array().unwrap().len() >= 6);
+        assert!(cap["flake_diagnosis"]["category"].as_str().is_some());
+        assert!(!cap["heal_suggestions"].as_array().unwrap().is_empty());
+        assert_eq!(cap["telemetry"]["network_failures"].as_array().unwrap().len(), 1);
+        assert_eq!(cap["telemetry"]["pending_requests"].as_array().unwrap().len(), 1);
+        assert_eq!(cap["telemetry"]["console_errors"].as_array().unwrap().len(), 1);
+        assert!(cap["artifacts"]["som_webp_base64"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(cap["artifacts"]["aria_snapshot"].as_str().is_some_and(|s| s.contains("Pay Now")));
+        // Outside-workspace and .auth attachments must have been filtered out!
+        assert_eq!(cap["artifacts"]["attachments"].as_array().unwrap().len(), 1);
+
+        let serialized = serde_json::to_string_pretty(&cap).unwrap();
+        for forbidden in [
+            bearer_tok,
+            "SuperSecretBearer999",
+            cookie_secret,
+            "UltraSecretSessionCookie777",
+            api_key,
+            "LiveApiKeySecret1234567890",
+            url_secret,
+            "QuerySecret555",
+            "trials/demo/.auth/user.json",
+            "TOP_SECRET_OUTSIDE",
+        ] {
+            assert!(
+                !serialized.contains(forbidden),
+                "capsule leaked secret `{forbidden}`:\n{serialized}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&base);
     }
 }
