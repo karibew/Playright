@@ -15,6 +15,7 @@ use playright_engine::locator_js::{
     build_query_chain_all_js, build_query_chain_first_js, build_query_locator_js,
     build_query_selector_js, build_query_selector_on_this_fn, build_resolve_strict_locator_js,
     build_resolve_strict_locator_sync_js, extract_resilient_selector_fn_js,
+    LOCATOR_RUNTIME_INSTALL_JS, LOCATOR_RUNTIME_SENTINEL,
 };
 use playright_engine::process_mem::{snapshot_webkit_xpc_pids, webkit_footprint_bytes_async};
 use playright_engine::{
@@ -996,7 +997,7 @@ impl WebKitPage {
         Ok(())
     }
 
-    async fn eval_in_world_with_timeout(
+    async fn eval_in_world_raw(
         &self,
         world: &str,
         script: &str,
@@ -1022,6 +1023,26 @@ impl WebKitPage {
             .await?;
         let raw_json = res["value_json"].as_str().unwrap_or("null");
         let parsed: Value = serde_json::from_str(raw_json).unwrap_or(Value::Null);
+        Ok(parsed)
+    }
+
+    async fn eval_in_world_with_timeout(
+        &self,
+        world: &str,
+        script: &str,
+        await_promise: bool,
+        timeout_ms: u64,
+    ) -> Result<Value, EngineError> {
+        let parsed = self
+            .eval_in_world_raw(world, script, await_promise, timeout_ms)
+            .await?;
+        if world == "playright" && parsed.as_str() == Some(LOCATOR_RUNTIME_SENTINEL) {
+            self.eval_in_world_raw("playright", LOCATOR_RUNTIME_INSTALL_JS, false, 5_000)
+                .await?;
+            return self
+                .eval_in_world_raw(world, script, await_promise, timeout_ms)
+                .await;
+        }
         Ok(parsed)
     }
 
@@ -2792,17 +2813,13 @@ impl EnginePage for WebKitPage {
         &self,
         timeout_ms: u64,
     ) -> Result<Option<InterceptedRequestPayload>, EngineError> {
-        let notify = {
-            let mut guard = self.route_sink.lock().await;
-            if let Some(item) = guard.intercept_queue.pop_front() {
-                return Ok(Some(item));
-            }
-            Arc::clone(&guard.intercept_notify)
-        };
-
-        let _ = tokio::time::timeout(Duration::from_millis(timeout_ms), notify.notified()).await;
-        let mut guard = self.route_sink.lock().await;
-        Ok(guard.intercept_queue.pop_front())
+        poll_sink_queue(
+            &self.route_sink,
+            timeout_ms,
+            |s| &s.intercept_notify,
+            |s| &mut s.intercept_queue,
+        )
+        .await
     }
 
     async fn resolve_route_intercept(
@@ -2873,17 +2890,13 @@ impl EnginePage for WebKitPage {
         &self,
         timeout_ms: u64,
     ) -> Result<Option<ExposedBindingCallPayload>, EngineError> {
-        let notify = {
-            let mut guard = self.route_sink.lock().await;
-            if let Some(item) = guard.binding_queue.pop_front() {
-                return Ok(Some(item));
-            }
-            Arc::clone(&guard.binding_notify)
-        };
-
-        let _ = tokio::time::timeout(Duration::from_millis(timeout_ms), notify.notified()).await;
-        let mut guard = self.route_sink.lock().await;
-        Ok(guard.binding_queue.pop_front())
+        poll_sink_queue(
+            &self.route_sink,
+            timeout_ms,
+            |s| &s.binding_notify,
+            |s| &mut s.binding_queue,
+        )
+        .await
     }
 
     async fn resolve_exposed_binding(
@@ -2953,17 +2966,13 @@ impl EnginePage for WebKitPage {
         &self,
         timeout_ms: u64,
     ) -> Result<Option<InterceptedDialogPayload>, EngineError> {
-        let notify = {
-            let mut guard = self.route_sink.lock().await;
-            if let Some(item) = guard.dialog_queue.pop_front() {
-                return Ok(Some(item));
-            }
-            Arc::clone(&guard.dialog_notify)
-        };
-
-        let _ = tokio::time::timeout(Duration::from_millis(timeout_ms), notify.notified()).await;
-        let mut guard = self.route_sink.lock().await;
-        Ok(guard.dialog_queue.pop_front())
+        poll_sink_queue(
+            &self.route_sink,
+            timeout_ms,
+            |s| &s.dialog_notify,
+            |s| &mut s.dialog_queue,
+        )
+        .await
     }
 
     async fn resolve_dialog(
@@ -3834,5 +3843,113 @@ mod settle_probe_tests {
         assert!(!out.contains("__PR_TZ__"));
         assert!(out.contains("})(\"fr-FR\", \"Europe/Paris\");"));
         assert!(out.contains("const WorkerProxy = new Proxy(NativeWorker"));
+    }
+
+    #[tokio::test]
+    async fn poll_sink_queue_enables_notify_before_unlock_and_drains_bursts() {
+        let sink = Arc::new(Mutex::new(PageRouteSink::new()));
+        {
+            let mut guard = sink.lock().await;
+            guard.dialog_queue.push_back(InterceptedDialogPayload {
+                dialog_id: "d1".into(),
+                dialog_type: "alert".into(),
+                message: "first".into(),
+                default_value: None,
+            });
+            guard.dialog_queue.push_back(InterceptedDialogPayload {
+                dialog_id: "d2".into(),
+                dialog_type: "alert".into(),
+                message: "second".into(),
+                default_value: None,
+            });
+            guard.dialog_notify.notify_one();
+        }
+
+        let first = poll_sink_queue(
+            &sink,
+            100,
+            |s| &s.dialog_notify,
+            |s| &mut s.dialog_queue,
+        )
+        .await
+        .unwrap();
+        assert_eq!(first.as_ref().map(|d| d.dialog_id.as_str()), Some("d1"));
+
+        let second = poll_sink_queue(
+            &sink,
+            100,
+            |s| &s.dialog_notify,
+            |s| &mut s.dialog_queue,
+        )
+        .await
+        .unwrap();
+        assert_eq!(second.as_ref().map(|d| d.dialog_id.as_str()), Some("d2"));
+
+        // Wakeup race check: concurrent producer pushing right as waiter parks wakes within <50ms.
+        let sink_prod = Arc::clone(&sink);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+            let mut guard = sink_prod.lock().await;
+            guard.dialog_queue.push_back(InterceptedDialogPayload {
+                dialog_id: "d3".into(),
+                dialog_type: "confirm".into(),
+                message: "third".into(),
+                default_value: None,
+            });
+            guard.dialog_notify.notify_one();
+        });
+        let started = tokio::time::Instant::now();
+        let third = poll_sink_queue(
+            &sink,
+            2_000,
+            |s| &s.dialog_notify,
+            |s| &mut s.dialog_queue,
+        )
+        .await
+        .unwrap();
+        assert_eq!(third.as_ref().map(|d| d.dialog_id.as_str()), Some("d3"));
+        assert!(started.elapsed() < Duration::from_millis(500));
+    }
+}
+
+/// Race-free `Notify` queue poller: registers and enables the `Notified` waiter *before*
+/// checking `queue.pop_front()` under the mutex, and re-notifies when burst items remain.
+async fn poll_sink_queue<S, T>(
+    sink: &Mutex<S>,
+    timeout_ms: u64,
+    get_notify: impl Fn(&S) -> &Arc<tokio::sync::Notify>,
+    get_queue: impl Fn(&mut S) -> &mut VecDeque<T>,
+) -> Result<Option<T>, EngineError> {
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+    loop {
+        let notify = {
+            let guard = sink.lock().await;
+            Arc::clone(get_notify(&guard))
+        };
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        {
+            let mut guard = sink.lock().await;
+            let queue = get_queue(&mut guard);
+            if let Some(item) = queue.pop_front() {
+                if !queue.is_empty() {
+                    get_notify(&guard).notify_one();
+                }
+                return Ok(Some(item));
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return Ok(None);
+        }
+        if tokio::time::timeout_at(deadline, notified).await.is_err() {
+            let mut guard = sink.lock().await;
+            let queue = get_queue(&mut guard);
+            let item = queue.pop_front();
+            if !queue.is_empty() {
+                get_notify(&guard).notify_one();
+            }
+            return Ok(item);
+        }
     }
 }

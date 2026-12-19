@@ -15,7 +15,7 @@ use playright_engine::{
     OriginStorageSnapshot, ScreencastFrame, ScrollSnapshot, SettleStateSnapshot,
 };
 use playright_protocol::{
-    ConsoleArg, ConsoleLocation, EngineKind, ErrorCode, ExposedBindingCallPayload,
+    ConsoleLocation, EngineKind, ErrorCode, ExposedBindingCallPayload,
     FileChooserPayloadFile, FrameInfo, GeolocationSpec, HandleArg, HandlePropertyEntry,
     HttpCredentialsSpec, InterceptedDialogPayload, InterceptedFileChooserPayload,
     InterceptedRequestPayload, LocatorAssertionKind, LocatorChain, LocatorQueryKind, MouseButton,
@@ -36,7 +36,7 @@ use crate::locator_js::{
 use crate::scripts::{
     build_extract_interactive_js, build_resolve_selector_js, build_restore_drafts_js,
     build_storage_init_script, CAPTURE_PAGE_STATE_JS, CHECK_ACTIONABILITY_FN_JS,
-    EXTRACT_OVERLAY_JS, INIT_BOOTSTRAP_JS, SELECT_OPTIONS_FN_JS,
+    EXTRACT_OVERLAY_JS, SELECT_OPTIONS_FN_JS,
 };
 use crate::transport::{CdpConnection, CdpEvent};
 
@@ -388,6 +388,8 @@ struct PageTelemetryState {
     frame_order_seq: u64,
     /// Attached OOPIF flattened sessions (`cdp_session_id -> root frame_id`).
     oopif_sessions: HashMap<String, String>,
+    /// Per-frame `"playright"` isolated world execution contexts.
+    isolated_worlds: crate::isolated_world::IsolatedWorldState,
     /// Whether JavaScript execution is enabled for this page (propagated to OOPIFs).
     javascript_enabled: bool,
     /// Current `Fetch.enable` parameters when user routes or HTTP auth interception are active,
@@ -403,6 +405,16 @@ struct PageTelemetryState {
     has_touch: bool,
     ignore_https_errors: bool,
     user_agent: Option<String>,
+}
+
+impl crate::isolated_world::HasIsolatedWorldState for PageTelemetryState {
+    fn isolated_worlds(&self) -> &crate::isolated_world::IsolatedWorldState {
+        &self.isolated_worlds
+    }
+
+    fn isolated_worlds_mut(&mut self) -> &mut crate::isolated_world::IsolatedWorldState {
+        &mut self.isolated_worlds
+    }
 }
 
 /// Where a browser context's downloads are stored: private to the daemon, removed when the
@@ -577,6 +589,7 @@ impl PageTelemetryState {
             frame_tree: HashMap::new(),
             frame_order_seq: 1,
             oopif_sessions: HashMap::new(),
+            isolated_worlds: crate::isolated_world::IsolatedWorldState::default(),
             javascript_enabled: true,
             active_fetch_params: None,
             context_init_scripts: None,
@@ -647,6 +660,7 @@ impl PageTelemetryState {
                 self.frames.remove(&id);
             }
         }
+        self.isolated_worlds.on_frames_removed(&removed);
         removed
     }
 
@@ -1465,11 +1479,7 @@ async fn create_slot_standalone(
         conn.call(sid, "Runtime.enable", None),
         conn.call(sid, "Network.enable", None),
         conn.call(sid, "DOM.enable", None),
-        conn.call(
-            sid,
-            "Page.addScriptToEvaluateOnNewDocument",
-            Some(json!({ "source": INIT_BOOTSTRAP_JS })),
-        ),
+        crate::isolated_world::register_target_bootstraps(conn, &cdp_session_id),
         prime_target_activity(conn, &cdp_session_id),
     );
     let init_res = page
@@ -1658,14 +1668,8 @@ impl ChromiumContext {
                 return Err(err);
             }
         }
-        if let Err(err) = self
-            .conn
-            .call(
-                Some(&cdp_session_id),
-                "Page.addScriptToEvaluateOnNewDocument",
-                Some(json!({ "source": INIT_BOOTSTRAP_JS })),
-            )
-            .await
+        if let Err(err) =
+            crate::isolated_world::register_target_bootstraps(&self.conn, &cdp_session_id).await
         {
             self.page_dispatchers.write().await.remove(&cdp_session_id);
             self.context_sessions.lock().await.remove(&cdp_session_id);
@@ -3394,7 +3398,10 @@ impl ChromiumPage {
                     return self.wait_load_event(rem).await;
                 }
             }
-            if let Ok(marker_alive) = self.eval_json("window.__pr_nav_marker === true", false).await {
+            if let Ok(marker_alive) = self
+                .eval_internal_json("window.__pr_nav_marker === true", false)
+                .await
+            {
                 if marker_alive.as_bool() != Some(true) {
                     let elapsed = start.elapsed().as_millis() as u64;
                     let rem = timeout_ms.saturating_sub(elapsed).max(200);
@@ -3466,6 +3473,62 @@ impl ChromiumPage {
         .await
     }
 
+    async fn eval_internal_json_with_timeout(
+        &self,
+        script: &str,
+        await_promise: bool,
+        timeout_ms: u64,
+    ) -> Result<Value, EngineError> {
+        crate::isolated_world::eval_in_playright_world(
+            &self.conn,
+            &self.telemetry,
+            &self.cdp_session_id,
+            &self.target_id,
+            script,
+            await_promise,
+            timeout_ms,
+        )
+        .await
+    }
+
+    async fn eval_internal_with_nav_retry(
+        &self,
+        timeout_ms: u64,
+        build_js: impl Fn(u64) -> String,
+    ) -> Result<Value, EngineError> {
+        let start = tokio::time::Instant::now();
+        let deadline = start + Duration::from_millis(timeout_ms);
+        let zero_retry_deadline = start + Duration::from_millis(150);
+        let mut zero_retried = false;
+        loop {
+            let remaining_ms = deadline
+                .saturating_duration_since(tokio::time::Instant::now())
+                .as_millis() as u64;
+            let script_budget = if timeout_ms == 0 { 0 } else { remaining_ms.max(50) };
+            let script = build_js(script_budget);
+            match self
+                .eval_internal_json_with_timeout(&script, true, script_budget)
+                .await
+            {
+                Ok(v) => return Ok(v),
+                Err(err) if Self::is_nav_interrupted(&err) => {
+                    let now = tokio::time::Instant::now();
+                    if now < deadline
+                        || (timeout_ms == 0 && !zero_retried && now < zero_retry_deadline)
+                    {
+                        if timeout_ms == 0 {
+                            zero_retried = true;
+                        }
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                        continue;
+                    }
+                    return Err(err);
+                }
+                Err(err) => return Err(err),
+            }
+        }
+    }
+
     async fn resolve_node_object_id_within(
         &self,
         backend_node_id: Option<i64>,
@@ -3477,99 +3540,34 @@ impl ChromiumPage {
         // Budget is recomputed before every round-trip so the calls share one deadline
         // instead of each getting the full remaining time.
         let budget = || Self::call_budget(deadline);
-        // Tier 1: exact backendNodeId resolution
-        if let Some(bnid) = backend_node_id {
-            if let Ok(res) = self
-                .conn
-                .call_with_timeout(
-                    Some(&self.cdp_session_id),
-                    "DOM.resolveNode",
-                    Some(json!({ "backendNodeId": bnid })),
-                    budget(),
+        let fallback_expr =
+            if fallback_css.is_none() && role_name.is_none() && text_query.is_none() {
+                Some("(window.__prAmbiguousTarget = 0, window.__pr_loc_target || null)".to_string())
+            } else if backend_node_id.is_some() {
+                // The ref's own DOM node is gone (the document was rebuilt or the node was replaced):
+                // refuse positional CSS fallbacks and apply bound identity recovery.
+                playright_engine::dom_js::rebound_role_for_lost_node(
+                    role_name,
+                    fallback_css,
+                    text_query,
                 )
-                .await
-            {
-                if let Some(obj_id) = res["object"]["objectId"].as_str() {
-                    // Verify node is still attached in document
-                    let connected = self
-                        .conn
-                        .call_with_timeout(
-                            Some(&self.cdp_session_id),
-                            "Runtime.callFunctionOn",
-                            Some(json!({
-                                "objectId": obj_id,
-                                "functionDeclaration": "function() { return !!this.isConnected; }",
-                                "returnByValue": true,
-                            })),
-                            budget(),
-                        )
-                        .await;
-                    if connected
-                        .ok()
-                        .and_then(|v| v["result"]["value"].as_bool())
-                        .unwrap_or(false)
-                    {
-                        return Ok(Some((obj_id.to_string(), Some(bnid))));
-                    }
-                    self.release_object(obj_id).await;
-                }
-            }
-        }
-
-        // Tier 2 & 3: role+name -> fallback_css -> text query (or resolved iframe locator handle)
-        let expr = if fallback_css.is_none() && role_name.is_none() && text_query.is_none() {
-            "(window.__prAmbiguousTarget = 0, window.__pr_loc_target || null)".to_string()
-        } else if backend_node_id.is_some() {
-            // The ref's own DOM node is gone (the document was rebuilt or the node was replaced):
-            // refuse positional CSS fallbacks and apply bound identity recovery.
-            let Some(rebound_role) = playright_engine::dom_js::rebound_role_for_lost_node(
-                role_name,
-                fallback_css,
-                text_query,
-            ) else {
-                return Ok(None);
+                .map(|rebound_role| {
+                    let role_pair = rebound_role.as_ref().map(|(r, n)| (r.as_str(), n.as_str()));
+                    build_resolve_selector_js(fallback_css, role_pair, text_query)
+                })
+            } else {
+                Some(build_resolve_selector_js(fallback_css, role_name, text_query))
             };
-            let role_pair = rebound_role.as_ref().map(|(r, n)| (r.as_str(), n.as_str()));
-            build_resolve_selector_js(fallback_css, role_pair, text_query)
-        } else {
-            build_resolve_selector_js(fallback_css, role_name, text_query)
-        };
-        let eval_res = self
-            .conn
-            .call_with_timeout(
-                Some(&self.cdp_session_id),
-                "Runtime.evaluate",
-                Some(json!({
-                    "expression": expr,
-                    "returnByValue": false,
-                })),
-                budget(),
-            )
-            .await?;
-
-        if eval_res["result"]["subtype"].as_str() == Some("null")
-            || eval_res["result"]["type"].as_str() == Some("undefined")
-        {
-            return Ok(None);
-        }
-
-        let Some(obj_id) = eval_res["result"]["objectId"].as_str() else {
-            return Ok(None);
-        };
-
-        let described_bnid = self
-            .conn
-            .call_with_timeout(
-                Some(&self.cdp_session_id),
-                "DOM.describeNode",
-                Some(json!({ "objectId": obj_id })),
-                budget(),
-            )
-            .await
-            .ok()
-            .and_then(|v| v["node"]["backendNodeId"].as_i64());
-
-        Ok(Some((obj_id.to_string(), described_bnid)))
+        crate::isolated_world::resolve_node_in_playright_world(
+            &self.conn,
+            &self.telemetry,
+            &self.cdp_session_id,
+            &self.target_id,
+            backend_node_id,
+            fallback_expr.as_deref(),
+            budget,
+        )
+        .await
     }
 }
 
@@ -3695,7 +3693,9 @@ impl EnginePage for ChromiumPage {
             return Ok(());
         }
         let prev_url = self.current_url().await.ok();
-        let _ = self.eval_json("window.__pr_nav_marker = true", false).await;
+        let _ = self
+            .eval_internal_json("window.__pr_nav_marker = true", false)
+            .await;
         let ev_rx = self.telemetry.lock().await.events_tx.subscribe();
         let raw_rx = self.conn.subscribe_session(&self.cdp_session_id);
         self.eval_json("history.back()", false).await?;
@@ -3715,7 +3715,9 @@ impl EnginePage for ChromiumPage {
             return Ok(());
         }
         let prev_url = self.current_url().await.ok();
-        let _ = self.eval_json("window.__pr_nav_marker = true", false).await;
+        let _ = self
+            .eval_internal_json("window.__pr_nav_marker = true", false)
+            .await;
         let ev_rx = self.telemetry.lock().await.events_tx.subscribe();
         let raw_rx = self.conn.subscribe_session(&self.cdp_session_id);
         self.eval_json("history.forward()", false).await?;
@@ -3726,7 +3728,9 @@ impl EnginePage for ChromiumPage {
 
     async fn reload(&self, timeout_ms: u64) -> Result<(), EngineError> {
         self.release_all_handles().await;
-        let _ = self.eval_json("window.__pr_nav_marker = true", false).await;
+        let _ = self
+            .eval_internal_json("window.__pr_nav_marker = true", false)
+            .await;
         let ev_rx = self.telemetry.lock().await.events_tx.subscribe();
         let raw_rx = self.conn.subscribe_session(&self.cdp_session_id);
         let rpc_timeout = Duration::from_millis(timeout_ms)
@@ -3828,93 +3832,34 @@ impl EnginePage for ChromiumPage {
         self.eval_json_with_timeout(script, await_promise, 25_000).await
     }
 
+    async fn eval_internal_json(
+        &self,
+        script: &str,
+        await_promise: bool,
+    ) -> Result<Value, EngineError> {
+        self.eval_internal_json_with_timeout(script, await_promise, 25_000)
+            .await
+    }
+
     async fn extract_interactive(
         &self,
         full_page: bool,
         max_badges: usize,
     ) -> Result<Vec<InteractiveElementRaw>, EngineError> {
         let expr = build_extract_interactive_js(full_page, max_badges);
-        let val = self.eval_json(&expr, false).await?;
+        let val = self.eval_internal_json(&expr, false).await?;
         let mut elements: Vec<InteractiveElementRaw> = serde_json::from_value(val)
             .map_err(|e| EngineError::Internal(format!("failed to decode interactive refs: {e}")))?;
 
-        // Bind backendNodeId for extracted elements stored in window.__pr_last_nodes,
-        // pipelining `DOM.describeNode` calls in one burst and releasing temporary handles via
-        // a single `Runtime.releaseObjectGroup` call.
-        if let Ok(nodes_arr) = self
-            .conn
-            .call(
-                Some(&self.cdp_session_id),
-                "Runtime.evaluate",
-                Some(json!({
-                    "expression": "window.__pr_last_nodes || []",
-                    "objectGroup": PLAYRIGHT_INTERACTIVE_OBJECT_GROUP,
-                    "returnByValue": false,
-                })),
-            )
-            .await
-        {
-            if let Some(arr_obj_id) = nodes_arr["result"]["objectId"].as_str() {
-                if let Ok(props) = self
-                    .conn
-                    .call(
-                        Some(&self.cdp_session_id),
-                        "Runtime.getProperties",
-                        Some(json!({
-                            "objectId": arr_obj_id,
-                            "ownProperties": true,
-                        })),
-                    )
-                    .await
-                {
-                    if let Some(prop_list) = props["result"].as_array() {
-                        let mut targets: Vec<(usize, String)> = Vec::new();
-                        for prop in prop_list {
-                            let Some(idx) = prop["name"]
-                                .as_str()
-                                .and_then(|s| s.parse::<usize>().ok())
-                                .filter(|&idx| idx < elements.len())
-                            else {
-                                continue;
-                            };
-                            if let Some(el_obj_id) = prop["value"]["objectId"].as_str() {
-                                targets.push((idx, el_obj_id.to_string()));
-                            }
-                        }
-                        if !targets.is_empty() {
-                            let describe_futs = targets.iter().map(|(idx, el_obj_id)| {
-                                let idx = *idx;
-                                let oid = el_obj_id.clone();
-                                async move {
-                                    let bnid = self
-                                        .conn
-                                        .call(
-                                            Some(&self.cdp_session_id),
-                                            "DOM.describeNode",
-                                            Some(json!({ "objectId": oid })),
-                                        )
-                                        .await
-                                        .ok()
-                                        .and_then(|desc| desc["node"]["backendNodeId"].as_i64());
-                                    (idx, bnid)
-                                }
-                            });
-                            for (idx, bnid) in join_all_futs(describe_futs).await {
-                                elements[idx].backend_node_id = bnid;
-                            }
-                        }
-                    }
-                }
-                let _ = self
-                    .conn
-                    .call(
-                        Some(&self.cdp_session_id),
-                        "Runtime.releaseObjectGroup",
-                        Some(json!({ "objectGroup": PLAYRIGHT_INTERACTIVE_OBJECT_GROUP })),
-                    )
-                    .await;
-            }
-        }
+        crate::isolated_world::bind_last_nodes_backend_ids(
+            &self.conn,
+            &self.telemetry,
+            &self.cdp_session_id,
+            &self.target_id,
+            PLAYRIGHT_INTERACTIVE_OBJECT_GROUP,
+            &mut elements,
+        )
+        .await;
 
         Ok(elements)
     }
@@ -4011,7 +3956,7 @@ impl EnginePage for ChromiumPage {
                 // The resolver leaves a count behind when it refused to guess between several
                 // controls: that is "ambiguous", which retrying will not fix.
                 let ambiguous = self
-                    .eval_json_with_timeout(
+                    .eval_internal_json_with_timeout(
                         "window.__prAmbiguousTarget | 0",
                         false,
                         Self::call_budget(deadline).as_millis() as u64,
@@ -4901,7 +4846,7 @@ impl EnginePage for ChromiumPage {
         &self,
     ) -> Result<(Vec<OriginStorageSnapshot>, ScrollSnapshot, Vec<FormFieldDraft>, bool), EngineError>
     {
-        let val = self.eval_json(CAPTURE_PAGE_STATE_JS, false).await?;
+        let val = self.eval_internal_json(CAPTURE_PAGE_STATE_JS, false).await?;
         let origin = val["origin"].as_str().unwrap_or_default().to_string();
         let local_storage: BTreeMap<String, String> =
             serde_json::from_value(val["local_storage"].clone()).unwrap_or_default();
@@ -4928,7 +4873,7 @@ impl EnginePage for ChromiumPage {
     }
 
     async fn extract_framework_overlay(&self) -> Result<Option<(String, String)>, EngineError> {
-        let val = self.eval_json(EXTRACT_OVERLAY_JS, false).await?;
+        let val = self.eval_internal_json(EXTRACT_OVERLAY_JS, false).await?;
         if val.is_null() {
             return Ok(None);
         }
@@ -4947,7 +4892,7 @@ impl EnginePage for ChromiumPage {
             return Ok(());
         }
         let js = playright_engine::dom_js::build_wait_for_raf_js(count);
-        let _ = self.eval_json(&js, true).await?;
+        let _ = self.eval_internal_json(&js, true).await?;
         Ok(())
     }
 
@@ -4980,7 +4925,7 @@ impl EnginePage for ChromiumPage {
         };
 
         let val = self
-            .eval_json(playright_engine::dom_js::SETTLE_PROBE_JS, false)
+            .eval_internal_json(playright_engine::dom_js::SETTLE_PROBE_JS, false)
             .await
             .unwrap_or_else(|_| json!({ "last": 0.0, "now": 1000.0, "anims": 0 }));
 
@@ -5318,7 +5263,7 @@ impl EnginePage for ChromiumPage {
             let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
             let mut last_val = json!({ "status": "not_found" });
             loop {
-                match self.eval_json_with_timeout(&script, true, 5_000).await {
+                match self.eval_internal_json_with_timeout(&script, true, 5_000).await {
                     Ok(v) => {
                         let st = v["status"].as_str().unwrap_or("not_found");
                         if st == "ready" || st == "strict_violation" || timeout_ms == 0 {
@@ -5340,7 +5285,7 @@ impl EnginePage for ChromiumPage {
             }
         } else {
             match self
-                .eval_with_nav_retry(timeout_ms, |rem| {
+                .eval_internal_with_nav_retry(timeout_ms, |rem| {
                     build_resolve_strict_locator_js(chain, mode, rem)
                 })
                 .await
@@ -5357,34 +5302,13 @@ impl EnginePage for ChromiumPage {
             "ready" => {
                 let x = val["x"].as_f64().unwrap_or(0.0);
                 let y = val["y"].as_f64().unwrap_or(0.0);
-                let bnid = if let Ok(ev) = self
-                    .conn
-                    .call(
-                        Some(&self.cdp_session_id),
-                        "Runtime.evaluate",
-                        Some(json!({ "expression": "window.__pr_loc_target", "returnByValue": false })),
-                    )
-                    .await
-                {
-                    if let Some(obj_id) = ev["result"]["objectId"].as_str() {
-                        let described = self
-                            .conn
-                            .call(
-                                Some(&self.cdp_session_id),
-                                "DOM.describeNode",
-                                Some(json!({ "objectId": obj_id })),
-                            )
-                            .await
-                            .ok()
-                            .and_then(|d| d["node"]["backendNodeId"].as_i64());
-                        self.release_object(obj_id).await;
-                        described
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
+                let bnid = crate::isolated_world::describe_loc_target_backend_node_id(
+                    &self.conn,
+                    &self.telemetry,
+                    &self.cdp_session_id,
+                    &self.target_id,
+                )
+                .await;
                 Ok(ActionPointResult::Ready {
                     x,
                     y,
@@ -5423,6 +5347,10 @@ impl EnginePage for ChromiumPage {
         query: &LocatorQueryKind,
         timeout_ms: u64,
     ) -> Result<Value, EngineError> {
+        let user_main_world = matches!(
+            query,
+            LocatorQueryKind::Evaluate { .. } | LocatorQueryKind::EvaluateAll { .. }
+        );
         let val = if !self.javascript_enabled {
             let script = build_query_locator_js(chain, query, 0);
             let immediate_only = matches!(
@@ -5436,7 +5364,13 @@ impl EnginePage for ChromiumPage {
             let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
             let mut last_val = json!({ "not_found": true });
             loop {
-                match self.eval_json_with_timeout(&script, true, 5_000).await {
+                let eval_res = if user_main_world {
+                    self.eval_json_with_timeout(&script, true, 5_000).await
+                } else {
+                    self.eval_internal_json_with_timeout(&script, true, 5_000)
+                        .await
+                };
+                match eval_res {
                     Ok(v) => {
                         if immediate_only
                             || v["ok"].as_bool().unwrap_or(false)
@@ -5474,10 +5408,16 @@ impl EnginePage for ChromiumPage {
                 tokio::time::sleep(Duration::from_millis(50)).await;
             }
         } else {
-            match self
-                .eval_with_nav_retry(timeout_ms, |rem| build_query_locator_js(chain, query, rem))
+            let eval_res = if user_main_world {
+                self.eval_with_nav_retry(timeout_ms, |rem| build_query_locator_js(chain, query, rem))
+                    .await
+            } else {
+                self.eval_internal_with_nav_retry(timeout_ms, |rem| {
+                    build_query_locator_js(chain, query, rem)
+                })
                 .await
-            {
+            };
+            match eval_res {
                 Ok(v) => v,
                 Err(err) if Self::is_nav_interrupted(&err) => match query {
                     LocatorQueryKind::Count => return Ok(json!(0)),
@@ -5543,7 +5483,7 @@ impl EnginePage for ChromiumPage {
             let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
             let mut last_val = json!({ "passed": false, "message": "assertion failed" });
             loop {
-                match self.eval_json_with_timeout(&script, true, 5_000).await {
+                match self.eval_internal_json_with_timeout(&script, true, 5_000).await {
                     Ok(v) => {
                         if v["passed"].as_bool().unwrap_or(false)
                             || v["fatal"].as_bool().unwrap_or(false)
@@ -5575,7 +5515,7 @@ impl EnginePage for ChromiumPage {
             }
         } else {
             match self
-                .eval_with_nav_retry(timeout_ms, |rem| {
+                .eval_internal_with_nav_retry(timeout_ms, |rem| {
                     build_assert_locator_js(chain, assertion, negate, rem)
                 })
                 .await
@@ -5613,7 +5553,7 @@ impl EnginePage for ChromiumPage {
         let mut last_outcome: Option<AssertionOutcome> = None;
 
         loop {
-            match self.eval_json(&script, false).await {
+            match self.eval_internal_json(&script, false).await {
                 Ok(val) => {
                     let outcome = AssertionOutcome {
                         passed: val["passed"].as_bool().unwrap_or(false),
@@ -5692,7 +5632,7 @@ impl EnginePage for ChromiumPage {
             return Ok(Vec::new());
         }
         let script = build_bounding_boxes_js(chains);
-        let val = self.eval_json(&script, false).await?;
+        let val = self.eval_internal_json(&script, false).await?;
         let boxes: Vec<Option<ElementBoundingBox>> =
             serde_json::from_value(val).unwrap_or_else(|_| vec![None; chains.len()]);
         Ok(boxes)
@@ -5740,63 +5680,14 @@ impl EnginePage for ChromiumPage {
     }
 
     async fn focused_field_is_secret(&self, after_press: bool) -> Result<bool, EngineError> {
-        let expr = playright_engine::dom_js::focused_field_probe_for_cdp_js(after_press);
-        let ev = self
-            .conn
-            .call(
-                Some(&self.cdp_session_id),
-                "Runtime.evaluate",
-                Some(json!({
-                    "expression": expr,
-                    "returnByValue": false,
-                })),
-            )
-            .await?;
-        if ev.get("exceptionDetails").is_some() {
-            return Err(EngineError::coded(
-                ErrorCode::InvalidRequest,
-                "focused secret-field probe threw an exception".to_string(),
-                false,
-            ));
-        }
-        if ev["result"]["type"].as_str() == Some("boolean") {
-            return ev["result"]["value"].as_bool().ok_or_else(|| {
-                EngineError::coded(
-                    ErrorCode::InvalidRequest,
-                    "focused secret-field probe returned invalid boolean".to_string(),
-                    false,
-                )
-            });
-        }
-        let Some(obj_id) = ev["result"]["objectId"].as_str() else {
-            return Err(EngineError::coded(
-                ErrorCode::InvalidRequest,
-                "focused secret-field probe returned neither boolean nor node".to_string(),
-                false,
-            ));
-        };
-        let desc = self
-            .conn
-            .call(
-                Some(&self.cdp_session_id),
-                "DOM.describeNode",
-                Some(json!({
-                    "objectId": obj_id,
-                    "depth": 0,
-                    "pierce": true,
-                })),
-            )
-            .await;
-        self.release_object(obj_id).await;
-        let desc = desc?;
-        let has_closed_shadow = desc["node"]["shadowRoots"]
-            .as_array()
-            .is_some_and(|roots| {
-                roots
-                    .iter()
-                    .any(|r| r["shadowRootType"].as_str() == Some("closed"))
-            });
-        Ok(has_closed_shadow)
+        crate::isolated_world::probe_focused_field_is_secret(
+            &self.conn,
+            &self.telemetry,
+            &self.cdp_session_id,
+            &self.target_id,
+            after_press,
+        )
+        .await
     }
 
     async fn extract_resilient_ts_locator(
@@ -7701,72 +7592,6 @@ async fn route_download_begin(
     true
 }
 
-const MAX_CONSOLE_ARGS: usize = 64;
-const MAX_CONSOLE_ARG_JSON_BYTES: usize = 65_536;
-const MAX_CONSOLE_PREVIEW_CHARS: usize = 1024;
-
-fn clip_preview(s: &str) -> String {
-    s.chars().take(MAX_CONSOLE_PREVIEW_CHARS).collect()
-}
-
-fn parse_cdp_property_preview(prop: &Value) -> Option<Value> {
-    match prop["type"].as_str()? {
-        "string" => prop["value"].as_str().map(|s| Value::String(s.to_string())),
-        "boolean" => match prop["value"].as_str() {
-            Some("true") => Some(Value::Bool(true)),
-            Some("false") => Some(Value::Bool(false)),
-            _ => None,
-        },
-        "number" => {
-            let raw = prop["value"].as_str()?;
-            if let Ok(n) = raw.parse::<i64>() {
-                Some(Value::Number(n.into()))
-            } else if let Ok(f) = raw.parse::<f64>() {
-                serde_json::Number::from_f64(f).map(Value::Number)
-            } else {
-                None
-            }
-        }
-        "object" => {
-            if prop["subtype"].as_str() == Some("null") {
-                Some(Value::Null)
-            } else {
-                prop.get("valuePreview").and_then(parse_cdp_preview_value)
-            }
-        }
-        _ => None,
-    }
-}
-
-fn parse_cdp_preview_value(preview: &Value) -> Option<Value> {
-    if preview["overflow"].as_bool().unwrap_or(false) {
-        return None;
-    }
-    let props = preview["properties"].as_array()?;
-    match preview["subtype"].as_str() {
-        Some("array") => {
-            let mut items = Vec::with_capacity(props.len());
-            for (idx, prop) in props.iter().enumerate() {
-                if prop["name"].as_str().and_then(|n| n.parse::<usize>().ok()) != Some(idx) {
-                    return None;
-                }
-                items.push(parse_cdp_property_preview(prop)?);
-            }
-            Some(Value::Array(items))
-        }
-        None => {
-            let mut map = serde_json::Map::with_capacity(props.len());
-            for prop in props {
-                let name = prop["name"].as_str()?.to_string();
-                let val = parse_cdp_property_preview(prop)?;
-                map.insert(name, val);
-            }
-            Some(Value::Object(map))
-        }
-        Some(_) => None,
-    }
-}
-
 fn extract_cdp_console_location(params: &Value) -> Option<ConsoleLocation> {
     let frame = params["stackTrace"]["callFrames"]
         .as_array()
@@ -7781,136 +7606,6 @@ fn extract_cdp_console_location(params: &Value) -> Option<ConsoleLocation> {
         line_number: frame["lineNumber"].as_u64().unwrap_or(0) as u32,
         column_number: frame["columnNumber"].as_u64().unwrap_or(0) as u32,
     })
-}
-
-async fn extract_cdp_console_arg(conn: &CdpConnection, sid: &str, arg: &Value) -> ConsoleArg {
-    let arg_type = arg["type"].as_str().unwrap_or("");
-    let subtype = arg["subtype"].as_str();
-    let preview = arg["value"]
-        .as_str()
-        .map(clip_preview)
-        .or_else(|| arg["description"].as_str().map(clip_preview))
-        .or_else(|| arg["unserializableValue"].as_str().map(clip_preview))
-        .or_else(|| {
-            arg.get("value")
-                .filter(|v| !v.is_null() || subtype == Some("null"))
-                .map(|v| clip_preview(&v.to_string()))
-        })
-        .or_else(|| (!arg_type.is_empty()).then(|| clip_preview(arg_type)));
-
-    match arg_type {
-        "undefined" => ConsoleArg {
-            value: None,
-            preview: Some("undefined".to_string()),
-            unserializable: false,
-        },
-        "string" | "boolean" => ConsoleArg {
-            value: arg.get("value").cloned(),
-            preview,
-            unserializable: false,
-        },
-        "number" => {
-            if let Some(unser) = arg["unserializableValue"].as_str() {
-                if unser == "-0" {
-                    ConsoleArg {
-                        value: Some(json!(0)),
-                        preview,
-                        unserializable: false,
-                    }
-                } else {
-                    ConsoleArg {
-                        value: None,
-                        preview,
-                        unserializable: true,
-                    }
-                }
-            } else {
-                ConsoleArg {
-                    value: arg.get("value").cloned(),
-                    preview,
-                    unserializable: false,
-                }
-            }
-        }
-        "object" => {
-            if subtype == Some("null") {
-                return ConsoleArg {
-                    value: Some(Value::Null),
-                    preview: Some("null".to_string()),
-                    unserializable: false,
-                };
-            }
-            if matches!(
-                subtype,
-                Some(
-                    "node"
-                        | "proxy"
-                        | "promise"
-                        | "weakmap"
-                        | "weakset"
-                        | "iterator"
-                        | "generator"
-                        | "wasmvalue"
-                        | "error"
-                )
-            ) {
-                return ConsoleArg {
-                    value: None,
-                    preview,
-                    unserializable: true,
-                };
-            }
-            if let Some(val) = arg.get("preview").and_then(parse_cdp_preview_value) {
-                return ConsoleArg {
-                    value: Some(val),
-                    preview,
-                    unserializable: false,
-                };
-            }
-            if let Some(object_id) = arg["objectId"].as_str() {
-                if let Ok(Ok(resp)) = tokio::time::timeout(
-                    Duration::from_millis(100),
-                    conn.call(
-                        Some(sid),
-                        "Runtime.callFunctionOn",
-                        Some(json!({
-                            "objectId": object_id,
-                            "functionDeclaration": "function() { return this; }",
-                            "returnByValue": true,
-                            "silent": true
-                        })),
-                    ),
-                )
-                .await
-                {
-                    if resp["exceptionDetails"].is_null() {
-                        if let Some(val) = resp["result"].get("value") {
-                            let within_limit = serde_json::to_string(val)
-                                .map(|s| s.len() <= MAX_CONSOLE_ARG_JSON_BYTES)
-                                .unwrap_or(false);
-                            if within_limit {
-                                return ConsoleArg {
-                                    value: Some(val.clone()),
-                                    preview,
-                                    unserializable: false,
-                                };
-                            }
-                        }
-                    }
-                }
-            }
-            ConsoleArg {
-                value: None,
-                preview,
-                unserializable: true,
-            }
-        }
-        _ => ConsoleArg {
-            value: None,
-            preview,
-            unserializable: true,
-        },
-    }
 }
 
 async fn cdp_browser_event_router(
@@ -8021,12 +7716,7 @@ async fn initialize_oopif_session(
         conn_f.call_with_timeout(Some(&fsid), "Runtime.enable", None, short),
         conn_f.call_with_timeout(Some(&fsid), "Network.enable", None, short),
         conn_f.call_with_timeout(Some(&fsid), "DOM.enable", None, short),
-        conn_f.call_with_timeout(
-            Some(&fsid),
-            "Page.addScriptToEvaluateOnNewDocument",
-            Some(json!({ "source": INIT_BOOTSTRAP_JS })),
-            short,
-        ),
+        crate::isolated_world::register_target_bootstraps(&conn_f, &fsid),
         conn_f.call_with_timeout(
             Some(&fsid),
             "Emulation.setFocusEmulationEnabled",
@@ -8365,6 +8055,7 @@ async fn cdp_session_event_router(
                         && (guard.main_cdp_session_id.is_empty()
                             || sid == guard.main_cdp_session_id);
                     guard.forget_requests_of_gone_documents(frame, Some(loader), main_frame);
+                    guard.isolated_worlds.on_frame_navigated(&sid, frame);
                 }
             }
             "Page.frameDetached" if ev.params["reason"].as_str() == Some("remove") => {
@@ -8641,47 +8332,18 @@ async fn cdp_session_event_router(
                     }
                 };
                 let location = extract_cdp_console_location(&ev.params);
-                let raw_vec: Vec<Value> = raw_args
-                    .map(|arr| arr.iter().take(MAX_CONSOLE_ARGS).cloned().collect())
-                    .unwrap_or_default();
-                let needs_async = raw_vec
-                    .iter()
-                    .any(|a| a["type"].as_str() == Some("object") && a["objectId"].as_str().is_some());
-                if needs_async {
+                let all_raw_vec: Vec<Value> = raw_args.cloned().unwrap_or_default();
+                if crate::isolated_world::console_args_have_object_ids(&all_raw_vec) {
                     let conn_c = Arc::clone(&conn);
                     let sid_c = sid.clone();
                     let state_c = Arc::clone(&state_arc);
                     tokio::spawn(async move {
-                        let budget = tokio::time::Instant::now() + Duration::from_millis(250);
-                        let mut args = Vec::with_capacity(raw_vec.len());
-                        for a in &raw_vec {
-                            let rem = budget.saturating_duration_since(tokio::time::Instant::now());
-                            if rem.is_zero() {
-                                args.push(ConsoleArg {
-                                    value: None,
-                                    preview: a["description"]
-                                        .as_str()
-                                        .or_else(|| a["type"].as_str())
-                                        .map(clip_preview),
-                                    unserializable: true,
-                                });
-                            } else {
-                                let extracted = tokio::time::timeout(
-                                    rem,
-                                    extract_cdp_console_arg(&conn_c, &sid_c, a),
-                                )
-                                .await
-                                .unwrap_or_else(|_| ConsoleArg {
-                                    value: None,
-                                    preview: a["description"]
-                                        .as_str()
-                                        .or_else(|| a["type"].as_str())
-                                        .map(clip_preview),
-                                    unserializable: true,
-                                });
-                                args.push(extracted);
-                            }
-                        }
+                        let args = crate::isolated_world::extract_and_release_console_batch(
+                            &conn_c,
+                            &sid_c,
+                            &all_raw_vec,
+                        )
+                        .await;
                         let kind = match level.as_str() {
                             "error" => TelemetryEventKind::ConsoleError {
                                 message: args_txt,
@@ -8710,10 +8372,12 @@ async fn cdp_session_event_router(
                             .send(EngineRawEvent::Telemetry(kind));
                     });
                 } else {
-                    let mut args = Vec::with_capacity(raw_vec.len());
-                    for a in &raw_vec {
-                        args.push(extract_cdp_console_arg(&conn, &sid, a).await);
-                    }
+                    let args = crate::isolated_world::extract_and_release_console_batch(
+                        &conn,
+                        &sid,
+                        &all_raw_vec,
+                    )
+                    .await;
                     let kind = match level.as_str() {
                         "error" => TelemetryEventKind::ConsoleError {
                             message: args_txt,
@@ -8743,6 +8407,13 @@ async fn cdp_session_event_router(
                 }
             }
             "Runtime.exceptionThrown" => {
+                if let Some(oid) = ev.params["exceptionDetails"]["exception"]["objectId"].as_str() {
+                    crate::isolated_world::spawn_release_object_ids(
+                        &conn,
+                        &sid,
+                        vec![oid.to_string()],
+                    );
+                }
                 let desc = ev.params["exceptionDetails"]["exception"]["description"]
                     .as_str()
                     .or_else(|| ev.params["exceptionDetails"]["text"].as_str())
@@ -8898,10 +8569,10 @@ async fn cdp_session_event_router(
                     let waiting = ev.params["waitingForDebugger"].as_bool().unwrap_or(false);
                     let (ua_ov, loc_ov, tz_ov) = {
                         let mut guard = state_arc.lock().await;
-                        if !guard.workers.iter().any(|w| w.worker_id == worker_sid) {
+                        if !waiting && !guard.workers.iter().any(|w| w.worker_id == worker_sid) {
                             guard.workers.push(WorkerTargetInfo {
                                 worker_id: worker_sid.to_string(),
-                                url,
+                                url: url.clone(),
                             });
                         }
                         (
@@ -8912,6 +8583,7 @@ async fn cdp_session_event_router(
                     };
                     if waiting || ua_ov.is_some() || loc_ov.is_some() || tz_ov.is_some() {
                         let conn_w = Arc::clone(&conn);
+                        let state_w = Arc::clone(&state_arc);
                         let wsid = worker_sid.to_string();
                         tokio::spawn(async move {
                             let short = Duration::from_millis(1500);
@@ -8954,6 +8626,13 @@ async fn cdp_session_event_router(
                                         short,
                                     )
                                     .await;
+                                let mut guard = state_w.lock().await;
+                                if !guard.workers.iter().any(|w| w.worker_id == wsid) {
+                                    guard.workers.push(WorkerTargetInfo {
+                                        worker_id: wsid,
+                                        url,
+                                    });
+                                }
                             }
                         });
                     }
@@ -9067,6 +8746,7 @@ async fn cdp_session_event_router(
                     let was_oopif = {
                         let mut guard = state_arc.lock().await;
                         guard.workers.retain(|w| w.worker_id != detached_sid);
+                        guard.isolated_worlds.on_session_detached(detached_sid);
                         guard.pending_dialogs.retain(|(_, s)| s != detached_sid);
                         guard.intercept_sessions.retain(|_, s| s != detached_sid);
                         guard.oopif_sessions.remove(detached_sid).is_some()
@@ -9090,11 +8770,18 @@ async fn cdp_session_event_router(
                             f.cdp_session_id = sid.clone();
                         }
                     }
+                } else {
+                    state_arc
+                        .lock()
+                        .await
+                        .isolated_worlds
+                        .on_context_created(&sid, ctx);
                 }
             }
             "Runtime.executionContextDestroyed" => {
                 if let Some(ctx_id) = ev.params["executionContextId"].as_i64() {
                     let mut guard = state_arc.lock().await;
+                    guard.isolated_worlds.on_context_destroyed(&sid, ctx_id);
                     for f in guard.frame_tree.values_mut() {
                         if f.cdp_session_id == sid && f.execution_context_id == Some(ctx_id) {
                             f.execution_context_id = None;
@@ -9104,6 +8791,7 @@ async fn cdp_session_event_router(
             }
             "Runtime.executionContextsCleared" => {
                 let mut guard = state_arc.lock().await;
+                guard.isolated_worlds.on_contexts_cleared(&sid);
                 for f in guard.frame_tree.values_mut() {
                     if f.cdp_session_id == sid {
                         f.execution_context_id = None;
@@ -10560,6 +10248,7 @@ mod router_tests {
 
     #[test]
     fn cdp_console_preview_and_location_extraction() {
+        use crate::isolated_world::parse_cdp_preview_value;
         let obj_preview = json!({
             "type": "object",
             "description": "Object",
@@ -10676,6 +10365,7 @@ mod router_tests {
                     .unwrap()
                     .push((sid.clone(), method.clone()));
                 let result = match method.as_str() {
+                    "Page.createIsolatedWorld" => json!({ "executionContextId": 99 }),
                     "Page.captureScreenshot" => json!({ "data": TINY_PNG_B64 }),
                     "DOM.resolveNode" => json!({ "object": { "objectId": "obj-node-1" } }),
                     "Runtime.callFunctionOn" => {
@@ -11246,6 +10936,7 @@ mod router_tests {
                 wire_clone.lock().unwrap().push(cmd);
 
                 let result = match method.as_str() {
+                    "Page.createIsolatedWorld" => json!({ "executionContextId": 99 }),
                     "Runtime.evaluate" if !return_by_val => {
                         let oid = format!("oid-{next_oid}");
                         next_oid += 1;

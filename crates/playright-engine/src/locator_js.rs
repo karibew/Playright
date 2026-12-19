@@ -4,8 +4,10 @@ use playright_protocol::{
 };
 use serde_json::json;
 
-/// Shared locator runtime engine evaluated inside page context.
-const LOCATOR_RUNTIME_CORE: &str = r#"
+/// Shared locator runtime engine evaluated inside the `"playright"` isolated world.
+macro_rules! locator_runtime_core_js {
+    () => {
+        r#"
 function __prNormWs(s) {
   return String(s ?? '').replace(/\s+/g, ' ').trim();
 }
@@ -1579,12 +1581,94 @@ function __prDescribeEl(el) {
   const name = __prAccessibleName(el).slice(0, 48);
   return `${tag}${role ? `[role=${role}]` : ''}${name ? ` "${name}"` : ''}`;
 }
-"#;
 
-/// Aria tree, template matching and YAML rendering, spliced in after the core only by the
-/// scripts that need it (`toMatchAriaSnapshot`, `ariaSnapshot()`): every locator action carries
-/// the core, and this would only make each of them heavier.
-const ARIA_SNAPSHOT_JS: &str = r#"
+function __prObserveDeepDom(onMutation) {
+  const observed = new WeakSet();
+  const observers = [];
+  let stopped = false;
+  const OPTS = { childList: true, subtree: true, attributes: true, characterData: true };
+
+  const attachRoot = (root) => {
+    if (stopped || !root || observed.has(root)) return;
+    observed.add(root);
+    try {
+      const obs = new MutationObserver((records) => {
+        if (stopped) return;
+        for (const r of records) {
+          if (r.addedNodes && r.addedNodes.length) {
+            for (const n of r.addedNodes) {
+              if (n && n.nodeType === 1) scanSubtree(n);
+            }
+          }
+        }
+        onMutation();
+      });
+      obs.observe(root, OPTS);
+      observers.push(obs);
+    } catch (_) {}
+  };
+
+  const scanSubtree = (node) => {
+    if (stopped || !node) return;
+    try {
+      if (node.nodeType === 1 && node.shadowRoot) {
+        attachRoot(node.shadowRoot);
+        scanSubtree(node.shadowRoot);
+      }
+      if (node.nodeType === 1 && (node.tagName === 'IFRAME' || node.tagName === 'FRAME') && node.contentDocument && node.contentDocument.documentElement) {
+        attachRoot(node.contentDocument.documentElement);
+        scanSubtree(node.contentDocument.documentElement);
+      }
+      if (node.querySelectorAll) {
+        for (const el of node.querySelectorAll('*')) {
+          if (el.shadowRoot) {
+            attachRoot(el.shadowRoot);
+            scanSubtree(el.shadowRoot);
+          }
+          if ((el.tagName === 'IFRAME' || el.tagName === 'FRAME') && el.contentDocument && el.contentDocument.documentElement) {
+            attachRoot(el.contentDocument.documentElement);
+            scanSubtree(el.contentDocument.documentElement);
+          }
+        }
+      }
+    } catch (_) {}
+  };
+
+  if (typeof MutationObserver === 'function' && document.documentElement) {
+    attachRoot(document.documentElement);
+    scanSubtree(document.documentElement);
+  }
+
+  return {
+    rescan() {
+      if (!stopped && typeof MutationObserver === 'function' && document.documentElement) {
+        attachRoot(document.documentElement);
+        scanSubtree(document.documentElement);
+      }
+    },
+    disconnect() {
+      if (stopped) return;
+      stopped = true;
+      for (const obs of observers) {
+        try { obs.disconnect(); } catch (_) {}
+      }
+      observers.length = 0;
+    },
+    count() {
+      return observers.length;
+    },
+  };
+}
+"#
+    };
+}
+const LOCATOR_RUNTIME_CORE: &str = locator_runtime_core_js!();
+
+/// Aria tree, template matching and YAML rendering, installed once as part of
+/// [`LOCATOR_RUNTIME_INSTALL_JS`] in the `"playright"` isolated world.
+macro_rules! aria_snapshot_js {
+    () => {
+        r#"
 // ---- Aria snapshots: tree, template matching, YAML rendering. ----
 // Ported from Playwright 1.65 `packages/injected/src/ariaSnapshot.ts`,
 // `ariaSnapshotDistiller.ts`, `packages/isomorphic/ariaSnapshotRenderer.ts` and `yaml.ts`
@@ -1902,909 +1986,22 @@ function __prAriaRender(root) {
   for (const n of json) visit(n, 0);
   return lines.join('\n');
 }
-"#;
-
-pub fn build_resolve_strict_locator_js(
-    chain: &LocatorChain,
-    mode: LocatorMode,
-    timeout_ms: u64,
-) -> String {
-    build_resolve_strict_locator_js_inner(chain, mode, timeout_ms, false)
-}
-
-/// Single-shot strict locator resolution that avoids in-page `setTimeout` / `requestAnimationFrame` /
-/// `MutationObserver`, used when page scripts are disabled (`javaScriptEnabled: false`).
-pub fn build_resolve_strict_locator_sync_js(chain: &LocatorChain, mode: LocatorMode) -> String {
-    build_resolve_strict_locator_js_inner(chain, mode, 0, true)
-}
-
-fn build_resolve_strict_locator_js_inner(
-    chain: &LocatorChain,
-    mode: LocatorMode,
-    timeout_ms: u64,
-    skip_frame_wait: bool,
-) -> String {
-    let chain_json = json!(chain);
-    let force = matches!(mode, LocatorMode::Pointer { force: true });
-    let hover = matches!(mode, LocatorMode::Hover);
-    let keyboard = matches!(mode, LocatorMode::Keyboard);
-    let attached = matches!(mode, LocatorMode::Attached);
-    format!(
-        r#"(async () => {{
-  {LOCATOR_RUNTIME_CORE}
-  const CHAIN = {chain_json};
-  const FORCE = {force};
-  const HOVER = {hover};
-  const KEYBOARD = {keyboard};
-  const ATTACHED = {attached};
-  const TIMEOUT_MS = {timeout_ms};
-  const SKIP_FRAME_WAIT = {skip_frame_wait};
-  const nextFrame = () => new Promise(resolve => {{
-    let done = false;
-    const finish = () => {{ if (!done) {{ done = true; resolve(); }} }};
-    const id = (window.__pr_native ? window.__pr_native.setTimeout : setTimeout)(finish, 34);
-    if (typeof requestAnimationFrame === 'function') {{
-      ((window.__pr_native && window.__pr_native.requestAnimationFrame) || requestAnimationFrame)(() => {{ (window.__pr_native ? window.__pr_native.clearTimeout : clearTimeout)(id); finish(); }});
-    }}
-  }});
-
-  async function probeOnce() {{
-    const matched = __prEvalChain([document.documentElement], CHAIN);
-    if (matched.length === 0) return {{ status: 'not_found' }};
-    if (matched.length > 1) {{
-      return {{
-        status: 'strict_violation',
-        count: matched.length,
-        previews: matched.slice(0, 3).map(__prDescribeEl),
-      }};
-    }}
-    const el = matched[0];
-    if (!el.isConnected) return {{ status: 'not_found' }};
-    if (!KEYBOARD && !ATTACHED) __prScrollIntoViewChain(el);
-    if (!ATTACHED && !__prIsVisible(el)) return {{ status: 'not_visible' }};
-    if (KEYBOARD && !__prIsEnabled(el)) return {{ status: 'disabled' }};
-    if (!FORCE && !KEYBOARD && !ATTACHED) {{
-      let r1;
-      let r2;
-      if (SKIP_FRAME_WAIT) {{
-        r1 = __prTopViewportRect(el);
-        r2 = r1;
-      }} else {{
-        await nextFrame();
-        r1 = __prTopViewportRect(el);
-        await nextFrame();
-        r2 = __prTopViewportRect(el);
-      }}
-      if (!el.isConnected) return {{ status: 'not_found' }};
-      if (r2.width <= 0 || r2.height <= 0 || !__prIsVisible(el)) return {{ status: 'not_visible' }};
-      if (
-        Math.abs(r1.left - r2.left) > 1.0 ||
-        Math.abs(r1.top - r2.top) > 1.0 ||
-        Math.abs(r1.width - r2.width) > 1.0 ||
-        Math.abs(r1.height - r2.height) > 1.0
-      ) {{
-        return {{ status: 'not_stable' }};
-      }}
-      if (!HOVER && !__prIsEnabled(el)) return {{ status: 'disabled' }};
-
-      const hL = r2.visR > r2.visL ? r2.visL : r2.left;
-      const hT = r2.visB > r2.visT ? r2.visT : r2.top;
-      const hW = r2.visR > r2.visL ? (r2.visR - r2.visL) : r2.width;
-      const hH = r2.visB > r2.visT ? (r2.visB - r2.visT) : r2.height;
-      const points = [
-        [hL + hW * 0.5, hT + hH * 0.5],
-        [hL + hW * 0.25, hT + hH * 0.5],
-        [hL + hW * 0.75, hT + hH * 0.5],
-        [hL + hW * 0.5, hT + hH * 0.25],
-        [hL + hW * 0.5, hT + hH * 0.75],
-      ];
-      let lastBlocker = 'outside viewport';
-      let readyPt = null;
-      let readyHit = null;
-      for (const [px, py] of points) {{
-        if (px < 0 || py < 0 || px > window.innerWidth || py > window.innerHeight) continue;
-        const hit = __prDeepElementFromPoint(px, py);
-        // A native label forwards activation to its associated control, even as a sibling.
-        const associatedLabel = hit?.localName === 'label' && hit.control === el;
-        if (hit && (associatedLabel || hit === el || __prComposedContains(el, hit) || __prComposedContains(hit, el))) {{
-          readyPt = {{ x: px, y: py }};
-          readyHit = hit;
-          break;
-        }}
-        if (hit) lastBlocker = __prDescribeEl(hit);
-      }}
-      if (!readyPt) {{
-        return {{ status: 'obscured', blocker: lastBlocker }};
-      }}
-      window.__pr_loc_target = el;
-      // The hit target guard also accepts the associated label or ancestor taking the click.
-      window.__pr_loc_hit = (readyHit !== el && !__prComposedContains(el, readyHit)) ? readyHit : null;
-      return {{ status: 'ready', x: readyPt.x, y: readyPt.y }};
-    }}
-    const r = __prTopViewportRect(el);
-    window.__pr_loc_target = el;
-    window.__pr_loc_hit = null;
-    return {{ status: 'ready', x: r.left + r.width * 0.5, y: r.top + r.height * 0.5 }};
-  }}
-
-  const first = await probeOnce();
-  if (first.status === 'ready' || TIMEOUT_MS === 0) {{
-    return first;
-  }}
-
-  return await new Promise((resolve) => {{
-    let done = false;
-    let checking = false;
-    let lastRes = first;
-    const finish = (res) => {{
-      if (done) return;
-      done = true;
-      obs.disconnect();
-      clearInterval(iv);
-      (window.__pr_native ? window.__pr_native.clearTimeout : clearTimeout)(tm);
-      resolve(res);
-    }};
-    const check = async () => {{
-      if (done || checking) return;
-      checking = true;
-      try {{
-        const res = await probeOnce();
-        lastRes = res;
-        if (res.status === 'ready') {{
-          finish(res);
-        }}
-      }} catch (_) {{}}
-      checking = false;
-    }};
-    const obs = new MutationObserver(() => {{ void check(); }});
-    if (document.documentElement) {{
-      obs.observe(document.documentElement, {{ childList: true, subtree: true, attributes: true, characterData: true }});
-    }}
-    const iv = setInterval(() => {{ void check(); }}, 60);
-    const tm = (window.__pr_native ? window.__pr_native.setTimeout : setTimeout)(() => finish(lastRes), TIMEOUT_MS);
-  }});
-}})()"#
-    )
-}
-
-pub fn build_query_locator_js(
-    chain: Option<&LocatorChain>,
-    query: &LocatorQueryKind,
-    timeout_ms: u64,
-) -> String {
-    let chain_json = json!(chain);
-    // The user function is spliced in as source (not `eval`-ed in the page) so pages with a
-    // strict Content-Security-Policy can still be queried.
-    let aria_js = if matches!(query, LocatorQueryKind::AriaSnapshot) { ARIA_SNAPSHOT_JS } else { "" };
-    let (query_json, user_fn, user_arg) = match query {
-        LocatorQueryKind::Evaluate { expression, arg } => (
-            json!({ "query": "evaluate" }),
-            format!("({expression})"),
-            json!(arg),
-        ),
-        LocatorQueryKind::EvaluateAll { expression, arg } => (
-            json!({ "query": "evaluate_all" }),
-            format!("({expression})"),
-            json!(arg),
-        ),
-        other => (json!(other), "null".to_string(), json!(null)),
+"#
     };
-    format!(
-        r#"(async () => {{
-  {LOCATOR_RUNTIME_CORE}
-  {aria_js}
-  const CHAIN = {chain_json};
-  const QUERY = {query_json};
-  const TIMEOUT_MS = {timeout_ms};
-  const USER_ARG = {user_arg};
-  // Resolves a user-function result (possibly a promise) into the reply envelope.
-  const __prSettle = async (res) => {{
-    if (!res || !res.ok || !res.pending) return res;
-    try {{
-      const v = await res.pending;
-      return {{ ok: true, value: v === undefined ? {{ __pr_undef: 1 }} : {{ __pr_val: v }} }};
-    }} catch (e) {{
-      return {{ ok: true, value: {{ __pr_eval_error: String((e && e.message) || e) }} }};
-    }}
-  }};
-  const __prCallUser = (target) => {{
-    try {{
-      const USER_FN = {user_fn};
-      return {{ ok: true, pending: Promise.resolve(USER_FN(target, USER_ARG === null ? undefined : USER_ARG)) }};
-    }} catch (e) {{
-      return {{ ok: true, value: {{ __pr_eval_error: String((e && e.message) || e) }} }};
-    }}
-  }};
-  if (QUERY.query === 'evaluate_all') {{
-    return await __prSettle(__prCallUser(__prEvalChain([document.documentElement], CHAIN)));
-  }}
-
-  if (QUERY.query === 'page_url') return window.location.href;
-  if (QUERY.query === 'page_title') return document.title;
-  if (QUERY.query === 'page_content') return document.documentElement ? document.documentElement.outerHTML : '';
-  if (QUERY.query === 'count') {{
-    return __prEvalChain([document.documentElement], CHAIN).length;
-  }}
-
-  const evalImmediate = () => {{
-    const matched = __prEvalChain([document.documentElement], CHAIN);
-    if (QUERY.query === 'is_visible') {{
-      if (matched.length === 0) return {{ ok: true, value: false }};
-      if (matched.length > 1) return {{ strict_violation: true, count: matched.length, previews: matched.slice(0, 3).map(__prDescribeEl) }};
-      return {{ ok: true, value: __prIsVisible(matched[0]) }};
-    }}
-    if (matched.length === 0) return {{ not_found: true }};
-    if (matched.length > 1) return {{ strict_violation: true, count: matched.length, previews: matched.slice(0, 3).map(__prDescribeEl) }};
-    const el = matched[0];
-    switch (QUERY.query) {{
-      case 'text_content': return {{ ok: true, value: el.textContent }};
-      case 'inner_text': return {{ ok: true, value: el.innerText }};
-      case 'input_value': return {{ ok: true, value: el.value ?? '' }};
-      case 'get_attribute': return {{ ok: true, value: el.getAttribute(QUERY.name) }};
-      case 'is_enabled': return {{ ok: true, value: __prIsEnabled(el) }};
-      case 'is_editable': {{
-        const target = __prRetargetFollowLabel(el);
-        const readonly = __prReadonly(target);
-        if (readonly === 'error') {{
-          return {{
-            ok: true,
-            value: {{
-              __pr_query_error: 'Element is not an <input>, <textarea>, <select> or [contenteditable] and does not have a role allowing [aria-readonly]',
-            }},
-          }};
-        }}
-        return {{ ok: true, value: !__prAriaDisabled(target) && !readonly }};
-      }}
-      case 'is_checked': return {{ ok: true, value: __prIsChecked(el) }};
-      case 'evaluate': return __prCallUser(el);
-      case 'aria_snapshot': return {{ ok: true, value: __prAriaRender(__prAriaTree(el)) }};
-      case 'bounding_box': {{
-        if (!__prIsVisible(el)) return {{ ok: false, fallback_null: true }};
-        const r = __prTopViewportRect(el);
-        if (r.width <= 0 && r.height <= 0) return {{ ok: false, fallback_null: true }};
-        return {{ ok: true, value: {{ x: r.left, y: r.top, width: r.width, height: r.height }} }};
-      }}
-      default: return {{ ok: true, value: null }};
-    }}
-  }};
-
-  const immediate = evalImmediate();
-  if (immediate.ok || TIMEOUT_MS <= 0) {{
-    return await __prSettle(immediate.fallback_null ? {{ ok: true, value: null }} : immediate);
-  }}
-
-  return await __prSettle(await new Promise((resolve) => {{
-    let done = false;
-    let last = immediate;
-    const finish = (v) => {{
-      if (done) return;
-      done = true;
-      obs.disconnect();
-      clearInterval(iv);
-      (window.__pr_native ? window.__pr_native.clearTimeout : clearTimeout)(tm);
-      resolve(v);
-    }};
-    const check = () => {{
-      try {{
-        const res = evalImmediate();
-        last = res;
-        if (res.ok) finish(res);
-      }} catch (_) {{}}
-    }};
-    const obs = new MutationObserver(check);
-    if (document.documentElement) {{
-      obs.observe(document.documentElement, {{ childList: true, subtree: true, attributes: true, characterData: true }});
-    }}
-    const iv = setInterval(check, 60);
-    const tm = (window.__pr_native ? window.__pr_native.setTimeout : setTimeout)(() => finish(last.strict_violation ? last : (last.fallback_null ? {{ ok: true, value: null }} : {{ not_found: true }})), TIMEOUT_MS);
-  }}));
-}})()"#
-    )
 }
 
-pub fn build_assert_locator_js(
-    chain: &LocatorChain,
-    assertion: &LocatorAssertionKind,
-    negate: bool,
-    timeout_ms: u64,
-) -> String {
-    let chain_json = json!(chain);
-    let assert_json = json!(assertion);
-    let aria_js = if matches!(assertion, LocatorAssertionKind::ToMatchAriaSnapshot { .. }) {
-        ARIA_SNAPSHOT_JS
-    } else {
-        ""
-    };
-    format!(
-        r#"(async () => {{
-  {LOCATOR_RUNTIME_CORE}
-  {aria_js}
-  const CHAIN = {chain_json};
-  const ASSERT = {assert_json};
-  const NEGATE = {negate};
-  const TIMEOUT_MS = {timeout_ms};
+/// Version tag stamped on `globalThis.__prLocatorRuntime.v`.
+pub const LOCATOR_RUNTIME_VERSION: u32 = 1;
 
-  function evaluateOnce() {{
-    const matched = __prEvalChain([document.documentElement], CHAIN);
+/// Sentinel returned by compact per-step locator scripts when `globalThis.__prLocatorRuntime`
+/// is missing or from an older version (e.g. after `document.open()` or before `NewDocument`
+/// ran on an initial `about:blank`), signaling the engine to evaluate [`LOCATOR_RUNTIME_INSTALL_JS`]
+/// once in that execution context and immediately re-run the compact step script.
+pub const LOCATOR_RUNTIME_SENTINEL: &str = "__PR_NEEDS_RUNTIME__";
 
-    if (ASSERT.assert === 'to_have_count') {{
-      const rawOk = matched.length === ASSERT.count;
-      const passed = NEGATE ? !rawOk : rawOk;
-      return {{
-        passed,
-        strict_violation: false,
-        expected: String(ASSERT.count),
-        actual: String(matched.length),
-        message: passed ? '' : `expected count ${{NEGATE ? 'not ' : ''}}${{ASSERT.count}}, received ${{matched.length}}`,
-      }};
-    }}
-
-    const isMultiText = ASSERT.match_all || (Array.isArray(ASSERT.expected) && ASSERT.expected.length > 1);
-    if ((ASSERT.assert === 'to_have_text' || ASSERT.assert === 'to_contain_text' || ASSERT.assert === 'to_have_class') && isMultiText) {{
-      const expList = ASSERT.expected || [];
-      const actualList = matched.map(node => {{
-        if (ASSERT.assert === 'to_have_class') return node.getAttribute('class') || '';
-        return ASSERT.assert === 'to_have_text' && ASSERT.use_inner_text ? (node.innerText || '') : (node.textContent || node.innerText || '');
-      }});
-      const exactMode = ASSERT.assert !== 'to_contain_text';
-      const ignoreCase = !!ASSERT.ignore_case;
-      const rawOk = actualList.length === expList.length
-        && expList.every((m, idx) => __prMatches(actualList[idx], m, exactMode, ignoreCase, ignoreCase));
-      const passed = NEGATE ? !rawOk : rawOk;
-      const expectedStr = JSON.stringify(expList.map(m => m?.value ?? `/${{m?.source}}/`));
-      const actualStr = JSON.stringify(actualList.map(__prNormWs));
-      return {{
-        passed,
-        strict_violation: false,
-        expected: NEGATE ? `not ${{expectedStr}}` : expectedStr,
-        actual: actualStr,
-        message: passed ? '' : `expect(locator).${{NEGATE ? 'not.' : ''}}${{ASSERT.assert}}(${{expectedStr}}) failed`,
-      }};
-    }}
-
-    if (matched.length > 1) {{
-      return {{
-        passed: false,
-        strict_violation: true,
-        expected: '1 element',
-        actual: `${{matched.length}} elements: ${{matched.slice(0, 3).map(__prDescribeEl).join(', ')}}`,
-        message: `strict mode violation: locator resolved to ${{matched.length}} elements`,
-      }};
-    }}
-
-    if (ASSERT.assert === 'to_be_visible') {{
-      const rawOk = matched.length === 1 && __prIsVisible(matched[0]);
-      const passed = NEGATE ? !rawOk : rawOk;
-      return {{
-        passed,
-        strict_violation: false,
-        expected: NEGATE ? 'hidden' : 'visible',
-        actual: rawOk ? 'visible' : (matched.length === 0 ? 'not found' : 'hidden'),
-        message: passed ? '' : `expected element to be ${{NEGATE ? 'hidden' : 'visible'}}`,
-      }};
-    }}
-
-    if (ASSERT.assert === 'to_be_hidden') {{
-      const rawOk = matched.length === 0 || !__prIsVisible(matched[0]);
-      const passed = NEGATE ? !rawOk : rawOk;
-      return {{
-        passed,
-        strict_violation: false,
-        expected: NEGATE ? 'visible' : 'hidden',
-        actual: rawOk ? 'hidden' : 'visible',
-        message: passed ? '' : `expected element to be ${{NEGATE ? 'visible' : 'hidden'}}`,
-      }};
-    }}
-
-    // Playwright's `toBeAttached` is decided by the match count alone: no match passes
-    // `toBeAttached({{ attached: false }})` and `.not.toBeAttached()`.
-    if (ASSERT.assert === 'to_be_attached') {{
-      const want = ASSERT.attached !== false;
-      const isAttached = matched.length === 1;
-      const rawOk = isAttached === want;
-      const passed = NEGATE ? !rawOk : rawOk;
-      const expectedStr = (NEGATE ? 'not ' : '') + (want ? 'attached' : 'detached');
-      const actualStr = isAttached ? 'attached' : 'detached';
-      const call = `toBeAttached(${{want ? '' : '{{ attached: false }}'}})`;
-      return {{
-        passed,
-        strict_violation: false,
-        expected: expectedStr,
-        actual: actualStr,
-        message: passed ? '' : (isAttached
-          ? `expect(locator).${{NEGATE ? 'not.' : ''}}${{call}} failed\n\nExpected: ${{expectedStr}}\nReceived: ${{actualStr}}`
-          : `expect(locator).${{NEGATE ? 'not.' : ''}}${{call}} failed\n\nExpected: ${{expectedStr}}\nError: element(s) not found`),
-      }};
-    }}
-
-    if (matched.length === 0) {{
-      return {{
-        passed: false,
-        strict_violation: false,
-        expected: ASSERT.assert,
-        actual: 'not found',
-        message: `locator matched 0 elements`,
-      }};
-    }}
-
-    let el = matched[0];
-    let rawOk = false;
-    let expectedStr = '';
-    let actualStr = '';
-    // Playwright-named matcher call (`toHaveId(expected)`) for the failure message, when set.
-    let call = '';
-    const showMatcher = (m) => m?.match_kind === 'regex' ? `/${{m.source}}/${{m.flags || ''}}` : JSON.stringify(m?.value ?? '');
-    // No whitespace folding: Playwright compares ids and option values as they are.
-    const matchesPlain = (actual, m) => {{
-      if (m.match_kind === 'regex') return new RegExp(m.source, (m.flags || '').replace(/g/g, '')).test(actual);
-      return actual === m.value;
-    }};
-    // A misuse Playwright reports at once, in both directions (no retry).
-    const fatal = (callName, expected, error) => ({{
-      passed: false,
-      fatal: true,
-      strict_violation: false,
-      expected: (NEGATE ? 'not ' : '') + expected,
-      actual: error,
-      message: `expect(locator).${{NEGATE ? 'not.' : ''}}${{callName}} failed\n\nExpected: ${{NEGATE ? 'not ' : ''}}${{expected}}\nError: ${{error}}`,
-    }});
-
-    switch (ASSERT.assert) {{
-      case 'to_be_empty': {{
-        const tag = __prTag(el);
-        const empty = tag === 'INPUT' || tag === 'TEXTAREA' ? !el.value : !(el.textContent || '').trim();
-        rawOk = empty;
-        call = 'toBeEmpty()';
-        expectedStr = 'empty';
-        actualStr = empty ? 'empty' : 'notEmpty';
-        break;
-      }}
-      case 'to_be_editable': {{
-        const want = ASSERT.editable !== false;
-        call = want ? 'toBeEditable()' : 'toBeEditable({{ editable: false }})';
-        const target = __prRetargetFollowLabel(el);
-        const readonly = __prReadonly(target);
-        if (readonly === 'error') {{
-          return fatal(call, want ? 'editable' : 'readOnly',
-            'Element is not an <input>, <textarea>, <select> or [contenteditable] and does not have a role allowing [aria-readonly]');
-        }}
-        const disabled = __prAriaDisabled(target);
-        const editable = !disabled && !readonly;
-        rawOk = editable === want;
-        expectedStr = want ? 'editable' : 'readOnly';
-        actualStr = disabled ? 'disabled' : readonly ? 'readOnly' : 'editable';
-        break;
-      }}
-      case 'to_have_id': {{
-        const actual = el.id;
-        rawOk = matchesPlain(actual, ASSERT.expected);
-        call = 'toHaveId(expected)';
-        expectedStr = showMatcher(ASSERT.expected);
-        actualStr = JSON.stringify(actual);
-        break;
-      }}
-      case 'to_have_values': {{
-        call = 'toHaveValues(expected)';
-        const shown = `[${{ASSERT.expected.map(showMatcher).join(', ')}}]`;
-        const target = __prRetargetFollowLabel(el);
-        if (__prTag(target) !== 'SELECT' || !target.multiple) {{
-          return fatal(call, shown, 'Not a select element with a multiple attribute');
-        }}
-        const values = [...target.selectedOptions].map(o => o.value);
-        rawOk = values.length === ASSERT.expected.length && values.every((v, i) => matchesPlain(v, ASSERT.expected[i]));
-        expectedStr = shown;
-        actualStr = `[${{values.map(v => JSON.stringify(v)).join(', ')}}]`;
-        break;
-      }}
-      case 'to_have_accessible_name':
-      case 'to_have_accessible_description':
-      case 'to_have_accessible_error_message': {{
-        const actual = ASSERT.assert === 'to_have_accessible_name'
-          ? __prAccName(el)
-          : ASSERT.assert === 'to_have_accessible_description'
-            ? __prAccDescription(el)
-            : __prAccErrorMessage(el);
-        const ic = !!ASSERT.ignore_case;
-        rawOk = __prMatches(actual, ASSERT.expected, true, ic, ic);
-        call = ASSERT.assert === 'to_have_accessible_name'
-          ? 'toHaveAccessibleName(expected)'
-          : ASSERT.assert === 'to_have_accessible_description'
-            ? 'toHaveAccessibleDescription(expected)'
-            : 'toHaveAccessibleErrorMessage(expected)';
-        expectedStr = showMatcher(ASSERT.expected);
-        actualStr = JSON.stringify(actual);
-        break;
-      }}
-      case 'to_have_role': {{
-        const actual = __prWithCache(() => __prGetRole(el));
-        rawOk = actual === ASSERT.role;
-        call = 'toHaveRole(expected)';
-        expectedStr = JSON.stringify(ASSERT.role);
-        actualStr = JSON.stringify(actual);
-        break;
-      }}
-      case 'to_be_enabled':
-        rawOk = __prIsEnabled(el);
-        expectedStr = 'enabled';
-        actualStr = rawOk ? 'enabled' : 'disabled';
-        break;
-      case 'to_be_disabled':
-        rawOk = !__prIsEnabled(el);
-        expectedStr = 'disabled';
-        actualStr = rawOk ? 'disabled' : 'enabled';
-        break;
-      case 'to_be_checked':
-        rawOk = __prIsChecked(el) === ASSERT.checked;
-        expectedStr = String(ASSERT.checked);
-        actualStr = String(__prIsChecked(el));
-        break;
-      case 'to_be_focused':
-        rawOk = __prDeepActiveElement() === el;
-        expectedStr = 'focused';
-        actualStr = rawOk ? 'focused' : __prDescribeEl(__prDeepActiveElement() || document.body);
-        break;
-      case 'to_have_text': {{
-        const actual = ASSERT.use_inner_text ? (el.innerText || '') : (el.textContent || '');
-        const m = ASSERT.expected[0];
-        rawOk = __prMatches(actual, m, true, !!ASSERT.ignore_case, !!ASSERT.ignore_case);
-        expectedStr = m?.value ?? `/${{m?.source}}/`;
-        actualStr = __prNormWs(actual);
-        break;
-      }}
-      case 'to_contain_text': {{
-        const actual = el.innerText || el.textContent || '';
-        const m = ASSERT.expected[0];
-        rawOk = __prMatches(actual, m, false, !!ASSERT.ignore_case, !!ASSERT.ignore_case);
-        expectedStr = m?.value ?? `/${{m?.source}}/`;
-        actualStr = __prNormWs(actual);
-        break;
-      }}
-      case 'to_have_value': {{
-        const actual = el.value ?? '';
-        rawOk = __prMatches(actual, ASSERT.expected, true);
-        expectedStr = ASSERT.expected?.value ?? `/${{ASSERT.expected?.source}}/`;
-        actualStr = actual;
-        break;
-      }}
-      case 'to_have_attribute': {{
-        const actual = el.getAttribute(ASSERT.name);
-        if (ASSERT.expected) {{
-          rawOk = actual !== null && __prMatches(actual, ASSERT.expected, true);
-          expectedStr = `${{ASSERT.name}}=${{ASSERT.expected.value ?? ASSERT.expected.source}}`;
-        }} else {{
-          rawOk = actual !== null;
-          expectedStr = `has attribute ${{ASSERT.name}}`;
-        }}
-        actualStr = actual === null ? '<missing>' : `${{ASSERT.name}}=${{actual}}`;
-        break;
-      }}
-      case 'to_have_class': {{
-        const actual = el.getAttribute('class') || '';
-        const m = ASSERT.expected[0];
-        rawOk = __prMatches(actual, m, true);
-        expectedStr = m?.value ?? `/${{m?.source}}/`;
-        actualStr = actual;
-        break;
-      }}
-      case 'to_match_aria_snapshot': {{
-        const tree = __prAriaTree(el);
-        rawOk = __prAriaMatchesDeep(tree, ASSERT.template);
-        expectedStr = ASSERT.expected;
-        actualStr = __prAriaRender(tree);
-        const passedAria = NEGATE ? !rawOk : rawOk;
-        return {{
-          passed: passedAria,
-          strict_violation: false,
-          expected: NEGATE ? `not ${{expectedStr}}` : expectedStr,
-          actual: actualStr,
-          message: passedAria ? '' : `expect(locator).${{NEGATE ? 'not.' : ''}}toMatchAriaSnapshot(expected) failed\n\nExpected:\n${{expectedStr}}\n\nReceived:\n${{actualStr}}`,
-        }};
-      }}
-    }}
-
-    const passed = NEGATE ? !rawOk : rawOk;
-    if (call) {{
-      return {{
-        passed,
-        strict_violation: false,
-        expected: NEGATE ? `not ${{expectedStr}}` : expectedStr,
-        actual: actualStr,
-        message: passed ? '' : `expect(locator).${{NEGATE ? 'not.' : ''}}${{call}} failed\n\nExpected: ${{NEGATE ? 'not ' : ''}}${{expectedStr}}\nReceived: ${{actualStr}}`,
-      }};
-    }}
-    return {{
-      passed,
-      strict_violation: false,
-      expected: NEGATE ? `not ${{expectedStr}}` : expectedStr,
-      actual: actualStr,
-      message: passed ? '' : `expect(locator).${{NEGATE ? 'not.' : ''}}${{ASSERT.assert}}(${{JSON.stringify(expectedStr)}}) failed`,
-    }};
-  }}
-
-  const immediate = evaluateOnce();
-  if (immediate.passed || immediate.fatal || TIMEOUT_MS <= 0) return immediate;
-
-  return await new Promise((resolve) => {{
-    let done = false;
-    let last = immediate;
-    const finish = (r) => {{
-      if (done) return;
-      done = true;
-      obs.disconnect();
-      window.removeEventListener('input', check, true);
-      window.removeEventListener('change', check, true);
-      window.removeEventListener('focusin', check, true);
-      clearInterval(iv);
-      (window.__pr_native ? window.__pr_native.clearTimeout : clearTimeout)(tm);
-      resolve(r);
-    }};
-    const check = () => {{
-      try {{
-        const r = evaluateOnce();
-        last = r;
-        if (r.passed || r.fatal) finish(r);
-      }} catch (_) {{}}
-    }};
-    const obs = new MutationObserver(check);
-    if (document.documentElement) {{
-      obs.observe(document.documentElement, {{ childList: true, subtree: true, attributes: true, characterData: true }});
-    }}
-    window.addEventListener('input', check, true);
-    window.addEventListener('change', check, true);
-    window.addEventListener('focusin', check, true);
-    const iv = setInterval(check, 80);
-    const tm = (window.__pr_native ? window.__pr_native.setTimeout : setTimeout)(() => finish(last), TIMEOUT_MS);
-  }});
-}})()"#
-    )
-}
-
-fn build_assert_page_preamble_js(assertion: &PageAssertionKind, negate: bool) -> String {
-    let assert_json = json!(assertion);
-    format!(
-        r#"  {LOCATOR_RUNTIME_CORE}
-  const ASSERT = {assert_json};
-  const NEGATE = {negate};
-
-  function evaluateOnce() {{
-    const actual = ASSERT.assert === 'to_have_url' ? window.location.href : document.title;
-    const rawOk = __prMatches(actual, ASSERT.expected, true);
-    const passed = NEGATE ? !rawOk : rawOk;
-    const expectedStr = ASSERT.expected?.value ?? `/${{ASSERT.expected?.source}}/`;
-    return {{
-      passed,
-      strict_violation: false,
-      expected: NEGATE ? `not ${{expectedStr}}` : expectedStr,
-      actual,
-      url: window.location.href,
-      title: document.title,
-      rs: document.readyState || 'complete',
-      hasBody: !!document.body,
-      hasTitleEl: !!document.querySelector('title'),
-      message: passed ? '' : `expect(page).${{NEGATE ? 'not.' : ''}}${{ASSERT.assert}}(${{JSON.stringify(expectedStr)}}) failed`,
-    }};
-  }}"#
-    )
-}
-
-pub fn build_assert_page_once_js(assertion: &PageAssertionKind, negate: bool) -> String {
-    let preamble = build_assert_page_preamble_js(assertion, negate);
-    format!(
-        r#"(() => {{
-{preamble}
-  return evaluateOnce();
-}})()"#
-    )
-}
-
-pub fn build_assert_page_js(
-    assertion: &PageAssertionKind,
-    negate: bool,
-    timeout_ms: u64,
-) -> String {
-    let preamble = build_assert_page_preamble_js(assertion, negate);
-    format!(
-        r#"(async () => {{
-{preamble}
-  const TIMEOUT_MS = {timeout_ms};
-
-  const immediate = evaluateOnce();
-  if (immediate.passed) return immediate;
-
-  return await new Promise((resolve) => {{
-    let done = false;
-    let last = immediate;
-    const finish = (r) => {{
-      if (done) return;
-      done = true;
-      obs.disconnect();
-      window.removeEventListener('popstate', check);
-      window.removeEventListener('hashchange', check);
-      clearInterval(iv);
-      (window.__pr_native ? window.__pr_native.clearTimeout : clearTimeout)(tm);
-      resolve(r);
-    }};
-    const check = () => {{
-      try {{
-        const r = evaluateOnce();
-        last = r;
-        if (r.passed) finish(r);
-      }} catch (_) {{}}
-    }};
-    const obs = new MutationObserver(check);
-    if (document.documentElement) {{
-      obs.observe(document.documentElement, {{ childList: true, subtree: true, characterData: true }});
-    }}
-    window.addEventListener('popstate', check);
-    window.addEventListener('hashchange', check);
-    const iv = setInterval(check, 60);
-    const tm = (window.__pr_native ? window.__pr_native.setTimeout : setTimeout)(() => finish(last), TIMEOUT_MS);
-  }});
-}})()"#
-    )
-}
-
-pub fn build_bounding_boxes_js(chains: &[LocatorChain]) -> String {
-    let chains_json = json!(chains);
-    format!(
-        r#"(() => {{
-  {LOCATOR_RUNTIME_CORE}
-  const CHAINS = {chains_json};
-  return CHAINS.map(c => {{
-    const matched = __prEvalChain([document.documentElement], c);
-    if (!matched.length || !__prIsVisible(matched[0])) return null;
-    const r = __prTopViewportRect(matched[0]);
-    return {{ x: r.left, y: r.top, width: r.width, height: r.height }};
-  }});
-}})()"#
-    )
-}
-
-/// Evaluates `chain` against the page and draws a non-intrusive visual highlight overlay
-/// over every visible matching element (replacing any previous highlight). Uses a closed
-/// shadow root on `<x-pr-highlight data-playright-highlight="true" aria-hidden="true">` so
-/// the overlay never interferes with DOM/ARIA queries or pointer events.
-pub fn build_highlight_locator_js(chain: &LocatorChain, label: &str) -> String {
-    let chain_json = json!(chain);
-    let label_json = json!(label);
-    format!(
-        r#"(() => {{
-  {LOCATOR_RUNTIME_CORE}
-  const CHAIN = {chain_json};
-  const LABEL = {label_json};
-  if (typeof window.__pr_highlight_cleanup === 'function') {{
-    try {{ window.__pr_highlight_cleanup(); }} catch (_) {{}}
-    window.__pr_highlight_cleanup = null;
-  }}
-  for (const prev of document.querySelectorAll('x-pr-highlight[data-playright-highlight]')) {{
-    prev.remove();
-  }}
-  const matched = __prEvalChain([document.documentElement], CHAIN);
-  const visible = matched.filter((el) => el && el.isConnected && __prIsVisible(el));
-  if (visible.length === 0) return 0;
-
-  const host = document.createElement('x-pr-highlight');
-  host.setAttribute('data-playright-highlight', 'true');
-  host.setAttribute('data-playright-highlight-count', String(visible.length));
-  host.setAttribute('data-playright-highlight-label', LABEL);
-  host.setAttribute('aria-hidden', 'true');
-  host.style.cssText = 'position:fixed;top:0;left:0;width:0;height:0;pointer-events:none;z-index:2147483647;margin:0;padding:0;border:0;';
-
-  const shadow = host.attachShadow({{ mode: 'closed' }});
-  const style = document.createElement('style');
-  style.textContent = `
-    .pr-hl-box {{
-      position: fixed;
-      box-sizing: border-box;
-      pointer-events: none;
-      background: rgba(111, 168, 220, 0.45);
-      border: 2px solid #2563eb;
-      border-radius: 2px;
-    }}
-    .pr-hl-label {{
-      position: fixed;
-      pointer-events: none;
-      background: #1e293b;
-      color: #f8fafc;
-      font: 12px/1.3 ui-monospace, SFMono-Regular, Menlo, monospace;
-      padding: 2px 6px;
-      border-radius: 3px;
-      white-space: nowrap;
-      box-shadow: 0 2px 6px rgba(0,0,0,0.25);
-    }}
-  `;
-  shadow.appendChild(style);
-
-  const container = document.createElement('div');
-  shadow.appendChild(container);
-
-  const render = () => {{
-    container.textContent = '';
-    const rects = [];
-    for (const el of visible) {{
-      if (!el.isConnected || !__prIsVisible(el)) continue;
-      const r = __prTopViewportRect(el);
-      if (r.width > 0 && r.height > 0) rects.push(r);
-    }}
-    for (const r of rects) {{
-      const box = document.createElement('div');
-      box.className = 'pr-hl-box';
-      box.style.left = `${{r.left}}px`;
-      box.style.top = `${{r.top}}px`;
-      box.style.width = `${{r.width}}px`;
-      box.style.height = `${{r.height}}px`;
-      container.appendChild(box);
-    }}
-    if (rects.length > 0) {{
-      const first = rects[0];
-      const tag = document.createElement('div');
-      tag.className = 'pr-hl-label';
-      tag.textContent = rects.length > 1 ? `${{LABEL}} (${{rects.length}})` : LABEL;
-      const top = first.top >= 26 ? first.top - 24 : first.top + first.height + 4;
-      tag.style.left = `${{Math.max(4, first.left)}}px`;
-      tag.style.top = `${{Math.max(4, top)}}px`;
-      container.appendChild(tag);
-    }}
-  }};
-
-  render();
-  (document.documentElement || document.body).appendChild(host);
-  const onUpdate = () => render();
-  window.addEventListener('scroll', onUpdate, {{ capture: true, passive: true }});
-  window.addEventListener('resize', onUpdate, {{ passive: true }});
-  window.__pr_highlight_cleanup = () => {{
-    window.removeEventListener('scroll', onUpdate, {{ capture: true }});
-    window.removeEventListener('resize', onUpdate);
-    host.remove();
-  }};
-  return visible.length;
-}})()"#
-    )
-}
-
-/// Returns bounding boxes for every visible element matching any chain in `chains`.
-/// When `full_page` is true, boxes are shifted by `(window.scrollX, window.scrollY)`
-/// so they align with a full-document capture.
-pub fn build_all_bounding_boxes_js(chains: &[LocatorChain], full_page: bool) -> String {
-    let chains_json = json!(chains);
-    let full_page_js = if full_page { "true" } else { "false" };
-    format!(
-        r#"(() => {{
-  {LOCATOR_RUNTIME_CORE}
-  const CHAINS = {chains_json};
-  const sx = {full_page_js} ? (window.scrollX || 0) : 0;
-  const sy = {full_page_js} ? (window.scrollY || 0) : 0;
-  const out = [];
-  for (const c of CHAINS) {{
-    const matched = __prEvalChain([document.documentElement], c);
-    for (const el of matched) {{
-      if (!__prIsVisible(el)) continue;
-      const r = __prTopViewportRect(el);
-      if (r.width <= 0 || r.height <= 0) continue;
-      out.push({{ x: r.left + sx, y: r.top + sy, width: r.width, height: r.height }});
-    }}
-  }}
-  return out;
-}})()"#
-    )
-}
-
-/// `function(fallbackCss)` called with `this` = the element: the Playwright locator a spec export
-/// writes for it. Candidates are built from the same role, name and label model the locator
-/// engine uses, and a candidate is kept only when replaying it through the engine yields exactly
-/// this element, so an exported spec resolves the same way under PlayRight and Playwright.
-pub fn extract_resilient_selector_fn_js() -> &'static str {
-    static JS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
-        format!(
-            "function(fallbackCss) {{\n{LOCATOR_RUNTIME_CORE}\nconst __prSecretFieldFn = {};\n{EXTRACT_RESILIENT_SELECTOR_BODY}\n}}",
-            crate::secret_field_fn_js!()
-        )
-    });
-    JS.as_str()
-}
-
-const EXTRACT_RESILIENT_SELECTOR_BODY: &str = r#"
-  const el = this;
+macro_rules! extract_resilient_selector_body_js {
+    () => {
+        r#"
   if (!el || !el.isConnected || el.nodeType !== 1) return null;
   const esc = (s) => JSON.stringify(String(s));
   const norm = (s) => String(s ?? '').replace(/\s+/g, ' ').trim();
@@ -2872,7 +2069,964 @@ const EXTRACT_RESILIENT_SELECTOR_BODY: &str = r#"
 
   if (fallbackCss) return `page.locator(${esc(fallbackCss)})`;
   return null;
-"#;
+"#
+    };
+}
+
+/// Idempotent `"playright"`-world installer for `globalThis.__prLocatorRuntime`.
+///
+/// Pre-installed once per isolated world via `Page.addScriptToEvaluateOnNewDocument({ worldName: "playright" })`
+/// on Chromium and `WKUserScript(..., in: playrightWorld)` on WebKit, with automatic on-demand
+/// installation whenever a step script returns [`LOCATOR_RUNTIME_SENTINEL`].
+pub const LOCATOR_RUNTIME_INSTALL_JS: &str = concat!(
+    r#"(() => {
+  if (globalThis.__prLocatorRuntime && globalThis.__prLocatorRuntime.v === 1) return true;
+"#,
+    locator_runtime_core_js!(),
+    aria_snapshot_js!(),
+    "\n  const __prSecretFieldFn = ",
+    crate::secret_field_fn_js!(),
+    r#";
+
+  async function __prRtResolveStrict(CHAIN, FORCE, HOVER, KEYBOARD, ATTACHED, TIMEOUT_MS, SKIP_FRAME_WAIT) {
+    const nextFrame = () => new Promise(resolve => {
+      let done = false;
+      const finish = () => { if (!done) { done = true; resolve(); } };
+      const id = (window.__pr_native ? window.__pr_native.setTimeout : setTimeout)(finish, 34);
+      if (typeof requestAnimationFrame === 'function') {
+        ((window.__pr_native && window.__pr_native.requestAnimationFrame) || requestAnimationFrame)(() => { (window.__pr_native ? window.__pr_native.clearTimeout : clearTimeout)(id); finish(); });
+      }
+    });
+
+    async function probeOnce() {
+      const matched = __prEvalChain([document.documentElement], CHAIN);
+      if (matched.length === 0) return { status: 'not_found' };
+      if (matched.length > 1) {
+        return {
+          status: 'strict_violation',
+          count: matched.length,
+          previews: matched.slice(0, 3).map(__prDescribeEl),
+        };
+      }
+      const el = matched[0];
+      if (!el.isConnected) return { status: 'not_found' };
+      if (!KEYBOARD && !ATTACHED) __prScrollIntoViewChain(el);
+      if (!ATTACHED && !__prIsVisible(el)) return { status: 'not_visible' };
+      if (KEYBOARD && !__prIsEnabled(el)) return { status: 'disabled' };
+      if (!FORCE && !KEYBOARD && !ATTACHED) {
+        let r1;
+        let r2;
+        if (SKIP_FRAME_WAIT) {
+          r1 = __prTopViewportRect(el);
+          r2 = r1;
+        } else {
+          await nextFrame();
+          r1 = __prTopViewportRect(el);
+          await nextFrame();
+          r2 = __prTopViewportRect(el);
+        }
+        if (!el.isConnected) return { status: 'not_found' };
+        if (r2.width <= 0 || r2.height <= 0 || !__prIsVisible(el)) return { status: 'not_visible' };
+        if (
+          Math.abs(r1.left - r2.left) > 1.0 ||
+          Math.abs(r1.top - r2.top) > 1.0 ||
+          Math.abs(r1.width - r2.width) > 1.0 ||
+          Math.abs(r1.height - r2.height) > 1.0
+        ) {
+          return { status: 'not_stable' };
+        }
+        if (!HOVER && !__prIsEnabled(el)) return { status: 'disabled' };
+
+        const hL = r2.visR > r2.visL ? r2.visL : r2.left;
+        const hT = r2.visB > r2.visT ? r2.visT : r2.top;
+        const hW = r2.visR > r2.visL ? (r2.visR - r2.visL) : r2.width;
+        const hH = r2.visB > r2.visT ? (r2.visB - r2.visT) : r2.height;
+        const points = [
+          [hL + hW * 0.5, hT + hH * 0.5],
+          [hL + hW * 0.25, hT + hH * 0.5],
+          [hL + hW * 0.75, hT + hH * 0.5],
+          [hL + hW * 0.5, hT + hH * 0.25],
+          [hL + hW * 0.5, hT + hH * 0.75],
+        ];
+        let lastBlocker = 'outside viewport';
+        let readyPt = null;
+        let readyHit = null;
+        for (const [px, py] of points) {
+          if (px < 0 || py < 0 || px > window.innerWidth || py > window.innerHeight) continue;
+          const hit = __prDeepElementFromPoint(px, py);
+          const associatedLabel = hit?.localName === 'label' && hit.control === el;
+          if (hit && (associatedLabel || hit === el || __prComposedContains(el, hit) || __prComposedContains(hit, el))) {
+            readyPt = { x: px, y: py };
+            readyHit = hit;
+            break;
+          }
+          if (hit) lastBlocker = __prDescribeEl(hit);
+        }
+        if (!readyPt) {
+          return { status: 'obscured', blocker: lastBlocker };
+        }
+        window.__pr_loc_target = el;
+        window.__pr_loc_hit = (readyHit !== el && !__prComposedContains(el, readyHit)) ? readyHit : null;
+        return { status: 'ready', x: readyPt.x, y: readyPt.y };
+      }
+      const r = __prTopViewportRect(el);
+      window.__pr_loc_target = el;
+      window.__pr_loc_hit = null;
+      return { status: 'ready', x: r.left + r.width * 0.5, y: r.top + r.height * 0.5 };
+    }
+
+    const first = await probeOnce();
+    if (first.status === 'ready' || TIMEOUT_MS === 0) {
+      return first;
+    }
+
+    return await new Promise((resolve) => {
+      let done = false;
+      let checking = false;
+      let pendingCheck = false;
+      let lastRes = first;
+      const finish = (res) => {
+        if (done) return;
+        done = true;
+        deepObs.disconnect();
+        clearInterval(iv);
+        (window.__pr_native ? window.__pr_native.clearTimeout : clearTimeout)(tm);
+        resolve(res);
+      };
+      const check = async () => {
+        if (done) return;
+        if (checking) {
+          pendingCheck = true;
+          return;
+        }
+        checking = true;
+        try {
+          do {
+            pendingCheck = false;
+            const res = await probeOnce();
+            lastRes = res;
+            if (res.status === 'ready') {
+              finish(res);
+              return;
+            }
+          } while (pendingCheck && !done);
+        } catch (_) {} finally {
+          checking = false;
+        }
+      };
+      const deepObs = __prObserveDeepDom(() => { void check(); });
+      const iv = setInterval(() => { deepObs.rescan(); void check(); }, 60);
+      const tm = (window.__pr_native ? window.__pr_native.setTimeout : setTimeout)(() => finish(lastRes), TIMEOUT_MS);
+    });
+  }
+
+  async function __prRtQueryLocator(CHAIN, QUERY, TIMEOUT_MS) {
+    if (QUERY.query === 'page_url') return window.location.href;
+    if (QUERY.query === 'page_title') return document.title;
+    if (QUERY.query === 'page_content') return document.documentElement ? document.documentElement.outerHTML : '';
+    if (QUERY.query === 'count') {
+      return __prEvalChain([document.documentElement], CHAIN).length;
+    }
+
+    const evalImmediate = () => {
+      const matched = __prEvalChain([document.documentElement], CHAIN);
+      if (QUERY.query === 'is_visible') {
+        if (matched.length === 0) return { ok: true, value: false };
+        if (matched.length > 1) return { strict_violation: true, count: matched.length, previews: matched.slice(0, 3).map(__prDescribeEl) };
+        return { ok: true, value: __prIsVisible(matched[0]) };
+      }
+      if (matched.length === 0) return { not_found: true };
+      if (matched.length > 1) return { strict_violation: true, count: matched.length, previews: matched.slice(0, 3).map(__prDescribeEl) };
+      const el = matched[0];
+      switch (QUERY.query) {
+        case 'text_content': return { ok: true, value: el.textContent };
+        case 'inner_text': return { ok: true, value: el.innerText };
+        case 'input_value': return { ok: true, value: el.value ?? '' };
+        case 'get_attribute': return { ok: true, value: el.getAttribute(QUERY.name) };
+        case 'is_enabled': return { ok: true, value: __prIsEnabled(el) };
+        case 'is_editable': {
+          const target = __prRetargetFollowLabel(el);
+          const readonly = __prReadonly(target);
+          if (readonly === 'error') {
+            return {
+              ok: true,
+              value: {
+                __pr_query_error: 'Element is not an <input>, <textarea>, <select> or [contenteditable] and does not have a role allowing [aria-readonly]',
+              },
+            };
+          }
+          return { ok: true, value: !__prAriaDisabled(target) && !readonly };
+        }
+        case 'is_checked': return { ok: true, value: __prIsChecked(el) };
+        case 'aria_snapshot': return { ok: true, value: __prAriaRender(__prAriaTree(el)) };
+        case 'bounding_box': {
+          if (!__prIsVisible(el)) return { ok: false, fallback_null: true };
+          const r = __prTopViewportRect(el);
+          if (r.width <= 0 && r.height <= 0) return { ok: false, fallback_null: true };
+          return { ok: true, value: { x: r.left, y: r.top, width: r.width, height: r.height } };
+        }
+        default: return { ok: true, value: null };
+      }
+    };
+
+    const immediate = evalImmediate();
+    if (immediate.ok || TIMEOUT_MS <= 0) {
+      return immediate.fallback_null ? { ok: true, value: null } : immediate;
+    }
+
+    return await new Promise((resolve) => {
+      let done = false;
+      let last = immediate;
+      const finish = (v) => {
+        if (done) return;
+        done = true;
+        deepObs.disconnect();
+        clearInterval(iv);
+        (window.__pr_native ? window.__pr_native.clearTimeout : clearTimeout)(tm);
+        resolve(v);
+      };
+      const check = () => {
+        if (done) return;
+        try {
+          const res = evalImmediate();
+          last = res;
+          if (res.ok) finish(res);
+        } catch (_) {}
+      };
+      const deepObs = __prObserveDeepDom(check);
+      const iv = setInterval(() => { deepObs.rescan(); check(); }, 60);
+      const tm = (window.__pr_native ? window.__pr_native.setTimeout : setTimeout)(
+        () => finish(last.strict_violation ? last : (last.fallback_null ? { ok: true, value: null } : { not_found: true })),
+        TIMEOUT_MS
+      );
+    });
+  }
+
+  async function __prRtAssertLocator(CHAIN, ASSERT, NEGATE, TIMEOUT_MS) {
+    function evaluateOnce() {
+      const matched = __prEvalChain([document.documentElement], CHAIN);
+
+      if (ASSERT.assert === 'to_have_count') {
+        const rawOk = matched.length === ASSERT.count;
+        const passed = NEGATE ? !rawOk : rawOk;
+        return {
+          passed,
+          strict_violation: false,
+          expected: String(ASSERT.count),
+          actual: String(matched.length),
+          message: passed ? '' : `expected count ${NEGATE ? 'not ' : ''}${ASSERT.count}, received ${matched.length}`,
+        };
+      }
+
+      const isMultiText = ASSERT.match_all || (Array.isArray(ASSERT.expected) && ASSERT.expected.length > 1);
+      if ((ASSERT.assert === 'to_have_text' || ASSERT.assert === 'to_contain_text' || ASSERT.assert === 'to_have_class') && isMultiText) {
+        const expList = ASSERT.expected || [];
+        const actualList = matched.map(node => {
+          if (ASSERT.assert === 'to_have_class') return node.getAttribute('class') || '';
+          return ASSERT.assert === 'to_have_text' && ASSERT.use_inner_text ? (node.innerText || '') : (node.textContent || node.innerText || '');
+        });
+        const exactMode = ASSERT.assert !== 'to_contain_text';
+        const ignoreCase = !!ASSERT.ignore_case;
+        const rawOk = actualList.length === expList.length
+          && expList.every((m, idx) => __prMatches(actualList[idx], m, exactMode, ignoreCase, ignoreCase));
+        const passed = NEGATE ? !rawOk : rawOk;
+        const expectedStr = JSON.stringify(expList.map(m => m?.value ?? `/${m?.source}/`));
+        const actualStr = JSON.stringify(actualList.map(__prNormWs));
+        return {
+          passed,
+          strict_violation: false,
+          expected: NEGATE ? `not ${expectedStr}` : expectedStr,
+          actual: actualStr,
+          message: passed ? '' : `expect(locator).${NEGATE ? 'not.' : ''}${ASSERT.assert}(${expectedStr}) failed`,
+        };
+      }
+
+      if (matched.length > 1) {
+        return {
+          passed: false,
+          strict_violation: true,
+          expected: '1 element',
+          actual: `${matched.length} elements: ${matched.slice(0, 3).map(__prDescribeEl).join(', ')}`,
+          message: `strict mode violation: locator resolved to ${matched.length} elements`,
+        };
+      }
+
+      if (ASSERT.assert === 'to_be_visible') {
+        const rawOk = matched.length === 1 && __prIsVisible(matched[0]);
+        const passed = NEGATE ? !rawOk : rawOk;
+        return {
+          passed,
+          strict_violation: false,
+          expected: NEGATE ? 'hidden' : 'visible',
+          actual: rawOk ? 'visible' : (matched.length === 0 ? 'not found' : 'hidden'),
+          message: passed ? '' : `expected element to be ${NEGATE ? 'hidden' : 'visible'}`,
+        };
+      }
+
+      if (ASSERT.assert === 'to_be_hidden') {
+        const rawOk = matched.length === 0 || !__prIsVisible(matched[0]);
+        const passed = NEGATE ? !rawOk : rawOk;
+        return {
+          passed,
+          strict_violation: false,
+          expected: NEGATE ? 'visible' : 'hidden',
+          actual: rawOk ? 'hidden' : 'visible',
+          message: passed ? '' : `expected element to be ${NEGATE ? 'visible' : 'hidden'}`,
+        };
+      }
+
+      if (ASSERT.assert === 'to_be_attached') {
+        const want = ASSERT.attached !== false;
+        const isAttached = matched.length === 1;
+        const rawOk = isAttached === want;
+        const passed = NEGATE ? !rawOk : rawOk;
+        const expectedStr = (NEGATE ? 'not ' : '') + (want ? 'attached' : 'detached');
+        const actualStr = isAttached ? 'attached' : 'detached';
+        const call = `toBeAttached(${want ? '' : '{ attached: false }'})`;
+        return {
+          passed,
+          strict_violation: false,
+          expected: expectedStr,
+          actual: actualStr,
+          message: passed ? '' : (isAttached
+            ? `expect(locator).${NEGATE ? 'not.' : ''}${call} failed\n\nExpected: ${expectedStr}\nReceived: ${actualStr}`
+            : `expect(locator).${NEGATE ? 'not.' : ''}${call} failed\n\nExpected: ${expectedStr}\nError: element(s) not found`),
+        };
+      }
+
+      if (matched.length === 0) {
+        return {
+          passed: false,
+          strict_violation: false,
+          expected: ASSERT.assert,
+          actual: 'not found',
+          message: `locator matched 0 elements`,
+        };
+      }
+
+      let el = matched[0];
+      let rawOk = false;
+      let expectedStr = '';
+      let actualStr = '';
+      let call = '';
+      const showMatcher = (m) => m?.match_kind === 'regex' ? `/${m.source}/${m.flags || ''}` : JSON.stringify(m?.value ?? '');
+      const matchesPlain = (actual, m) => {
+        if (m.match_kind === 'regex') return new RegExp(m.source, (m.flags || '').replace(/g/g, '')).test(actual);
+        return actual === m.value;
+      };
+      const fatal = (callName, expected, error) => ({
+        passed: false,
+        fatal: true,
+        strict_violation: false,
+        expected: (NEGATE ? 'not ' : '') + expected,
+        actual: error,
+        message: `expect(locator).${NEGATE ? 'not.' : ''}${callName} failed\n\nExpected: ${NEGATE ? 'not ' : ''}${expected}\nError: ${error}`,
+      });
+
+      switch (ASSERT.assert) {
+        case 'to_be_empty': {
+          const tag = __prTag(el);
+          const empty = tag === 'INPUT' || tag === 'TEXTAREA' ? !el.value : !(el.textContent || '').trim();
+          rawOk = empty;
+          call = 'toBeEmpty()';
+          expectedStr = 'empty';
+          actualStr = empty ? 'empty' : 'notEmpty';
+          break;
+        }
+        case 'to_be_editable': {
+          const want = ASSERT.editable !== false;
+          call = want ? 'toBeEditable()' : 'toBeEditable({ editable: false })';
+          const target = __prRetargetFollowLabel(el);
+          const readonly = __prReadonly(target);
+          if (readonly === 'error') {
+            return fatal(call, want ? 'editable' : 'readOnly',
+              'Element is not an <input>, <textarea>, <select> or [contenteditable] and does not have a role allowing [aria-readonly]');
+          }
+          const disabled = __prAriaDisabled(target);
+          const editable = !disabled && !readonly;
+          rawOk = editable === want;
+          expectedStr = want ? 'editable' : 'readOnly';
+          actualStr = disabled ? 'disabled' : readonly ? 'readOnly' : 'editable';
+          break;
+        }
+        case 'to_have_id': {
+          const actual = el.id;
+          rawOk = matchesPlain(actual, ASSERT.expected);
+          call = 'toHaveId(expected)';
+          expectedStr = showMatcher(ASSERT.expected);
+          actualStr = JSON.stringify(actual);
+          break;
+        }
+        case 'to_have_values': {
+          call = 'toHaveValues(expected)';
+          const shown = `[${ASSERT.expected.map(showMatcher).join(', ')}]`;
+          const target = __prRetargetFollowLabel(el);
+          if (__prTag(target) !== 'SELECT' || !target.multiple) {
+            return fatal(call, shown, 'Not a select element with a multiple attribute');
+          }
+          const values = [...target.selectedOptions].map(o => o.value);
+          rawOk = values.length === ASSERT.expected.length && values.every((v, i) => matchesPlain(v, ASSERT.expected[i]));
+          expectedStr = shown;
+          actualStr = `[${values.map(v => JSON.stringify(v)).join(', ')}]`;
+          break;
+        }
+        case 'to_have_accessible_name':
+        case 'to_have_accessible_description':
+        case 'to_have_accessible_error_message': {
+          const actual = ASSERT.assert === 'to_have_accessible_name'
+            ? __prAccName(el)
+            : ASSERT.assert === 'to_have_accessible_description'
+              ? __prAccDescription(el)
+              : __prAccErrorMessage(el);
+          const ic = !!ASSERT.ignore_case;
+          rawOk = __prMatches(actual, ASSERT.expected, true, ic, ic);
+          call = ASSERT.assert === 'to_have_accessible_name'
+            ? 'toHaveAccessibleName(expected)'
+            : ASSERT.assert === 'to_have_accessible_description'
+              ? 'toHaveAccessibleDescription(expected)'
+              : 'toHaveAccessibleErrorMessage(expected)';
+          expectedStr = showMatcher(ASSERT.expected);
+          actualStr = JSON.stringify(actual);
+          break;
+        }
+        case 'to_have_role': {
+          const actual = __prWithCache(() => __prGetRole(el));
+          rawOk = actual === ASSERT.role;
+          call = 'toHaveRole(expected)';
+          expectedStr = JSON.stringify(ASSERT.role);
+          actualStr = JSON.stringify(actual);
+          break;
+        }
+        case 'to_be_enabled':
+          rawOk = __prIsEnabled(el);
+          expectedStr = 'enabled';
+          actualStr = rawOk ? 'enabled' : 'disabled';
+          break;
+        case 'to_be_disabled':
+          rawOk = !__prIsEnabled(el);
+          expectedStr = 'disabled';
+          actualStr = rawOk ? 'disabled' : 'enabled';
+          break;
+        case 'to_be_checked':
+          rawOk = __prIsChecked(el) === ASSERT.checked;
+          expectedStr = String(ASSERT.checked);
+          actualStr = String(__prIsChecked(el));
+          break;
+        case 'to_be_focused':
+          rawOk = __prDeepActiveElement() === el;
+          expectedStr = 'focused';
+          actualStr = rawOk ? 'focused' : __prDescribeEl(__prDeepActiveElement() || document.body);
+          break;
+        case 'to_have_text': {
+          const actual = ASSERT.use_inner_text ? (el.innerText || '') : (el.textContent || '');
+          const m = ASSERT.expected[0];
+          rawOk = __prMatches(actual, m, true, !!ASSERT.ignore_case, !!ASSERT.ignore_case);
+          expectedStr = m?.value ?? `/${m?.source}/`;
+          actualStr = __prNormWs(actual);
+          break;
+        }
+        case 'to_contain_text': {
+          const actual = el.innerText || el.textContent || '';
+          const m = ASSERT.expected[0];
+          rawOk = __prMatches(actual, m, false, !!ASSERT.ignore_case, !!ASSERT.ignore_case);
+          expectedStr = m?.value ?? `/${m?.source}/`;
+          actualStr = __prNormWs(actual);
+          break;
+        }
+        case 'to_have_value': {
+          const actual = el.value ?? '';
+          rawOk = __prMatches(actual, ASSERT.expected, true);
+          expectedStr = ASSERT.expected?.value ?? `/${ASSERT.expected?.source}/`;
+          actualStr = actual;
+          break;
+        }
+        case 'to_have_attribute': {
+          const actual = el.getAttribute(ASSERT.name);
+          if (ASSERT.expected) {
+            rawOk = actual !== null && __prMatches(actual, ASSERT.expected, true);
+            expectedStr = `${ASSERT.name}=${ASSERT.expected.value ?? ASSERT.expected.source}`;
+          } else {
+            rawOk = actual !== null;
+            expectedStr = `has attribute ${ASSERT.name}`;
+          }
+          actualStr = actual === null ? '<missing>' : `${ASSERT.name}=${actual}`;
+          break;
+        }
+        case 'to_have_class': {
+          const actual = el.getAttribute('class') || '';
+          const m = ASSERT.expected[0];
+          rawOk = __prMatches(actual, m, true);
+          expectedStr = m?.value ?? `/${m?.source}/`;
+          actualStr = actual;
+          break;
+        }
+        case 'to_match_aria_snapshot': {
+          const tree = __prAriaTree(el);
+          rawOk = __prAriaMatchesDeep(tree, ASSERT.template);
+          expectedStr = ASSERT.expected;
+          actualStr = __prAriaRender(tree);
+          const passedAria = NEGATE ? !rawOk : rawOk;
+          return {
+            passed: passedAria,
+            strict_violation: false,
+            expected: NEGATE ? `not ${expectedStr}` : expectedStr,
+            actual: actualStr,
+            message: passedAria ? '' : `expect(locator).${NEGATE ? 'not.' : ''}toMatchAriaSnapshot(expected) failed\n\nExpected:\n${expectedStr}\n\nReceived:\n${actualStr}`,
+          };
+        }
+      }
+
+      const passed = NEGATE ? !rawOk : rawOk;
+      if (call) {
+        return {
+          passed,
+          strict_violation: false,
+          expected: NEGATE ? `not ${expectedStr}` : expectedStr,
+          actual: actualStr,
+          message: passed ? '' : `expect(locator).${NEGATE ? 'not.' : ''}${call} failed\n\nExpected: ${NEGATE ? 'not ' : ''}${expectedStr}\nReceived: ${actualStr}`,
+        };
+      }
+      return {
+        passed,
+        strict_violation: false,
+        expected: NEGATE ? `not ${expectedStr}` : expectedStr,
+        actual: actualStr,
+        message: passed ? '' : `expect(locator).${NEGATE ? 'not.' : ''}${ASSERT.assert}(${JSON.stringify(expectedStr)}) failed`,
+      };
+    }
+
+    const immediate = evaluateOnce();
+    if (immediate.passed || immediate.fatal || TIMEOUT_MS <= 0) return immediate;
+
+    return await new Promise((resolve) => {
+      let done = false;
+      let last = immediate;
+      const finish = (r) => {
+        if (done) return;
+        done = true;
+        deepObs.disconnect();
+        window.removeEventListener('input', check, true);
+        window.removeEventListener('change', check, true);
+        window.removeEventListener('focusin', check, true);
+        clearInterval(iv);
+        (window.__pr_native ? window.__pr_native.clearTimeout : clearTimeout)(tm);
+        resolve(r);
+      };
+      const check = () => {
+        if (done) return;
+        try {
+          const r = evaluateOnce();
+          last = r;
+          if (r.passed || r.fatal) finish(r);
+        } catch (_) {}
+      };
+      const deepObs = __prObserveDeepDom(check);
+      window.addEventListener('input', check, true);
+      window.addEventListener('change', check, true);
+      window.addEventListener('focusin', check, true);
+      const iv = setInterval(() => { deepObs.rescan(); check(); }, 80);
+      const tm = (window.__pr_native ? window.__pr_native.setTimeout : setTimeout)(() => finish(last), TIMEOUT_MS);
+    });
+  }
+
+  function __prRtAssertPageOnce(ASSERT, NEGATE) {
+    const actual = ASSERT.assert === 'to_have_url' ? window.location.href : document.title;
+    const rawOk = __prMatches(actual, ASSERT.expected, true);
+    const passed = NEGATE ? !rawOk : rawOk;
+    const expectedStr = ASSERT.expected?.value ?? `/${ASSERT.expected?.source}/`;
+    return {
+      passed,
+      strict_violation: false,
+      expected: NEGATE ? `not ${expectedStr}` : expectedStr,
+      actual,
+      url: window.location.href,
+      title: document.title,
+      rs: document.readyState || 'complete',
+      hasBody: !!document.body,
+      hasTitleEl: !!document.querySelector('title'),
+      message: passed ? '' : `expect(page).${NEGATE ? 'not.' : ''}${ASSERT.assert}(${JSON.stringify(expectedStr)}) failed`,
+    };
+  }
+
+  async function __prRtAssertPage(ASSERT, NEGATE, TIMEOUT_MS) {
+    const immediate = __prRtAssertPageOnce(ASSERT, NEGATE);
+    if (immediate.passed) return immediate;
+
+    return await new Promise((resolve) => {
+      let done = false;
+      let last = immediate;
+      const finish = (r) => {
+        if (done) return;
+        done = true;
+        obs.disconnect();
+        window.removeEventListener('popstate', check);
+        window.removeEventListener('hashchange', check);
+        clearInterval(iv);
+        (window.__pr_native ? window.__pr_native.clearTimeout : clearTimeout)(tm);
+        resolve(r);
+      };
+      const check = () => {
+        try {
+          const r = __prRtAssertPageOnce(ASSERT, NEGATE);
+          last = r;
+          if (r.passed) finish(r);
+        } catch (_) {}
+      };
+      const obs = new MutationObserver(check);
+      if (document.documentElement) {
+        obs.observe(document.documentElement, { childList: true, subtree: true, characterData: true });
+      }
+      window.addEventListener('popstate', check);
+      window.addEventListener('hashchange', check);
+      const iv = setInterval(check, 60);
+      const tm = (window.__pr_native ? window.__pr_native.setTimeout : setTimeout)(() => finish(last), TIMEOUT_MS);
+    });
+  }
+
+  function __prRtBoundingBoxes(CHAINS) {
+    return CHAINS.map(c => {
+      const matched = __prEvalChain([document.documentElement], c);
+      if (!matched.length || !__prIsVisible(matched[0])) return null;
+      const r = __prTopViewportRect(matched[0]);
+      return { x: r.left, y: r.top, width: r.width, height: r.height };
+    });
+  }
+
+  function __prRtAllBoundingBoxes(CHAINS, FULL_PAGE) {
+    const sx = FULL_PAGE ? (window.scrollX || 0) : 0;
+    const sy = FULL_PAGE ? (window.scrollY || 0) : 0;
+    const out = [];
+    for (const c of CHAINS) {
+      const matched = __prEvalChain([document.documentElement], c);
+      for (const el of matched) {
+        if (!__prIsVisible(el)) continue;
+        const r = __prTopViewportRect(el);
+        if (r.width <= 0 || r.height <= 0) continue;
+        out.push({ x: r.left + sx, y: r.top + sy, width: r.width, height: r.height });
+      }
+    }
+    return out;
+  }
+
+  function __prRtHighlightLocator(CHAIN, LABEL) {
+    if (typeof window.__pr_highlight_cleanup === 'function') {
+      try { window.__pr_highlight_cleanup(); } catch (_) {}
+      window.__pr_highlight_cleanup = null;
+    }
+    for (const prev of document.querySelectorAll('x-pr-highlight[data-playright-highlight]')) {
+      prev.remove();
+    }
+    const matched = __prEvalChain([document.documentElement], CHAIN);
+    const visible = matched.filter((el) => el && el.isConnected && __prIsVisible(el));
+    if (visible.length === 0) return 0;
+
+    const host = document.createElement('x-pr-highlight');
+    host.setAttribute('data-playright-highlight', 'true');
+    host.setAttribute('data-playright-highlight-count', String(visible.length));
+    host.setAttribute('data-playright-highlight-label', LABEL);
+    host.setAttribute('aria-hidden', 'true');
+    host.style.cssText = 'position:fixed;top:0;left:0;width:0;height:0;pointer-events:none;z-index:2147483647;margin:0;padding:0;border:0;';
+
+    const shadow = host.attachShadow({ mode: 'closed' });
+    const style = document.createElement('style');
+    style.textContent = `
+      .pr-hl-box {
+        position: fixed;
+        box-sizing: border-box;
+        pointer-events: none;
+        background: rgba(111, 168, 220, 0.45);
+        border: 2px solid #2563eb;
+        border-radius: 2px;
+      }
+      .pr-hl-label {
+        position: fixed;
+        pointer-events: none;
+        background: #1e293b;
+        color: #f8fafc;
+        font: 12px/1.3 ui-monospace, SFMono-Regular, Menlo, monospace;
+        padding: 2px 6px;
+        border-radius: 3px;
+        white-space: nowrap;
+        box-shadow: 0 2px 6px rgba(0,0,0,0.25);
+      }
+    `;
+    shadow.appendChild(style);
+
+    const container = document.createElement('div');
+    shadow.appendChild(container);
+
+    const render = () => {
+      container.textContent = '';
+      const rects = [];
+      for (const el of visible) {
+        if (!el.isConnected || !__prIsVisible(el)) continue;
+        const r = __prTopViewportRect(el);
+        if (r.width > 0 && r.height > 0) rects.push(r);
+      }
+      for (const r of rects) {
+        const box = document.createElement('div');
+        box.className = 'pr-hl-box';
+        box.style.left = `${r.left}px`;
+        box.style.top = `${r.top}px`;
+        box.style.width = `${r.width}px`;
+        box.style.height = `${r.height}px`;
+        container.appendChild(box);
+      }
+      if (rects.length > 0) {
+        const first = rects[0];
+        const tag = document.createElement('div');
+        tag.className = 'pr-hl-label';
+        tag.textContent = rects.length > 1 ? `${LABEL} (${rects.length})` : LABEL;
+        const top = first.top >= 26 ? first.top - 24 : first.top + first.height + 4;
+        tag.style.left = `${Math.max(4, first.left)}px`;
+        tag.style.top = `${Math.max(4, top)}px`;
+        container.appendChild(tag);
+      }
+    };
+
+    render();
+    (document.documentElement || document.body).appendChild(host);
+    const onUpdate = () => render();
+    window.addEventListener('scroll', onUpdate, { capture: true, passive: true });
+    window.addEventListener('resize', onUpdate, { passive: true });
+    window.__pr_highlight_cleanup = () => {
+      window.removeEventListener('scroll', onUpdate, { capture: true });
+      window.removeEventListener('resize', onUpdate);
+      host.remove();
+    };
+    return visible.length;
+  }
+
+  function __prRtExtractResilientSelector(el, fallbackCss) {
+"#,
+    extract_resilient_selector_body_js!(),
+    r#"
+  }
+
+  Object.defineProperty(globalThis, '__prLocatorRuntime', {
+    value: Object.freeze({
+      v: 1,
+      resolveStrict: __prRtResolveStrict,
+      queryLocator: __prRtQueryLocator,
+      assertLocator: __prRtAssertLocator,
+      assertPageOnce: __prRtAssertPageOnce,
+      assertPage: __prRtAssertPage,
+      boundingBoxes: __prRtBoundingBoxes,
+      allBoundingBoxes: __prRtAllBoundingBoxes,
+      highlightLocator: __prRtHighlightLocator,
+      extractResilientSelector: __prRtExtractResilientSelector,
+    }),
+    configurable: true,
+    enumerable: false,
+    writable: false,
+  });
+  return true;
+})()"#
+);
+
+pub fn build_resolve_strict_locator_js(
+    chain: &LocatorChain,
+    mode: LocatorMode,
+    timeout_ms: u64,
+) -> String {
+    build_resolve_strict_locator_js_inner(chain, mode, timeout_ms, false)
+}
+
+/// Single-shot strict locator resolution that avoids in-page `setTimeout` / `requestAnimationFrame` /
+/// `MutationObserver`, used when page scripts are disabled (`javaScriptEnabled: false`).
+pub fn build_resolve_strict_locator_sync_js(chain: &LocatorChain, mode: LocatorMode) -> String {
+    build_resolve_strict_locator_js_inner(chain, mode, 0, true)
+}
+
+fn build_resolve_strict_locator_js_inner(
+    chain: &LocatorChain,
+    mode: LocatorMode,
+    timeout_ms: u64,
+    skip_frame_wait: bool,
+) -> String {
+    let chain_json = json!(chain);
+    let force = matches!(mode, LocatorMode::Pointer { force: true });
+    let hover = matches!(mode, LocatorMode::Hover);
+    let keyboard = matches!(mode, LocatorMode::Keyboard);
+    let attached = matches!(mode, LocatorMode::Attached);
+    format!(
+        "(() => {{ const rt = globalThis.__prLocatorRuntime; return (!rt || rt.v !== {LOCATOR_RUNTIME_VERSION}) ? \"{LOCATOR_RUNTIME_SENTINEL}\" : rt.resolveStrict({chain_json}, {force}, {hover}, {keyboard}, {attached}, {timeout_ms}, {skip_frame_wait}); }})()"
+    )
+}
+
+pub fn build_query_locator_js(
+    chain: Option<&LocatorChain>,
+    query: &LocatorQueryKind,
+    timeout_ms: u64,
+) -> String {
+    let chain_json = json!(chain);
+    // User functions (`locator.evaluate` / `locator.evaluateAll`) run in the page's main world
+    // so they see the page's own globals and prototypes without leaking `__prLocatorRuntime` into
+    // the main world, and splice the function source directly so strict-CSP pages still work.
+    match query {
+        LocatorQueryKind::Evaluate { expression, arg } => {
+            let user_fn = format!("({expression})");
+            let user_arg = json!(arg);
+            format!(
+                r#"(async () => {{
+  {LOCATOR_RUNTIME_CORE}
+  const CHAIN = {chain_json};
+  const TIMEOUT_MS = {timeout_ms};
+  const USER_ARG = {user_arg};
+  const __prSettle = async (res) => {{
+    if (!res || !res.ok || !res.pending) return res;
+    try {{
+      const v = await res.pending;
+      return {{ ok: true, value: v === undefined ? {{ __pr_undef: 1 }} : {{ __pr_val: v }} }};
+    }} catch (e) {{
+      return {{ ok: true, value: {{ __pr_eval_error: String((e && e.message) || e) }} }};
+    }}
+  }};
+  const __prCallUser = (target) => {{
+    try {{
+      const USER_FN = {user_fn};
+      return {{ ok: true, pending: Promise.resolve(USER_FN(target, USER_ARG === null ? undefined : USER_ARG)) }};
+    }} catch (e) {{
+      return {{ ok: true, value: {{ __pr_eval_error: String((e && e.message) || e) }} }};
+    }}
+  }};
+  const evalImmediate = () => {{
+    const matched = __prEvalChain([document.documentElement], CHAIN);
+    if (matched.length === 0) return {{ not_found: true }};
+    if (matched.length > 1) return {{ strict_violation: true, count: matched.length, previews: matched.slice(0, 3).map(__prDescribeEl) }};
+    return __prCallUser(matched[0]);
+  }};
+  const immediate = evalImmediate();
+  if (immediate.ok || TIMEOUT_MS <= 0) {{
+    return await __prSettle(immediate);
+  }}
+  return await __prSettle(await new Promise((resolve) => {{
+    let done = false;
+    let last = immediate;
+    const finish = (v) => {{
+      if (done) return;
+      done = true;
+      deepObs.disconnect();
+      clearInterval(iv);
+      clearTimeout(tm);
+      resolve(v);
+    }};
+    const check = () => {{
+      if (done) return;
+      try {{
+        const res = evalImmediate();
+        last = res;
+        if (res.ok) finish(res);
+      }} catch (_) {{}}
+    }};
+    const deepObs = __prObserveDeepDom(check);
+    const iv = setInterval(() => {{ deepObs.rescan(); check(); }}, 60);
+    const tm = setTimeout(() => finish(last.strict_violation ? last : {{ not_found: true }}), TIMEOUT_MS);
+  }}));
+}})()"#
+            )
+        }
+        LocatorQueryKind::EvaluateAll { expression, arg } => {
+            let user_fn = format!("({expression})");
+            let user_arg = json!(arg);
+            format!(
+                r#"(async () => {{
+  {LOCATOR_RUNTIME_CORE}
+  const CHAIN = {chain_json};
+  const USER_ARG = {user_arg};
+  try {{
+    const USER_FN = {user_fn};
+    const v = await Promise.resolve(USER_FN(__prEvalChain([document.documentElement], CHAIN), USER_ARG === null ? undefined : USER_ARG));
+    return {{ ok: true, value: v === undefined ? {{ __pr_undef: 1 }} : {{ __pr_val: v }} }};
+  }} catch (e) {{
+    return {{ ok: true, value: {{ __pr_eval_error: String((e && e.message) || e) }} }};
+  }}
+}})()"#
+            )
+        }
+        other => {
+            let query_json = json!(other);
+            format!(
+                "(() => {{ const rt = globalThis.__prLocatorRuntime; return (!rt || rt.v !== {LOCATOR_RUNTIME_VERSION}) ? \"{LOCATOR_RUNTIME_SENTINEL}\" : rt.queryLocator({chain_json}, {query_json}, {timeout_ms}); }})()"
+            )
+        }
+    }
+}
+
+pub fn build_assert_locator_js(
+    chain: &LocatorChain,
+    assertion: &LocatorAssertionKind,
+    negate: bool,
+    timeout_ms: u64,
+) -> String {
+    let chain_json = json!(chain);
+    let assert_json = json!(assertion);
+    format!(
+        "(() => {{ const rt = globalThis.__prLocatorRuntime; return (!rt || rt.v !== {LOCATOR_RUNTIME_VERSION}) ? \"{LOCATOR_RUNTIME_SENTINEL}\" : rt.assertLocator({chain_json}, {assert_json}, {negate}, {timeout_ms}); }})()"
+    )
+}
+
+pub fn build_assert_page_once_js(assertion: &PageAssertionKind, negate: bool) -> String {
+    let assert_json = json!(assertion);
+    format!(
+        "(() => {{ const rt = globalThis.__prLocatorRuntime; return (!rt || rt.v !== {LOCATOR_RUNTIME_VERSION}) ? \"{LOCATOR_RUNTIME_SENTINEL}\" : rt.assertPageOnce({assert_json}, {negate}); }})()"
+    )
+}
+
+pub fn build_assert_page_js(
+    assertion: &PageAssertionKind,
+    negate: bool,
+    timeout_ms: u64,
+) -> String {
+    let assert_json = json!(assertion);
+    format!(
+        "(() => {{ const rt = globalThis.__prLocatorRuntime; return (!rt || rt.v !== {LOCATOR_RUNTIME_VERSION}) ? \"{LOCATOR_RUNTIME_SENTINEL}\" : rt.assertPage({assert_json}, {negate}, {timeout_ms}); }})()"
+    )
+}
+
+pub fn build_bounding_boxes_js(chains: &[LocatorChain]) -> String {
+    let chains_json = json!(chains);
+    format!(
+        "(() => {{ const rt = globalThis.__prLocatorRuntime; return (!rt || rt.v !== {LOCATOR_RUNTIME_VERSION}) ? \"{LOCATOR_RUNTIME_SENTINEL}\" : rt.boundingBoxes({chains_json}); }})()"
+    )
+}
+
+/// Evaluates `chain` against the page and draws a non-intrusive visual highlight overlay
+/// over every visible matching element (replacing any previous highlight). Uses a closed
+/// shadow root on `<x-pr-highlight data-playright-highlight="true" aria-hidden="true">` so
+/// the overlay never interferes with DOM/ARIA queries or pointer events.
+pub fn build_highlight_locator_js(chain: &LocatorChain, label: &str) -> String {
+    let chain_json = json!(chain);
+    let label_json = json!(label);
+    format!(
+        "(() => {{ const rt = globalThis.__prLocatorRuntime; return (!rt || rt.v !== {LOCATOR_RUNTIME_VERSION}) ? \"{LOCATOR_RUNTIME_SENTINEL}\" : rt.highlightLocator({chain_json}, {label_json}); }})()"
+    )
+}
+
+/// Returns bounding boxes for every visible element matching any chain in `chains`.
+/// When `full_page` is true, boxes are shifted by `(window.scrollX, window.scrollY)`
+/// so they align with a full-document capture.
+pub fn build_all_bounding_boxes_js(chains: &[LocatorChain], full_page: bool) -> String {
+    let chains_json = json!(chains);
+    format!(
+        "(() => {{ const rt = globalThis.__prLocatorRuntime; return (!rt || rt.v !== {LOCATOR_RUNTIME_VERSION}) ? \"{LOCATOR_RUNTIME_SENTINEL}\" : rt.allBoundingBoxes({chains_json}, {full_page}); }})()"
+    )
+}
+
+/// `function(fallbackCss)` called with `this` = the element: the Playwright locator a spec export
+/// writes for it. Candidates are built from the same role, name and label model the locator
+/// engine uses, and a candidate is kept only when replaying it through the engine yields exactly
+/// this element, so an exported spec resolves the same way under PlayRight and Playwright.
+pub fn extract_resilient_selector_fn_js() -> &'static str {
+    static JS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        format!(
+            "function(fallbackCss) {{\n  const rt = globalThis.__prLocatorRuntime;\n  if (rt && rt.v === {LOCATOR_RUNTIME_VERSION} && typeof rt.extractResilientSelector === 'function') {{\n    return rt.extractResilientSelector(this, fallbackCss);\n  }}\n{LOCATOR_RUNTIME_CORE}\n  const __prSecretFieldFn = {};\n  const el = this;\n{}\n}}",
+            crate::secret_field_fn_js!(),
+            extract_resilient_selector_body_js!()
+        )
+    });
+    JS.as_str()
+}
 
 /// Evaluates `chain` and returns the first matching DOM Element (or `null`), as a live DOM node
 /// for `locator.elementHandle()`.
@@ -2990,23 +3144,30 @@ pub fn build_query_selector_on_this_fn(selector: &str, all: bool) -> String {
 mod tests {
     use super::*;
     use playright_protocol::{LocatorStep, StringMatcher};
+    use std::process::Command;
 
     #[test]
-    fn build_assert_locator_js_includes_role_and_error_message() {
+    fn compact_step_scripts_cut_payload_by_over_99_percent_and_embed_params() {
         let chain = LocatorChain {
             steps: vec![LocatorStep::Css { selector: "#field".into() }],
         };
 
+        let resolve_js = build_resolve_strict_locator_js(
+            &chain,
+            LocatorMode::Pointer { force: false },
+            5000,
+        );
+        let query_js = build_query_locator_js(
+            Some(&chain),
+            &LocatorQueryKind::TextContent,
+            5000,
+        );
         let role_js = build_assert_locator_js(
             &chain,
             &LocatorAssertionKind::ToHaveRole { role: "textbox".into() },
             false,
             1000,
         );
-        assert!(role_js.contains(r#""assert":"to_have_role""#));
-        assert!(role_js.contains(r#""role":"textbox""#));
-        assert!(role_js.contains("case 'to_have_role':"));
-
         let err_js = build_assert_locator_js(
             &chain,
             &LocatorAssertionKind::ToHaveAccessibleErrorMessage {
@@ -3016,20 +3177,285 @@ mod tests {
             true,
             500,
         );
+        let page_js = build_assert_page_once_js(
+            &PageAssertionKind::ToHaveTitle {
+                expected: StringMatcher::Exact { value: "Home".into() },
+            },
+            false,
+        );
+        let boxes_js = build_bounding_boxes_js(std::slice::from_ref(&chain));
+        let highlight_js = build_highlight_locator_js(&chain, "locator(\"#field\")");
+
+        // Pre-installed runtime holds the ~65KB+ core & ARIA snapshot engine once.
+        assert!(LOCATOR_RUNTIME_INSTALL_JS.len() > 60_000);
+        assert!(LOCATOR_RUNTIME_INSTALL_JS.contains("case 'to_have_role':"));
+        assert!(LOCATOR_RUNTIME_INSTALL_JS.contains("function __prAccErrorMessage(el)"));
+        assert!(LOCATOR_RUNTIME_INSTALL_JS.contains("x-pr-highlight"));
+        assert!(LOCATOR_RUNTIME_INSTALL_JS.contains("attachShadow({ mode: 'closed' })"));
+
+        // Every per-step script is now ~200-400 bytes (< 500B, >99% reduction from ~68KB).
+        for (name, script) in [
+            ("resolve_strict", &resolve_js),
+            ("query_locator", &query_js),
+            ("assert_role", &role_js),
+            ("assert_err_msg", &err_js),
+            ("assert_page_once", &page_js),
+            ("bounding_boxes", &boxes_js),
+            ("highlight_locator", &highlight_js),
+        ] {
+            assert!(
+                script.len() < 500,
+                "{name} expected < 500 bytes, got {} bytes: {script}",
+                script.len()
+            );
+            assert!(script.contains(LOCATOR_RUNTIME_SENTINEL), "{name} missing sentinel");
+        }
+
+        assert!(role_js.contains(r#""assert":"to_have_role""#));
+        assert!(role_js.contains(r#""role":"textbox""#));
         assert!(err_js.contains(r#""assert":"to_have_accessible_error_message""#));
-        assert!(err_js.contains("function __prAccErrorMessage(el)"));
-        assert!(err_js.contains("case 'to_have_accessible_error_message':"));
+        assert!(highlight_js.contains(r##""selector":"#field""##));
     }
 
     #[test]
-    fn build_highlight_locator_js_embeds_chain_and_label() {
+    fn sentinel_fallback_and_shadow_dom_mutation_observer_wakeups_and_cleanup() {
         let chain = LocatorChain {
-            steps: vec![LocatorStep::Css { selector: "#card".into() }],
+            steps: vec![LocatorStep::Css { selector: "x-panel .status".into() }],
         };
-        let js = build_highlight_locator_js(&chain, "locator(\"#card\")");
-        assert!(js.contains("x-pr-highlight"));
-        assert!(js.contains("data-playright-highlight"));
-        assert!(js.contains("attachShadow({ mode: 'closed' })"));
-        assert!(js.contains(r##""selector":"#card""##));
+        let query_js = build_query_locator_js(
+            Some(&chain),
+            &LocatorQueryKind::TextContent,
+            2000,
+        );
+        let assert_js = build_assert_locator_js(
+            &chain,
+            &LocatorAssertionKind::ToHaveText {
+                expected: vec![StringMatcher::Exact { value: "Ready!".into() }],
+                ignore_case: false,
+                use_inner_text: false,
+                match_all: false,
+            },
+            false,
+            2000,
+        );
+        let timeout_chain = LocatorChain {
+            steps: vec![LocatorStep::Css { selector: "x-panel .never-appears".into() }],
+        };
+        let timeout_query_js = build_query_locator_js(
+            Some(&timeout_chain),
+            &LocatorQueryKind::TextContent,
+            40,
+        );
+
+        let harness = format!(
+            r#"(async () => {{
+  let activeObservers = 0;
+  let totalObserversCreated = 0;
+  class FakeMutationObserver {{
+    constructor(cb) {{
+      this.cb = cb;
+      this.targets = [];
+      this.connected = false;
+    }}
+    observe(target) {{
+      if (!this.connected) {{
+        this.connected = true;
+        activeObservers++;
+        totalObserversCreated++;
+      }}
+      this.targets.push(target);
+      target.__observers = target.__observers || new Set();
+      target.__observers.add(this);
+    }}
+    disconnect() {{
+      if (this.connected) {{
+        this.connected = false;
+        activeObservers--;
+      }}
+      for (const t of this.targets) {{
+        if (t.__observers) t.__observers.delete(this);
+      }}
+      this.targets = [];
+    }}
+  }}
+  function notifyMutation(target, addedNodes = []) {{
+    let cur = target;
+    while (cur) {{
+      if (cur.__observers) {{
+        for (const obs of [...cur.__observers]) {{
+          obs.cb([{{ type: addedNodes.length ? 'childList' : 'characterData', target, addedNodes }}]);
+        }}
+      }}
+      cur = cur.parentNode || null;
+    }}
+  }}
+
+  function makeNode(tag, cls = '', text = '') {{
+    const node = {{
+      nodeType: 1,
+      tagName: tag.toUpperCase(),
+      nodeName: tag.toUpperCase(),
+      localName: tag.toLowerCase(),
+      className: cls,
+      textContent: text,
+      innerText: text,
+      children: [],
+      parentNode: null,
+      parentElement: null,
+      shadowRoot: null,
+      ownerDocument: null,
+      isConnected: true,
+      getAttribute(n) {{ return n === 'class' ? (this.className || null) : null; }},
+      hasAttribute(n) {{ return n === 'class' && !!this.className; }},
+      getRootNode() {{
+        let cur = this;
+        while (cur.parentNode) cur = cur.parentNode;
+        return cur;
+      }},
+      compareDocumentPosition(other) {{ return this === other ? 0 : 4; }},
+      matches(sel) {{
+        const s = sel.trim();
+        if (s === 'x-panel') return this.tagName === 'X-PANEL';
+        if (s === '.status') return (this.className || '').split(/\s+/).includes('status');
+        if (s === '.never-appears') return false;
+        return false;
+      }},
+      querySelectorAll(sel) {{
+        const out = [];
+        const walk = (n) => {{
+          for (const c of n.children || []) {{
+            if (sMatch(c, sel)) out.push(c);
+            walk(c);
+          }}
+        }};
+        const sMatch = (el, s) => s === '*' ? true : el.matches(s);
+        walk(this);
+        return out;
+      }},
+      querySelector(sel) {{ return this.querySelectorAll(sel)[0] || null; }},
+      appendChild(child) {{
+        child.parentNode = this;
+        child.parentElement = this.nodeType === 1 ? this : null;
+        child.ownerDocument = this.ownerDocument || document;
+        this.children.push(child);
+        notifyMutation(this, [child]);
+        return child;
+      }},
+    }};
+    return node;
+  }}
+
+  function makeShadowRoot(host, doc) {{
+    const sr = makeNode('#shadow-root');
+    sr.nodeType = 11;
+    sr.host = host;
+    sr.ownerDocument = doc;
+    return sr;
+  }}
+
+  const html = makeNode('html');
+  const body = makeNode('body');
+  const document = {{
+    nodeType: 9,
+    documentElement: html,
+    body,
+    readyState: 'complete',
+    title: 'Test',
+    querySelectorAll: (s) => html.querySelectorAll(s),
+    querySelector: (s) => html.querySelector(s),
+    createDocumentFragment: () => ({{ querySelector: () => null }}),
+  }};
+  html.ownerDocument = document;
+  html.parentNode = document;
+  html.appendChild(body);
+  const panel = makeNode('x-panel');
+  panel.shadowRoot = makeShadowRoot(panel, document);
+  body.appendChild(panel);
+
+  globalThis.MutationObserver = FakeMutationObserver;
+  globalThis.document = document;
+  globalThis.window = globalThis;
+  globalThis.location = {{ href: 'https://example.test/' }};
+  globalThis.addEventListener = () => {{}};
+  globalThis.removeEventListener = () => {{}};
+  globalThis.getComputedStyle = () => ({{ display: 'block', visibility: 'visible' }});
+
+  // 1. Before runtime install, compact scripts MUST return the sentinel cleanly.
+  const preSentinel = {query_js};
+  if (preSentinel !== '{LOCATOR_RUNTIME_SENTINEL}') {{
+    throw new Error('Expected sentinel before install, got: ' + JSON.stringify(preSentinel));
+  }}
+
+  // 2. Install runtime (idempotent + non-enumerable).
+  const installed1 = {LOCATOR_RUNTIME_INSTALL_JS};
+  const installed2 = {LOCATOR_RUNTIME_INSTALL_JS};
+  if (installed1 !== true || installed2 !== true) throw new Error('Install not idempotent');
+  if (Object.keys(globalThis).includes('__prLocatorRuntime')) {{
+    throw new Error('__prLocatorRuntime must be non-enumerable');
+  }}
+
+  // 3. Shadow DOM MutationObserver wakeup: mutate inside open ShadowRoot after 5ms and verify
+  //    wakeup completes well before the 60ms/80ms fallback setInterval!
+  const t0 = Date.now();
+  setTimeout(() => {{
+    const statusEl = makeNode('span', 'status', 'Pending');
+    panel.shadowRoot.appendChild(statusEl);
+    setTimeout(() => {{
+      statusEl.textContent = 'Ready!';
+      statusEl.innerText = 'Ready!';
+      notifyMutation(statusEl);
+    }}, 3);
+  }}, 4);
+
+  const assertRes = await {assert_js};
+  const elapsed = Date.now() - t0;
+  if (!assertRes || !assertRes.passed) {{
+    throw new Error('Shadow DOM assertion did not pass: ' + JSON.stringify(assertRes));
+  }}
+  if (elapsed >= 55) {{
+    throw new Error('Expected instant ShadowRoot MutationObserver wakeup (<55ms), took ' + elapsed + 'ms');
+  }}
+  if (activeObservers !== 0) {{
+    throw new Error('Leaked active observers after match: ' + activeObservers);
+  }}
+  if (totalObserversCreated < 2) {{
+    throw new Error('Expected observers on both documentElement and open ShadowRoot, created: ' + totalObserversCreated);
+  }}
+
+  // 4. Verify observer cleanup on timeout as well (zero leaked observers).
+  const timeoutRes = await {timeout_query_js};
+  if (!timeoutRes || !timeoutRes.not_found) {{
+    throw new Error('Expected not_found on timeout, got: ' + JSON.stringify(timeoutRes));
+  }}
+  if (activeObservers !== 0) {{
+    throw new Error('Leaked active observers after timeout: ' + activeObservers);
+  }}
+  console.log('OK');
+}})().catch((e) => {{ console.error(e); process.exit(1); }});"#
+        );
+
+        let mut child = Command::new("node")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("node must be available to run locator_js runtime tests");
+        {
+            use std::io::Write as _;
+            let mut stdin = child.stdin.take().expect("node stdin");
+            stdin
+                .write_all(harness.as_bytes())
+                .expect("write harness to node stdin");
+        }
+        let output = child
+            .wait_with_output()
+            .expect("wait for node locator_js runtime harness");
+        assert!(
+            output.status.success(),
+            "node harness failed: stdout={}, stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "OK");
     }
 }

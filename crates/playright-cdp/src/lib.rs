@@ -1,4 +1,5 @@
 pub mod engine;
+pub mod isolated_world;
 pub mod launcher;
 pub mod transport;
 
