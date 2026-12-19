@@ -23,7 +23,7 @@ use playright_protocol::{
     TelemetryEventKind, ViewportConfig, WorkerTargetInfo,
 };
 use serde_json::{json, Value};
-use tokio::sync::{broadcast, oneshot, Mutex, Notify, RwLock};
+use tokio::sync::{broadcast, mpsc, oneshot, Mutex, Notify, RwLock};
 use tracing::warn;
 
 use crate::launcher::{process_tree_rss_bytes_async, ChromiumLaunchConfig};
@@ -45,6 +45,86 @@ type TelemetryMap = Arc<RwLock<HashMap<String, Arc<Mutex<PageTelemetryState>>>>>
 type OriginSeedMap = Arc<Mutex<HashMap<String, PendingOriginSeed>>>;
 
 const CDP_INTERNAL_BINDING_NAME: &str = "__playright_binding";
+const PLAYRIGHT_REFS_OBJECT_GROUP: &str = "playright-refs";
+const PLAYRIGHT_INTERACTIVE_OBJECT_GROUP: &str = "playright-interactive";
+
+/// Polls a vector of futures concurrently without spawning tasks, so pipelined CDP calls
+/// enqueue onto the pipe writer in a single burst.
+async fn join_all_futs<F, T>(futs: impl IntoIterator<Item = F>) -> Vec<T>
+where
+    F: std::future::Future<Output = T>,
+{
+    struct FutSlot<F, T> {
+        fut: Option<std::pin::Pin<Box<F>>>,
+        out: Option<T>,
+    }
+    let mut slots: Vec<FutSlot<F, T>> = futs
+        .into_iter()
+        .map(|f| FutSlot {
+            fut: Some(Box::pin(f)),
+            out: None,
+        })
+        .collect();
+    std::future::poll_fn(|cx| {
+        let mut all_done = true;
+        for slot in &mut slots {
+            if let Some(fut) = slot.fut.as_mut() {
+                if let std::task::Poll::Ready(val) = fut.as_mut().poll(cx) {
+                    slot.out = Some(val);
+                    slot.fut = None;
+                } else {
+                    all_done = false;
+                }
+            }
+        }
+        if all_done {
+            std::task::Poll::Ready(())
+        } else {
+            std::task::Poll::Pending
+        }
+    })
+    .await;
+    slots.into_iter().filter_map(|s| s.out).collect()
+}
+
+/// Race-free `Notify`-backed queue poller: creates and `.enable()`s the `Notified` waiter
+/// *before* acquiring and releasing the queue mutex on every wait iteration so a producer
+/// notification between unlock and `.await` can never be lost.
+async fn poll_telemetry_queue<T>(
+    telemetry: &Mutex<PageTelemetryState>,
+    timeout_ms: u64,
+    mut pop: impl FnMut(&mut PageTelemetryState) -> Option<T>,
+    get_notify: impl Fn(&PageTelemetryState) -> Arc<Notify>,
+) -> Option<T> {
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+    let notify = {
+        let mut guard = telemetry.lock().await;
+        if let Some(item) = pop(&mut guard) {
+            return Some(item);
+        }
+        if timeout_ms == 0 {
+            return None;
+        }
+        get_notify(&guard)
+    };
+    loop {
+        let notified = notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        {
+            let mut guard = telemetry.lock().await;
+            if let Some(item) = pop(&mut guard) {
+                return Some(item);
+            }
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return None;
+        }
+        if tokio::time::timeout_at(deadline, notified).await.is_err() {
+            return pop(&mut *telemetry.lock().await);
+        }
+    }
+}
 
 fn cdp_expose_binding_wrapper_js(name: &str) -> String {
     let name_json = serde_json::to_string(name).unwrap_or_else(|_| "\"\"".to_string());
@@ -243,6 +323,9 @@ struct PageTelemetryState {
     events_tx: broadcast::Sender<EngineRawEvent>,
     intercept_queue: VecDeque<InterceptedRequestPayload>,
     intercept_notify: Arc<Notify>,
+    /// Originating flattened CDP `sessionId` for each paused `Fetch.requestPaused` `intercept_id`,
+    /// so OOPIF intercepts resolve on the OOPIF session rather than the main frame session.
+    intercept_sessions: HashMap<String, String>,
     /// `Network` request id of each paused request (by its `Fetch` request id) not yet
     /// resolved, to tie a `route.continue({ url })` to the request reported later.
     intercept_network_ids: HashMap<String, String>,
@@ -251,12 +334,13 @@ struct PageTelemetryState {
     early_rewrites: HashMap<String, String>,
     intercept_dialogs: bool,
     next_dialog_id: u64,
-    active_dialog_id: Option<String>,
+    /// Pending intercepted JS dialogs `(dialog_id, originating_cdp_session_id)` in FIFO order across frames.
+    pending_dialogs: VecDeque<(String, String)>,
     dialog_queue: VecDeque<InterceptedDialogPayload>,
     dialog_notify: Arc<Notify>,
     intercept_file_chooser: bool,
     next_file_chooser_id: u64,
-    file_choosers: HashMap<String, Option<i64>>,
+    file_choosers: HashMap<String, (String, Option<i64>)>,
     file_chooser_order: VecDeque<String>,
     file_chooser_queue: VecDeque<InterceptedFileChooserPayload>,
     file_chooser_notify: Arc<Notify>,
@@ -306,6 +390,19 @@ struct PageTelemetryState {
     oopif_sessions: HashMap<String, String>,
     /// Whether JavaScript execution is enabled for this page (propagated to OOPIFs).
     javascript_enabled: bool,
+    /// Current `Fetch.enable` parameters when user routes or HTTP auth interception are active,
+    /// propagated automatically to newly attached OOPIFs.
+    active_fetch_params: Option<Value>,
+    /// Shared context-level init scripts, extra headers, offline state, and geolocation, plus
+    /// page-level init scripts & emulation flags so OOPIFs inherit complete configuration.
+    context_init_scripts: Option<Arc<Mutex<Vec<String>>>>,
+    page_init_scripts: Vec<String>,
+    context_extra_headers: Option<Arc<Mutex<BTreeMap<String, String>>>>,
+    context_offline: Option<Arc<AtomicBool>>,
+    context_geolocation: Option<Arc<Mutex<Option<GeolocationSpec>>>>,
+    has_touch: bool,
+    ignore_https_errors: bool,
+    user_agent: Option<String>,
 }
 
 /// Where a browser context's downloads are stored: private to the daemon, removed when the
@@ -439,11 +536,12 @@ impl PageTelemetryState {
             events_tx,
             intercept_queue: VecDeque::new(),
             intercept_notify: Arc::new(Notify::new()),
+            intercept_sessions: HashMap::new(),
             intercept_network_ids: HashMap::new(),
             early_rewrites: HashMap::new(),
             intercept_dialogs: false,
             next_dialog_id: 1,
-            active_dialog_id: None,
+            pending_dialogs: VecDeque::new(),
             dialog_queue: VecDeque::new(),
             dialog_notify: Arc::new(Notify::new()),
             intercept_file_chooser: false,
@@ -480,6 +578,15 @@ impl PageTelemetryState {
             frame_order_seq: 1,
             oopif_sessions: HashMap::new(),
             javascript_enabled: true,
+            active_fetch_params: None,
+            context_init_scripts: None,
+            page_init_scripts: Vec::new(),
+            context_extra_headers: None,
+            context_offline: None,
+            context_geolocation: None,
+            has_touch: false,
+            ignore_https_errors: false,
+            user_agent: None,
         }
     }
 
@@ -697,9 +804,10 @@ pub struct ChromiumEngine {
     prewarmed_target: usize,
     inflight_replenishing: Arc<AtomicUsize>,
     page_dispatchers: TelemetryMap,
+    download_retry_notify: Arc<Notify>,
     shutting_down: Arc<AtomicBool>,
     /// Browser-level raw CDP sessions (`browser.newBrowserCDPSession()`), by local id.
-    browser_raw_sessions: Mutex<HashMap<String, Arc<Mutex<RawCdpSession>>>>,
+    browser_raw_sessions: Mutex<HashMap<String, Arc<RawCdpSession>>>,
     next_browser_cdp_id: AtomicU64,
     /// Active browser-level CDP trace (`browser.startTracing()` / `browser.stopTracing()`).
     active_trace: Mutex<Option<ActiveBrowserTrace>>,
@@ -766,7 +874,9 @@ impl ChromiumEngine {
             return Err(err);
         }
         let page_dispatchers: TelemetryMap = Arc::new(RwLock::new(HashMap::new()));
+        let download_retry_notify = Arc::new(Notify::new());
         let shutting_down = Arc::new(AtomicBool::new(false));
+        let browser_rx = conn.subscribe_browser_events();
 
         let engine = Arc::new(Self {
             launch_cfg,
@@ -775,13 +885,19 @@ impl ChromiumEngine {
             prewarmed_target: prewarmed_target.max(1),
             inflight_replenishing: Arc::new(AtomicUsize::new(0)),
             page_dispatchers: page_dispatchers.clone(),
+            download_retry_notify: Arc::clone(&download_retry_notify),
             shutting_down: shutting_down.clone(),
             browser_raw_sessions: Mutex::new(HashMap::new()),
             next_browser_cdp_id: AtomicU64::new(1),
             active_trace: Mutex::new(None),
         });
 
-        tokio::spawn(cdp_event_router(conn.clone(), page_dispatchers, shutting_down));
+        tokio::spawn(cdp_browser_event_router(
+            browser_rx,
+            page_dispatchers,
+            download_retry_notify,
+            shutting_down,
+        ));
         match tokio::time::timeout(
             Duration::from_secs(15),
             engine.replenish_prewarmed_sync(),
@@ -807,7 +923,13 @@ impl ChromiumEngine {
     }
 
     async fn create_raw_slot(&self) -> Result<PrewarmedSlot, EngineError> {
-        create_slot_standalone(&self.conn, &self.page_dispatchers).await
+        create_slot_standalone(
+            &self.conn,
+            &self.page_dispatchers,
+            &self.download_retry_notify,
+            &self.shutting_down,
+        )
+        .await
     }
 
     async fn replenish_prewarmed_sync(&self) -> Result<(), EngineError> {
@@ -885,14 +1007,20 @@ impl BrowserEngine for ChromiumEngine {
                         let prewarmed = self.prewarmed.clone();
                         let inflight = self.inflight_replenishing.clone();
                         let dispatchers = self.page_dispatchers.clone();
+                        let download_retry_notify = Arc::clone(&self.download_retry_notify);
                         let shutting_down = self.shutting_down.clone();
                         tokio::spawn(async move {
                             if prewarmed.lock().await.len() < target
                                 && conn.is_alive()
                                 && !shutting_down.load(Ordering::Relaxed)
                             {
-                                if let Ok(new_slot) =
-                                    create_slot_standalone(&conn, &dispatchers).await
+                                if let Ok(new_slot) = create_slot_standalone(
+                                    &conn,
+                                    &dispatchers,
+                                    &download_retry_notify,
+                                    &shutting_down,
+                                )
+                                .await
                                 {
                                     prewarmed.lock().await.push_back(new_slot);
                                 }
@@ -911,10 +1039,26 @@ impl BrowserEngine for ChromiumEngine {
         let mut sessions = HashSet::new();
         sessions.insert(slot.cdp_session_id.clone());
         let origin_seeds: OriginSeedMap = Arc::new(Mutex::new(HashMap::new()));
+        let init_scripts = Arc::new(Mutex::new(Vec::new()));
+        let extra_headers = Arc::new(Mutex::new(opts.extra_headers.clone()));
+        let offline = Arc::new(AtomicBool::new(false));
+        let geolocation = Arc::new(Mutex::new(None));
         {
             let mut tel = slot.telemetry.lock().await;
             tel.origin_seeds = Some(Arc::clone(&origin_seeds));
             tel.http_credentials = opts.http_credentials.clone();
+            tel.active_fetch_params = opts
+                .http_credentials
+                .as_ref()
+                .map(fetch_enable_params_for_auth);
+            tel.context_init_scripts = Some(Arc::clone(&init_scripts));
+            tel.context_extra_headers = Some(Arc::clone(&extra_headers));
+            tel.context_offline = Some(Arc::clone(&offline));
+            tel.context_geolocation = Some(Arc::clone(&geolocation));
+            tel.has_touch = opts.has_touch;
+            tel.ignore_https_errors = opts.ignore_https_errors;
+            tel.user_agent = opts.user_agent.clone();
+            tel.javascript_enabled = opts.javascript_enabled;
         }
         let ctx = ChromiumContext {
             conn: self.conn.clone(),
@@ -924,10 +1068,12 @@ impl BrowserEngine for ChromiumEngine {
             telemetry: slot.telemetry,
             events_tx: slot.events_tx,
             page_dispatchers: self.page_dispatchers.clone(),
+            download_retry_notify: Arc::clone(&self.download_retry_notify),
+            shutting_down: Arc::clone(&self.shutting_down),
             viewport: Arc::new(Mutex::new(opts.viewport.clone())),
             owns_browser_context: true,
-            init_scripts: Arc::new(Mutex::new(Vec::new())),
-            extra_headers: Arc::new(Mutex::new(opts.extra_headers.clone())),
+            init_scripts,
+            extra_headers,
             known_targets: Arc::new(Mutex::new(known)),
             context_sessions: Arc::new(Mutex::new(sessions)),
             origin_seeds,
@@ -936,8 +1082,8 @@ impl BrowserEngine for ChromiumEngine {
             binary_path: Arc::from(self.launch_cfg.binary_path.as_path()),
             permissions: Arc::new(Mutex::new(BTreeMap::new())),
             ignore_https_errors: opts.ignore_https_errors,
-            offline: Arc::new(AtomicBool::new(false)),
-            geolocation: Arc::new(Mutex::new(None)),
+            offline,
+            geolocation,
             is_mobile: opts.is_mobile,
             has_touch: opts.has_touch,
             user_agent: opts.user_agent.clone(),
@@ -1029,18 +1175,12 @@ impl BrowserEngine for ChromiumEngine {
                 false,
             ));
         }
-        let rx = self.conn.subscribe_events();
+        let rx = self.conn.subscribe_browser_events();
         let id = format!(
             "browser-cdp-{}",
             self.next_browser_cdp_id.fetch_add(1, Ordering::Relaxed)
         );
-        let session = RawCdpSession {
-            rx,
-            queue: VecDeque::new(),
-            next_seq: 1,
-            detached: false,
-        };
-        sessions.insert(id.clone(), Arc::new(Mutex::new(session)));
+        sessions.insert(id.clone(), Arc::new(RawCdpSession::new(rx)));
         Ok(id)
     }
 
@@ -1057,12 +1197,8 @@ impl BrowserEngine for ChromiumEngine {
             .get(cdp_session_id)
             .cloned()
             .ok_or_else(|| raw_cdp_session_detached(Some(method)))?;
-        {
-            let mut guard = session.lock().await;
-            guard.pull_browser();
-            if guard.detached {
-                return Err(raw_cdp_session_detached(Some(method)));
-            }
+        if session.check_detached_browser().await {
+            return Err(raw_cdp_session_detached(Some(method)));
         }
         self.conn
             .call(None, method, params)
@@ -1097,25 +1233,7 @@ impl BrowserEngine for ChromiumEngine {
             .get(cdp_session_id)
             .cloned()
             .ok_or_else(|| raw_cdp_session_detached(None))?;
-        let deadline =
-            tokio::time::Instant::now() + Duration::from_millis(timeout_ms).min(RAW_CDP_POLL_MAX);
-        loop {
-            {
-                let mut guard = session.lock().await;
-                guard.pull_browser();
-                while guard.queue.front().is_some_and(|(seq, _)| *seq <= after_seq) {
-                    guard.queue.pop_front();
-                }
-                if !guard.queue.is_empty()
-                    || guard.detached
-                    || tokio::time::Instant::now() >= deadline
-                {
-                    let events = guard.queue.iter().map(|(_, ev)| ev.clone()).collect();
-                    return Ok((events, guard.detached));
-                }
-            }
-            tokio::time::sleep(RAW_CDP_POLL_INTERVAL).await;
-        }
+        Ok(session.poll(None, after_seq, timeout_ms).await)
     }
 
     async fn browser_cdp_session_detach(&self, cdp_session_id: &str) -> Result<(), EngineError> {
@@ -1150,7 +1268,7 @@ impl BrowserEngine for ChromiumEngine {
             cats.push("disabled-by-default-devtools.screenshot".to_string());
         }
 
-        let mut rx = self.conn.subscribe_events();
+        let mut rx = self.conn.subscribe_browser_events();
         let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
         let collector = tokio::spawn(async move {
             const MAX_BROWSER_TRACE_BYTES: usize = 32 * 1024 * 1024;
@@ -1164,7 +1282,7 @@ impl BrowserEngine for ChromiumEngine {
                     }
                     recv = rx.recv() => {
                         match recv {
-                            Ok(ev) if ev.session_id.is_none() => {
+                            Some(ev) if ev.session_id.is_none() => {
                                 if ev.method == "Tracing.dataCollected" {
                                     if !truncated {
                                         if let Some(arr) = ev.params["value"].as_array() {
@@ -1186,11 +1304,8 @@ impl BrowserEngine for ChromiumEngine {
                                     return Ok(events);
                                 }
                             }
-                            Ok(_) => {}
-                            Err(broadcast::error::RecvError::Lagged(n)) => {
-                                warn!("browser tracing event stream lagged by {n} events");
-                            }
-                            Err(broadcast::error::RecvError::Closed) => {
+                            Some(_) => {}
+                            None => {
                                 return Err(EngineError::Disconnected(
                                     "CDP connection closed during tracing".to_string(),
                                 ));
@@ -1262,6 +1377,8 @@ impl BrowserEngine for ChromiumEngine {
 async fn create_slot_standalone(
     conn: &Arc<CdpConnection>,
     dispatchers: &TelemetryMap,
+    download_retry_notify: &Arc<Notify>,
+    shutting_down: &Arc<AtomicBool>,
 ) -> Result<PrewarmedSlot, EngineError> {
     let ctx_res = conn
         .call(
@@ -1331,6 +1448,16 @@ async fn create_slot_standalone(
         .write()
         .await
         .insert(cdp_session_id.clone(), telemetry.clone());
+    let session_rx = conn.subscribe_session(&cdp_session_id);
+    spawn_cdp_session_event_router(
+        cdp_session_id.clone(),
+        session_rx,
+        Arc::clone(conn),
+        Arc::clone(&telemetry),
+        dispatchers.clone(),
+        Arc::clone(download_retry_notify),
+        Arc::clone(shutting_down),
+    );
 
     let sid = Some(cdp_session_id.as_str());
     let (page, runtime, network, dom, bootstrap, ()) = tokio::join!(
@@ -1345,11 +1472,16 @@ async fn create_slot_standalone(
         ),
         prime_target_activity(conn, &cdp_session_id),
     );
-    page?;
-    runtime?;
-    network?;
-    dom?;
-    bootstrap?;
+    let init_res = page
+        .and(runtime)
+        .and(network)
+        .and(dom)
+        .and(bootstrap);
+    if let Err(err) = init_res {
+        dispatchers.write().await.remove(&cdp_session_id);
+        conn.remove_session(&cdp_session_id);
+        return Err(err);
+    }
 
     Ok(PrewarmedSlot {
         browser_context_id,
@@ -1368,6 +1500,8 @@ pub struct ChromiumContext {
     telemetry: Arc<Mutex<PageTelemetryState>>,
     events_tx: broadcast::Sender<EngineRawEvent>,
     page_dispatchers: TelemetryMap,
+    download_retry_notify: Arc<Notify>,
+    shutting_down: Arc<AtomicBool>,
     viewport: Arc<Mutex<ViewportConfig>>,
     owns_browser_context: bool,
     init_scripts: Arc<Mutex<Vec<String>>>,
@@ -1414,6 +1548,30 @@ fn cdp_permission_types(name: &str) -> Option<&'static [&'static str]> {
 }
 
 impl ChromiumContext {
+    async fn all_context_and_oopif_sessions(&self) -> Vec<String> {
+        let mut page_sids: Vec<String> = self.context_sessions.lock().await.iter().cloned().collect();
+        if !page_sids.contains(&self.cdp_session_id) {
+            page_sids.push(self.cdp_session_id.clone());
+        }
+        let page_states: Vec<Arc<Mutex<PageTelemetryState>>> = {
+            let disp = self.page_dispatchers.read().await;
+            page_sids
+                .iter()
+                .filter_map(|sid| disp.get(sid).cloned())
+                .collect()
+        };
+        let mut all = page_sids;
+        for st in page_states {
+            let oopifs: Vec<String> = st.lock().await.oopif_sessions.keys().cloned().collect();
+            for osid in oopifs {
+                if !all.contains(&osid) {
+                    all.push(osid);
+                }
+            }
+        }
+        all
+    }
+
     async fn apply_viewport(&self, vp: &ViewportConfig) -> Result<(), EngineError> {
         self.conn
             .call(
@@ -1431,6 +1589,13 @@ impl ChromiumContext {
     }
 
     async fn attach_existing_target(&self, target_id: String) -> Result<Box<dyn EngineContext>, EngineError> {
+        Ok(Box::new(self.attach_existing_chromium_target(target_id).await?))
+    }
+
+    async fn attach_existing_chromium_target(
+        &self,
+        target_id: String,
+    ) -> Result<ChromiumContext, EngineError> {
         let attach_res = self
             .conn
             .call(
@@ -1452,6 +1617,17 @@ impl ChromiumContext {
         telemetry_state.init_main_frame(target_id.clone(), cdp_session_id.clone());
         telemetry_state.browser_context_id = self.browser_context_id.clone();
         telemetry_state.http_credentials = self.http_credentials.clone();
+        telemetry_state.active_fetch_params = self
+            .http_credentials
+            .as_ref()
+            .map(fetch_enable_params_for_auth);
+        telemetry_state.context_init_scripts = Some(Arc::clone(&self.init_scripts));
+        telemetry_state.context_extra_headers = Some(Arc::clone(&self.extra_headers));
+        telemetry_state.context_offline = Some(Arc::clone(&self.offline));
+        telemetry_state.context_geolocation = Some(Arc::clone(&self.geolocation));
+        telemetry_state.has_touch = self.has_touch;
+        telemetry_state.ignore_https_errors = self.ignore_https_errors;
+        telemetry_state.user_agent = self.user_agent.clone();
         telemetry_state.javascript_enabled = self.javascript_enabled;
         let events_tx = telemetry_state.events_tx.clone();
         let telemetry = Arc::new(Mutex::new(telemetry_state));
@@ -1463,17 +1639,39 @@ impl ChromiumContext {
             .lock()
             .await
             .insert(cdp_session_id.clone());
+        let session_rx = self.conn.subscribe_session(&cdp_session_id);
+        spawn_cdp_session_event_router(
+            cdp_session_id.clone(),
+            session_rx,
+            Arc::clone(&self.conn),
+            Arc::clone(&telemetry),
+            self.page_dispatchers.clone(),
+            Arc::clone(&self.download_retry_notify),
+            Arc::clone(&self.shutting_down),
+        );
 
         for domain in ["Page.enable", "Runtime.enable", "Network.enable", "DOM.enable"] {
-            self.conn.call(Some(&cdp_session_id), domain, None).await?;
+            if let Err(err) = self.conn.call(Some(&cdp_session_id), domain, None).await {
+                self.page_dispatchers.write().await.remove(&cdp_session_id);
+                self.context_sessions.lock().await.remove(&cdp_session_id);
+                self.conn.remove_session(&cdp_session_id);
+                return Err(err);
+            }
         }
-        self.conn
+        if let Err(err) = self
+            .conn
             .call(
                 Some(&cdp_session_id),
                 "Page.addScriptToEvaluateOnNewDocument",
                 Some(json!({ "source": INIT_BOOTSTRAP_JS })),
             )
-            .await?;
+            .await
+        {
+            self.page_dispatchers.write().await.remove(&cdp_session_id);
+            self.context_sessions.lock().await.remove(&cdp_session_id);
+            self.conn.remove_session(&cdp_session_id);
+            return Err(err);
+        }
         prime_target_activity(&self.conn, &cdp_session_id).await;
 
         let scripts = self.init_scripts.lock().await.clone();
@@ -1628,6 +1826,8 @@ impl ChromiumContext {
             telemetry,
             events_tx,
             page_dispatchers: self.page_dispatchers.clone(),
+            download_retry_notify: Arc::clone(&self.download_retry_notify),
+            shutting_down: Arc::clone(&self.shutting_down),
             viewport: Arc::new(Mutex::new(vp.clone())),
             owns_browser_context: false,
             init_scripts: Arc::clone(&self.init_scripts),
@@ -1649,7 +1849,161 @@ impl ChromiumContext {
             javascript_enabled: self.javascript_enabled,
         };
         let _ = child.apply_viewport(&vp).await;
-        Ok(Box::new(child))
+        Ok(child)
+    }
+
+    /// Event-driven initial popup navigation settle:
+    /// - If the popup already committed a non-blank URL and reached `readyState == "complete"`,
+    ///   returns immediately.
+    /// - If the popup is at `about:blank` with no visible pending navigation URL (`target_url`)
+    ///   and no in-flight requests, waits only a brief 60ms event grace window for a synchronous
+    ///   or microtask-scheduled `w.location = ...` navigation so genuine `window.open('about:blank')`
+    ///   popups return promptly (~60ms instead of stalling 1,200ms).
+    /// - Once a navigation is detected, awaits CDP lifecycle events (`Page.loadEventFired`,
+    ///   `Page.frameStoppedLoading`, `Page.frameNavigated`) up to `min(outer_deadline, 1200ms)`.
+    async fn settle_popup_initial_navigation(
+        &self,
+        child: &ChromiumContext,
+        initial_target_url: &str,
+        outer_deadline: tokio::time::Instant,
+    ) {
+        let now = tokio::time::Instant::now();
+        let nav_deadline = (now + Duration::from_millis(1200)).min(outer_deadline);
+        if nav_deadline <= now {
+            return;
+        }
+        let Ok(page) = child.primary_page().await else {
+            return;
+        };
+        let mut rx = child.conn.subscribe_session(&child.cdp_session_id);
+
+        let probe_state = || async {
+            let rem = nav_deadline.saturating_duration_since(tokio::time::Instant::now());
+            if rem.is_zero() {
+                return None;
+            }
+            let budget = rem.min(Duration::from_millis(350));
+            tokio::time::timeout(
+                budget,
+                page.eval_json(
+                    "({ u: String(window.location.href || ''), r: String(document.readyState || '') })",
+                    false,
+                ),
+            )
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .map(|v| {
+                (
+                    v["u"].as_str().unwrap_or_default().to_string(),
+                    v["r"].as_str().unwrap_or_default().to_string(),
+                )
+            })
+        };
+
+        let is_non_blank = |u: &str| !u.is_empty() && u != "about:blank";
+
+        let (mut cur_url, mut cur_rs) = probe_state().await.unwrap_or_default();
+        if is_non_blank(&cur_url) && cur_rs == "complete" {
+            return;
+        }
+
+        let mut nav_expected = is_non_blank(initial_target_url)
+            || is_non_blank(&cur_url)
+            || (!cur_rs.is_empty() && cur_rs != "complete")
+            || !child.telemetry.lock().await.in_flight.is_empty();
+
+        if !nav_expected {
+            let grace_deadline =
+                (tokio::time::Instant::now() + Duration::from_millis(60)).min(nav_deadline);
+            while tokio::time::Instant::now() < grace_deadline {
+                match tokio::time::timeout_at(grace_deadline, rx.recv()).await {
+                    Ok(Some(ev)) => {
+                        if matches!(
+                            ev.method.as_str(),
+                            "Page.frameRequestedNavigation"
+                                | "Page.frameStartedLoading"
+                                | "Page.frameNavigated"
+                                | "Page.navigatedWithinDocument"
+                                | "Network.requestWillBeSent"
+                        ) {
+                            nav_expected = true;
+                            break;
+                        }
+                        if matches!(
+                            ev.method.as_str(),
+                            "Target.detachedFromTarget"
+                                | "Inspector.detached"
+                                | "Inspector.targetCrashed"
+                        ) {
+                            return;
+                        }
+                    }
+                    Ok(None) => return,
+                    Err(_) => break,
+                }
+            }
+            if !nav_expected {
+                let target_visible_url = child
+                    .conn
+                    .call_with_timeout(
+                        None,
+                        "Target.getTargetInfo",
+                        Some(json!({ "targetId": child.target_id })),
+                        Duration::from_millis(150),
+                    )
+                    .await
+                    .ok()
+                    .and_then(|v| v["targetInfo"]["url"].as_str().map(ToString::to_string))
+                    .unwrap_or_default();
+                nav_expected = is_non_blank(&target_visible_url)
+                    || !child.telemetry.lock().await.in_flight.is_empty();
+            }
+            if !nav_expected {
+                return;
+            }
+        }
+
+        while tokio::time::Instant::now() < nav_deadline {
+            let wait_step = nav_deadline
+                .saturating_duration_since(tokio::time::Instant::now())
+                .min(Duration::from_millis(200));
+            let mut should_probe = false;
+            match tokio::time::timeout(wait_step, rx.recv()).await {
+                Ok(Some(ev)) => {
+                    if matches!(
+                        ev.method.as_str(),
+                        "Target.detachedFromTarget"
+                            | "Inspector.detached"
+                            | "Inspector.targetCrashed"
+                    ) {
+                        return;
+                    }
+                    if matches!(
+                        ev.method.as_str(),
+                        "Page.loadEventFired"
+                            | "Page.frameStoppedLoading"
+                            | "Page.frameNavigated"
+                            | "Page.navigatedWithinDocument"
+                    ) {
+                        should_probe = true;
+                    }
+                }
+                Ok(None) => return,
+                Err(_) => {
+                    should_probe = true;
+                }
+            }
+            if should_probe {
+                if let Some((u, rs)) = probe_state().await {
+                    cur_url = u;
+                    cur_rs = rs;
+                    if is_non_blank(&cur_url) && cur_rs == "complete" {
+                        return;
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -1756,13 +2110,7 @@ impl EngineContext for ChromiumContext {
 
     async fn add_init_script(&self, script: &str) -> Result<(), EngineError> {
         self.init_scripts.lock().await.push(script.to_string());
-        let sids: Vec<String> = {
-            let mut s: Vec<String> = self.context_sessions.lock().await.iter().cloned().collect();
-            if !s.contains(&self.cdp_session_id) {
-                s.push(self.cdp_session_id.clone());
-            }
-            s
-        };
+        let sids = self.all_context_and_oopif_sessions().await;
         for sid in sids {
             let res = self
                 .conn
@@ -1783,13 +2131,7 @@ impl EngineContext for ChromiumContext {
         &self,
         origins: Vec<(String, Vec<(String, String)>)>,
     ) -> Result<(), EngineError> {
-        let sids: Vec<String> = {
-            let mut s: Vec<String> = self.context_sessions.lock().await.iter().cloned().collect();
-            if !s.contains(&self.cdp_session_id) {
-                s.push(self.cdp_session_id.clone());
-            }
-            s
-        };
+        let sids = self.all_context_and_oopif_sessions().await;
         for (raw_origin, entries) in origins {
             if entries.is_empty() {
                 continue;
@@ -1838,13 +2180,7 @@ impl EngineContext for ChromiumContext {
     async fn set_extra_headers(&self, headers: BTreeMap<String, String>) -> Result<(), EngineError> {
         *self.extra_headers.lock().await = headers.clone();
         let effective = merge_always_auth_headers(&headers, self.http_credentials.as_ref());
-        let sids: Vec<String> = {
-            let mut s: Vec<String> = self.context_sessions.lock().await.iter().cloned().collect();
-            if !s.contains(&self.cdp_session_id) {
-                s.push(self.cdp_session_id.clone());
-            }
-            s
-        };
+        let sids = self.all_context_and_oopif_sessions().await;
         for sid in sids {
             let res = self
                 .conn
@@ -1863,13 +2199,7 @@ impl EngineContext for ChromiumContext {
 
     async fn set_offline(&self, offline: bool) -> Result<(), EngineError> {
         self.offline.store(offline, Ordering::Relaxed);
-        let sids: Vec<String> = {
-            let mut s: Vec<String> = self.context_sessions.lock().await.iter().cloned().collect();
-            if !s.contains(&self.cdp_session_id) {
-                s.push(self.cdp_session_id.clone());
-            }
-            s
-        };
+        let sids = self.all_context_and_oopif_sessions().await;
         for sid in sids {
             let res = self
                 .conn
@@ -1893,13 +2223,7 @@ impl EngineContext for ChromiumContext {
 
     async fn set_geolocation(&self, geolocation: Option<GeolocationSpec>) -> Result<(), EngineError> {
         *self.geolocation.lock().await = geolocation.clone();
-        let sids: Vec<String> = {
-            let mut s: Vec<String> = self.context_sessions.lock().await.iter().cloned().collect();
-            if !s.contains(&self.cdp_session_id) {
-                s.push(self.cdp_session_id.clone());
-            }
-            s
-        };
+        let sids = self.all_context_and_oopif_sessions().await;
         for sid in sids {
             let res = match &geolocation {
                 Some(geo) => {
@@ -2032,7 +2356,7 @@ impl EngineContext for ChromiumContext {
     ) -> Result<Option<Box<dyn EngineContext>>, EngineError> {
         let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
         loop {
-            let found_tid = {
+            let found_target = {
                 let _create_guard = self.target_create_lock.lock().await;
                 let res = self
                     .conn
@@ -2040,24 +2364,29 @@ impl EngineContext for ChromiumContext {
                     .await?;
                 if let Some(list) = res["targetInfos"].as_array() {
                     let mut known = self.known_targets.lock().await;
-                    let mut opener_match: Option<String> = None;
-                    let mut ctx_match: Option<String> = None;
+                    let mut opener_match: Option<(String, String)> = None;
+                    let mut ctx_match: Option<(String, String)> = None;
                     for info in list {
                         let ttype = info["type"].as_str().unwrap_or("");
                         let bctx = info["browserContextId"].as_str().unwrap_or("");
                         let tid = info["targetId"].as_str().unwrap_or("");
-                        if ttype == "page" && bctx == self.browser_context_id && !tid.is_empty() && !known.contains(tid) {
+                        let turl = info["url"].as_str().unwrap_or("");
+                        if ttype == "page"
+                            && bctx == self.browser_context_id
+                            && !tid.is_empty()
+                            && !known.contains(tid)
+                        {
                             if info["openerId"].as_str() == Some(&self.target_id) {
-                                opener_match = Some(tid.to_string());
+                                opener_match = Some((tid.to_string(), turl.to_string()));
                                 break;
                             }
                             if ctx_match.is_none() {
-                                ctx_match = Some(tid.to_string());
+                                ctx_match = Some((tid.to_string(), turl.to_string()));
                             }
                         }
                     }
                     let chosen = opener_match.or(ctx_match);
-                    if let Some(ref tid) = chosen {
+                    if let Some((ref tid, _)) = chosen {
                         known.insert(tid.clone());
                     }
                     chosen
@@ -2066,43 +2395,16 @@ impl EngineContext for ChromiumContext {
                 }
             };
 
-            if let Some(tid) = found_tid {
-                match self.attach_existing_target(tid.clone()).await {
+            if let Some((tid, initial_target_url)) = found_target {
+                match self.attach_existing_chromium_target(tid.clone()).await {
                     Ok(child) => {
-                        if let Ok(page) = child.primary_page().await {
-                            let nav_deadline =
-                                tokio::time::Instant::now() + Duration::from_millis(1200);
-                            loop {
-                                let remaining = nav_deadline
-                                    .saturating_duration_since(tokio::time::Instant::now());
-                                if remaining.is_zero() {
-                                    break;
-                                }
-                                let probe_budget = remaining.min(Duration::from_millis(400));
-                                let u = tokio::time::timeout(probe_budget, page.current_url())
-                                    .await
-                                    .ok()
-                                    .and_then(Result::ok)
-                                    .unwrap_or_default();
-                                let rs = tokio::time::timeout(
-                                    probe_budget,
-                                    page.eval_json("document.readyState", false),
-                                )
-                                .await
-                                .ok()
-                                .and_then(Result::ok)
-                                .and_then(|v| v.as_str().map(ToString::to_string))
-                                .unwrap_or_default();
-                                if !u.is_empty() && u != "about:blank" && rs == "complete" {
-                                    break;
-                                }
-                                if tokio::time::Instant::now() >= nav_deadline {
-                                    break;
-                                }
-                                tokio::time::sleep(Duration::from_millis(25)).await;
-                            }
-                        }
-                        return Ok(Some(child));
+                        self.settle_popup_initial_navigation(
+                            &child,
+                            &initial_target_url,
+                            deadline,
+                        )
+                        .await;
+                        return Ok(Some(Box::new(child)));
                     }
                     Err(_) => {
                         self.known_targets.lock().await.remove(&tid);
@@ -2113,13 +2415,13 @@ impl EngineContext for ChromiumContext {
             if tokio::time::Instant::now() >= deadline {
                 return Ok(None);
             }
-            tokio::time::sleep(Duration::from_millis(25)).await;
+            tokio::time::sleep(Duration::from_millis(15)).await;
         }
     }
 
     async fn dispose(&self) -> Result<(), EngineError> {
         let dispose_timeout = Duration::from_secs(5);
-        let had_active_dialog = {
+        let (pending_dialog_sids, oopif_sids) = {
             let mut guard = self.telemetry.lock().await;
             guard.intercept_dialogs = false;
             guard.dialog_queue.clear();
@@ -2133,13 +2435,15 @@ impl EngineContext for ChromiumContext {
             guard.pending_binding_order.clear();
             guard.workers.clear();
             guard.service_worker_sessions.clear();
-            guard.active_dialog_id.take().is_some()
+            let dlg_sids: Vec<String> = guard.pending_dialogs.drain(..).map(|(_, s)| s).collect();
+            let oopifs: Vec<String> = guard.oopif_sessions.drain().map(|(s, _)| s).collect();
+            (dlg_sids, oopifs)
         };
-        if had_active_dialog {
+        for dlg_sid in pending_dialog_sids {
             let _ = self
                 .conn
                 .call_with_timeout(
-                    Some(&self.cdp_session_id),
+                    Some(&dlg_sid),
                     "Page.handleJavaScriptDialog",
                     Some(json!({ "accept": false })),
                     dispose_timeout,
@@ -2150,20 +2454,16 @@ impl EngineContext for ChromiumContext {
             .lock()
             .await
             .remove(&self.cdp_session_id);
-        let oopif_sids: Vec<String> = self
-            .telemetry
-            .lock()
-            .await
-            .oopif_sessions
-            .drain()
-            .map(|(sid, _)| sid)
-            .collect();
         {
             let mut disp = self.page_dispatchers.write().await;
             disp.remove(&self.cdp_session_id);
-            for sid in oopif_sids {
-                disp.remove(&sid);
+            for sid in &oopif_sids {
+                disp.remove(sid);
             }
+        }
+        self.conn.remove_session(&self.cdp_session_id);
+        for sid in &oopif_sids {
+            self.conn.remove_session(sid);
         }
         let _ = self
             .conn
@@ -2191,12 +2491,11 @@ impl EngineContext for ChromiumContext {
     }
 }
 
-/// Reads the raw CDP stream: the transport queues an event before it resolves any later reply,
-/// so after the epilogue round-trip every navigation the action requested is already here.
-/// (`subscribe_events` goes through the router task and could still be behind.)
+/// Reads the per-session CDP stream: the transport queues an event before it resolves any later
+/// reply, so after the epilogue round-trip every navigation the action requested is already here.
 struct CdpNavigationSignals<'a> {
     page: &'a ChromiumPage,
-    rx: broadcast::Receiver<CdpEvent>,
+    rx: mpsc::UnboundedReceiver<CdpEvent>,
 }
 
 /// Follows one input action's navigation through the raw CDP events of its page (`session`,
@@ -2273,6 +2572,43 @@ impl MainFrameNavigation<'_> {
     }
 }
 
+async fn await_cdp_requested_navigation(
+    rx: &mut mpsc::UnboundedReceiver<CdpEvent>,
+    deadline: tokio::time::Instant,
+    mut classify: impl FnMut(&CdpEvent) -> Option<NavigationSignal> + Send,
+) -> Result<Option<String>, EngineError> {
+    let mut pending = false;
+    let mut committed = None;
+    let mut apply = |signal: Option<NavigationSignal>, pending: &mut bool| match signal {
+        Some(NavigationSignal::Requested) => *pending = true,
+        Some(NavigationSignal::Committed(url)) => {
+            *pending = false;
+            committed = Some(url);
+        }
+        Some(NavigationSignal::Ended) => *pending = false,
+        None => {}
+    };
+    while let Ok(ev) = rx.try_recv() {
+        apply(classify(&ev), &mut pending);
+    }
+    while pending {
+        match tokio::time::timeout_at(deadline, rx.recv()).await {
+            Ok(Some(ev)) => apply(classify(&ev), &mut pending),
+            // Target detached or connection closed: nothing left to wait for.
+            Ok(None) => break,
+            Err(_) => {
+                return Err(EngineError::coded(
+                    ErrorCode::NavigationTimeout,
+                    "waiting for scheduled navigations to finish: the action ran, then the \
+                     navigation it started did not commit in time",
+                    false,
+                ))
+            }
+        }
+    }
+    Ok(committed)
+}
+
 #[async_trait]
 impl NavigationSignals for CdpNavigationSignals<'_> {
     async fn wait(mut self: Box<Self>, deadline: tokio::time::Instant) -> Result<Option<String>, EngineError> {
@@ -2293,13 +2629,13 @@ impl NavigationSignals for CdpNavigationSignals<'_> {
             started: false,
             document: None,
         };
-        playright_engine::await_requested_navigation(&mut self.rx, deadline, |ev| nav.signal(ev)).await
+        await_cdp_requested_navigation(&mut self.rx, deadline, |ev| nav.signal(ev)).await
     }
 }
 
 struct CdpHitGuard<'a> {
     page: &'a ChromiumPage,
-    rx: broadcast::Receiver<CdpEvent>,
+    rx: mpsc::UnboundedReceiver<CdpEvent>,
 }
 
 impl CdpHitGuard<'_> {
@@ -2310,18 +2646,14 @@ impl CdpHitGuard<'_> {
     async fn page_reacted(&mut self) {
         let session = self.page.cdp_session_id.as_str();
         let main = self.page.target_id.as_str();
-        loop {
-            match self.rx.recv().await {
-                Ok(ev) if ev.session_id.as_deref() == Some(session) => {
-                    let on_main = ev.params["frameId"].as_str() == Some(main);
-                    match ev.method.as_str() {
-                        "Page.frameRequestedNavigation" | "Page.frameStartedLoading" if on_main => return,
-                        "Page.javascriptDialogOpening" => return,
-                        _ => {}
-                    }
+        while let Some(ev) = self.rx.recv().await {
+            if ev.session_id.as_deref() == Some(session) {
+                let on_main = ev.params["frameId"].as_str() == Some(main);
+                match ev.method.as_str() {
+                    "Page.frameRequestedNavigation" | "Page.frameStartedLoading" if on_main => return,
+                    "Page.javascriptDialogOpening" => return,
+                    _ => {}
                 }
-                Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
-                Err(broadcast::error::RecvError::Closed) => return,
             }
         }
     }
@@ -2350,6 +2682,7 @@ pub struct ChromiumPage {
     telemetry: Arc<Mutex<PageTelemetryState>>,
     events_tx: broadcast::Sender<EngineRawEvent>,
     viewport: Arc<Mutex<ViewportConfig>>,
+    #[allow(dead_code)]
     headless: bool,
     binary_path: Arc<Path>,
     /// Pointer position and held buttons, shared by `mouse.move/down/up` and every action that
@@ -2357,7 +2690,7 @@ pub struct ChromiumPage {
     mouse: std::sync::Mutex<MouseState>,
     browser_context_id: String,
     /// Raw sessions a test attached to this page (`browserContext.newCDPSession`), by id.
-    raw_sessions: Mutex<HashMap<String, Arc<Mutex<RawCdpSession>>>>,
+    raw_sessions: Mutex<HashMap<String, Arc<RawCdpSession>>>,
     is_mobile: bool,
     user_agent: Option<String>,
     http_credentials: Option<HttpCredentialsSpec>,
@@ -2385,8 +2718,6 @@ struct CdpHandleRegistry {
 const RAW_CDP_QUEUE_CAP: usize = 10_000;
 /// Longest a raw CDP session poll waits for an event.
 const RAW_CDP_POLL_MAX: Duration = Duration::from_secs(30);
-/// How often a waiting raw CDP session poll reads the event stream again.
-const RAW_CDP_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 fn raw_cdp_session_detached(method: Option<&str>) -> EngineError {
     let prefix = method.map(|m| format!("{m}: ")).unwrap_or_default();
@@ -2397,78 +2728,146 @@ fn raw_cdp_session_detached(method: Option<&str>) -> EngineError {
     )
 }
 
-/// A raw CDP session (`newCDPSession`): its own receiver on the connection's event stream, read
-/// when the session is polled. The transport publishes an event before it resolves the replies
-/// read after it, so a poll made once a command has returned sees every event that preceded the
-/// reply.
-struct RawCdpSession {
-    rx: broadcast::Receiver<CdpEvent>,
+struct RawCdpQueue {
     /// `(seq, { "seq", "method", "params" })`, oldest first.
     queue: VecDeque<(u64, Value)>,
     next_seq: u64,
-    /// The browser detached the session (its target closed) or the connection closed.
-    detached: bool,
+}
+
+/// A raw CDP session (`newCDPSession` or `newBrowserCDPSession`): its own per-session or
+/// browser-level unbounded receiver, split from `queue` / `detached` so an active event-driven
+/// `poll` never blocks concurrent `send` calls while waking in 0ms and batch-draining ready events.
+struct RawCdpSession {
+    rx: Mutex<mpsc::UnboundedReceiver<CdpEvent>>,
+    state: Mutex<RawCdpQueue>,
+    detached: AtomicBool,
 }
 
 impl RawCdpSession {
-    /// Moves the events of session `id` received so far into the queue.
-    fn pull(&mut self, id: &str) {
-        loop {
-            match self.rx.try_recv() {
-                Ok(ev) => {
-                    if ev.session_id.as_deref() == Some(id) {
-                        let seq = self.next_seq;
-                        self.next_seq += 1;
-                        if self.queue.len() >= RAW_CDP_QUEUE_CAP {
-                            self.queue.pop_front();
-                        }
-                        self.queue.push_back((
-                            seq,
-                            json!({ "seq": seq, "method": ev.method, "params": ev.params }),
-                        ));
-                    } else if ev.method == "Target.detachedFromTarget"
-                        && ev.params["sessionId"].as_str() == Some(id)
-                    {
-                        self.detached = true;
+    fn new(rx: mpsc::UnboundedReceiver<CdpEvent>) -> Self {
+        Self {
+            rx: Mutex::new(rx),
+            state: Mutex::new(RawCdpQueue {
+                queue: VecDeque::new(),
+                next_seq: 1,
+            }),
+            detached: AtomicBool::new(false),
+        }
+    }
+
+    fn ingest_event(&self, state: &mut RawCdpQueue, session_id: Option<&str>, ev: CdpEvent) {
+        match session_id {
+            Some(id) => {
+                if ev.session_id.as_deref() == Some(id) {
+                    let seq = state.next_seq;
+                    state.next_seq += 1;
+                    if state.queue.len() >= RAW_CDP_QUEUE_CAP {
+                        state.queue.pop_front();
                     }
+                    state.queue.push_back((
+                        seq,
+                        json!({ "seq": seq, "method": ev.method, "params": ev.params }),
+                    ));
+                } else if ev.method == "Target.detachedFromTarget"
+                    && ev.params["sessionId"].as_str() == Some(id)
+                {
+                    self.detached.store(true, Ordering::Release);
                 }
-                Err(broadcast::error::TryRecvError::Lagged(n)) => {
-                    warn!("raw CDP session {id} lagged by {n} events");
+            }
+            None => {
+                if ev.session_id.is_none() {
+                    let seq = state.next_seq;
+                    state.next_seq += 1;
+                    if state.queue.len() >= RAW_CDP_QUEUE_CAP {
+                        state.queue.pop_front();
+                    }
+                    state.queue.push_back((
+                        seq,
+                        json!({ "seq": seq, "method": ev.method, "params": ev.params }),
+                    ));
                 }
-                Err(broadcast::error::TryRecvError::Closed) => {
-                    self.detached = true;
-                    break;
-                }
-                Err(broadcast::error::TryRecvError::Empty) => break,
             }
         }
     }
 
-    /// Moves browser-level events (`session_id: None`) received so far into the queue.
-    fn pull_browser(&mut self) {
+    fn drain_ready_locked(
+        &self,
+        rx: &mut mpsc::UnboundedReceiver<CdpEvent>,
+        state: &mut RawCdpQueue,
+        session_id: Option<&str>,
+    ) {
         loop {
-            match self.rx.try_recv() {
-                Ok(ev) => {
-                    if ev.session_id.is_none() {
-                        let seq = self.next_seq;
-                        self.next_seq += 1;
-                        if self.queue.len() >= RAW_CDP_QUEUE_CAP {
-                            self.queue.pop_front();
-                        }
-                        self.queue.push_back((
-                            seq,
-                            json!({ "seq": seq, "method": ev.method, "params": ev.params }),
-                        ));
-                    }
-                }
-                Err(broadcast::error::TryRecvError::Lagged(n)) => {
-                    warn!("browser raw CDP session lagged by {n} events");
-                }
-                Err(broadcast::error::TryRecvError::Closed) => {
-                    self.detached = true;
+            match rx.try_recv() {
+                Ok(ev) => self.ingest_event(state, session_id, ev),
+                Err(mpsc::error::TryRecvError::Empty) => break,
+                Err(mpsc::error::TryRecvError::Disconnected) => {
+                    self.detached.store(true, Ordering::Release);
                     break;
                 }
-                Err(broadcast::error::TryRecvError::Empty) => break,
+            }
+        }
+    }
+
+    async fn check_detached(&self, id: &str) -> bool {
+        if let Ok(mut rx) = self.rx.try_lock() {
+            let mut state = self.state.lock().await;
+            self.drain_ready_locked(&mut rx, &mut state, Some(id));
+        }
+        self.detached.load(Ordering::Acquire)
+    }
+
+    async fn check_detached_browser(&self) -> bool {
+        if let Ok(mut rx) = self.rx.try_lock() {
+            let mut state = self.state.lock().await;
+            self.drain_ready_locked(&mut rx, &mut state, None);
+        }
+        self.detached.load(Ordering::Acquire)
+    }
+
+    async fn poll(
+        &self,
+        session_id: Option<&str>,
+        after_seq: u64,
+        timeout_ms: u64,
+    ) -> (Vec<Value>, bool) {
+        let deadline =
+            tokio::time::Instant::now() + Duration::from_millis(timeout_ms).min(RAW_CDP_POLL_MAX);
+        let mut rx = self.rx.lock().await;
+        loop {
+            {
+                let mut state = self.state.lock().await;
+                self.drain_ready_locked(&mut rx, &mut state, session_id);
+                while state.queue.front().is_some_and(|(seq, _)| *seq <= after_seq) {
+                    state.queue.pop_front();
+                }
+                let is_detached = self.detached.load(Ordering::Acquire);
+                if !state.queue.is_empty()
+                    || is_detached
+                    || timeout_ms == 0
+                    || tokio::time::Instant::now() >= deadline
+                {
+                    let events = state.queue.iter().map(|(_, ev)| ev.clone()).collect();
+                    return (events, is_detached);
+                }
+            }
+            match tokio::time::timeout_at(deadline, rx.recv()).await {
+                Ok(Some(ev)) => {
+                    let mut state = self.state.lock().await;
+                    self.ingest_event(&mut state, session_id, ev);
+                    self.drain_ready_locked(&mut rx, &mut state, session_id);
+                }
+                Ok(None) => {
+                    self.detached.store(true, Ordering::Release);
+                }
+                Err(_) => {
+                    let mut state = self.state.lock().await;
+                    self.drain_ready_locked(&mut rx, &mut state, session_id);
+                    while state.queue.front().is_some_and(|(seq, _)| *seq <= after_seq) {
+                        state.queue.pop_front();
+                    }
+                    let events = state.queue.iter().map(|(_, ev)| ev.clone()).collect();
+                    return (events, self.detached.load(Ordering::Acquire));
+                }
             }
         }
     }
@@ -2560,6 +2959,14 @@ impl MediaEmulation {
         }
     }
 
+    fn is_active(&self) -> bool {
+        self.media.is_some()
+            || self.color_scheme.is_some()
+            || self.reduced_motion.is_some()
+            || self.forced_colors.is_some()
+            || self.contrast.is_some()
+    }
+
     fn cdp_params(&self) -> Value {
         let mut features = Vec::new();
         for (name, value) in [
@@ -2633,7 +3040,7 @@ fn is_cdp_call_timeout(err: &EngineError) -> bool {
 impl ChromiumPage {
     /// A raw session this page attached; any other id (the daemon's own session included) is
     /// refused.
-    async fn raw_session(&self, id: &str) -> Result<Arc<Mutex<RawCdpSession>>, EngineError> {
+    async fn raw_session(&self, id: &str) -> Result<Arc<RawCdpSession>, EngineError> {
         self.raw_sessions
             .lock()
             .await
@@ -2642,12 +3049,16 @@ impl ChromiumPage {
             .ok_or_else(|| raw_cdp_session_detached(None))
     }
 
-    async fn compute_css_selector_for_backend_node(&self, bnid: i64) -> Option<String> {
+    async fn compute_css_selector_for_backend_node_in_session(
+        &self,
+        cdp_sid: &str,
+        bnid: i64,
+    ) -> Option<String> {
         let short = Duration::from_millis(500);
         let res = self
             .conn
             .call_with_timeout(
-                Some(&self.cdp_session_id),
+                Some(cdp_sid),
                 "DOM.resolveNode",
                 Some(json!({ "backendNodeId": bnid })),
                 short,
@@ -2690,7 +3101,7 @@ impl ChromiumPage {
         let call_res = self
             .conn
             .call_with_timeout(
-                Some(&self.cdp_session_id),
+                Some(cdp_sid),
                 "Runtime.callFunctionOn",
                 Some(json!({
                     "objectId": object_id,
@@ -2701,7 +3112,14 @@ impl ChromiumPage {
             )
             .await
             .ok();
-        self.release_object(&object_id).await;
+        let _ = self
+            .conn
+            .call(
+                Some(cdp_sid),
+                "Runtime.releaseObject",
+                Some(json!({ "objectId": object_id })),
+            )
+            .await;
         call_res
             .and_then(|v| v["result"]["value"].as_str().map(ToString::to_string))
             .filter(|s| !s.is_empty())
@@ -2715,20 +3133,16 @@ impl ChromiumPage {
             .clamp(Duration::from_millis(250), Duration::from_millis(5000))
     }
 
-    /// Makes this target the foreground page of the headless browser (best-effort, bounded).
-    /// Skipped in headed mode, where it would raise a real window over the user's desktop.
-    async fn ensure_active_target(&self) {
-        if !self.headless {
-            return;
-        }
-        // Sent every time: a popup opened by the page (or any other target activation) moves
-        // the foreground without telling us, so "already in front" cannot be cached safely.
+    /// Re-enables per-session focus emulation (best-effort) without calling `Page.bringToFront`,
+    /// so parallel workers sharing one headless browser retain independent `document.hasFocus()`
+    /// and `:focus-within` without stealing active focus from sibling tabs.
+    async fn ensure_focus_emulation(&self) {
         let _ = self
             .conn
             .call_with_timeout(
                 Some(&self.cdp_session_id),
-                "Page.bringToFront",
-                None,
+                "Emulation.setFocusEmulationEnabled",
+                Some(json!({ "enabled": true })),
                 Duration::from_millis(500),
             )
             .await;
@@ -2812,24 +3226,108 @@ impl ChromiumPage {
         }
     }
 
+    /// Event-driven wait for main-frame `document.readyState` to reach `"interactive"` or
+    /// `"complete"`. Subscribes to the session event stream *before* the initial `readyState`
+    /// probe so `Page.domContentEventFired` / `Page.loadEventFired` / `Page.frameStoppedLoading`
+    /// firing right after the probe can never be missed.
     async fn wait_load_event(&self, timeout_ms: u64) -> Result<(), EngineError> {
         let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
-        loop {
-            let state = self.eval_json("document.readyState", false).await?;
-            if matches!(
-                state.as_str(),
-                Some("interactive") | Some("complete")
-            ) {
-                return Ok(());
+        let mut rx = self.conn.subscribe_session(&self.cdp_session_id);
+
+        let probe_ready = || async {
+            let rem_ms = deadline
+                .saturating_duration_since(tokio::time::Instant::now())
+                .as_millis() as u64;
+            let budget_ms = rem_ms.clamp(100, 5_000);
+            match self
+                .eval_json_with_timeout("document.readyState", false, budget_ms)
+                .await
+            {
+                Ok(state) => Ok(matches!(
+                    state.as_str(),
+                    Some("interactive") | Some("complete")
+                )),
+                Err(err) if Self::is_nav_interrupted(&err) => Ok(false),
+                Err(err) => Err(err),
             }
-            if tokio::time::Instant::now() >= deadline {
+        };
+
+        if probe_ready().await? {
+            return Ok(());
+        }
+
+        loop {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
                 return Err(EngineError::coded(
                     ErrorCode::NavigationTimeout,
                     "timed out waiting for document.readyState",
                     true,
                 ));
             }
-            tokio::time::sleep(Duration::from_millis(4)).await;
+            let step = (deadline - now).min(Duration::from_millis(250));
+            let mut should_probe = false;
+            match tokio::time::timeout(step, rx.recv()).await {
+                Ok(Some(ev)) => {
+                    match ev.method.as_str() {
+                        "Page.domContentEventFired" | "Page.loadEventFired" => {
+                            should_probe = true;
+                        }
+                        "Page.frameStoppedLoading"
+                            if ev.params["frameId"].as_str() == Some(&self.target_id) =>
+                        {
+                            should_probe = true;
+                        }
+                        "Page.lifecycleEvent"
+                            if ev.params["frameId"].as_str() == Some(&self.target_id)
+                                && matches!(
+                                    ev.params["name"].as_str(),
+                                    Some("DOMContentLoaded" | "load")
+                                ) =>
+                        {
+                            should_probe = true;
+                        }
+                        "Target.detachedFromTarget"
+                            if ev.params["sessionId"].as_str() == Some(&self.cdp_session_id) =>
+                        {
+                            return Err(EngineError::Disconnected(
+                                "target detached while waiting for document load".to_string(),
+                            ));
+                        }
+                        "Inspector.detached" | "Inspector.targetCrashed" => {
+                            return Err(EngineError::Disconnected(
+                                "target crashed or detached while waiting for document load"
+                                    .to_string(),
+                            ));
+                        }
+                        _ => {}
+                    }
+                    // Drain any coalesced lifecycle events that arrived in the same burst.
+                    while let Ok(more) = rx.try_recv() {
+                        if matches!(
+                            more.method.as_str(),
+                            "Page.domContentEventFired"
+                                | "Page.loadEventFired"
+                                | "Page.frameStoppedLoading"
+                        ) {
+                            should_probe = true;
+                        }
+                    }
+                }
+                Ok(None) => {
+                    return Err(EngineError::Disconnected(
+                        "CDP session closed while waiting for document load".to_string(),
+                    ));
+                }
+                Err(_) => {
+                    // Fallback check if an unconventional transition reached ready without lifecycle events.
+                    should_probe = true;
+                }
+            }
+
+            if should_probe && probe_ready().await? {
+                return Ok(());
+            }
         }
     }
 
@@ -2852,7 +3350,7 @@ impl ChromiumPage {
         &self,
         prev_url: Option<&str>,
         mut ev_rx: broadcast::Receiver<EngineRawEvent>,
-        mut raw_rx: broadcast::Receiver<CdpEvent>,
+        mut raw_rx: mpsc::UnboundedReceiver<CdpEvent>,
         timeout_ms: u64,
     ) -> Result<(), EngineError> {
         let start = tokio::time::Instant::now();
@@ -2864,13 +3362,20 @@ impl ChromiumPage {
             started: false,
             document: None,
         };
+        let mut pending_raw: Option<CdpEvent> = None;
         loop {
-            loop {
-                let ev = match raw_rx.try_recv() {
-                    Ok(ev) => ev,
-                    Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
-                    Err(_) => break,
-                };
+            if let Some(ev) = pending_raw.take() {
+                match nav.signal(&ev) {
+                    Some(NavigationSignal::Committed(_)) => {
+                        let elapsed = start.elapsed().as_millis() as u64;
+                        let rem = timeout_ms.saturating_sub(elapsed).max(200);
+                        return self.wait_load_event(rem).await;
+                    }
+                    Some(NavigationSignal::Ended) => return Ok(()),
+                    _ => {}
+                }
+            }
+            while let Ok(ev) = raw_rx.try_recv() {
                 match nav.signal(&ev) {
                     Some(NavigationSignal::Committed(_)) => {
                         let elapsed = start.elapsed().as_millis() as u64;
@@ -2917,7 +3422,27 @@ impl ChromiumPage {
                     true,
                 ));
             }
-            tokio::time::sleep(Duration::from_millis(15)).await;
+            let wait_cap = if loading { deadline } else { commit_deadline };
+            let step = wait_cap
+                .saturating_duration_since(now)
+                .min(Duration::from_millis(50));
+            tokio::select! {
+                maybe_raw = raw_rx.recv() => {
+                    if let Some(ev) = maybe_raw {
+                        pending_raw = Some(ev);
+                    } else {
+                        break;
+                    }
+                }
+                maybe_ev = ev_rx.recv() => {
+                    if matches!(maybe_ev, Ok(EngineRawEvent::FrameNavigated { .. })) {
+                        let elapsed = start.elapsed().as_millis() as u64;
+                        let rem = timeout_ms.saturating_sub(elapsed).max(200);
+                        return self.wait_load_event(rem).await;
+                    }
+                }
+                _ = tokio::time::sleep(step) => {}
+            }
         }
         let elapsed = start.elapsed().as_millis() as u64;
         let rem = timeout_ms.saturating_sub(elapsed).max(200);
@@ -3172,7 +3697,7 @@ impl EnginePage for ChromiumPage {
         let prev_url = self.current_url().await.ok();
         let _ = self.eval_json("window.__pr_nav_marker = true", false).await;
         let ev_rx = self.telemetry.lock().await.events_tx.subscribe();
-        let raw_rx = self.conn.subscribe_events();
+        let raw_rx = self.conn.subscribe_session(&self.cdp_session_id);
         self.eval_json("history.back()", false).await?;
         self.release_all_handles().await;
         self.wait_nav_transition(prev_url.as_deref(), ev_rx, raw_rx, timeout_ms)
@@ -3192,7 +3717,7 @@ impl EnginePage for ChromiumPage {
         let prev_url = self.current_url().await.ok();
         let _ = self.eval_json("window.__pr_nav_marker = true", false).await;
         let ev_rx = self.telemetry.lock().await.events_tx.subscribe();
-        let raw_rx = self.conn.subscribe_events();
+        let raw_rx = self.conn.subscribe_session(&self.cdp_session_id);
         self.eval_json("history.forward()", false).await?;
         self.release_all_handles().await;
         self.wait_nav_transition(prev_url.as_deref(), ev_rx, raw_rx, timeout_ms)
@@ -3203,7 +3728,7 @@ impl EnginePage for ChromiumPage {
         self.release_all_handles().await;
         let _ = self.eval_json("window.__pr_nav_marker = true", false).await;
         let ev_rx = self.telemetry.lock().await.events_tx.subscribe();
-        let raw_rx = self.conn.subscribe_events();
+        let raw_rx = self.conn.subscribe_session(&self.cdp_session_id);
         let rpc_timeout = Duration::from_millis(timeout_ms)
             .saturating_add(Duration::from_secs(5))
             .max(Duration::from_secs(30));
@@ -3228,6 +3753,11 @@ impl EnginePage for ChromiumPage {
     }
 
     async fn add_page_init_script(&self, script: &str) -> Result<(), EngineError> {
+        let oopif_sids = {
+            let mut guard = self.telemetry.lock().await;
+            guard.page_init_scripts.push(script.to_string());
+            guard.oopif_sessions.keys().cloned().collect::<Vec<_>>()
+        };
         self.conn
             .call(
                 Some(&self.cdp_session_id),
@@ -3235,6 +3765,16 @@ impl EnginePage for ChromiumPage {
                 Some(json!({ "source": script })),
             )
             .await?;
+        for osid in oopif_sids {
+            let _ = self
+                .conn
+                .call(
+                    Some(&osid),
+                    "Page.addScriptToEvaluateOnNewDocument",
+                    Some(json!({ "source": script })),
+                )
+                .await;
+        }
         Ok(())
     }
 
@@ -3269,7 +3809,7 @@ impl EnginePage for ChromiumPage {
             )
             .await;
         if state == LifecycleState::Active {
-            self.ensure_active_target().await;
+            self.ensure_focus_emulation().await;
         }
         Ok(())
     }
@@ -3298,7 +3838,9 @@ impl EnginePage for ChromiumPage {
         let mut elements: Vec<InteractiveElementRaw> = serde_json::from_value(val)
             .map_err(|e| EngineError::Internal(format!("failed to decode interactive refs: {e}")))?;
 
-        // Bind backendNodeId for extracted elements stored in window.__pr_last_nodes
+        // Bind backendNodeId for extracted elements stored in window.__pr_last_nodes,
+        // pipelining `DOM.describeNode` calls in one burst and releasing temporary handles via
+        // a single `Runtime.releaseObjectGroup` call.
         if let Ok(nodes_arr) = self
             .conn
             .call(
@@ -3306,6 +3848,7 @@ impl EnginePage for ChromiumPage {
                 "Runtime.evaluate",
                 Some(json!({
                     "expression": "window.__pr_last_nodes || []",
+                    "objectGroup": PLAYRIGHT_INTERACTIVE_OBJECT_GROUP,
                     "returnByValue": false,
                 })),
             )
@@ -3325,35 +3868,51 @@ impl EnginePage for ChromiumPage {
                     .await
                 {
                     if let Some(prop_list) = props["result"].as_array() {
+                        let mut targets: Vec<(usize, String)> = Vec::new();
                         for prop in prop_list {
-                            let Some(idx_str) = prop["name"].as_str() else {
+                            let Some(idx) = prop["name"]
+                                .as_str()
+                                .and_then(|s| s.parse::<usize>().ok())
+                                .filter(|&idx| idx < elements.len())
+                            else {
                                 continue;
                             };
-                            let Ok(idx) = idx_str.parse::<usize>() else {
-                                continue;
-                            };
-                            if idx >= elements.len() {
-                                continue;
-                            }
                             if let Some(el_obj_id) = prop["value"]["objectId"].as_str() {
-                                if let Ok(desc) = self
-                                    .conn
-                                    .call(
-                                        Some(&self.cdp_session_id),
-                                        "DOM.describeNode",
-                                        Some(json!({ "objectId": el_obj_id })),
-                                    )
-                                    .await
-                                {
-                                    elements[idx].backend_node_id =
-                                        desc["node"]["backendNodeId"].as_i64();
+                                targets.push((idx, el_obj_id.to_string()));
+                            }
+                        }
+                        if !targets.is_empty() {
+                            let describe_futs = targets.iter().map(|(idx, el_obj_id)| {
+                                let idx = *idx;
+                                let oid = el_obj_id.clone();
+                                async move {
+                                    let bnid = self
+                                        .conn
+                                        .call(
+                                            Some(&self.cdp_session_id),
+                                            "DOM.describeNode",
+                                            Some(json!({ "objectId": oid })),
+                                        )
+                                        .await
+                                        .ok()
+                                        .and_then(|desc| desc["node"]["backendNodeId"].as_i64());
+                                    (idx, bnid)
                                 }
-                                self.release_object(el_obj_id).await;
+                            });
+                            for (idx, bnid) in join_all_futs(describe_futs).await {
+                                elements[idx].backend_node_id = bnid;
                             }
                         }
                     }
                 }
-                self.release_object(arr_obj_id).await;
+                let _ = self
+                    .conn
+                    .call(
+                        Some(&self.cdp_session_id),
+                        "Runtime.releaseObjectGroup",
+                        Some(json!({ "objectGroup": PLAYRIGHT_INTERACTIVE_OBJECT_GROUP })),
+                    )
+                    .await;
             }
         }
 
@@ -3376,7 +3935,6 @@ impl EnginePage for ChromiumPage {
         let unstable_grace = Duration::from_millis((timeout_ms / 2).min(750));
         let mut unstable_since: Option<tokio::time::Instant> = None;
         let mut last_result = ActionPointResult::NotFound;
-        self.ensure_active_target().await;
 
         loop {
             // Every CDP round-trip is bounded by what is left of the caller's budget, so a hung
@@ -3577,7 +4135,6 @@ impl EnginePage for ChromiumPage {
     }
 
     async fn mouse_down(&self, button: MouseButton, click_count: u8) -> Result<(), EngineError> {
-        self.ensure_active_target().await;
         let (x, y, buttons, modifiers) = {
             let m = self.mouse.lock().unwrap();
             (m.x, m.y, m.buttons | mouse_button_bit(button), m.modifiers)
@@ -3626,7 +4183,6 @@ impl EnginePage for ChromiumPage {
     }
 
     async fn mouse_wheel(&self, delta_x: f64, delta_y: f64) -> Result<(), EngineError> {
-        self.ensure_active_target().await;
         let (x, y, buttons, modifiers) = {
             let m = self.mouse.lock().unwrap();
             (m.x, m.y, m.buttons, m.modifiers)
@@ -3662,7 +4218,6 @@ impl EnginePage for ChromiumPage {
             MouseButton::Right => "right",
             MouseButton::Middle => "middle",
         };
-        self.ensure_active_target().await;
         self.mouse_move(x, y).await?;
         let modifiers = self.mouse.lock().unwrap().modifiers;
         for count in 1..=click_count {
@@ -3699,7 +4254,6 @@ impl EnginePage for ChromiumPage {
     }
 
     async fn touchscreen_tap(&self, x: f64, y: f64) -> Result<(), EngineError> {
-        self.ensure_active_target().await;
         let modifiers = self.mouse.lock().unwrap().modifiers;
         self.conn
             .call(
@@ -4148,7 +4702,6 @@ impl EnginePage for ChromiumPage {
     }
 
     async fn capture_trace_jpeg(&self, quality: u8) -> Result<Option<String>, EngineError> {
-        self.ensure_active_target().await;
         let result = self
             .conn
             .call(
@@ -4161,7 +4714,6 @@ impl EnginePage for ChromiumPage {
     }
 
     async fn capture_frame(&self, opts: CaptureOptions) -> Result<CapturedFrame, EngineError> {
-        self.ensure_active_target().await;
         let vp = self.viewport.lock().await.clone();
         let (mut css_width, mut css_height) = (vp.width, vp.height);
         if opts.full_page {
@@ -4256,7 +4808,7 @@ impl EnginePage for ChromiumPage {
         quality: u8,
     ) -> Result<Option<tokio::sync::mpsc::Receiver<ScreencastFrame>>, EngineError> {
         let _ = self.stop_screencast().await;
-        let mut raw_rx = self.conn.subscribe_events();
+        let mut raw_rx = self.conn.subscribe_session(&self.cdp_session_id);
         let (tx, rx) = tokio::sync::mpsc::channel::<ScreencastFrame>(64);
         let conn = self.conn.clone();
         let cdp_sid = self.cdp_session_id.clone();
@@ -4265,57 +4817,51 @@ impl EnginePage for ChromiumPage {
         let fallback_h = max_height.max(1);
 
         let handle = tokio::spawn(async move {
-            loop {
-                match raw_rx.recv().await {
-                    Ok(ev) => {
-                        if ev.session_id.as_deref() != Some(cdp_sid.as_str())
-                            || ev.method != "Page.screencastFrame"
-                        {
-                            continue;
-                        }
-                        if let Some(frame_sid) = ev.params["sessionId"].as_i64() {
-                            let ack_conn = conn.clone();
-                            let ack_sid = cdp_sid.clone();
-                            tokio::spawn(async move {
-                                let _ = ack_conn
-                                    .call(
-                                        Some(&ack_sid),
-                                        "Page.screencastFrameAck",
-                                        Some(json!({ "sessionId": frame_sid })),
-                                    )
-                                    .await;
-                            });
-                        }
-                        let Some(b64) = ev.params["data"].as_str() else {
-                            continue;
-                        };
-                        let Ok(jpeg_bytes) =
-                            base64::engine::general_purpose::STANDARD.decode(b64)
-                        else {
-                            continue;
-                        };
-                        let width = ev.params["metadata"]["deviceWidth"]
-                            .as_f64()
-                            .map(|v| v.round().max(1.0) as u32)
-                            .unwrap_or(fallback_w);
-                        let height = ev.params["metadata"]["deviceHeight"]
-                            .as_f64()
-                            .map(|v| v.round().max(1.0) as u32)
-                            .unwrap_or(fallback_h);
-                        let timestamp_ms = started_at.elapsed().as_millis() as u64;
-                        let frame = ScreencastFrame {
-                            jpeg_bytes,
-                            width,
-                            height,
-                            timestamp_ms,
-                        };
-                        match tx.try_send(frame) {
-                            Ok(()) | Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {}
-                            Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => break,
-                        }
-                    }
-                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
-                    Err(broadcast::error::RecvError::Closed) => break,
+            while let Some(ev) = raw_rx.recv().await {
+                if ev.session_id.as_deref() != Some(cdp_sid.as_str())
+                    || ev.method != "Page.screencastFrame"
+                {
+                    continue;
+                }
+                if let Some(frame_sid) = ev.params["sessionId"].as_i64() {
+                    let ack_conn = conn.clone();
+                    let ack_sid = cdp_sid.clone();
+                    tokio::spawn(async move {
+                        let _ = ack_conn
+                            .call(
+                                Some(&ack_sid),
+                                "Page.screencastFrameAck",
+                                Some(json!({ "sessionId": frame_sid })),
+                            )
+                            .await;
+                    });
+                }
+                let Some(b64) = ev.params["data"].as_str() else {
+                    continue;
+                };
+                let Ok(jpeg_bytes) =
+                    base64::engine::general_purpose::STANDARD.decode(b64)
+                else {
+                    continue;
+                };
+                let width = ev.params["metadata"]["deviceWidth"]
+                    .as_f64()
+                    .map(|v| v.round().max(1.0) as u32)
+                    .unwrap_or(fallback_w);
+                let height = ev.params["metadata"]["deviceHeight"]
+                    .as_f64()
+                    .map(|v| v.round().max(1.0) as u32)
+                    .unwrap_or(fallback_h);
+                let timestamp_ms = started_at.elapsed().as_millis() as u64;
+                let frame = ScreencastFrame {
+                    jpeg_bytes,
+                    width,
+                    height,
+                    timestamp_ms,
+                };
+                match tx.try_send(frame) {
+                    Ok(()) | Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {}
+                    Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => break,
                 }
             }
         });
@@ -4457,7 +5003,7 @@ impl EnginePage for ChromiumPage {
 
     async fn guard_hit_target(&self) -> Result<Option<Box<dyn HitGuard + '_>>, EngineError> {
         // Subscribed before the click: its navigation request must not be missed.
-        let rx = self.conn.subscribe_events();
+        let rx = self.conn.subscribe_session(&self.cdp_session_id);
         let installed = self
             .eval_internal_json(playright_engine::HIT_GUARD_INSTALL_JS, false)
             .await?;
@@ -4468,7 +5014,7 @@ impl EnginePage for ChromiumPage {
     fn navigation_signals(&self) -> Box<dyn NavigationSignals + '_> {
         Box::new(CdpNavigationSignals {
             page: self,
-            rx: self.conn.subscribe_events(),
+            rx: self.conn.subscribe_session(&self.cdp_session_id),
         })
     }
 
@@ -4498,21 +5044,11 @@ impl EnginePage for ChromiumPage {
                         false,
                     )
                 })?;
-            if let Some(ref custom_ua) = self.user_agent {
-                let ua_params = json!({
+            let ua_params = if let Some(ref custom_ua) = self.user_agent {
+                json!({
                     "userAgent": custom_ua,
                     "acceptLanguage": loc,
-                });
-                self.conn
-                    .call(
-                        Some(&self.cdp_session_id),
-                        "Emulation.setUserAgentOverride",
-                        Some(ua_params.clone()),
-                    )
-                    .await?;
-                let mut guard = self.telemetry.lock().await;
-                guard.worker_locale = Some(loc.to_string());
-                guard.worker_ua_override = Some(ua_params);
+                })
             } else {
                 let user_agent = self
                     .eval_json("navigator.userAgent", false)
@@ -4549,17 +5085,38 @@ impl EnginePage for ChromiumPage {
                         true,
                     ));
                 };
-                let ua_params = ua_override_params(&user_agent, loc, ua_metadata);
-                self.conn
+                ua_override_params(&user_agent, loc, ua_metadata)
+            };
+            self.conn
+                .call(
+                    Some(&self.cdp_session_id),
+                    "Emulation.setUserAgentOverride",
+                    Some(ua_params.clone()),
+                )
+                .await?;
+            let oopifs: Vec<String> = {
+                let mut guard = self.telemetry.lock().await;
+                guard.worker_locale = Some(loc.to_string());
+                guard.worker_ua_override = Some(ua_params.clone());
+                guard.oopif_sessions.keys().cloned().collect()
+            };
+            for osid in oopifs {
+                let _ = self
+                    .conn
                     .call(
-                        Some(&self.cdp_session_id),
+                        Some(&osid),
+                        "Emulation.setLocaleOverride",
+                        Some(json!({ "locale": loc })),
+                    )
+                    .await;
+                let _ = self
+                    .conn
+                    .call(
+                        Some(&osid),
                         "Emulation.setUserAgentOverride",
                         Some(ua_params.clone()),
                     )
-                    .await?;
-                let mut guard = self.telemetry.lock().await;
-                guard.worker_locale = Some(loc.to_string());
-                guard.worker_ua_override = Some(ua_params);
+                    .await;
             }
         }
         if let Some(tz) = timezone_id {
@@ -4577,7 +5134,21 @@ impl EnginePage for ChromiumPage {
                         false,
                     )
                 })?;
-            self.telemetry.lock().await.worker_timezone = Some(tz.to_string());
+            let oopifs: Vec<String> = {
+                let mut guard = self.telemetry.lock().await;
+                guard.worker_timezone = Some(tz.to_string());
+                guard.oopif_sessions.keys().cloned().collect()
+            };
+            for osid in oopifs {
+                let _ = self
+                    .conn
+                    .call(
+                        Some(&osid),
+                        "Emulation.setTimezoneOverride",
+                        Some(json!({ "timezoneId": tz })),
+                    )
+                    .await;
+            }
         }
         Ok(())
     }
@@ -4628,8 +5199,6 @@ impl EnginePage for ChromiumPage {
     }
 
     async fn cdp_session_attach(&self) -> Result<String, EngineError> {
-        // Subscribed before attaching: no event of the new session can be missed.
-        let rx = self.conn.subscribe_events();
         let res = self
             .conn
             .call(
@@ -4642,16 +5211,13 @@ impl EnginePage for ChromiumPage {
             .as_str()
             .ok_or_else(|| EngineError::Internal("Target.attachToTarget returned no sessionId".into()))?
             .to_string();
-        let session = RawCdpSession {
-            rx,
-            queue: VecDeque::new(),
-            next_seq: 1,
-            detached: false,
-        };
+        // `transport::dispatch_incoming` pre-registers `id` before resolving `Target.attachToTarget`,
+        // so `subscribe_session` drains any early events in arrival order without gaps.
+        let rx = self.conn.subscribe_session(&id);
         self.raw_sessions
             .lock()
             .await
-            .insert(id.clone(), Arc::new(Mutex::new(session)));
+            .insert(id.clone(), Arc::new(RawCdpSession::new(rx)));
         Ok(id)
     }
 
@@ -4662,12 +5228,8 @@ impl EnginePage for ChromiumPage {
         params: Option<Value>,
     ) -> Result<Value, EngineError> {
         let session = self.raw_session(cdp_session_id).await?;
-        {
-            let mut guard = session.lock().await;
-            guard.pull(cdp_session_id);
-            if guard.detached {
-                return Err(raw_cdp_session_detached(Some(method)));
-            }
+        if session.check_detached(cdp_session_id).await {
+            return Err(raw_cdp_session_detached(Some(method)));
         }
         self.conn
             .call(Some(cdp_session_id), method, params)
@@ -4692,26 +5254,12 @@ impl EnginePage for ChromiumPage {
         timeout_ms: u64,
     ) -> Result<(Vec<Value>, bool), EngineError> {
         let session = self.raw_session(cdp_session_id).await?;
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms).min(RAW_CDP_POLL_MAX);
-        loop {
-            {
-                let mut guard = session.lock().await;
-                guard.pull(cdp_session_id);
-                while guard.queue.front().is_some_and(|(seq, _)| *seq <= after_seq) {
-                    guard.queue.pop_front();
-                }
-                if !guard.queue.is_empty() || guard.detached || tokio::time::Instant::now() >= deadline {
-                    let events = guard.queue.iter().map(|(_, ev)| ev.clone()).collect();
-                    return Ok((events, guard.detached));
-                }
-            }
-            // The lock is released while waiting: a command's own poll never queues behind this.
-            tokio::time::sleep(RAW_CDP_POLL_INTERVAL).await;
-        }
+        Ok(session.poll(Some(cdp_session_id), after_seq, timeout_ms).await)
     }
 
     async fn cdp_session_detach(&self, cdp_session_id: &str) -> Result<(), EngineError> {
         if self.raw_sessions.lock().await.remove(cdp_session_id).is_some() {
+            self.conn.remove_session(cdp_session_id);
             // Already gone when the page closed: nothing left to detach.
             let _ = self
                 .conn
@@ -4731,20 +5279,31 @@ impl EnginePage for ChromiumPage {
     ) -> Result<(), EngineError> {
         // CDP replaces the whole emulated-media state on each call, so the page keeps the merged
         // state: `Some("null")` clears a dimension, `None` keeps what was set before.
-        let params = {
+        let (params, oopifs) = {
             let mut guard = self.telemetry.lock().await;
             guard
                 .media_emulation
                 .apply(media, color_scheme, reduced_motion, forced_colors, contrast);
-            guard.media_emulation.cdp_params()
+            let oopifs: Vec<String> = guard.oopif_sessions.keys().cloned().collect();
+            (guard.media_emulation.cdp_params(), oopifs)
         };
         self.conn
             .call(
                 Some(&self.cdp_session_id),
                 "Emulation.setEmulatedMedia",
-                Some(params),
+                Some(params.clone()),
             )
             .await?;
+        for osid in oopifs {
+            let _ = self
+                .conn
+                .call(
+                    Some(&osid),
+                    "Emulation.setEmulatedMedia",
+                    Some(params.clone()),
+                )
+                .await;
+        }
         Ok(())
     }
 
@@ -5278,9 +5837,14 @@ impl EnginePage for ChromiumPage {
 
     async fn set_fetch_patterns(&self, patterns: Vec<String>) -> Result<(), EngineError> {
         if patterns.is_empty() {
-            let drained = {
+            let fallback_fetch = self
+                .http_credentials
+                .as_ref()
+                .map(fetch_enable_params_for_auth);
+            let (drained, oopif_sids) = {
                 let mut guard = self.telemetry.lock().await;
                 guard.has_user_routes = false;
+                guard.active_fetch_params = fallback_fetch.clone();
                 let items: Vec<InterceptedRequestPayload> =
                     guard.intercept_queue.drain(..).collect();
                 let mut drained = Vec::with_capacity(items.len());
@@ -5289,12 +5853,18 @@ impl EnginePage for ChromiumPage {
                     let auth_hdrs = guard
                         .pending_auth_intercept_headers
                         .remove(&item.intercept_id);
-                    drained.push((item, auth_hdrs));
+                    let target_sid = guard
+                        .intercept_sessions
+                        .remove(&item.intercept_id)
+                        .unwrap_or_else(|| self.cdp_session_id.clone());
+                    drained.push((item, auth_hdrs, target_sid));
                 }
                 guard.pending_auth_intercept_headers.clear();
-                drained
+                guard.intercept_sessions.clear();
+                let oopifs: Vec<String> = guard.oopif_sessions.keys().cloned().collect();
+                (drained, oopifs)
             };
-            for (item, auth_hdrs) in drained {
+            for (item, auth_hdrs, target_sid) in drained {
                 let mut params = json!({ "requestId": item.intercept_id });
                 if let Some(hdrs) = auth_hdrs {
                     let cdp_headers: Vec<Value> = hdrs
@@ -5305,31 +5875,35 @@ impl EnginePage for ChromiumPage {
                 }
                 let _ = self
                     .conn
-                    .call(
-                        Some(&self.cdp_session_id),
-                        "Fetch.continueRequest",
-                        Some(params),
-                    )
+                    .call(Some(&target_sid), "Fetch.continueRequest", Some(params))
                     .await;
             }
-            if let Some(ref creds) = self.http_credentials {
+            if let Some(auth_params) = fallback_fetch {
                 let _ = self
                     .conn
                     .call(
                         Some(&self.cdp_session_id),
                         "Fetch.enable",
-                        Some(fetch_enable_params_for_auth(creds)),
+                        Some(auth_params.clone()),
                     )
                     .await;
+                for osid in oopif_sids {
+                    let _ = self
+                        .conn
+                        .call(Some(&osid), "Fetch.enable", Some(auth_params.clone()))
+                        .await;
+                }
             } else {
                 let _ = self
                     .conn
                     .call(Some(&self.cdp_session_id), "Fetch.disable", None)
                     .await;
+                for osid in oopif_sids {
+                    let _ = self.conn.call(Some(&osid), "Fetch.disable", None).await;
+                }
             }
             return Ok(());
         }
-        self.telemetry.lock().await.has_user_routes = true;
         let mut merged_patterns = patterns;
         if let Some(auth_pattern) = self
             .http_credentials
@@ -5347,16 +5921,29 @@ impl EnginePage for ChromiumPage {
         if cdp_patterns.is_empty() && self.http_credentials.is_some() {
             cdp_patterns.push(json!({ "urlPattern": "*", "requestStage": "Request" }));
         }
+        let enable_params = json!({
+            "patterns": cdp_patterns,
+            "handleAuthRequests": self.http_credentials.is_some(),
+        });
+        let oopif_sids: Vec<String> = {
+            let mut guard = self.telemetry.lock().await;
+            guard.has_user_routes = true;
+            guard.active_fetch_params = Some(enable_params.clone());
+            guard.oopif_sessions.keys().cloned().collect()
+        };
         self.conn
             .call(
                 Some(&self.cdp_session_id),
                 "Fetch.enable",
-                Some(json!({
-                    "patterns": cdp_patterns,
-                    "handleAuthRequests": self.http_credentials.is_some(),
-                })),
+                Some(enable_params.clone()),
             )
             .await?;
+        for osid in oopif_sids {
+            let _ = self
+                .conn
+                .call(Some(&osid), "Fetch.enable", Some(enable_params.clone()))
+                .await;
+        }
         Ok(())
     }
 
@@ -5364,17 +5951,13 @@ impl EnginePage for ChromiumPage {
         &self,
         timeout_ms: u64,
     ) -> Result<Option<InterceptedRequestPayload>, EngineError> {
-        let notify = {
-            let mut guard = self.telemetry.lock().await;
-            if let Some(item) = guard.intercept_queue.pop_front() {
-                return Ok(Some(item));
-            }
-            guard.intercept_notify.clone()
-        };
-
-        let _ = tokio::time::timeout(Duration::from_millis(timeout_ms), notify.notified()).await;
-        let mut guard = self.telemetry.lock().await;
-        Ok(guard.intercept_queue.pop_front())
+        Ok(poll_telemetry_queue(
+            &self.telemetry,
+            timeout_ms,
+            |g| g.intercept_queue.pop_front(),
+            |g| Arc::clone(&g.intercept_notify),
+        )
+        .await)
     }
 
     async fn resolve_route_intercept(
@@ -5383,14 +5966,19 @@ impl EnginePage for ChromiumPage {
         resolution: RouteResolution,
     ) -> Result<(), EngineError> {
         // Before the request goes on: its response may be reported as soon as it does.
-        let pending_auth_headers = {
+        let (pending_auth_headers, target_sid) = {
             let mut guard = self.telemetry.lock().await;
             let rewritten_url = match &resolution {
                 RouteResolution::Continue { url, .. } => url.as_deref(),
                 _ => None,
             };
             guard.settle_intercept(intercept_id, rewritten_url);
-            guard.pending_auth_intercept_headers.remove(intercept_id)
+            let auth = guard.pending_auth_intercept_headers.remove(intercept_id);
+            let sid = guard
+                .intercept_sessions
+                .remove(intercept_id)
+                .unwrap_or_else(|| self.cdp_session_id.clone());
+            (auth, sid)
         };
         match resolution {
             RouteResolution::Fulfill {
@@ -5412,7 +6000,7 @@ impl EnginePage for ChromiumPage {
                 }
                 let _ = self
                     .conn
-                    .call(Some(&self.cdp_session_id), "Fetch.fulfillRequest", Some(params))
+                    .call(Some(&target_sid), "Fetch.fulfillRequest", Some(params))
                     .await;
             }
             RouteResolution::Abort { error_reason } => {
@@ -5420,7 +6008,7 @@ impl EnginePage for ChromiumPage {
                 let _ = self
                     .conn
                     .call(
-                        Some(&self.cdp_session_id),
+                        Some(&target_sid),
                         "Fetch.failRequest",
                         Some(json!({
                             "requestId": intercept_id,
@@ -5476,7 +6064,7 @@ impl EnginePage for ChromiumPage {
                 }
                 let _ = self
                     .conn
-                    .call(Some(&self.cdp_session_id), "Fetch.continueRequest", Some(params))
+                    .call(Some(&target_sid), "Fetch.continueRequest", Some(params))
                     .await;
             }
         }
@@ -5551,21 +6139,21 @@ impl EnginePage for ChromiumPage {
     }
 
     async fn set_dialog_interception(&self, enabled: bool) -> Result<(), EngineError> {
-        let should_dismiss = {
+        let dismiss_sids: Vec<String> = {
             let mut guard = self.telemetry.lock().await;
             guard.intercept_dialogs = enabled;
             if !enabled {
                 guard.dialog_queue.clear();
-                guard.active_dialog_id.take().is_some()
+                guard.pending_dialogs.drain(..).map(|(_, s)| s).collect()
             } else {
-                false
+                Vec::new()
             }
         };
-        if should_dismiss {
+        for sid in dismiss_sids {
             let _ = self
                 .conn
                 .call(
-                    Some(&self.cdp_session_id),
+                    Some(&sid),
                     "Page.handleJavaScriptDialog",
                     Some(json!({ "accept": false })),
                 )
@@ -5578,17 +6166,13 @@ impl EnginePage for ChromiumPage {
         &self,
         timeout_ms: u64,
     ) -> Result<Option<InterceptedDialogPayload>, EngineError> {
-        let notify = {
-            let mut guard = self.telemetry.lock().await;
-            if let Some(item) = guard.dialog_queue.pop_front() {
-                return Ok(Some(item));
-            }
-            guard.dialog_notify.clone()
-        };
-
-        let _ = tokio::time::timeout(Duration::from_millis(timeout_ms), notify.notified()).await;
-        let mut guard = self.telemetry.lock().await;
-        Ok(guard.dialog_queue.pop_front())
+        Ok(poll_telemetry_queue(
+            &self.telemetry,
+            timeout_ms,
+            |g| g.dialog_queue.pop_front(),
+            |g| Arc::clone(&g.dialog_notify),
+        )
+        .await)
     }
 
     async fn resolve_dialog(
@@ -5597,18 +6181,18 @@ impl EnginePage for ChromiumPage {
         accept: bool,
         prompt_text: Option<&str>,
     ) -> Result<(), EngineError> {
-        let matches_active = {
+        let target_sid = {
             let mut guard = self.telemetry.lock().await;
-            if guard.active_dialog_id.as_deref() == Some(dialog_id) {
-                guard.active_dialog_id = None;
-                true
-            } else {
-                false
-            }
+            guard
+                .pending_dialogs
+                .iter()
+                .position(|(did, _)| did == dialog_id)
+                .and_then(|pos| guard.pending_dialogs.remove(pos))
+                .map(|(_, sid)| sid)
         };
-        if !matches_active {
+        let Some(target_sid) = target_sid else {
             return Ok(());
-        }
+        };
         let mut params = json!({ "accept": accept });
         if let Some(txt) = prompt_text {
             params["promptText"] = json!(txt);
@@ -5616,7 +6200,7 @@ impl EnginePage for ChromiumPage {
         let _ = self
             .conn
             .call(
-                Some(&self.cdp_session_id),
+                Some(&target_sid),
                 "Page.handleJavaScriptDialog",
                 Some(params),
             )
@@ -5627,13 +6211,14 @@ impl EnginePage for ChromiumPage {
     async fn set_file_chooser_interception(&self, enabled: bool) -> Result<(), EngineError> {
         let op_lock = { self.telemetry.lock().await.file_chooser_op_lock.clone() };
         let _op_guard = op_lock.lock().await;
-        {
+        let oopif_sids = {
             let mut guard = self.telemetry.lock().await;
             guard.intercept_file_chooser = enabled;
             if !enabled {
                 guard.file_chooser_queue.clear();
             }
-        }
+            guard.oopif_sessions.keys().cloned().collect::<Vec<_>>()
+        };
         self.conn
             .call(
                 Some(&self.cdp_session_id),
@@ -5641,6 +6226,16 @@ impl EnginePage for ChromiumPage {
                 Some(json!({ "enabled": enabled })),
             )
             .await?;
+        for osid in oopif_sids {
+            let _ = self
+                .conn
+                .call(
+                    Some(&osid),
+                    "Page.setInterceptFileChooserDialog",
+                    Some(json!({ "enabled": enabled })),
+                )
+                .await;
+        }
         Ok(())
     }
 
@@ -5648,18 +6243,26 @@ impl EnginePage for ChromiumPage {
         &self,
         timeout_ms: u64,
     ) -> Result<Option<InterceptedFileChooserPayload>, EngineError> {
-        let mut item = {
-            let mut guard = self.telemetry.lock().await;
-            guard.file_chooser_queue.pop_front()
-        };
-        if item.is_none() {
-            let notify = self.telemetry.lock().await.file_chooser_notify.clone();
-            let _ = tokio::time::timeout(Duration::from_millis(timeout_ms), notify.notified()).await;
-            item = self.telemetry.lock().await.file_chooser_queue.pop_front();
-        }
+        let mut item = poll_telemetry_queue(
+            &self.telemetry,
+            timeout_ms,
+            |g| g.file_chooser_queue.pop_front(),
+            |g| Arc::clone(&g.file_chooser_notify),
+        )
+        .await;
         if let Some(ref mut payload) = item {
             if let (None, Some(bnid)) = (&payload.selector, payload.backend_node_id) {
-                payload.selector = self.compute_css_selector_for_backend_node(bnid).await;
+                let target_sid = self
+                    .telemetry
+                    .lock()
+                    .await
+                    .file_choosers
+                    .get(&payload.chooser_id)
+                    .map(|(sid, _)| sid.clone())
+                    .unwrap_or_else(|| self.cdp_session_id.clone());
+                payload.selector = self
+                    .compute_css_selector_for_backend_node_in_session(&target_sid, bnid)
+                    .await;
             }
         }
         Ok(item)
@@ -5671,11 +6274,11 @@ impl EnginePage for ChromiumPage {
         files: Vec<PathBuf>,
         payloads: Vec<FileChooserPayloadFile>,
     ) -> Result<(), EngineError> {
-        let bnid_opt = {
+        let entry_opt = {
             let guard = self.telemetry.lock().await;
-            guard.file_choosers.get(chooser_id).copied()
+            guard.file_choosers.get(chooser_id).cloned()
         };
-        let Some(bnid_inner) = bnid_opt else {
+        let Some((target_sid, bnid_inner)) = entry_opt else {
             return Err(EngineError::coded(
                 ErrorCode::InvalidRequest,
                 format!("unknown file chooser '{chooser_id}'"),
@@ -5694,7 +6297,7 @@ impl EnginePage for ChromiumPage {
             let res = self
                 .conn
                 .call(
-                    Some(&self.cdp_session_id),
+                    Some(&target_sid),
                     "DOM.resolveNode",
                     Some(json!({ "backendNodeId": bnid })),
                 )
@@ -5733,7 +6336,7 @@ impl EnginePage for ChromiumPage {
             let call_res = self
                 .conn
                 .call(
-                    Some(&self.cdp_session_id),
+                    Some(&target_sid),
                     "Runtime.callFunctionOn",
                     Some(json!({
                         "objectId": object_id,
@@ -5743,7 +6346,14 @@ impl EnginePage for ChromiumPage {
                     })),
                 )
                 .await;
-            self.release_object(&object_id).await;
+            let _ = self
+                .conn
+                .call(
+                    Some(&target_sid),
+                    "Runtime.releaseObject",
+                    Some(json!({ "objectId": object_id })),
+                )
+                .await;
             let call_val = call_res?;
             if let Some(exc) = call_val.get("exceptionDetails") {
                 let msg = exc["exception"]["description"]
@@ -5772,7 +6382,7 @@ impl EnginePage for ChromiumPage {
             .collect();
         self.conn
             .call(
-                Some(&self.cdp_session_id),
+                Some(&target_sid),
                 "DOM.setFileInputFiles",
                 Some(json!({
                     "backendNodeId": bnid,
@@ -5873,22 +6483,13 @@ impl EnginePage for ChromiumPage {
         &self,
         timeout_ms: u64,
     ) -> Result<Option<ExposedBindingCallPayload>, EngineError> {
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
-        loop {
-            let notify = {
-                let mut guard = self.telemetry.lock().await;
-                if let Some(item) = guard.binding_queue.pop_front() {
-                    return Ok(Some(item));
-                }
-                Arc::clone(&guard.binding_notify)
-            };
-            if tokio::time::Instant::now() >= deadline {
-                return Ok(None);
-            }
-            if tokio::time::timeout_at(deadline, notify.notified()).await.is_err() {
-                return Ok(self.telemetry.lock().await.binding_queue.pop_front());
-            }
-        }
+        Ok(poll_telemetry_queue(
+            &self.telemetry,
+            timeout_ms,
+            |g| g.binding_queue.pop_front(),
+            |g| Arc::clone(&g.binding_notify),
+        )
+        .await)
     }
 
     async fn resolve_exposed_binding(
@@ -6419,6 +7020,9 @@ impl EnginePage for ChromiumPage {
                 "awaitPromise": await_promise,
                 "returnByValue": return_by_value,
             });
+            if !return_by_value {
+                params["objectGroup"] = json!(PLAYRIGHT_REFS_OBJECT_GROUP);
+            }
             if let Some(cid) = ctx_id {
                 params["contextId"] = json!(cid);
             }
@@ -6454,18 +7058,22 @@ impl EnginePage for ChromiumPage {
                 .to_string();
             let call_args = cdp_args_from_handle_args(args);
             let fn_decl = format!("function(...__pr_args) {{ return ({expression})(...__pr_args); }}");
+            let mut call_params = json!({
+                "objectId": global_oid,
+                "functionDeclaration": fn_decl,
+                "arguments": call_args,
+                "awaitPromise": await_promise,
+                "returnByValue": return_by_value,
+            });
+            if !return_by_value {
+                call_params["objectGroup"] = json!(PLAYRIGHT_REFS_OBJECT_GROUP);
+            }
             let call_res = self
                 .conn
                 .call_with_timeout(
                     Some(&cdp_sid),
                     "Runtime.callFunctionOn",
-                    Some(json!({
-                        "objectId": global_oid,
-                        "functionDeclaration": fn_decl,
-                        "arguments": call_args,
-                        "awaitPromise": await_promise,
-                        "returnByValue": return_by_value,
-                    })),
+                    Some(call_params),
                     timeout,
                 )
                 .await;
@@ -6523,18 +7131,22 @@ impl EnginePage for ChromiumPage {
         let (cdp_sid, frame_id) = self.lookup_handle_owner(handle_id).await;
         let timeout = Duration::from_millis(timeout_ms.unwrap_or(30_000));
         let call_args = cdp_args_from_handle_args(args);
+        let mut call_params = json!({
+            "objectId": handle_id,
+            "functionDeclaration": function_declaration,
+            "arguments": call_args,
+            "awaitPromise": await_promise,
+            "returnByValue": return_by_value,
+        });
+        if !return_by_value {
+            call_params["objectGroup"] = json!(PLAYRIGHT_REFS_OBJECT_GROUP);
+        }
         let res = self
             .conn
             .call_with_timeout(
                 Some(&cdp_sid),
                 "Runtime.callFunctionOn",
-                Some(json!({
-                    "objectId": handle_id,
-                    "functionDeclaration": function_declaration,
-                    "arguments": call_args,
-                    "awaitPromise": await_promise,
-                    "returnByValue": return_by_value,
-                })),
+                Some(call_params),
                 timeout,
             )
             .await?;
@@ -6773,21 +7385,27 @@ impl ChromiumPage {
     }
 
     async fn release_all_handles(&self) {
-        let drained: Vec<(String, TrackedCdpHandle)> = {
+        let unique_sessions: Vec<String> = {
             let mut reg = self.handles.lock().await;
+            if reg.handles.is_empty() {
+                return;
+            }
             reg.order.clear();
-            reg.handles.drain().collect()
+            let set: HashSet<String> = reg
+                .handles
+                .drain()
+                .map(|(_, meta)| meta.cdp_session_id)
+                .collect();
+            set.into_iter().collect()
         };
-        for (oid, meta) in drained {
-            let _ = self
-                .conn
-                .call(
-                    Some(&meta.cdp_session_id),
-                    "Runtime.releaseObject",
-                    Some(json!({ "objectId": oid })),
-                )
-                .await;
-        }
+        let release_futs = unique_sessions.iter().map(|sid| {
+            self.conn.call(
+                Some(sid.as_str()),
+                "Runtime.releaseObjectGroup",
+                Some(json!({ "objectGroup": PLAYRIGHT_REFS_OBJECT_GROUP })),
+            )
+        });
+        let _ = join_all_futs(release_futs).await;
     }
 
     async fn lookup_handle_owner(&self, handle_id: &str) -> (String, Option<String>) {
@@ -7295,61 +7913,447 @@ async fn extract_cdp_console_arg(conn: &CdpConnection, sid: &str, arg: &Value) -
     }
 }
 
-async fn cdp_event_router(
-    conn: Arc<CdpConnection>,
+async fn cdp_browser_event_router(
+    mut rx: mpsc::UnboundedReceiver<CdpEvent>,
     dispatchers: TelemetryMap,
+    download_retry_notify: Arc<Notify>,
     shutting_down: Arc<AtomicBool>,
 ) {
-    let mut rx = conn.subscribe_events();
     // guid -> (page that started the download, url, suggested filename)
-    let mut downloads: HashMap<String, (Arc<Mutex<PageTelemetryState>>, String, String)> = HashMap::new();
+    let mut downloads: DownloadOwners = HashMap::new();
     // Download events (`true`: willBegin, `false`: a terminal progress) whose frame or download
     // no page owns yet, retried when a frame attaches and on a short tick.
     let mut unrouted_downloads: VecDeque<(std::time::Instant, bool, Value)> = VecDeque::new();
     loop {
-        let received = if unrouted_downloads.is_empty() {
-            rx.recv().await
-        } else {
-            match tokio::time::timeout(Duration::from_millis(250), rx.recv()).await {
-                Ok(r) => r,
-                Err(_) => {
-                    retry_unrouted_downloads(&dispatchers, &mut downloads, &mut unrouted_downloads).await;
-                    continue;
+        if unrouted_downloads.is_empty() {
+            let Some(ev) = rx.recv().await else {
+                break;
+            };
+            if shutting_down.load(Ordering::Relaxed) {
+                break;
+            }
+            if matches!(
+                ev.method.as_str(),
+                "Browser.downloadWillBegin" | "Browser.downloadProgress"
+            ) {
+                let begin = ev.method == "Browser.downloadWillBegin";
+                if !route_download_event(&dispatchers, &mut downloads, begin, &ev.params).await {
+                    if unrouted_downloads.len() >= 32 {
+                        unrouted_downloads.pop_front();
+                    }
+                    unrouted_downloads.push_back((
+                        std::time::Instant::now(),
+                        begin,
+                        ev.params,
+                    ));
                 }
             }
-        };
-        let ev: CdpEvent = match received {
-            Ok(ev) => ev,
-            Err(broadcast::error::RecvError::Lagged(n)) => {
-                warn!("CDP event router lagged by {n} events");
-                continue;
+        } else {
+            let notified = download_retry_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            tokio::select! {
+                maybe_ev = rx.recv() => {
+                    let Some(ev) = maybe_ev else {
+                        break;
+                    };
+                    if shutting_down.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    if matches!(
+                        ev.method.as_str(),
+                        "Browser.downloadWillBegin" | "Browser.downloadProgress"
+                    ) {
+                        let begin = ev.method == "Browser.downloadWillBegin";
+                        if !route_download_event(&dispatchers, &mut downloads, begin, &ev.params).await {
+                            if unrouted_downloads.len() >= 32 {
+                                unrouted_downloads.pop_front();
+                            }
+                            unrouted_downloads.push_back((
+                                std::time::Instant::now(),
+                                begin,
+                                ev.params,
+                            ));
+                        }
+                    }
+                }
+                _ = notified => {
+                    retry_unrouted_downloads(&dispatchers, &mut downloads, &mut unrouted_downloads).await;
+                }
+                _ = tokio::time::sleep(Duration::from_millis(250)) => {
+                    retry_unrouted_downloads(&dispatchers, &mut downloads, &mut unrouted_downloads).await;
+                }
             }
-            Err(broadcast::error::RecvError::Closed) => break,
-        };
+        }
+    }
+}
+
+struct OopifInitSnapshot {
+    js_enabled: bool,
+    exposed_names: Vec<String>,
+    active_fetch_params: Option<Value>,
+    intercept_file_chooser: bool,
+    has_touch: bool,
+    ignore_https_errors: bool,
+    user_agent: Option<String>,
+    worker_ua_override: Option<Value>,
+    worker_locale: Option<String>,
+    worker_timezone: Option<String>,
+    media_params: Option<Value>,
+    page_init_scripts: Vec<String>,
+    context_init_scripts: Option<Arc<Mutex<Vec<String>>>>,
+    context_extra_headers: Option<Arc<Mutex<BTreeMap<String, String>>>>,
+    context_offline: Option<Arc<AtomicBool>>,
+    context_geolocation: Option<Arc<Mutex<Option<GeolocationSpec>>>>,
+    origin_seeds: Option<OriginSeedMap>,
+    http_credentials: Option<HttpCredentialsSpec>,
+}
+
+async fn initialize_oopif_session(
+    conn_f: Arc<CdpConnection>,
+    fsid: String,
+    waiting: bool,
+    snap: OopifInitSnapshot,
+) {
+    let short = Duration::from_millis(1500);
+    let (_, _, _, _, _, _, auto_attach_res) = tokio::join!(
+        conn_f.call_with_timeout(Some(&fsid), "Page.enable", None, short),
+        conn_f.call_with_timeout(Some(&fsid), "Runtime.enable", None, short),
+        conn_f.call_with_timeout(Some(&fsid), "Network.enable", None, short),
+        conn_f.call_with_timeout(Some(&fsid), "DOM.enable", None, short),
+        conn_f.call_with_timeout(
+            Some(&fsid),
+            "Page.addScriptToEvaluateOnNewDocument",
+            Some(json!({ "source": INIT_BOOTSTRAP_JS })),
+            short,
+        ),
+        conn_f.call_with_timeout(
+            Some(&fsid),
+            "Emulation.setFocusEmulationEnabled",
+            Some(json!({ "enabled": true })),
+            short,
+        ),
+        conn_f.call_with_timeout(
+            Some(&fsid),
+            "Target.setAutoAttach",
+            Some(json!({
+                "autoAttach": true,
+                "waitForDebuggerOnStart": true,
+                "flatten": true,
+                "filter": [
+                    { "type": "worker", "exclude": false },
+                    { "type": "iframe", "exclude": false },
+                    { "exclude": true }
+                ]
+            })),
+            short,
+        ),
+    );
+    if auto_attach_res.is_err() {
+        let _ = conn_f
+            .call_with_timeout(
+                Some(&fsid),
+                "Target.setAutoAttach",
+                Some(json!({
+                    "autoAttach": true,
+                    "waitForDebuggerOnStart": false,
+                    "flatten": true
+                })),
+                short,
+            )
+            .await;
+    }
+
+    if let Some(ctx_scripts_arc) = snap.context_init_scripts {
+        let scripts = ctx_scripts_arc.lock().await.clone();
+        for sc in scripts {
+            let _ = conn_f
+                .call_with_timeout(
+                    Some(&fsid),
+                    "Page.addScriptToEvaluateOnNewDocument",
+                    Some(json!({ "source": sc })),
+                    short,
+                )
+                .await;
+        }
+    }
+    for sc in snap.page_init_scripts {
+        let _ = conn_f
+            .call_with_timeout(
+                Some(&fsid),
+                "Page.addScriptToEvaluateOnNewDocument",
+                Some(json!({ "source": sc })),
+                short,
+            )
+            .await;
+    }
+    if let Some(seeds_arc) = snap.origin_seeds {
+        let pending_seeds: Vec<(String, String)> = seeds_arc
+            .lock()
+            .await
+            .iter()
+            .map(|(origin, entry)| (origin.clone(), entry.script.clone()))
+            .collect();
+        for (origin, sc) in pending_seeds {
+            if let Ok(res) = conn_f
+                .call_with_timeout(
+                    Some(&fsid),
+                    "Page.addScriptToEvaluateOnNewDocument",
+                    Some(json!({ "source": sc })),
+                    short,
+                )
+                .await
+            {
+                if let Some(id) = res["identifier"].as_str() {
+                    if let Some(entry) = seeds_arc.lock().await.get_mut(&origin) {
+                        entry.registered.push((fsid.clone(), id.to_string()));
+                    } else {
+                        let _ = conn_f
+                            .call_with_timeout(
+                                Some(&fsid),
+                                "Page.removeScriptToEvaluateOnNewDocument",
+                                Some(json!({ "identifier": id })),
+                                short,
+                            )
+                            .await;
+                    }
+                }
+            }
+        }
+    }
+
+    let raw_headers = match snap.context_extra_headers {
+        Some(arc) => arc.lock().await.clone(),
+        None => BTreeMap::new(),
+    };
+    let effective_headers =
+        merge_always_auth_headers(&raw_headers, snap.http_credentials.as_ref());
+    if !effective_headers.is_empty() {
+        let _ = conn_f
+            .call_with_timeout(
+                Some(&fsid),
+                "Network.setExtraHTTPHeaders",
+                Some(json!({ "headers": effective_headers })),
+                short,
+            )
+            .await;
+    }
+    if snap
+        .context_offline
+        .as_ref()
+        .is_some_and(|o| o.load(Ordering::Relaxed))
+    {
+        let _ = conn_f
+            .call_with_timeout(
+                Some(&fsid),
+                "Network.emulateNetworkConditions",
+                Some(json!({
+                    "offline": true,
+                    "latency": 0,
+                    "downloadThroughput": -1,
+                    "uploadThroughput": -1,
+                })),
+                short,
+            )
+            .await;
+    }
+    if let Some(geo_arc) = snap.context_geolocation {
+        if let Some(geo) = geo_arc.lock().await.clone() {
+            let _ = conn_f
+                .call_with_timeout(
+                    Some(&fsid),
+                    "Emulation.setGeolocationOverride",
+                    Some(json!({
+                        "latitude": geo.latitude,
+                        "longitude": geo.longitude,
+                        "accuracy": geo.accuracy.unwrap_or(0.0),
+                    })),
+                    short,
+                )
+                .await;
+        }
+    }
+    if snap.has_touch {
+        let _ = conn_f
+            .call_with_timeout(
+                Some(&fsid),
+                "Emulation.setTouchEmulationEnabled",
+                Some(json!({ "enabled": true, "maxTouchPoints": 1 })),
+                short,
+            )
+            .await;
+    }
+    if let Some(loc) = snap.worker_locale {
+        let _ = conn_f
+            .call_with_timeout(
+                Some(&fsid),
+                "Emulation.setLocaleOverride",
+                Some(json!({ "locale": loc })),
+                short,
+            )
+            .await;
+    }
+    if let Some(ua_params) = snap.worker_ua_override {
+        let _ = conn_f
+            .call_with_timeout(
+                Some(&fsid),
+                "Emulation.setUserAgentOverride",
+                Some(ua_params),
+                short,
+            )
+            .await;
+    } else if let Some(ua) = snap.user_agent {
+        let _ = conn_f
+            .call_with_timeout(
+                Some(&fsid),
+                "Emulation.setUserAgentOverride",
+                Some(json!({ "userAgent": ua })),
+                short,
+            )
+            .await;
+    }
+    if let Some(tz) = snap.worker_timezone {
+        let _ = conn_f
+            .call_with_timeout(
+                Some(&fsid),
+                "Emulation.setTimezoneOverride",
+                Some(json!({ "timezoneId": tz })),
+                short,
+            )
+            .await;
+    }
+    if let Some(media_params) = snap.media_params {
+        let _ = conn_f
+            .call_with_timeout(
+                Some(&fsid),
+                "Emulation.setEmulatedMedia",
+                Some(media_params),
+                short,
+            )
+            .await;
+    }
+    if snap.ignore_https_errors {
+        let _ = conn_f
+            .call_with_timeout(
+                Some(&fsid),
+                "Security.setIgnoreCertificateErrors",
+                Some(json!({ "ignore": true })),
+                short,
+            )
+            .await;
+    }
+    if !snap.js_enabled {
+        let _ = conn_f
+            .call_with_timeout(
+                Some(&fsid),
+                "Emulation.setScriptExecutionDisabled",
+                Some(json!({ "value": true })),
+                short,
+            )
+            .await;
+    }
+    if snap.intercept_file_chooser {
+        let _ = conn_f
+            .call_with_timeout(
+                Some(&fsid),
+                "Page.setInterceptFileChooserDialog",
+                Some(json!({ "enabled": true })),
+                short,
+            )
+            .await;
+    }
+    if let Some(fetch_params) = snap.active_fetch_params {
+        let _ = conn_f
+            .call_with_timeout(Some(&fsid), "Fetch.enable", Some(fetch_params), short)
+            .await;
+    }
+    if !snap.exposed_names.is_empty() {
+        let _ = conn_f
+            .call_with_timeout(
+                Some(&fsid),
+                "Runtime.addBinding",
+                Some(json!({ "name": CDP_INTERNAL_BINDING_NAME })),
+                short,
+            )
+            .await;
+        for bname in &snap.exposed_names {
+            let wrapper_js = cdp_expose_binding_wrapper_js(bname);
+            let _ = conn_f
+                .call_with_timeout(
+                    Some(&fsid),
+                    "Page.addScriptToEvaluateOnNewDocument",
+                    Some(json!({ "source": wrapper_js })),
+                    short,
+                )
+                .await;
+            let _ = conn_f
+                .call_with_timeout(
+                    Some(&fsid),
+                    "Runtime.evaluate",
+                    Some(json!({
+                        "expression": wrapper_js,
+                        "returnByValue": true,
+                    })),
+                    short,
+                )
+                .await;
+        }
+    }
+    if waiting {
+        let _ = conn_f
+            .call_with_timeout(
+                Some(&fsid),
+                "Runtime.runIfWaitingForDebugger",
+                None,
+                short,
+            )
+            .await;
+    }
+}
+
+fn spawn_cdp_session_event_router(
+    sid: String,
+    rx: mpsc::UnboundedReceiver<CdpEvent>,
+    conn: Arc<CdpConnection>,
+    state_arc: Arc<Mutex<PageTelemetryState>>,
+    dispatchers: TelemetryMap,
+    download_retry_notify: Arc<Notify>,
+    shutting_down: Arc<AtomicBool>,
+) {
+    let fut: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> =
+        Box::pin(cdp_session_event_router(
+            sid,
+            rx,
+            conn,
+            state_arc,
+            dispatchers,
+            download_retry_notify,
+            shutting_down,
+        ));
+    tokio::spawn(fut);
+}
+
+async fn cdp_session_event_router(
+    sid: String,
+    mut rx: mpsc::UnboundedReceiver<CdpEvent>,
+    conn: Arc<CdpConnection>,
+    state_arc: Arc<Mutex<PageTelemetryState>>,
+    dispatchers: TelemetryMap,
+    download_retry_notify: Arc<Notify>,
+    shutting_down: Arc<AtomicBool>,
+) {
+    while let Some(ev) = rx.recv().await {
         if shutting_down.load(Ordering::Relaxed) {
             break;
         }
-        let Some(sid) = ev.session_id.clone() else {
-            // Browser-level events: downloads are reported here, by frame.
-            match ev.method.as_str() {
-                "Browser.downloadWillBegin" | "Browser.downloadProgress" => {
-                    let begin = ev.method == "Browser.downloadWillBegin";
-                    if !route_download_event(&dispatchers, &mut downloads, begin, &ev.params).await {
-                        // The frame may not be attached yet, or the page not registered.
-                        if unrouted_downloads.len() >= 32 {
-                            unrouted_downloads.pop_front();
-                        }
-                        unrouted_downloads.push_back((std::time::Instant::now(), begin, ev.params.clone()));
-                    }
-                }
-                _ => {}
+        if ev.session_id.as_deref() != Some(sid.as_str()) {
+            if ev.method == "Target.detachedFromTarget"
+                && ev.params["sessionId"].as_str() == Some(sid.as_str())
+            {
+                break;
             }
             continue;
-        };
-        let state_opt = { dispatchers.read().await.get(&sid).cloned() };
-        let Some(state_arc) = state_opt else {
-            continue;
-        };
+        }
 
         match ev.method.as_str() {
             "Page.frameNavigated" => {
@@ -7766,7 +8770,7 @@ async fn cdp_event_router(
                     if guard.intercept_dialogs {
                         let did = format!("cdp-dlg-{}", guard.next_dialog_id);
                         guard.next_dialog_id += 1;
-                        guard.active_dialog_id = Some(did.clone());
+                        guard.pending_dialogs.push_back((did.clone(), sid.clone()));
                         guard.dialog_queue.push_back(InterceptedDialogPayload {
                             dialog_id: did,
                             dialog_type,
@@ -7794,7 +8798,10 @@ async fn cdp_event_router(
                 }
             }
             "Page.javascriptDialogClosed" => {
-                state_arc.lock().await.active_dialog_id = None;
+                let mut guard = state_arc.lock().await;
+                if let Some(pos) = guard.pending_dialogs.iter().position(|(_, s)| s == &sid) {
+                    guard.pending_dialogs.remove(pos);
+                }
             }
             "Page.fileChooserOpened" => {
                 let mode = ev.params["mode"].as_str().unwrap_or("selectSingle");
@@ -7813,7 +8820,9 @@ async fn cdp_event_router(
                         }
                     }
                     guard.file_chooser_order.push_back(cid.clone());
-                    guard.file_choosers.insert(cid.clone(), backend_node_id);
+                    guard
+                        .file_choosers
+                        .insert(cid.clone(), (sid.clone(), backend_node_id));
                     guard.file_chooser_queue.push_back(InterceptedFileChooserPayload {
                         chooser_id: cid,
                         is_multiple,
@@ -7966,7 +8975,19 @@ async fn cdp_event_router(
                         .write()
                         .await
                         .insert(iframe_sid.to_string(), Arc::clone(&state_arc));
-                    let (js_enabled, exposed_names) = {
+                    // Subscribe in the per-session demux *before* enabling domains or resuming
+                    // `waitingForDebugger` (draining any early events pre-buffered by `transport`).
+                    let iframe_rx = conn.subscribe_session(iframe_sid);
+                    spawn_cdp_session_event_router(
+                        iframe_sid.to_string(),
+                        iframe_rx,
+                        Arc::clone(&conn),
+                        Arc::clone(&state_arc),
+                        dispatchers.clone(),
+                        Arc::clone(&download_retry_notify),
+                        Arc::clone(&shutting_down),
+                    );
+                    let init_snap = {
                         let mut guard = state_arc.lock().await;
                         guard
                             .oopif_sessions
@@ -8008,85 +9029,37 @@ async fn cdp_event_router(
                                 },
                             ));
                         }
-                        let names: Vec<String> = guard.exposed_bindings.iter().cloned().collect();
-                        (guard.javascript_enabled, names)
+                        OopifInitSnapshot {
+                            js_enabled: guard.javascript_enabled,
+                            exposed_names: guard.exposed_bindings.iter().cloned().collect(),
+                            active_fetch_params: guard.active_fetch_params.clone(),
+                            intercept_file_chooser: guard.intercept_file_chooser,
+                            has_touch: guard.has_touch,
+                            ignore_https_errors: guard.ignore_https_errors,
+                            user_agent: guard.user_agent.clone(),
+                            worker_ua_override: guard.worker_ua_override.clone(),
+                            worker_locale: guard.worker_locale.clone(),
+                            worker_timezone: guard.worker_timezone.clone(),
+                            media_params: guard
+                                .media_emulation
+                                .is_active()
+                                .then(|| guard.media_emulation.cdp_params()),
+                            page_init_scripts: guard.page_init_scripts.clone(),
+                            context_init_scripts: guard.context_init_scripts.clone(),
+                            context_extra_headers: guard.context_extra_headers.clone(),
+                            context_offline: guard.context_offline.clone(),
+                            context_geolocation: guard.context_geolocation.clone(),
+                            origin_seeds: guard.origin_seeds.clone(),
+                            http_credentials: guard.http_credentials.clone(),
+                        }
                     };
-                    let conn_f = Arc::clone(&conn);
-                    let fsid = iframe_sid.to_string();
-                    tokio::spawn(async move {
-                        let short = Duration::from_millis(1500);
-                        let (_, _, _) = tokio::join!(
-                            conn_f.call_with_timeout(Some(&fsid), "Page.enable", None, short),
-                            conn_f.call_with_timeout(Some(&fsid), "Runtime.enable", None, short),
-                            conn_f.call_with_timeout(
-                                Some(&fsid),
-                                "Target.setAutoAttach",
-                                Some(json!({
-                                    "autoAttach": true,
-                                    "waitForDebuggerOnStart": true,
-                                    "flatten": true,
-                                    "filter": [
-                                        { "type": "worker", "exclude": false },
-                                        { "type": "iframe", "exclude": false },
-                                        { "exclude": true }
-                                    ]
-                                })),
-                                short,
-                            ),
-                        );
-                        if !js_enabled {
-                            let _ = conn_f
-                                .call_with_timeout(
-                                    Some(&fsid),
-                                    "Emulation.setScriptExecutionDisabled",
-                                    Some(json!({ "value": true })),
-                                    short,
-                                )
-                                .await;
-                        }
-                        if !exposed_names.is_empty() {
-                            let _ = conn_f
-                                .call_with_timeout(
-                                    Some(&fsid),
-                                    "Runtime.addBinding",
-                                    Some(json!({ "name": CDP_INTERNAL_BINDING_NAME })),
-                                    short,
-                                )
-                                .await;
-                            for bname in &exposed_names {
-                                let wrapper_js = cdp_expose_binding_wrapper_js(bname);
-                                let _ = conn_f
-                                    .call_with_timeout(
-                                        Some(&fsid),
-                                        "Page.addScriptToEvaluateOnNewDocument",
-                                        Some(json!({ "source": wrapper_js })),
-                                        short,
-                                    )
-                                    .await;
-                                let _ = conn_f
-                                    .call_with_timeout(
-                                        Some(&fsid),
-                                        "Runtime.evaluate",
-                                        Some(json!({
-                                            "expression": wrapper_js,
-                                            "returnByValue": true,
-                                        })),
-                                        short,
-                                    )
-                                    .await;
-                            }
-                        }
-                        if waiting {
-                            let _ = conn_f
-                                .call_with_timeout(
-                                    Some(&fsid),
-                                    "Runtime.runIfWaitingForDebugger",
-                                    None,
-                                    short,
-                                )
-                                .await;
-                        }
-                    });
+                    download_retry_notify.notify_one();
+                    tokio::spawn(initialize_oopif_session(
+                        Arc::clone(&conn),
+                        iframe_sid.to_string(),
+                        waiting,
+                        init_snap,
+                    ));
                 }
             }
             "Target.detachedFromTarget" => {
@@ -8094,11 +9067,14 @@ async fn cdp_event_router(
                     let was_oopif = {
                         let mut guard = state_arc.lock().await;
                         guard.workers.retain(|w| w.worker_id != detached_sid);
+                        guard.pending_dialogs.retain(|(_, s)| s != detached_sid);
+                        guard.intercept_sessions.retain(|_, s| s != detached_sid);
                         guard.oopif_sessions.remove(detached_sid).is_some()
                     };
                     if was_oopif {
                         dispatchers.write().await.remove(detached_sid);
                     }
+                    conn.remove_session(detached_sid);
                 }
             }
             "Runtime.executionContextCreated" => {
@@ -8183,7 +9159,7 @@ async fn cdp_event_router(
                         ));
                     }
                 }
-                retry_unrouted_downloads(&dispatchers, &mut downloads, &mut unrouted_downloads).await;
+                download_retry_notify.notify_one();
             }
             // A swap (cross-process navigation) keeps the frame: only a removal prunes it.
             "Page.frameDetached" if ev.params["reason"].as_str() == Some("remove") => {
@@ -8380,6 +9356,17 @@ async fn cdp_event_router(
                                 .pending_auth_intercept_headers
                                 .insert(intercept_id.clone(), headers.clone());
                         }
+                        let frame_origin = if !guard.main_cdp_session_id.is_empty()
+                            && sid != guard.main_cdp_session_id
+                        {
+                            guard
+                                .oopif_sessions
+                                .get(&sid)
+                                .and_then(|fid| guard.frame_tree.get(fid))
+                                .and_then(|f| extract_url_origin(&f.url))
+                        } else {
+                            None
+                        };
                         let payload = InterceptedRequestPayload {
                             intercept_id,
                             url,
@@ -8387,8 +9374,11 @@ async fn cdp_event_router(
                             resource_type,
                             headers,
                             post_data,
-                            frame_origin: None,
+                            frame_origin,
                         };
+                        guard
+                            .intercept_sessions
+                            .insert(payload.intercept_id.clone(), sid.clone());
                         if let Some(network_id) = ev.params["networkId"].as_str() {
                             guard
                                 .intercept_network_ids
@@ -9628,5 +10618,780 @@ mod router_tests {
             })
         );
         assert_eq!(extract_cdp_console_location(&json!({})), None);
+    }
+
+    fn make_test_page(
+        conn: &Arc<CdpConnection>,
+        target_id: &str,
+        cdp_session_id: &str,
+        telemetry: Arc<Mutex<PageTelemetryState>>,
+    ) -> ChromiumPage {
+        let events_tx = {
+            let g = telemetry.try_lock().expect("uncontended test telemetry");
+            g.events_tx.clone()
+        };
+        ChromiumPage {
+            conn: Arc::clone(conn),
+            target_id: target_id.to_string(),
+            cdp_session_id: cdp_session_id.to_string(),
+            telemetry,
+            events_tx,
+            viewport: Arc::new(Mutex::new(ViewportConfig {
+                width: 1280,
+                height: 800,
+                device_scale_factor: 1.0,
+            })),
+            headless: true,
+            binary_path: Arc::from(Path::new("/usr/bin/chromium")),
+            mouse: std::sync::Mutex::new(MouseState::default()),
+            browser_context_id: "bctx-1".to_string(),
+            raw_sessions: Mutex::new(HashMap::new()),
+            is_mobile: false,
+            user_agent: None,
+            http_credentials: None,
+            javascript_enabled: true,
+            screencast_task: Mutex::new(None),
+            handles: Mutex::new(CdpHandleRegistry::default()),
+        }
+    }
+
+    #[tokio::test]
+    async fn focus_emulation_is_enabled_per_session_without_per_action_bring_to_front() {
+        let (conn, mut cmd_rx, msg_tx) = CdpConnection::spawn_mock_for_test();
+        type CommandLog = Arc<std::sync::Mutex<Vec<(Option<String>, String)>>>;
+        let seen_commands: CommandLog = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_clone = Arc::clone(&seen_commands);
+
+        // 1x1 transparent PNG in base64 for `Page.captureScreenshot`.
+        const TINY_PNG_B64: &str =
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+
+        tokio::spawn(async move {
+            while let Some(cmd) = cmd_rx.recv().await {
+                let id = cmd["id"].as_u64().unwrap();
+                let sid = cmd["sessionId"].as_str().map(ToString::to_string);
+                let method = cmd["method"].as_str().unwrap_or_default().to_string();
+                seen_clone
+                    .lock()
+                    .unwrap()
+                    .push((sid.clone(), method.clone()));
+                let result = match method.as_str() {
+                    "Page.captureScreenshot" => json!({ "data": TINY_PNG_B64 }),
+                    "DOM.resolveNode" => json!({ "object": { "objectId": "obj-node-1" } }),
+                    "Runtime.callFunctionOn" => {
+                        let decl = cmd["params"]["functionDeclaration"].as_str().unwrap_or("");
+                        if decl.contains("isConnected") {
+                            json!({ "result": { "type": "boolean", "value": true } })
+                        } else {
+                            json!({
+                                "result": {
+                                    "type": "object",
+                                    "value": { "status": "ready", "x": 10.0, "y": 20.0 }
+                                }
+                            })
+                        }
+                    }
+                    _ => json!({}),
+                };
+                let _ = msg_tx.send(json!({ "id": id, "sessionId": sid, "result": result }));
+            }
+        });
+
+        prime_target_activity(&conn, "tab-a").await;
+        prime_target_activity(&conn, "tab-b").await;
+
+        let mut st_a = PageTelemetryState::new();
+        st_a.init_main_frame("target-a".into(), "tab-a".into());
+        let mut st_b = PageTelemetryState::new();
+        st_b.init_main_frame("target-b".into(), "tab-b".into());
+        let page_a = make_test_page(&conn, "target-a", "tab-a", Arc::new(Mutex::new(st_a)));
+        let page_b = make_test_page(&conn, "target-b", "tab-b", Arc::new(Mutex::new(st_b)));
+
+        // Interleave pointer, touch, wheel, actionability, screenshot, and lifecycle wakeups across both tabs.
+        page_a
+            .check_actionability(Some(42), None, None, None, false, 500)
+            .await
+            .unwrap();
+        page_b
+            .mouse_click(12.0, 24.0, MouseButton::Left, 1)
+            .await
+            .unwrap();
+        page_a.mouse_down(MouseButton::Left, 1).await.unwrap();
+        page_a.mouse_up(MouseButton::Left, 1).await.unwrap();
+        page_b.mouse_wheel(0.0, 120.0).await.unwrap();
+        page_a.touchscreen_tap(15.0, 30.0).await.unwrap();
+        page_b.capture_trace_jpeg(60).await.unwrap();
+        page_a
+            .capture_frame(CaptureOptions {
+                full_page: false,
+                omit_background: false,
+            })
+            .await
+            .unwrap();
+        page_b
+            .set_lifecycle_state(LifecycleState::Active)
+            .await
+            .unwrap();
+
+        {
+            let log = seen_commands.lock().unwrap();
+            assert!(
+                log.iter().any(|(s, m)| s.as_deref() == Some("tab-a")
+                    && m == "Emulation.setFocusEmulationEnabled"),
+                "tab-a must receive Emulation.setFocusEmulationEnabled"
+            );
+            assert!(
+                log.iter().any(|(s, m)| s.as_deref() == Some("tab-b")
+                    && m == "Emulation.setFocusEmulationEnabled"),
+                "tab-b must receive Emulation.setFocusEmulationEnabled"
+            );
+            assert!(
+                !log.iter().any(|(_, m)| m == "Page.bringToFront"),
+                "actions/screenshots must NEVER send Page.bringToFront in shared headless sessions: {log:?}"
+            );
+        }
+
+        // Explicit `page.bringToFront()` still dispatches `Page.bringToFront` on that session.
+        page_b.bring_to_front().await.unwrap();
+        {
+            let log = seen_commands.lock().unwrap();
+            let fronts: Vec<_> = log
+                .iter()
+                .filter(|(_, m)| m == "Page.bringToFront")
+                .collect();
+            assert_eq!(fronts.len(), 1);
+            assert_eq!(fronts[0].0.as_deref(), Some("tab-b"));
+        }
+    }
+
+    #[tokio::test]
+    async fn oopif_attach_initializes_domains_and_routes_dialogs_and_intercepts_to_originating_session() {
+        let (conn, mut cmd_rx, msg_tx) = CdpConnection::spawn_mock_for_test();
+        let wire_log: Arc<std::sync::Mutex<Vec<Value>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let wire_clone = Arc::clone(&wire_log);
+        let msg_tx_responder = msg_tx.clone();
+
+        tokio::spawn(async move {
+            while let Some(cmd) = cmd_rx.recv().await {
+                let id = cmd["id"].as_u64().unwrap();
+                let sid = cmd["sessionId"].as_str().map(ToString::to_string);
+                wire_clone.lock().unwrap().push(cmd);
+                let _ = msg_tx_responder.send(json!({
+                    "id": id,
+                    "sessionId": sid,
+                    "result": { "identifier": "script-1" }
+                }));
+            }
+        });
+
+        let dispatchers: TelemetryMap = Arc::new(RwLock::new(HashMap::new()));
+        let download_notify = Arc::new(Notify::new());
+        let shutting_down = Arc::new(AtomicBool::new(false));
+
+        let ctx_scripts = Arc::new(Mutex::new(vec!["window.__ctx_init = 1;".to_string()]));
+        let ctx_headers = Arc::new(Mutex::new(BTreeMap::from([(
+            "x-tenant".to_string(),
+            "acme".to_string(),
+        )])));
+        let ctx_offline = Arc::new(AtomicBool::new(true));
+
+        let mut st = PageTelemetryState::new();
+        st.init_main_frame("main-frame".into(), "main-sid".into());
+        st.context_init_scripts = Some(ctx_scripts);
+        st.page_init_scripts = vec!["window.__page_init = 2;".to_string()];
+        st.context_extra_headers = Some(ctx_headers);
+        st.context_offline = Some(ctx_offline);
+        st.user_agent = Some("PlayRightTestUA/1.0".to_string());
+        let telemetry = Arc::new(Mutex::new(st));
+        dispatchers
+            .write()
+            .await
+            .insert("main-sid".to_string(), Arc::clone(&telemetry));
+
+        let main_rx = conn.subscribe_session("main-sid");
+        spawn_cdp_session_event_router(
+            "main-sid".to_string(),
+            main_rx,
+            Arc::clone(&conn),
+            Arc::clone(&telemetry),
+            dispatchers.clone(),
+            Arc::clone(&download_notify),
+            Arc::clone(&shutting_down),
+        );
+
+        let page = make_test_page(&conn, "main-frame", "main-sid", Arc::clone(&telemetry));
+        page.set_fetch_patterns(vec!["*://*/api/*".to_string()])
+            .await
+            .unwrap();
+        page.set_dialog_interception(true).await.unwrap();
+
+        // 1. Attach an OOPIF (`type: "iframe"`, `waitingForDebugger: true`).
+        msg_tx
+            .send(json!({
+                "sessionId": "main-sid",
+                "method": "Target.attachedToTarget",
+                "params": {
+                    "sessionId": "oopif-sid",
+                    "targetInfo": {
+                        "type": "iframe",
+                        "targetId": "frame-oopif",
+                        "url": "https://sub.example.test/widget"
+                    },
+                    "waitingForDebugger": true
+                }
+            }))
+            .unwrap();
+
+        // Wait until `Runtime.runIfWaitingForDebugger` arrives on `oopif-sid`.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        loop {
+            let done = wire_log.lock().unwrap().iter().any(|c| {
+                c["sessionId"].as_str() == Some("oopif-sid")
+                    && c["method"].as_str() == Some("Runtime.runIfWaitingForDebugger")
+            });
+            if done {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "timed out waiting for OOPIF initialization"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        {
+            let log = wire_log.lock().unwrap();
+            let oopif_cmds: Vec<&Value> = log
+                .iter()
+                .filter(|c| c["sessionId"].as_str() == Some("oopif-sid"))
+                .collect();
+            let methods: Vec<&str> = oopif_cmds
+                .iter()
+                .filter_map(|c| c["method"].as_str())
+                .collect();
+            let resume_pos = methods
+                .iter()
+                .position(|&m| m == "Runtime.runIfWaitingForDebugger")
+                .expect("runIfWaitingForDebugger sent");
+            for required in [
+                "Page.enable",
+                "Runtime.enable",
+                "Network.enable",
+                "DOM.enable",
+                "Emulation.setFocusEmulationEnabled",
+                "Page.addScriptToEvaluateOnNewDocument",
+                "Network.setExtraHTTPHeaders",
+                "Network.emulateNetworkConditions",
+                "Emulation.setUserAgentOverride",
+                "Fetch.enable",
+            ] {
+                let pos = methods
+                    .iter()
+                    .position(|&m| m == required)
+                    .unwrap_or_else(|| panic!("missing {required} on OOPIF: {methods:?}"));
+                assert!(
+                    pos < resume_pos,
+                    "{required} (pos {pos}) must execute BEFORE Runtime.runIfWaitingForDebugger (pos {resume_pos})"
+                );
+            }
+            let new_doc_sources: Vec<&str> = oopif_cmds
+                .iter()
+                .filter(|c| c["method"].as_str() == Some("Page.addScriptToEvaluateOnNewDocument"))
+                .filter_map(|c| c["params"]["source"].as_str())
+                .collect();
+            assert!(new_doc_sources.iter().any(|s| s.contains("__ctx_init")));
+            assert!(new_doc_sources.iter().any(|s| s.contains("__page_init")));
+        }
+
+        // 2. Emit `Fetch.requestPaused` on BOTH `oopif-sid` and `main-sid` and verify resolutions
+        //    target their exact originating `cdp_session_id`.
+        msg_tx
+            .send(json!({
+                "sessionId": "oopif-sid",
+                "method": "Fetch.requestPaused",
+                "params": {
+                    "requestId": "fetch-oopif-1",
+                    "networkId": "net-oopif-1",
+                    "resourceType": "Fetch",
+                    "request": { "url": "https://sub.example.test/api/data", "method": "GET", "headers": {} }
+                }
+            }))
+            .unwrap();
+        msg_tx
+            .send(json!({
+                "sessionId": "main-sid",
+                "method": "Fetch.requestPaused",
+                "params": {
+                    "requestId": "fetch-main-1",
+                    "networkId": "net-main-1",
+                    "resourceType": "Fetch",
+                    "request": { "url": "https://main.example.test/api/root", "method": "GET", "headers": {} }
+                }
+            }))
+            .unwrap();
+
+        let p1 = page.poll_route_intercept(1000).await.unwrap().expect("intercept 1");
+        let p2 = page.poll_route_intercept(1000).await.unwrap().expect("intercept 2");
+        for p in [p1, p2] {
+            if p.intercept_id == "fetch-oopif-1" {
+                assert_eq!(p.frame_origin.as_deref(), Some("https://sub.example.test"));
+                page.resolve_route_intercept(
+                    &p.intercept_id,
+                    RouteResolution::Fulfill {
+                        status: 200,
+                        headers: BTreeMap::new(),
+                        body_base64: None,
+                    },
+                )
+                .await
+                .unwrap();
+            } else {
+                assert_eq!(p.intercept_id, "fetch-main-1");
+                page.resolve_route_intercept(
+                    &p.intercept_id,
+                    RouteResolution::Abort { error_reason: None },
+                )
+                .await
+                .unwrap();
+            }
+        }
+
+        // 3. Emit queued `Page.javascriptDialogOpening` across `oopif-sid` AND `main-sid` simultaneously.
+        msg_tx
+            .send(json!({
+                "sessionId": "oopif-sid",
+                "method": "Page.javascriptDialogOpening",
+                "params": { "type": "confirm", "message": "oopif-confirm" }
+            }))
+            .unwrap();
+        msg_tx
+            .send(json!({
+                "sessionId": "main-sid",
+                "method": "Page.javascriptDialogOpening",
+                "params": { "type": "prompt", "message": "main-prompt", "defaultPrompt": "d" }
+            }))
+            .unwrap();
+
+        let d1 = page.poll_dialog(1000).await.unwrap().expect("dialog 1");
+        let d2 = page.poll_dialog(1000).await.unwrap().expect("dialog 2");
+        for d in [d1, d2] {
+            if d.message == "oopif-confirm" {
+                page.resolve_dialog(&d.dialog_id, true, None).await.unwrap();
+            } else {
+                assert_eq!(d.message, "main-prompt");
+                page.resolve_dialog(&d.dialog_id, true, Some("ok"))
+                    .await
+                    .unwrap();
+            }
+        }
+
+        {
+            let log = wire_log.lock().unwrap();
+            let fulfill = log
+                .iter()
+                .find(|c| c["method"].as_str() == Some("Fetch.fulfillRequest"))
+                .expect("Fetch.fulfillRequest sent");
+            assert_eq!(fulfill["sessionId"].as_str(), Some("oopif-sid"));
+            assert_eq!(fulfill["params"]["requestId"].as_str(), Some("fetch-oopif-1"));
+
+            let abort = log
+                .iter()
+                .find(|c| c["method"].as_str() == Some("Fetch.failRequest"))
+                .expect("Fetch.failRequest sent");
+            assert_eq!(abort["sessionId"].as_str(), Some("main-sid"));
+            assert_eq!(abort["params"]["requestId"].as_str(), Some("fetch-main-1"));
+
+            let dlg_calls: Vec<&Value> = log
+                .iter()
+                .filter(|c| c["method"].as_str() == Some("Page.handleJavaScriptDialog"))
+                .collect();
+            assert_eq!(dlg_calls.len(), 2);
+            assert!(dlg_calls.iter().any(|c| {
+                c["sessionId"].as_str() == Some("oopif-sid")
+                    && c["params"]["accept"].as_bool() == Some(true)
+                    && c["params"].get("promptText").is_none()
+            }));
+            assert!(dlg_calls.iter().any(|c| {
+                c["sessionId"].as_str() == Some("main-sid")
+                    && c["params"]["promptText"].as_str() == Some("ok")
+            }));
+        }
+    }
+
+    #[tokio::test]
+    async fn notify_poller_never_misses_wakeups_under_concurrent_races() {
+        let telemetry = state();
+        const TOTAL: u64 = 300;
+
+        let prod_tel = Arc::clone(&telemetry);
+        let producer = tokio::spawn(async move {
+            for i in 1..=TOTAL {
+                if i % 3 == 0 {
+                    tokio::task::yield_now().await;
+                }
+                let mut g = prod_tel.lock().await;
+                g.dialog_queue.push_back(InterceptedDialogPayload {
+                    dialog_id: format!("dlg-{i}"),
+                    dialog_type: "alert".to_string(),
+                    message: i.to_string(),
+                    default_value: None,
+                });
+                g.dialog_notify.notify_one();
+            }
+        });
+
+        let cons1_tel = Arc::clone(&telemetry);
+        let cons1 = tokio::spawn(async move {
+            let mut got = Vec::new();
+            while let Some(item) = poll_telemetry_queue(
+                &cons1_tel,
+                150,
+                |g| g.dialog_queue.pop_front(),
+                |g| Arc::clone(&g.dialog_notify),
+            )
+            .await
+            {
+                got.push(item.message.parse::<u64>().unwrap());
+            }
+            got
+        });
+
+        let cons2_tel = Arc::clone(&telemetry);
+        let cons2 = tokio::spawn(async move {
+            let mut got = Vec::new();
+            while let Some(item) = poll_telemetry_queue(
+                &cons2_tel,
+                150,
+                |g| g.dialog_queue.pop_front(),
+                |g| Arc::clone(&g.dialog_notify),
+            )
+            .await
+            {
+                got.push(item.message.parse::<u64>().unwrap());
+            }
+            got
+        });
+
+        producer.await.unwrap();
+        let mut all = cons1.await.unwrap();
+        all.extend(cons2.await.unwrap());
+        all.sort_unstable();
+        let expected: Vec<u64> = (1..=TOTAL).collect();
+        assert_eq!(all, expected);
+    }
+
+    #[tokio::test]
+    async fn event_driven_load_wait_and_about_blank_popup_settle_promptly_without_busy_polling() {
+        let (conn, mut cmd_rx, msg_tx) = CdpConnection::spawn_mock_for_test();
+        let ready_state = Arc::new(std::sync::Mutex::new("loading".to_string()));
+        let popup_url = Arc::new(std::sync::Mutex::new("about:blank".to_string()));
+        let eval_count = Arc::new(AtomicUsize::new(0));
+
+        let rs_clone = Arc::clone(&ready_state);
+        let pop_url_clone = Arc::clone(&popup_url);
+        let eval_cnt_clone = Arc::clone(&eval_count);
+        let msg_tx_resp = msg_tx.clone();
+
+        tokio::spawn(async move {
+            while let Some(cmd) = cmd_rx.recv().await {
+                let id = cmd["id"].as_u64().unwrap();
+                let sid = cmd["sessionId"].as_str().map(ToString::to_string);
+                let method = cmd["method"].as_str().unwrap_or_default();
+                let result = match method {
+                    "Runtime.evaluate" => {
+                        let expr = cmd["params"]["expression"].as_str().unwrap_or("");
+                        if expr == "document.readyState" {
+                            eval_cnt_clone.fetch_add(1, Ordering::Relaxed);
+                            let cur = rs_clone.lock().unwrap().clone();
+                            json!({ "result": { "type": "string", "value": cur } })
+                        } else {
+                            let u = pop_url_clone.lock().unwrap().clone();
+                            json!({ "result": { "type": "object", "value": { "u": u, "r": "complete" } } })
+                        }
+                    }
+                    "Target.getTargetInfo" => {
+                        let u = pop_url_clone.lock().unwrap().clone();
+                        json!({ "targetInfo": { "url": u } })
+                    }
+                    _ => json!({}),
+                };
+                let _ = msg_tx_resp.send(json!({ "id": id, "sessionId": sid, "result": result }));
+            }
+        });
+
+        let mut st = PageTelemetryState::new();
+        st.init_main_frame("main-t".into(), "main-s".into());
+        let page = make_test_page(&conn, "main-t", "main-s", Arc::new(Mutex::new(st)));
+
+        // 1. `wait_load_event` waits passively for `Page.domContentEventFired` instead of 4ms polling.
+        let rs_flip = Arc::clone(&ready_state);
+        let tx_flip = msg_tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            *rs_flip.lock().unwrap() = "interactive".to_string();
+            let _ = tx_flip.send(json!({
+                "sessionId": "main-s",
+                "method": "Page.domContentEventFired",
+                "params": { "timestamp": 1.0 }
+            }));
+        });
+        page.wait_load_event(2000).await.unwrap();
+        let evals = eval_count.load(Ordering::Relaxed);
+        assert!(
+            evals <= 3,
+            "expected event-driven readyState checks (<=3), got {evals} busy-poll evaluations"
+        );
+
+        // 2. True `window.open('about:blank')` settles after the ~60ms grace window (well under 1.2s).
+        let dispatchers: TelemetryMap = Arc::new(RwLock::new(HashMap::new()));
+        let mut pop_st = PageTelemetryState::new();
+        pop_st.init_main_frame("pop-t".into(), "pop-s".into());
+        let pop_tel = Arc::new(Mutex::new(pop_st));
+        let events_tx = pop_tel.lock().await.events_tx.clone();
+        let child_ctx = ChromiumContext {
+            conn: Arc::clone(&conn),
+            browser_context_id: "bctx-1".to_string(),
+            target_id: "pop-t".to_string(),
+            cdp_session_id: "pop-s".to_string(),
+            telemetry: pop_tel,
+            events_tx,
+            page_dispatchers: dispatchers,
+            download_retry_notify: Arc::new(Notify::new()),
+            shutting_down: Arc::new(AtomicBool::new(false)),
+            viewport: Arc::new(Mutex::new(ViewportConfig {
+                width: 1280,
+                height: 800,
+                device_scale_factor: 1.0,
+            })),
+            owns_browser_context: false,
+            init_scripts: Arc::new(Mutex::new(Vec::new())),
+            extra_headers: Arc::new(Mutex::new(BTreeMap::new())),
+            known_targets: Arc::new(Mutex::new(HashSet::new())),
+            context_sessions: Arc::new(Mutex::new(HashSet::new())),
+            origin_seeds: Arc::new(Mutex::new(HashMap::new())),
+            target_create_lock: Arc::new(Mutex::new(())),
+            headless: true,
+            binary_path: Arc::from(Path::new("/usr/bin/chromium")),
+            permissions: Arc::new(Mutex::new(BTreeMap::new())),
+            ignore_https_errors: false,
+            offline: Arc::new(AtomicBool::new(false)),
+            geolocation: Arc::new(Mutex::new(None)),
+            is_mobile: false,
+            has_touch: false,
+            user_agent: None,
+            http_credentials: None,
+            javascript_enabled: true,
+        };
+
+        let t0 = tokio::time::Instant::now();
+        child_ctx
+            .settle_popup_initial_navigation(
+                &child_ctx,
+                "about:blank",
+                t0 + Duration::from_secs(5),
+            )
+            .await;
+        assert!(
+            t0.elapsed() < Duration::from_millis(350),
+            "about:blank popup must not stall 1,200ms (took {:?})",
+            t0.elapsed()
+        );
+    }
+
+    #[tokio::test]
+    async fn release_object_group_batches_ref_cleanup_and_extract_interactive_pipelines_describe_node() {
+        let (conn, mut cmd_rx, msg_tx) = CdpConnection::spawn_mock_for_test();
+        let wire_log: Arc<std::sync::Mutex<Vec<Value>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let max_inflight_describe = Arc::new(AtomicUsize::new(0));
+        let wire_clone = Arc::clone(&wire_log);
+        let max_describe_clone = Arc::clone(&max_inflight_describe);
+
+        tokio::spawn(async move {
+            let mut next_oid = 1u64;
+            while let Some(cmd) = cmd_rx.recv().await {
+                // If this is the first `DOM.describeNode` in a batch, pause briefly and drain all
+                // pipelined `DOM.describeNode` commands already queued on the pipe before replying!
+                if cmd["method"].as_str() == Some("DOM.describeNode") {
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                    let mut batch = vec![cmd];
+                    while let Ok(more) = cmd_rx.try_recv() {
+                        batch.push(more);
+                    }
+                    let describe_in_batch = batch
+                        .iter()
+                        .filter(|c| c["method"].as_str() == Some("DOM.describeNode"))
+                        .count();
+                    max_describe_clone.fetch_max(describe_in_batch, Ordering::Relaxed);
+                    for item in batch {
+                        let id = item["id"].as_u64().unwrap();
+                        let sid = item["sessionId"].as_str().map(ToString::to_string);
+                        let bnid = id as i64 + 100;
+                        wire_clone.lock().unwrap().push(item);
+                        let _ = msg_tx.send(json!({
+                            "id": id,
+                            "sessionId": sid,
+                            "result": { "node": { "backendNodeId": bnid } }
+                        }));
+                    }
+                    continue;
+                }
+
+                let id = cmd["id"].as_u64().unwrap();
+                let sid = cmd["sessionId"].as_str().map(ToString::to_string);
+                let method = cmd["method"].as_str().unwrap_or_default().to_string();
+                let return_by_val = cmd["params"]["returnByValue"].as_bool().unwrap_or(false);
+                let expr = cmd["params"]["expression"].as_str().unwrap_or("").to_string();
+                wire_clone.lock().unwrap().push(cmd);
+
+                let result = match method.as_str() {
+                    "Runtime.evaluate" if !return_by_val => {
+                        let oid = format!("oid-{next_oid}");
+                        next_oid += 1;
+                        json!({ "result": { "type": "object", "subtype": "node", "description": "div", "objectId": oid } })
+                    }
+                    "Runtime.evaluate" => {
+                        if expr.contains("__pr_last_nodes") || expr.contains("extract") || expr.contains("maxBadges") || expr.len() > 64 {
+                            let elems: Vec<Value> = (0..10)
+                                .map(|i| {
+                                    json!({
+                                        "role": "button",
+                                        "name": format!("Btn {i}"),
+                                        "value": null,
+                                        "placeholder": null,
+                                        "disabled": false,
+                                        "checked": null,
+                                        "x": 0.0,
+                                        "y": 0.0,
+                                        "width": 50.0,
+                                        "height": 20.0,
+                                        "fallback_css": format!("#b{i}"),
+                                        "backend_node_id": null
+                                    })
+                                })
+                                .collect();
+                            json!({ "result": { "type": "object", "value": elems } })
+                        } else {
+                            json!({ "result": { "type": "undefined" } })
+                        }
+                    }
+                    "Runtime.callFunctionOn" if !return_by_val => {
+                        let oid = format!("oid-{next_oid}");
+                        next_oid += 1;
+                        json!({ "result": { "type": "object", "objectId": oid } })
+                    }
+                    "Runtime.getProperties" => {
+                        let props: Vec<Value> = (0..10)
+                            .map(|i| {
+                                json!({
+                                    "name": i.to_string(),
+                                    "enumerable": true,
+                                    "value": { "type": "object", "subtype": "node", "objectId": format!("el-{i}") }
+                                })
+                            })
+                            .collect();
+                        json!({ "result": props })
+                    }
+                    _ => json!({}),
+                };
+                let _ = msg_tx.send(json!({ "id": id, "sessionId": sid, "result": result }));
+            }
+        });
+
+        let mut st = PageTelemetryState::new();
+        st.init_main_frame("main-t".into(), "main-s".into());
+        st.oopif_sessions
+            .insert("oopif-s".to_string(), "frame-sub".to_string());
+        st.frame_tree.insert(
+            "frame-sub".to_string(),
+            TrackedFrame {
+                frame_id: "frame-sub".to_string(),
+                parent_frame_id: Some("main-t".to_string()),
+                name: String::new(),
+                url: "https://sub.test/".to_string(),
+                cdp_session_id: "oopif-s".to_string(),
+                execution_context_id: Some(7),
+                loader_id: None,
+                attached_emitted: true,
+                order: 1,
+            },
+        );
+        let page = make_test_page(&conn, "main-t", "main-s", Arc::new(Mutex::new(st)));
+
+        // Allocate 20 handles on `main-s` and 10 handles on `oopif-s`.
+        let mut first_hid = String::new();
+        for i in 0..20 {
+            let v = page
+                .eval_handle("document.body", &[], false, false, None, Some(2000))
+                .await
+                .unwrap();
+            if i == 0 {
+                first_hid = v["handle_id"].as_str().unwrap().to_string();
+            }
+        }
+        page.call_on_handle(&first_hid, "function() { return this; }", &[], false, false, Some(2000))
+            .await
+            .unwrap();
+        for _ in 0..10 {
+            page.eval_handle("document.body", &[], false, false, Some("frame-sub"), Some(2000))
+                .await
+                .unwrap();
+        }
+
+        wire_log.lock().unwrap().clear();
+        page.release_all_handles().await;
+
+        {
+            let log = wire_log.lock().unwrap();
+            let individual_releases = log
+                .iter()
+                .filter(|c| c["method"].as_str() == Some("Runtime.releaseObject"))
+                .count();
+            assert_eq!(
+                individual_releases, 0,
+                "release_all_handles must not emit serial Runtime.releaseObject calls"
+            );
+            let group_releases: Vec<(&str, &str)> = log
+                .iter()
+                .filter(|c| c["method"].as_str() == Some("Runtime.releaseObjectGroup"))
+                .map(|c| {
+                    (
+                        c["sessionId"].as_str().unwrap_or(""),
+                        c["params"]["objectGroup"].as_str().unwrap_or(""),
+                    )
+                })
+                .collect();
+            assert_eq!(group_releases.len(), 2, "expected 1 releaseObjectGroup per session");
+            assert!(group_releases.contains(&("main-s", PLAYRIGHT_REFS_OBJECT_GROUP)));
+            assert!(group_releases.contains(&("oopif-s", PLAYRIGHT_REFS_OBJECT_GROUP)));
+        }
+
+        // Now verify `extract_interactive` pipelines all 10 `DOM.describeNode` calls in one burst
+        // and cleans up with 1 `Runtime.releaseObjectGroup` call.
+        wire_log.lock().unwrap().clear();
+        let extracted = page.extract_interactive(false, 20).await.unwrap();
+        assert_eq!(extracted.len(), 10);
+        assert!(extracted.iter().all(|e| e.backend_node_id.is_some()));
+        assert!(
+            max_inflight_describe.load(Ordering::Relaxed) >= 5,
+            "expected pipelined DOM.describeNode burst, max concurrent seen = {}",
+            max_inflight_describe.load(Ordering::Relaxed)
+        );
+        {
+            let log = wire_log.lock().unwrap();
+            assert_eq!(
+                log.iter()
+                    .filter(|c| c["method"].as_str() == Some("Runtime.releaseObject"))
+                    .count(),
+                0
+            );
+            let interactive_groups: Vec<&str> = log
+                .iter()
+                .filter(|c| c["method"].as_str() == Some("Runtime.releaseObjectGroup"))
+                .filter_map(|c| c["params"]["objectGroup"].as_str())
+                .collect();
+            assert_eq!(interactive_groups, vec![PLAYRIGHT_INTERACTIVE_OBJECT_GROUP]);
+        }
     }
 }
