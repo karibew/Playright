@@ -117,23 +117,95 @@ final class ShmRing {
         }
         ctx.draw(cgImage, in: rect)
         if omitBackground {
-            // CGContext only supports premultiplied alpha; unpremultiply semi-transparent
-            // pixels in-place so the RGBA8 SHM buffer carries straight alpha for PNG encoding.
-            let bytes = slot.ptr.assumingMemoryBound(to: UInt8.self)
-            let count = w * h * 4
-            var i = 0
-            while i < count {
-                let a = bytes[i + 3]
-                if a > 0 && a < 255 {
-                    let ai = Int(a)
-                    bytes[i] = UInt8(min(255, (Int(bytes[i]) * 255 + ai / 2) / ai))
-                    bytes[i + 1] = UInt8(min(255, (Int(bytes[i + 1]) * 255 + ai / 2) / ai))
-                    bytes[i + 2] = UInt8(min(255, (Int(bytes[i + 2]) * 255 + ai / 2) / ai))
-                }
-                i += 4
-            }
+            Self.unpremultiplyRgbaInPlace(slot.ptr, pixelCount: w * h)
         }
         return (slotIdx, slot.name, w, h, stride)
+    }
+
+    /// Stitch vertically tiled snapshots into a single POSIX SHM slot without resizing the host
+    /// `WKWebView` / `NSWindow`. Each tile provides its CSS Y offset from the top of the document,
+    /// its CSS height, and the captured `CGImage`.
+    func writeTiledCGImages(
+        _ tiles: [(cssY: Int, cssHeight: Int, image: CGImage)],
+        totalCssWidth: Int,
+        totalCssHeight: Int,
+        dpr: Double,
+        slotIdx requestedSlot: Int?,
+        omitBackground: Bool = false
+    ) throws -> (Int, String, Int, Int, Int) {
+        guard !slots.isEmpty else {
+            throw NSError(domain: "ShmRing", code: 1, userInfo: [NSLocalizedDescriptionKey: "shm ring uninitialized"])
+        }
+        let slotIdx: Int
+        if let req = requestedSlot, req >= 0, req < slots.count {
+            slotIdx = req
+        } else {
+            slotIdx = cursor
+            cursor = (cursor + 1) % slots.count
+        }
+        let slot = slots[slotIdx]
+
+        let w = max(1, Int((Double(totalCssWidth) * dpr).rounded()))
+        var h = max(1, Int((Double(totalCssHeight) * dpr).rounded()))
+        if w * h * 4 > kShmSlotBytes {
+            h = max(1, kShmSlotBytes / (w * 4))
+        }
+        let stride = w * 4
+        let bitmapInfo = CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue
+
+        guard let ctx = CGContext(
+            data: slot.ptr,
+            width: w,
+            height: h,
+            bitsPerComponent: 8,
+            bytesPerRow: stride,
+            space: srgbSpace,
+            bitmapInfo: bitmapInfo
+        ) else {
+            throw NSError(domain: "ShmRing", code: 2, userInfo: [NSLocalizedDescriptionKey: "CGContext creation failed"])
+        }
+
+        ctx.interpolationQuality = .high
+        let fullRect = CGRect(x: 0, y: 0, width: w, height: h)
+        if omitBackground {
+            ctx.clear(fullRect)
+        } else {
+            ctx.setFillColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 1.0)
+            ctx.fill(fullRect)
+        }
+
+        for tile in tiles {
+            let topPx = Int((Double(tile.cssY) * dpr).rounded())
+            let botPx = min(h, Int((Double(tile.cssY + tile.cssHeight) * dpr).rounded()))
+            let tilePxH = botPx - topPx
+            guard tilePxH > 0, topPx < h else { continue }
+            // CGContext origin is bottom-left; document row 0 sits at y = h.
+            let cgY = h - botPx
+            ctx.draw(tile.image, in: CGRect(x: 0, y: cgY, width: w, height: tilePxH))
+        }
+
+        if omitBackground {
+            Self.unpremultiplyRgbaInPlace(slot.ptr, pixelCount: w * h)
+        }
+        return (slotIdx, slot.name, w, h, stride)
+    }
+
+    private static func unpremultiplyRgbaInPlace(_ ptr: UnsafeMutableRawPointer, pixelCount: Int) {
+        // CGContext only supports premultiplied alpha; unpremultiply semi-transparent
+        // pixels in-place so the RGBA8 SHM buffer carries straight alpha for PNG encoding.
+        let bytes = ptr.assumingMemoryBound(to: UInt8.self)
+        let count = pixelCount * 4
+        var i = 0
+        while i < count {
+            let a = bytes[i + 3]
+            if a > 0 && a < 255 {
+                let ai = Int(a)
+                bytes[i] = UInt8(min(255, (Int(bytes[i]) * 255 + ai / 2) / ai))
+                bytes[i + 1] = UInt8(min(255, (Int(bytes[i + 1]) * 255 + ai / 2) / ai))
+                bytes[i + 2] = UInt8(min(255, (Int(bytes[i + 2]) * 255 + ai / 2) / ai))
+            }
+            i += 4
+        }
     }
 }
 
@@ -3916,11 +3988,12 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
         let baseH = viewportHeight
         let dpr = deviceScaleFactor
 
-        let captureRect = { (capH: Int, onDone: (@MainActor () -> Void)?) in
-            let maxCssH = min(capH, max(baseH, Int(Double(kShmSlotBytes / (Int(Double(baseW) * dpr) * 4)) / dpr)))
+        let captureSingle = { (capH: Int, onDone: (@MainActor () -> Void)?) in
+            let pixelW = max(1, Int((Double(baseW) * dpr).rounded()))
+            let maxCssH = min(capH, max(baseH, Int(Double(kShmSlotBytes / (pixelW * 4)) / dpr)))
             let snapshotCfg = WKSnapshotConfiguration()
             snapshotCfg.rect = CGRect(x: 0, y: 0, width: baseW, height: maxCssH)
-            snapshotCfg.snapshotWidth = NSNumber(value: Int((Double(baseW) * dpr).rounded()))
+            snapshotCfg.snapshotWidth = NSNumber(value: pixelW)
             snapshotCfg.afterScreenUpdates = true
 
             let prevDrawsBackground: Bool?
@@ -3947,7 +4020,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
                     completion(.failure(NSError(domain: "WebKitPage", code: 6, userInfo: [NSLocalizedDescriptionKey: "empty snapshot CGImage"])))
                     return
                 }
-                let tw = Int((Double(baseW) * dpr).rounded())
+                let tw = pixelW
                 let th = Int((Double(maxCssH) * dpr).rounded())
                 do {
                     let (actualSlot, shmName, w, h, stride) = try ring.writeCGImage(
@@ -3972,37 +4045,153 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
             }
         }
 
-        if fullPage {
-            webView.evaluateJavaScript(
-                "Math.max(document.documentElement?.scrollHeight || 0, document.body?.scrollHeight || 0, window.innerHeight || 0)",
-                in: nil,
-                in: playrightWorld
-            ) { res in
-                let scrollH = (try? res.get() as? NSNumber)?.intValue ?? baseH
-                let targetH = max(baseH, scrollH)
-                let resized = targetH > baseH
-                if resized {
-                    self.webView.frame = NSRect(x: 0, y: 0, width: baseW, height: targetH)
-                    self.window.setContentSize(NSSize(width: baseW, height: targetH))
-                    self.webView.layoutSubtreeIfNeeded()
+        guard fullPage else {
+            captureSingle(baseH, nil)
+            return
+        }
+
+        // Query document scrollHeight and current scroll offsets without resizing webView.frame
+        // or window content size (avoiding spurious resize/ResizeObserver events and 100vh stretching).
+        let metricsJs = """
+        [
+            Math.max(document.documentElement?.scrollHeight || 0, document.body?.scrollHeight || 0, window.innerHeight || 0),
+            window.scrollX || window.pageXOffset || 0,
+            window.scrollY || window.pageYOffset || 0
+        ]
+        """
+        webView.evaluateJavaScript(metricsJs, in: nil, in: playrightWorld) { [weak self] res in
+            guard let self = self, !self.isDisposed else {
+                completion(.failure(NSError(domain: "WebKitPage", code: 7, userInfo: [NSLocalizedDescriptionKey: "page disposed during fullPage capture"])))
+                return
+            }
+            let arr = (try? res.get() as? [NSNumber]) ?? []
+            let scrollH = arr.count >= 1 ? arr[0].intValue : baseH
+            let origScrollX = arr.count >= 2 ? arr[1].doubleValue : 0
+            let origScrollY = arr.count >= 3 ? arr[2].doubleValue : 0
+
+            let pixelW = max(1, Int((Double(baseW) * dpr).rounded()))
+            let maxPixelH = max(1, kShmSlotBytes / (pixelW * 4))
+            let targetH = max(baseH, scrollH)
+            let maxCssH = min(targetH, max(baseH, Int(Double(maxPixelH) / dpr)))
+
+            if maxCssH <= baseH {
+                captureSingle(maxCssH, nil)
+                return
+            }
+
+            let prevDrawsBackground: Bool?
+            if omitBackground {
+                prevDrawsBackground = (self.webView.value(forKey: "drawsBackground") as? Bool) ?? true
+                self.webView.setValue(false, forKey: "drawsBackground")
+            } else {
+                prevDrawsBackground = nil
+            }
+
+            var tiles: [(cssY: Int, cssHeight: Int, image: CGImage)] = []
+            let restoreAndFinish: @MainActor (Result<[String: Any], Error>) -> Void = { result in
+                if let prev = prevDrawsBackground {
+                    self.webView.setValue(prev, forKey: "drawsBackground")
                 }
-                captureRect(targetH) {
-                    if resized {
-                        self.webView.frame = NSRect(x: 0, y: 0, width: baseW, height: baseH)
-                        self.window.setContentSize(NSSize(width: baseW, height: baseH))
+                if !self.isDisposed {
+                    self.webView.evaluateJavaScript(
+                        "window.scrollTo(\(origScrollX), \(origScrollY))",
+                        in: nil,
+                        in: self.playrightWorld
+                    ) { _ in
+                        completion(result)
+                    }
+                } else {
+                    completion(result)
+                }
+            }
+
+            @MainActor func captureTile(atY y: Int) {
+                if self.isDisposed {
+                    restoreAndFinish(.failure(NSError(domain: "WebKitPage", code: 7, userInfo: [NSLocalizedDescriptionKey: "page disposed during fullPage capture"])))
+                    return
+                }
+                if y >= maxCssH {
+                    do {
+                        let (actualSlot, shmName, w, h, stride) = try ring.writeTiledCGImages(
+                            tiles,
+                            totalCssWidth: baseW,
+                            totalCssHeight: maxCssH,
+                            dpr: dpr,
+                            slotIdx: slotIdx,
+                            omitBackground: omitBackground
+                        )
+                        restoreAndFinish(.success([
+                            "slot": actualSlot,
+                            "shm_name": shmName,
+                            "width": w,
+                            "height": h,
+                            "stride": stride,
+                            "css_width": baseW,
+                            "css_height": maxCssH
+                        ]))
+                    } catch {
+                        restoreAndFinish(.failure(error))
+                    }
+                    return
+                }
+
+                let tileCssH = min(baseH, maxCssH - y)
+                let scrollJs = """
+                new Promise(resolve => {
+                    window.scrollTo(\(origScrollX), \(y));
+                    requestAnimationFrame(() => resolve(window.scrollY || window.pageYOffset || 0));
+                })
+                """
+                self.webView.callAsyncJavaScript(
+                    scrollJs,
+                    arguments: [:],
+                    in: nil,
+                    in: self.playrightWorld
+                ) { scrollRes in
+                    if self.isDisposed {
+                        restoreAndFinish(.failure(NSError(domain: "WebKitPage", code: 7, userInfo: [NSLocalizedDescriptionKey: "page disposed during fullPage capture"])))
+                        return
+                    }
+                    let actualScrollY = (try? scrollRes.get() as? NSNumber)?.doubleValue ?? Double(y)
+                    // When scrolling near the bottom of the document, window.scrollY clamps to
+                    // (scrollHeight - viewportHeight); offset the snapshot rect inside the viewport
+                    // so the bottom partial tile captures the exact remaining document slice.
+                    let rawOffset = Double(y) - actualScrollY
+                    let viewportOffsetY = max(0.0, min(Double(baseH - tileCssH), rawOffset))
+
+                    let snapshotCfg = WKSnapshotConfiguration()
+                    snapshotCfg.rect = CGRect(x: 0, y: viewportOffsetY, width: Double(baseW), height: Double(tileCssH))
+                    snapshotCfg.snapshotWidth = NSNumber(value: pixelW)
+                    snapshotCfg.afterScreenUpdates = true
+
+                    self.webView.takeSnapshot(with: snapshotCfg) { image, error in
+                        if let error = error {
+                            restoreAndFinish(.failure(error))
+                            return
+                        }
+                        guard let image = image,
+                              let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
+                            restoreAndFinish(.failure(NSError(domain: "WebKitPage", code: 6, userInfo: [NSLocalizedDescriptionKey: "empty tiled snapshot CGImage"])))
+                            return
+                        }
+                        tiles.append((cssY: y, cssHeight: tileCssH, image: cgImage))
+                        captureTile(atY: y + tileCssH)
                     }
                 }
             }
-        } else {
-            captureRect(baseH, nil)
+
+            captureTile(atY: 0)
         }
     }
 }
 
 // MARK: - Key Mapping
 
+private let kVK_UnknownKeyCode: UInt16 = 0xFFFF
+
 private func mapMacKey(_ token: String) -> (UInt16, String, String) {
     switch token {
+    // Control & navigation keys
     case "Enter", "Return": return (UInt16(kVK_Return), "\r", "\r")
     case "Tab": return (UInt16(kVK_Tab), "\t", "\t")
     case "Escape", "Esc": return (UInt16(kVK_Escape), "\u{1b}", "\u{1b}")
@@ -4017,8 +4206,89 @@ private func mapMacKey(_ token: String) -> (UInt16, String, String) {
     case "End": return (UInt16(kVK_End), "\u{F72B}", "\u{F72B}")
     case "PageUp": return (UInt16(kVK_PageUp), "\u{F72C}", "\u{F72C}")
     case "PageDown": return (UInt16(kVK_PageDown), "\u{F72D}", "\u{F72D}")
+    case "Insert", "Help": return (UInt16(kVK_Help), "\u{F727}", "\u{F727}")
+    case "ContextMenu": return (0x6E, "", "")
+    case "CapsLock": return (UInt16(kVK_CapsLock), "", "")
+    case "Clear": return (UInt16(kVK_ANSI_KeypadClear), "\u{F739}", "\u{F739}")
+
+    // Function keys (F1-F20)
+    case "F1": return (UInt16(kVK_F1), "\u{F704}", "\u{F704}")
+    case "F2": return (UInt16(kVK_F2), "\u{F705}", "\u{F705}")
+    case "F3": return (UInt16(kVK_F3), "\u{F706}", "\u{F706}")
+    case "F4": return (UInt16(kVK_F4), "\u{F707}", "\u{F707}")
+    case "F5": return (UInt16(kVK_F5), "\u{F708}", "\u{F708}")
+    case "F6": return (UInt16(kVK_F6), "\u{F709}", "\u{F709}")
+    case "F7": return (UInt16(kVK_F7), "\u{F70A}", "\u{F70A}")
+    case "F8": return (UInt16(kVK_F8), "\u{F70B}", "\u{F70B}")
+    case "F9": return (UInt16(kVK_F9), "\u{F70C}", "\u{F70C}")
+    case "F10": return (UInt16(kVK_F10), "\u{F70D}", "\u{F70D}")
+    case "F11": return (UInt16(kVK_F11), "\u{F70E}", "\u{F70E}")
+    case "F12": return (UInt16(kVK_F12), "\u{F70F}", "\u{F70F}")
+    case "F13": return (UInt16(kVK_F13), "\u{F710}", "\u{F710}")
+    case "F14": return (UInt16(kVK_F14), "\u{F711}", "\u{F711}")
+    case "F15": return (UInt16(kVK_F15), "\u{F712}", "\u{F712}")
+    case "F16": return (UInt16(kVK_F16), "\u{F713}", "\u{F713}")
+    case "F17": return (UInt16(kVK_F17), "\u{F714}", "\u{F714}")
+    case "F18": return (UInt16(kVK_F18), "\u{F715}", "\u{F715}")
+    case "F19": return (UInt16(kVK_F19), "\u{F716}", "\u{F716}")
+    case "F20": return (UInt16(kVK_F20), "\u{F717}", "\u{F717}")
+
+    // Numpad keys
+    case "Numpad0": return (UInt16(kVK_ANSI_Keypad0), "0", "0")
+    case "Numpad1": return (UInt16(kVK_ANSI_Keypad1), "1", "1")
+    case "Numpad2": return (UInt16(kVK_ANSI_Keypad2), "2", "2")
+    case "Numpad3": return (UInt16(kVK_ANSI_Keypad3), "3", "3")
+    case "Numpad4": return (UInt16(kVK_ANSI_Keypad4), "4", "4")
+    case "Numpad5": return (UInt16(kVK_ANSI_Keypad5), "5", "5")
+    case "Numpad6": return (UInt16(kVK_ANSI_Keypad6), "6", "6")
+    case "Numpad7": return (UInt16(kVK_ANSI_Keypad7), "7", "7")
+    case "Numpad8": return (UInt16(kVK_ANSI_Keypad8), "8", "8")
+    case "Numpad9": return (UInt16(kVK_ANSI_Keypad9), "9", "9")
+    case "NumpadAdd": return (UInt16(kVK_ANSI_KeypadPlus), "+", "+")
+    case "NumpadSubtract": return (UInt16(kVK_ANSI_KeypadMinus), "-", "-")
+    case "NumpadMultiply": return (UInt16(kVK_ANSI_KeypadMultiply), "*", "*")
+    case "NumpadDivide": return (UInt16(kVK_ANSI_KeypadDivide), "/", "/")
+    case "NumpadDecimal": return (UInt16(kVK_ANSI_KeypadDecimal), ".", ".")
+    case "NumpadEnter": return (UInt16(kVK_ANSI_KeypadEnter), "\r", "\r")
+    case "NumpadEqual": return (UInt16(kVK_ANSI_KeypadEquals), "=", "=")
+
+    // DOM code aliases for US-QWERTY punctuation & alphanumeric keys
+    case "Minus": return (UInt16(kVK_ANSI_Minus), "-", "-")
+    case "Equal": return (UInt16(kVK_ANSI_Equal), "=", "=")
+    case "BracketLeft": return (UInt16(kVK_ANSI_LeftBracket), "[", "[")
+    case "BracketRight": return (UInt16(kVK_ANSI_RightBracket), "]", "]")
+    case "Backslash": return (UInt16(kVK_ANSI_Backslash), "\\", "\\")
+    case "Semicolon": return (UInt16(kVK_ANSI_Semicolon), ";", ";")
+    case "Quote": return (UInt16(kVK_ANSI_Quote), "'", "'")
+    case "Backquote": return (UInt16(kVK_ANSI_Grave), "`", "`")
+    case "Comma": return (UInt16(kVK_ANSI_Comma), ",", ",")
+    case "Period": return (UInt16(kVK_ANSI_Period), ".", ".")
+    case "Slash": return (UInt16(kVK_ANSI_Slash), "/", "/")
+
+    // Shifted US-QWERTY punctuation (preserves physical keyCode & unshifted base char)
+    case "!": return (UInt16(kVK_ANSI_1), "!", "1")
+    case "@": return (UInt16(kVK_ANSI_2), "@", "2")
+    case "#": return (UInt16(kVK_ANSI_3), "#", "3")
+    case "$": return (UInt16(kVK_ANSI_4), "$", "4")
+    case "%": return (UInt16(kVK_ANSI_5), "%", "5")
+    case "^": return (UInt16(kVK_ANSI_6), "^", "6")
+    case "&": return (UInt16(kVK_ANSI_7), "&", "7")
+    case "*": return (UInt16(kVK_ANSI_8), "*", "8")
+    case "(": return (UInt16(kVK_ANSI_9), "(", "9")
+    case ")": return (UInt16(kVK_ANSI_0), ")", "0")
+    case "_": return (UInt16(kVK_ANSI_Minus), "_", "-")
+    case "+": return (UInt16(kVK_ANSI_Equal), "+", "=")
+    case "{": return (UInt16(kVK_ANSI_LeftBracket), "{", "[")
+    case "}": return (UInt16(kVK_ANSI_RightBracket), "}", "]")
+    case "|": return (UInt16(kVK_ANSI_Backslash), "|", "\\")
+    case ":": return (UInt16(kVK_ANSI_Semicolon), ":", ";")
+    case "\"": return (UInt16(kVK_ANSI_Quote), "\"", "'")
+    case "<": return (UInt16(kVK_ANSI_Comma), "<", ",")
+    case ">": return (UInt16(kVK_ANSI_Period), ">", ".")
+    case "?": return (UInt16(kVK_ANSI_Slash), "?", "/")
+    case "~": return (UInt16(kVK_ANSI_Grave), "~", "`")
+
     default:
-        let lower = token.lowercased()
         let codeMap: [String: UInt16] = [
             "a": UInt16(kVK_ANSI_A), "b": UInt16(kVK_ANSI_B), "c": UInt16(kVK_ANSI_C),
             "d": UInt16(kVK_ANSI_D), "e": UInt16(kVK_ANSI_E), "f": UInt16(kVK_ANSI_F),
@@ -4032,10 +4302,30 @@ private func mapMacKey(_ token: String) -> (UInt16, String, String) {
             "0": UInt16(kVK_ANSI_0), "1": UInt16(kVK_ANSI_1), "2": UInt16(kVK_ANSI_2),
             "3": UInt16(kVK_ANSI_3), "4": UInt16(kVK_ANSI_4), "5": UInt16(kVK_ANSI_5),
             "6": UInt16(kVK_ANSI_6), "7": UInt16(kVK_ANSI_7), "8": UInt16(kVK_ANSI_8),
-            "9": UInt16(kVK_ANSI_9), "/": UInt16(kVK_ANSI_Slash), "-": UInt16(kVK_ANSI_Minus),
-            "=": UInt16(kVK_ANSI_Equal), ".": UInt16(kVK_ANSI_Period), ",": UInt16(kVK_ANSI_Comma)
+            "9": UInt16(kVK_ANSI_9),
+            "-": UInt16(kVK_ANSI_Minus), "=": UInt16(kVK_ANSI_Equal),
+            "[": UInt16(kVK_ANSI_LeftBracket), "]": UInt16(kVK_ANSI_RightBracket),
+            "\\": UInt16(kVK_ANSI_Backslash), ";": UInt16(kVK_ANSI_Semicolon),
+            "'": UInt16(kVK_ANSI_Quote), "`": UInt16(kVK_ANSI_Grave),
+            ",": UInt16(kVK_ANSI_Comma), ".": UInt16(kVK_ANSI_Period),
+            "/": UInt16(kVK_ANSI_Slash)
         ]
-        return (codeMap[lower] ?? 0, token, lower)
+        // Support DOM KeyA-KeyZ and Digit0-Digit9 codes (e.g. "KeyA" -> 'a', "Digit5" -> '5').
+        if token.count == 4 && token.hasPrefix("Key") {
+            let ch = String(token.dropFirst(3)).lowercased()
+            if let code = codeMap[ch] {
+                return (code, ch, ch)
+            }
+        }
+        if token.count == 6 && token.hasPrefix("Digit") {
+            let ch = String(token.dropFirst(5))
+            if let code = codeMap[ch] {
+                return (code, ch, ch)
+            }
+        }
+        let lower = token.lowercased()
+        // Never fall back to 0x00 (kVK_ANSI_A); use 0xFFFF so unmapped keys cannot alias Cmd+A.
+        return (codeMap[lower] ?? kVK_UnknownKeyCode, token, lower)
     }
 }
 
@@ -4090,15 +4380,29 @@ private func encodeJsonString(_ value: Any) -> String? {
 // MARK: - Thread-Safe Client Connection Wrapper
 
 final class ClientConnection: @unchecked Sendable {
-    private let lock = NSLock()
-    private var fd: Int32
-    private var closed = false
+    private let stateLock = NSLock()
+    private let writeQueue = DispatchQueue(label: "com.playright.webkit.uds-writer", qos: .userInitiated)
+    private var rawFd: Int32
+    private var closing = false
+    private var closeScheduled = false
 
     init(fd: Int32) {
-        self.fd = fd
+        self.rawFd = fd
+    }
+
+    deinit {
+        if rawFd >= 0 {
+            Darwin.close(rawFd)
+            rawFd = -1
+        }
     }
 
     func sendFrame(_ data: Data) {
+        stateLock.lock()
+        let isClosed = closing || rawFd < 0
+        stateLock.unlock()
+        if isClosed { return }
+
         let len = UInt32(data.count)
         var framed = Data(capacity: 4 + data.count)
         framed.append(UInt8((len >> 24) & 0xff))
@@ -4107,30 +4411,104 @@ final class ClientConnection: @unchecked Sendable {
         framed.append(UInt8(len & 0xff))
         framed.append(data)
 
-        lock.lock()
-        defer { lock.unlock() }
-        if closed || fd < 0 { return }
+        // Dispatch onto the dedicated serial write queue so @MainActor never blocks on Darwin.write
+        // and frames are emitted strictly in order without interleaving.
+        writeQueue.async { [self] in
+            self.writeAllOnQueue(framed)
+        }
+    }
+
+    private func writeAllOnQueue(_ framed: Data) {
+        stateLock.lock()
+        let fd = rawFd
+        let isClosing = closing
+        stateLock.unlock()
+        if isClosing || fd < 0 { return }
+
+        var writeFailed = false
         framed.withUnsafeBytes { raw in
             guard let base = raw.baseAddress else { return }
             var sent = 0
             while sent < framed.count {
+                stateLock.lock()
+                let stop = closing || rawFd < 0
+                stateLock.unlock()
+                if stop { return }
+
                 let n = Darwin.write(fd, base.advanced(by: sent), framed.count - sent)
-                if n <= 0 {
-                    if n < 0 && errno == EINTR { continue }
-                    break
+                if n > 0 {
+                    sent += n
+                    continue
                 }
-                sent += n
+                if n < 0 {
+                    let err = errno
+                    if err == EINTR {
+                        continue
+                    }
+                    if err == EAGAIN || err == EWOULDBLOCK {
+                        var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+                        let prc = Darwin.poll(&pfd, 1, 1000)
+                        if prc < 0 {
+                            if errno == EINTR { continue }
+                            writeFailed = true
+                            break
+                        }
+                        if prc > 0 && (pfd.revents & Int16(POLLERR | POLLHUP | POLLNVAL)) != 0 {
+                            writeFailed = true
+                            break
+                        }
+                        continue
+                    }
+                }
+                writeFailed = true
+                break
+            }
+        }
+
+        // On fatal write error (including partial-frame failure), mark closing and shut down the
+        // socket so no subsequent frame can corrupt the stream and the reader loop exits promptly
+        // to invoke closeOnce() for the final Darwin.close(fd).
+        if writeFailed {
+            let fdToShutdown: Int32
+            stateLock.lock()
+            closing = true
+            fdToShutdown = rawFd
+            stateLock.unlock()
+            if fdToShutdown >= 0 {
+                Darwin.shutdown(fdToShutdown, SHUT_RDWR)
             }
         }
     }
 
     func closeOnce() {
-        lock.lock()
-        defer { lock.unlock() }
-        if !closed && fd >= 0 {
-            Darwin.close(fd)
-            fd = -1
-            closed = true
+        let fdToShutdown: Int32
+        stateLock.lock()
+        if closeScheduled {
+            stateLock.unlock()
+            return
+        }
+        closeScheduled = true
+        let needShutdown = !closing
+        closing = true
+        fdToShutdown = needShutdown ? rawFd : -1
+        stateLock.unlock()
+
+        if fdToShutdown >= 0 {
+            Darwin.shutdown(fdToShutdown, SHUT_RDWR)
+        }
+        writeQueue.async { [self] in
+            self.finishCloseOnQueue()
+        }
+    }
+
+    private func finishCloseOnQueue() {
+        stateLock.lock()
+        let fdToClose = rawFd
+        rawFd = -1
+        closing = true
+        stateLock.unlock()
+        if fdToClose >= 0 {
+            Darwin.close(fdToClose)
         }
     }
 }

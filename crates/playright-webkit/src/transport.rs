@@ -52,6 +52,94 @@ pub struct PageEventDispatch {
 
 type PendingRpcMap = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>;
 
+const READ_BUF_SHRINK_THRESHOLD: usize = 1024 * 1024;
+const READ_BUF_SHRUNK_CAPACITY: usize = 64 * 1024;
+
+fn shrink_read_buf_if_oversized(buf: &mut Vec<u8>) {
+    if buf.capacity() > READ_BUF_SHRINK_THRESHOLD {
+        *buf = Vec::with_capacity(READ_BUF_SHRUNK_CAPACITY);
+    }
+}
+
+async fn fail_all_pending(alive: &AtomicBool, pending: &PendingRpcMap) {
+    alive.store(false, Ordering::SeqCst);
+    pending.lock().await.clear();
+}
+
+fn spawn_io_tasks(
+    stream: UnixStream,
+    alive: Arc<AtomicBool>,
+    pending: PendingRpcMap,
+    page_sinks: Arc<Mutex<HashMap<String, PageEventDispatch>>>,
+) -> mpsc::UnboundedSender<Vec<u8>> {
+    let (mut rd, mut wr) = stream.into_split();
+    let (writer_tx, mut writer_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+
+    let write_alive = Arc::clone(&alive);
+    let write_pending = Arc::clone(&pending);
+    tokio::spawn(async move {
+        while let Some(frame) = writer_rx.recv().await {
+            let len = (frame.len() as u32).to_be_bytes();
+            if wr.write_all(&len).await.is_err() || wr.write_all(&frame).await.is_err() {
+                break;
+            }
+        }
+        fail_all_pending(&write_alive, &write_pending).await;
+    });
+
+    let read_alive = Arc::clone(&alive);
+    let read_pending = Arc::clone(&pending);
+    let read_sinks = Arc::clone(&page_sinks);
+    tokio::spawn(async move {
+        let mut buf = Vec::with_capacity(READ_BUF_SHRUNK_CAPACITY);
+        loop {
+            let mut hdr = [0u8; 4];
+            if rd.read_exact(&mut hdr).await.is_err() {
+                break;
+            }
+            let len = u32::from_be_bytes(hdr) as usize;
+            if len == 0 || len > 64 * 1024 * 1024 {
+                break;
+            }
+            buf.resize(len, 0);
+            if rd.read_exact(&mut buf[..len]).await.is_err() {
+                break;
+            }
+            let parsed = serde_json::from_slice::<Value>(&buf[..len]);
+            shrink_read_buf_if_oversized(&mut buf);
+            let Ok(val) = parsed else {
+                continue;
+            };
+            let id = val["id"].as_u64().unwrap_or(0);
+            if id > 0 {
+                let tx_opt = { read_pending.lock().await.remove(&id) };
+                if let Some(tx) = tx_opt {
+                    if val["ok"].as_bool().unwrap_or(false) {
+                        let _ = tx.send(Ok(val["result"].clone()));
+                    } else {
+                        let msg = val["error"]
+                            .as_str()
+                            .unwrap_or("unknown WebKit helper error")
+                            .to_string();
+                        let _ = tx.send(Err(msg));
+                    }
+                }
+            } else if let Some(ev_name) = val["event"].as_str() {
+                let page_id = val["page_id"].as_str().unwrap_or("");
+                let payload = &val["payload"];
+                let sink_opt = { read_sinks.lock().await.get(page_id).cloned() };
+                if let Some(sink) = sink_opt {
+                    dispatch_push_event(&sink, ev_name, payload).await;
+                }
+            }
+        }
+
+        fail_all_pending(&read_alive, &read_pending).await;
+    });
+
+    writer_tx
+}
+
 pub struct WebKitTransport {
     pid: u32,
     socket_path: PathBuf,
@@ -150,72 +238,16 @@ impl WebKitTransport {
             tokio::time::sleep(Duration::from_millis(8)).await;
         };
 
-        let (mut rd, mut wr) = stream.into_split();
-        let (writer_tx, mut writer_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let alive = Arc::new(AtomicBool::new(true));
         let pending: PendingRpcMap = Arc::new(Mutex::new(HashMap::new()));
         let page_sinks: Arc<Mutex<HashMap<String, PageEventDispatch>>> =
             Arc::new(Mutex::new(HashMap::new()));
-
-        let write_alive = Arc::clone(&alive);
-        tokio::spawn(async move {
-            while let Some(frame) = writer_rx.recv().await {
-                let len = (frame.len() as u32).to_be_bytes();
-                if wr.write_all(&len).await.is_err() || wr.write_all(&frame).await.is_err() {
-                    write_alive.store(false, Ordering::SeqCst);
-                    break;
-                }
-            }
-        });
-
-        let read_alive = Arc::clone(&alive);
-        let read_pending = Arc::clone(&pending);
-        let read_sinks = Arc::clone(&page_sinks);
-        tokio::spawn(async move {
-            loop {
-                let mut hdr = [0u8; 4];
-                if rd.read_exact(&mut hdr).await.is_err() {
-                    break;
-                }
-                let len = u32::from_be_bytes(hdr) as usize;
-                if len == 0 || len > 64 * 1024 * 1024 {
-                    break;
-                }
-                let mut buf = vec![0u8; len];
-                if rd.read_exact(&mut buf).await.is_err() {
-                    break;
-                }
-                let Ok(val) = serde_json::from_slice::<Value>(&buf) else {
-                    continue;
-                };
-                let id = val["id"].as_u64().unwrap_or(0);
-                if id > 0 {
-                    let tx_opt = { read_pending.lock().await.remove(&id) };
-                    if let Some(tx) = tx_opt {
-                        if val["ok"].as_bool().unwrap_or(false) {
-                            let _ = tx.send(Ok(val["result"].clone()));
-                        } else {
-                            let msg = val["error"]
-                                .as_str()
-                                .unwrap_or("unknown WebKit helper error")
-                                .to_string();
-                            let _ = tx.send(Err(msg));
-                        }
-                    }
-                } else if let Some(ev_name) = val["event"].as_str() {
-                    let page_id = val["page_id"].as_str().unwrap_or("");
-                    let payload = &val["payload"];
-                    let sink_opt = { read_sinks.lock().await.get(page_id).cloned() };
-                    if let Some(sink) = sink_opt {
-                        dispatch_push_event(&sink, ev_name, payload).await;
-                    }
-                }
-            }
-
-            read_alive.store(false, Ordering::SeqCst);
-            let mut pend = read_pending.lock().await;
-            pend.clear();
-        });
+        let writer_tx = spawn_io_tasks(
+            stream,
+            Arc::clone(&alive),
+            Arc::clone(&pending),
+            Arc::clone(&page_sinks),
+        );
 
         let transport = Arc::new(Self {
             pid,
@@ -302,7 +334,13 @@ impl WebKitTransport {
 
         let (tx, rx) = oneshot::channel();
         {
-            self.pending.lock().await.insert(id, tx);
+            let mut pend = self.pending.lock().await;
+            if !self.alive.load(Ordering::SeqCst) {
+                return Err(EngineError::Disconnected(
+                    "playright-webkit helper disconnected".into(),
+                ));
+            }
+            pend.insert(id, tx);
         }
         if self.writer_tx.send(bytes).is_err() {
             self.pending.lock().await.remove(&id);
@@ -343,7 +381,7 @@ impl WebKitTransport {
             )
             .await;
         }
-        self.alive.store(false, Ordering::SeqCst);
+        fail_all_pending(&self.alive, &self.pending).await;
         let mut guard = self.child.lock().await;
         if let Some(mut c) = guard.take() {
             for _ in 0..10 {
@@ -462,5 +500,114 @@ async fn dispatch_push_event(sink: &PageEventDispatch, event: &str, payload: &Va
                 .send(EngineRawEvent::TargetCrashed { reason });
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    impl WebKitTransport {
+        fn from_test_stream(stream: UnixStream) -> Arc<Self> {
+            let alive = Arc::new(AtomicBool::new(true));
+            let pending: PendingRpcMap = Arc::new(Mutex::new(HashMap::new()));
+            let page_sinks: Arc<Mutex<HashMap<String, PageEventDispatch>>> =
+                Arc::new(Mutex::new(HashMap::new()));
+            let writer_tx = spawn_io_tasks(
+                stream,
+                Arc::clone(&alive),
+                Arc::clone(&pending),
+                Arc::clone(&page_sinks),
+            );
+            Arc::new(Self {
+                pid: 0,
+                socket_path: PathBuf::new(),
+                shm_prefix: String::new(),
+                child: Mutex::new(None),
+                alive,
+                next_id: AtomicU64::new(1),
+                writer_tx,
+                pending,
+                page_sinks,
+            })
+        }
+    }
+
+    #[test]
+    fn oversized_read_buffer_shrinks_back_to_64_kib() {
+        let mut small = Vec::with_capacity(READ_BUF_SHRUNK_CAPACITY);
+        small.resize(32 * 1024, 1);
+        let cap_before = small.capacity();
+        shrink_read_buf_if_oversized(&mut small);
+        assert_eq!(small.capacity(), cap_before);
+
+        let mut large = Vec::with_capacity(2 * 1024 * 1024);
+        large.resize(1500 * 1024, 2);
+        assert!(large.capacity() > READ_BUF_SHRINK_THRESHOLD);
+        shrink_read_buf_if_oversized(&mut large);
+        assert_eq!(large.capacity(), READ_BUF_SHRUNK_CAPACITY);
+        assert!(large.is_empty());
+    }
+
+    #[tokio::test]
+    async fn pending_caller_fails_immediately_on_reader_eof() {
+        let (client, server) = UnixStream::pair().expect("UnixStream::pair");
+        let transport = WebKitTransport::from_test_stream(client);
+
+        let started = Instant::now();
+        let call_task = {
+            let t = Arc::clone(&transport);
+            tokio::spawn(async move {
+                t.call_with_timeout("ping", json!({}), Duration::from_secs(30))
+                    .await
+            })
+        };
+
+        // Give the request a moment to enter `pending`, then drop the peer to simulate helper crash.
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        drop(server);
+
+        let res = call_task.await.expect("join call task");
+        let elapsed = started.elapsed();
+        assert!(
+            matches!(res, Err(EngineError::Disconnected(_))),
+            "expected EngineError::Disconnected, got {res:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "caller hung instead of failing immediately on EOF: {elapsed:?}"
+        );
+        assert!(!transport.is_alive());
+    }
+
+    #[tokio::test]
+    async fn pending_caller_fails_immediately_when_writer_fails() {
+        use std::os::fd::AsRawFd as _;
+
+        let (client, server) = UnixStream::pair().expect("UnixStream::pair");
+        // Shut down only the client's write half so wr.write_all fails immediately with EPIPE
+        // while the read half remains open (reader has NOT received EOF).
+        unsafe {
+            libc::shutdown(client.as_raw_fd(), libc::SHUT_WR);
+        }
+        let transport = WebKitTransport::from_test_stream(client);
+
+        let started = Instant::now();
+        let res = transport
+            .call_with_timeout("eval", json!({ "code": "1+1" }), Duration::from_secs(30))
+            .await;
+        let elapsed = started.elapsed();
+
+        assert!(
+            matches!(res, Err(EngineError::Disconnected(_))),
+            "expected EngineError::Disconnected on writer exit, got {res:?}"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "caller hung instead of failing immediately on writer error: {elapsed:?}"
+        );
+        assert!(!transport.is_alive());
+        drop(server);
     }
 }
