@@ -8,125 +8,55 @@
 
 ---
 
-## LOT-01 Post-v0.7.0 Documentation & Policy Reconciliation
-- [x] DOC-1 P1 T0 Backfill v0.7.0 release notes in CHANGELOG.md | order 1
-- [x] DOC-2 P1 T0 Reconcile SECURITY.md supported version policy after maintainer confirmation | order 2
-- [x] DOC-3 P2 T1 Add v0.6.0–v0.7.0 capabilities SVG and README section below line 186 | order 3
+## Shipped Releases (`v0.7.0`–`v1.4.0` & Post-`v1.4.0` Parity Waves 1–4)
 
-- **Status & Classification:** **Complete.** `DOC-1` & `DOC-2` = *Verified discrepancies*; `DOC-3` = *Previously planned enhancement*. (`DOC-4` retired after verifying via `git ls-remote --heads origin` that `refs/heads/main` is the only live remote branch.)
-- **Objective & Outcome:** Eliminate factual drift left after the `v0.7.0` release so `CHANGELOG.md`, `SECURITY.md`, and `README.md` accurately reflect the shipped product.
-- **Required Changes:**
-  - `DOC-1`: Add `## [0.7.0] - 2026-12-15` section to `CHANGELOG.md` summarizing `--impacted` and `playright mock` verified against `crates/playright-cli/src/{impact.rs,mock_cmd.rs}` and `packages/test/src/mock-vault.ts`.
-  - `DOC-2`: Confirm intended security support policy with maintainers (e.g., `Latest 0.7.x` vs. rolling `Latest minor release`), then update `SECURITY.md` lines 5–10 accordingly.
-  - `DOC-3`: Create `docs/assets/v06-v07-capabilities.svg` and add an illustrated section strictly **below line 186** of `README.md` (lines 1–186 are locked).
-- **Relevant Files & Dependencies:** `CHANGELOG.md`, `SECURITY.md`, `README.md` (lines > 186), `docs/assets/v06-v07-capabilities.svg`. No code or SDK dependencies.
-- **Acceptance Criteria:**
-  - `DOC-1`: `CHANGELOG.md` contains an accurate `0.7.0` section matching shipped code.
-  - `DOC-2`: `SECURITY.md` matches the maintainer-confirmed support policy (blocked until policy is confirmed).
-  - `DOC-3`: `README.md` lines 1–186 are byte-for-byte identical to `HEAD`, and the new SVG renders cleanly.
-- **Verification Strategy:**
-  - `diff -u <(git show HEAD:README.md | head -n 186) <(head -n 186 README.md)` exits `0` with empty output.
-  - Scoped `git diff` review; independent review before PR ready.
-- **Execution Boundaries & Risks:** Docs-only; no application code changes, no remote branch operations, no publication without explicit authorization. `DOC-2` is blocked on maintainer confirmation of the support policy.
-- **Parallel Execution:** `DOC-1`, `DOC-2`, and `DOC-3` touch disjoint files and can run in parallel with any feature lot (`LOT-02`–`LOT-04`).
+- [x] **LOT-01 (`v0.8.0`, `#149`)** — Post-v0.7.0 Docs & Policy Reconciliation (`CHANGELOG.md`, rolling minor `SECURITY.md`, `README.md` capabilities below L186).
+- [x] **LOT-02 (`v0.8.0`, `#150`)** — Cross-Viewport & Theme Matrix (`--matrix`, SDK `MatrixCellInfo`, `playright review` `[5] Matrix Grid`).
+- [x] **LOT-03 (`v0.9.0`, `#152`)** — Live Time-Travel Debugger & 1-Click Redacted "Copy Prompt for AI" (`show-trace`, `watch`, `tracing.ts`).
+- [x] **LOT-04 (`v0.9.0`, `#154`)** — Autonomous QA Upgrades (`explore --audit/--engines/--capture-bugs`, `generate --llm`).
+- [x] **LOT-05 (`v0.9.0`)** — `ARCHITECTURE.md` §7 Addendum & `docs/site/` Sync.
+- [x] **`v1.0.0`–`v1.0.1` (`#156`, `#158`)** — General Availability (510/510 dual-engine tests, portable strict `.d.ts`) + Security & Reliability Hardening (`0o600` symlink-safe writes, opaque-origin audits, loopback DNS-rebinding guards, zero-`innerHTML` UIs).
+- [x] **`v1.1.0` (`#160`)** — Unified Regression Diff Engine (`playright compare <base> <head>`).
+- [x] **`v1.2.0` (`#162`)** — Mission Control v2 (`playright watch` live interactive takeover & inspector tabs).
+- [x] **`v1.3.0` (`#164`)** — MCP v2 (23 agent-native tools in `playright mcp` with URL validation & secret redaction).
+- [x] **`v1.4.0` (`#166`)** — Turnkey CI & PR Summary Generator (`playright ci-summary`), `action.yml` v2, and Agent Skill v1.4.
+- [x] **Post-`v1.4.0` Parity Waves 1–4 (`#168`–`#220`, PRs `#171`, `#186`, `#193`, `#194`, `#208`, `#216`, `#221`)** — ~45 Playwright parity & reliability fixes across SDK, CDP, engine, daemon, and runner validated against 13 unmodified upstream open-source E2E suites.
 
 ---
 
-## LOT-02 Cross-Viewport & Theme Matrix (`--matrix` + Visual Review Grid)
-- [x] MTX-1 P1 T2 Add --matrix CLI flag and matrix expansion in test_runner.rs | order 10
-- [x] MTX-2 P1 T2 Propagate viewport, colorScheme, and engine matrix dimensions in SDK worker | after MTX-1 | order 11
-- [x] MTX-3 P1 T3 Add unified matrix comparison grid and keyboard review flow in playright review | after MTX-1, MTX-2 | order 12
-- [x] MTX-4 P1 T2 Add dual-engine integration and visual review matrix tests | after MTX-2, MTX-3 | order 13
+## Active Engineering Tracks (Post-`v1.4.0`, `#222`–`#260`)
 
-- **Status & Classification:** **Complete (PR open).** Approved `v0.8.0` flagship.
-- **Objective & Outcome:** Enable `playright test --matrix` to run `desktop × mobile × dark × light × chromium × webkit` variants in parallel on the warm `playrightd` daemon, and display variant diffs side-by-side in `playright review` for rapid keyboard approval (`a`/`r`/`u`).
-- **Required Changes:**
-  - `MTX-1`: Define matrix flag/spec syntax and defaults (`desktop`/`mobile`, `light`/`dark`, `chromium`/`webkit`) in `crates/playright-cli/src/main.rs` and `crates/playright-cli/src/test_runner.rs`; encode matrix dimensions in snapshot naming and `.playright-visual.json` without collisions.
-  - `MTX-2`: Propagate per-variant viewport, `colorScheme`, and device flags through `packages/test/src/worker.ts` and `packages/test/src/types.ts`, then rebuild and verify `packages/test/dist/`.
-  - `MTX-3`: Add grouped matrix grid view to `crates/playright-cli/src/visual_review.rs` (preserving zero-`innerHTML` CSP hardening, CSRF/Host guards, atomic backups, undo, and `--json` mode).
-  - `MTX-4`: Add unit and dual-engine integration tests in `crates/playright-cli/tests/visual_review.rs` and SDK tests.
-- **Relevant Files & Dependencies:** `crates/playright-cli/src/main.rs`, `crates/playright-cli/src/test_runner.rs`, `crates/playright-cli/src/visual_review.rs`, `packages/test/src/worker.ts`, `packages/test/src/types.ts`, `packages/test/dist/` (shared artifact), `crates/playright-cli/tests/visual_review.rs`.
-- **Acceptance Criteria:**
-  - `MTX-1`: `--matrix` expands variants deterministically, respects daemon `max_workers` and `max_hot_tabs`, and gracefully skips `webkit` on Linux.
-  - `MTX-2`: Workers apply viewport/colorScheme per matrix cell; `packages/test/dist/` passes Bun + Node `stripTypeScriptTypes` fallback and strict `tsc --noEmit`.
-  - `MTX-3`: `playright review` groups matrix variants per test, supports `a`/`r`/`u`/`j`/`k` and `--json`, and preserves CSP/CSRF/symlink containment.
-  - `MTX-4`: Targeted dual-engine tests and final workspace gate pass cleanly.
-- **Verification Strategy:** `nice -n 19 node packages/test/scripts/build.mjs`, `BUN_BIN=/nonexistent node packages/test/scripts/build.mjs && node packages/test/scripts/build.mjs`, strict `tsc --noEmit` on `dist/index.d.ts`, `nice -n 19 cargo clippy -j 2 --workspace --all-targets -- -D warnings` (`-j 1` on Silent-Mac), targeted `cargo test ... --test visual_review -- --test-threads=1`, independent adversarial review, and full workspace suite before PR ready.
-- **Execution Boundaries & Risks:** Requires creating/claiming a GitHub issue (`area:runner`, `area:sdk`) before implementation. Shared writer conflict on `test_runner.rs`, `worker.ts`, and `packages/test/dist/` if run alongside `LOT-03`.
-- **Parallel Execution:** `MTX-3` UI layout can start once `.playright-visual.json` matrix schema is frozen in `MTX-1`. Can run in parallel with `LOT-01`, `LOT-04` (`AQA-2`), and `LOT-05` (serialize Cargo builds).
+### Upstream Playwright Compatibility & Runner/SDK Parity (`ricoloic`)
+- [ ] **COMPAT-1 (`#222`–`#229`)** — Upstream Playwright test-suite compatibility harness (`#222`) plus runner & SDK parity fixes (`#223` unnamed project fixture options, `#224` config-helper suite hook guard, `#225` premature status-0 worker exit detection, `#226`–`#229` worker/automatic fixture lifecycle, suite hook failure reporting, and `testInfo.skip` handling).
 
----
+### Track 1 · Zero-Overhead In-Daemon "Black-Box Flight Recorder" (`antoinerg05`)
+- [ ] **REC-1 (`#231`, sub-issues `#232`–`#234`)** — Bounded per-`HOT`-tab circular flight recorder ring buffer with `ADR-006` secret redaction & hibernation eviction (`#232`), automatic Attempt-0 first-failure `trace.zip` & redacted AI Failure Capsule materialization (`#233`), and memory/redaction/eviction test coverage (`#234`).
 
-## LOT-03 Live Time-Travel Debugger & "Copy Prompt for AI"
-- [x] TTD-1 P1 T2 Extend trace and watch payload with synchronized frame, DOM, console, network, and locator highlight metadata
-- [x] TTD-2 P1 T3 Build frame-by-frame scrubber UI in trace_viewer.rs and watch.rs | after TTD-1
-- [x] TTD-3 P1 T2 Add 1-click redacted "Copy Prompt for AI" bundle generator | after TTD-1, TTD-2
-- [x] TTD-4 P1 T3 Add unit and security-redaction tests for trace scrubber and AI prompt export | after TTD-2, TTD-3
+### Track 2 · Parallel Chromium Zero-Flake & Event-Wait Hardening (`antoinerg05`)
+- [ ] **CDP-1 (`#235`, sub-issues `#236`–`#239`)** — Replace per-action `Page.bringToFront` with `Emulation.setFocusEmulationEnabled(true)` (`#236`), per-`sessionId` CDP event demultiplexing (`#237`), OOPIF target init / `cdp_session_id` dialog & route routing / `Notify` race fix (`#238`), and event-driven CDP waits + batched `releaseObjectGroup` (`#239`).
 
-- **Status & Classification:** **Complete.** (`v0.8.x` landed on `main`.)
-- **Objective & Outcome:** Upgrade `playright show-trace` / `playright watch` with synchronized frame-by-frame time-travel scrubbing (DOM, console, network, locator highlight) plus a 1-click redacted **"Copy Prompt for AI"** exporter.
-- **Required Changes:**
-  - `TTD-1`: Enrich trace records in `packages/test/src/tracing.ts` (rebuild `packages/test/dist/`) with locator bounding-box / highlight metadata and synchronized timestamps.
-  - `TTD-2`: Implement CSP-safe, zero-`innerHTML` frame scrubber UI in `crates/playright-cli/src/trace_viewer.rs` and `crates/playright-cli/src/watch.rs`.
-  - `TTD-3`: Implement "Copy Prompt for AI" serializer reusing secret redaction (`packages/test/src/audits/redact.ts` / Rust redactor) across URLs, headers, cookies, tokens, and form inputs.
-  - `TTD-4`: Add unit, integration, and adversarial secret-redaction tests in `crates/playright-cli/tests/tracing.rs`.
-- **Relevant Files & Dependencies:** `crates/playright-cli/src/trace_viewer.rs`, `crates/playright-cli/src/watch.rs`, `packages/test/src/tracing.ts`, `packages/test/src/audits/redact.ts`, `packages/test/dist/` (shared artifact), `crates/playright-cli/tests/tracing.rs`.
-- **Acceptance Criteria:**
-  - Scrubbing updates screenshot, DOM/ARIA state, console, network, and locator highlight in lockstep.
-  - "Copy Prompt for AI" outputs a deterministic, secret-redacted Markdown bundle.
-  - Local viewer preserves loopback/Host/CSP/token protections per `SECURITY.md`.
-- **Verification Strategy:** Independent security/adversarial review (T3 sensitive data), SDK build + `tsc --noEmit`, `cargo clippy ... -D warnings`, targeted `cargo test ... --test tracing -- --test-threads=1`, full suite before PR ready.
-- **Execution Boundaries & Risks:** **Security-sensitive (T3):** trace data may contain auth headers, cookies, or PII; redaction must be adversarially verified. Shares `packages/test/dist/` and Cargo build slot with `LOT-02`.
-- **Parallel Execution:** Disjoint from `LOT-01`, `LOT-04`, and `LOT-05`. Serialize SDK `dist/` rebuilds and Cargo builds with `LOT-02`.
+### Track 3 · Engine Payload & Memory Supercharger (`antoinerg05`)
+- [ ] **ENG-1 (`#240`, sub-issues `#241`–`#243`)** — Dedicated Chromium `"playright"` isolated world & console `RemoteObject` release (`#241`), pre-installed `LOCATOR_RUNTIME_CORE` per isolated world with re-init fallback (`#242`), and `0600` disk-spooled `VideoRecorder` under `retention-v1` (`#243`).
+
+### Track 4 · Sub-200ms Impact-Aware `--watch` & Live Streaming `--ui` (`antoinerg05`)
+- [ ] **WCH-1 (`#244`, sub-issues `#245`–`#247`)** — Event-driven debounced file watching + `impact::select_impacted_specs` (`#245`), instant exact-PID in-flight run cancellation & interactive watch filters (`#246`), and live streaming execution progress in `playright test --ui` (`#247`).
+
+### Track 5 · Closed-Loop Self-Healing & Native MCP Test/Heal Capsules (`antoinerg05`)
+- [ ] **HEAL-1 (`#248`, sub-issues `#249`–`#250`)** — `playright fix --verify` live daemon locator verification with atomic rollback & verified PR suggestion blocks in `ci-summary` (`#249`), plus persistent UDS socket and native MCP tools (`test_run`, `test_get_failure_capsule`, `test_heal_and_verify`) with redacted Failure Capsules (`#250`).
+
+### Track 6 · Swift WebKit Reliability & Wave 1–4 Parity Pack (`antoinerg05`)
+- [ ] **WK-1 (`#251`, sub-issues `#254`–`#256`)** — Fix `mapMacKey` `'A'` (`0x00`) virtual keycode aliasing (`#254`), non-resizing tiled `fullPage` screenshots & off-`@MainActor` UDS framing + pending RPC cleanup (`#255`), and Wave 1–4 WebKit proxy CORS/multi-page attribution + `[engines.webkit]` config (`#256`).
+
+### Track 7 · Zero-Copy SHM → Fixed-Point SIMD YIQ Diff & Coalesced Framing (`antoinerg05`)
+- [ ] **VIS-1 (`#252`, sub-issues `#257`–`#258`)** — Zero-copy SHM/RGBA fixed-point SIMD perceptual YIQ diff in `playright-vision` (`#257`) and coalesced framing writes + oversized read-buffer shrinking in `playright-protocol` (`#258`).
+
+### Track 10 · Repo Docs v1.4.0+ Sync, Changelog Backfill & Node.js `build.mjs` Fix (`antoinerg05`)
+- [ ] **HYG-1 (`#253`, sub-issues `#259`–`#260`)** — Recursive `compileViaNodeStrip` & nested `dist/` cleanup in `packages/test/scripts/build.mjs` plus removal of stale `context.tracing.` warning in `crates/playright-cli/src/init_cmd.rs` (`#259`), and `PROJECT-CONTEXT.md`, `PROJECT-ROADMAP.md`, and `CHANGELOG.md` `v1.4.0+` sync (`#260`).
 
 ---
 
-## LOT-04 Autonomous QA Upgrades (`explore` & `generate --llm`)
-- [x] AQA-1 P2 T2 Add --audit and --engines dual-engine YIQ drift plus WebP bug captures to playright explore
-- [x] AQA-2 P2 T3 Add optional --llm provider backend (Anthropic, OpenAI, Ollama) with ARIA loop and --verify to playright generate
-- [x] AQA-3 P2 T3 Add security, redaction, and regression tests for explore and generate upgrades | after AQA-1, AQA-2
+## Closed Former Deferred Backlog (`#75`, `#85`, `#86`)
 
-- **Status & Classification:** **Complete.** Shipped in `v0.9.0`.
-- **Objective & Outcome:** Extend `playright explore` with dual-engine YIQ visual drift + quality-gate audits + WebP captures, and add an opt-in `--llm` backend to `playright generate` alongside the deterministic EN/FR parser.
-- **Required Changes:**
-  - `AQA-1`: Wire `--audit a11y,perf,security` and `--engines chromium,webkit` (YIQ drift via `playright-vision`) + safe WebP bug captures in `crates/playright-cli/src/explore_cmd.rs`.
-  - `AQA-2`: Add opt-in `--llm` flag reading `ANTHROPIC_API_KEY` / `OPENAI_API_KEY` / `PLAYRIGHT_LLM_BASE_URL` (Ollama) with ARIA snapshot → action → export-test → `--verify` loop in `crates/playright-cli/src/generate_cmd.rs`.
-  - `AQA-3`: Add mocked-HTTP LLM tests, dual-engine crawl tests, and security/SSRF/key-redaction tests.
-- **Relevant Files & Dependencies:** `crates/playright-cli/src/explore_cmd.rs`, `crates/playright-cli/src/generate_cmd.rs`, `crates/playright-vision/src/lib.rs`, `docs/specs/v0.6.2-autonomous-qa.md`.
-- **Acceptance Criteria:**
-  - `explore --audit all --engines chromium,webkit` flags cross-engine YIQ drift and embeds redacted WebP captures in XSS-safe `index.html`.
-  - `generate --llm` passes against mocked provider endpoints, enforces URL/timeout/body-size bounds, never leaks API keys, and keeps deterministic mode as default.
-- **Verification Strategy:** Mocked provider unit/integration tests, adversarial security review (SSRF, prompt injection, API key redaction), `cargo clippy ... -D warnings`, targeted `cargo test ... -- --test-threads=1`.
-- **Execution Boundaries & Risks:** **Security-sensitive (T3):** external HTTP calls and API keys require strict redaction, URL validation, and bounded timeouts/payloads. No live external LLM API calls in CI tests.
-- **Parallel Execution:** `AQA-1` (`explore_cmd.rs`) and `AQA-2` (`generate_cmd.rs`) are disjoint files and can be developed in parallel (serialize Cargo builds).
-
----
-
-## LOT-05 Architecture & Docs Site Sync (`v0.4.0`–`v0.9.0`)
-- [x] ARC-1 P2 T1 Add v0.4.0–v0.7.0 architecture addendum to ARCHITECTURE.md
-- [x] ARC-2 P2 T2 Sync docs/site/ guides and CLI reference with v0.6.0–v0.7.0 commands
-
-- **Status & Classification:** **Complete.** Shipped in `v0.9.0`.
-- **Objective & Outcome:** Bring `ARCHITECTURE.md` and `docs/site/` up to parity with `v0.4.0`–`v0.7.0` subsystems (`mcp`, `remote`, `ios-safari`, `review`, `audits`, `flakes`, `explore`, `generate`, `--impacted`, `mock`).
-- **Required Changes:** Add concise contract summaries to `ARCHITECTURE.md` and update `docs/site/` CLI/SDK guides.
-- **Relevant Files & Dependencies:** `ARCHITECTURE.md`, `docs/site/`, `PROJECT-MAP.md`.
-- **Acceptance Criteria:** Every shipped `v0.7.0` CLI command and SDK feature is documented in `docs/site/` and summarized in `ARCHITECTURE.md`.
-- **Verification Strategy:** Local `docs/site/` build + link check + scoped `git diff` review.
-- **Execution Boundaries & Risks:** Docs-only; low risk.
-- **Parallel Execution:** Fully parallelizable with any code lot (`LOT-02`–`LOT-04`).
-
----
-
-## LOT-06 Deferred Major Platforms & Testing Modes (GitHub Backlog) | state deferred
-- [ ] PLT-1 P3 T4 Implement Component Testing (experimental-ct) — GitHub #75
-- [ ] PLT-2 P3 T4 Add Windows build, runtime transport, and CI pipeline — GitHub #85
-- [ ] PLT-3 P3 T4 Add Firefox engine via WebDriver BiDi — GitHub #86
-
-- **Status & Classification:** **Deferred backlog — Open GitHub Issues `#75`, `#85`, `#86` (all labelled `backlog`, assigned to `antoinerg05`).**
-- **Objective & Outcome:** Long-term platform and ecosystem expansions deferred until user demand justifies `T4` architectural investment.
-- **Required Changes:** Each ticket requires an approved `T4` architecture spec/ADR before implementation (`experimental-ct` bundler bridge for `#75`; Windows transport/reaper/CI for `#85`; `crates/playright-firefox` BiDi crate implementing `BrowserEngine` for `#86`).
-- **Relevant Files & Dependencies:** `crates/playright-engine`, `crates/playright-daemon`, `crates/playright-cli`, `.github/workflows/ci.yml`, `.github/workflows/release.yml`, `packages/test`.
-- **Acceptance Criteria:** Defined per-issue in a dedicated `T4` spec prior to execution.
-- **Verification Strategy:** Dedicated OS/engine CI matrix jobs + full acceptance suite parity.
-- **Execution Boundaries & Risks:** High architectural scope (`T4`), cross-platform CI runners, and maintenance surface. Explicitly deferred (`P3`).
-- **Parallel Execution:** Independent at the crate/CI level, but each requires `T4` design approval first.
+- [x] **Closed (`#75`)** — Component Testing (`experimental-ct`) — closed on GitHub.
+- [x] **Closed (`#85`)** — Windows build, runtime transport, and CI pipeline — closed on GitHub.
+- [x] **Closed (`#86`)** — Firefox engine via WebDriver BiDi — closed on GitHub.

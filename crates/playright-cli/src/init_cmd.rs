@@ -403,7 +403,7 @@ pub fn run_codemod(
 }
 
 fn collect_unsupported_warnings(path: &Path, content: &str, warnings: &mut Vec<CodemodWarning>) {
-    const PATTERNS: [(&str, &str); 4] = [
+    const PATTERNS: [(&str, &str); 3] = [
         (
             "chromium.launch(",
             "PlayRight manages Chromium automatically via playrightd; prefer @crewkit/playright test fixtures.",
@@ -415,10 +415,6 @@ fn collect_unsupported_warnings(path: &Path, content: &str, warnings: &mut Vec<C
         (
             "webkit.launch(",
             "PlayRight manages WebKit automatically on macOS via playrightd; use engine: 'webkit'.",
-        ),
-        (
-            "context.tracing.",
-            "Playwright trace recording APIs are replaced by Agent Failure Capsules (test-results/*-som.webp).",
         ),
     ];
 
@@ -1313,5 +1309,14 @@ mod tests {
         assert!(!mask_js_comments(src).contains("Desktop Firefox"));
         let live = "projects: [{ use: { ...devices['Desktop Firefox'] } }]\n";
         assert!(mask_js_comments(live).contains("Desktop Firefox"));
+    }
+
+    #[test]
+    fn context_tracing_raises_no_unsupported_warning() {
+        let src = "await context.tracing.start({ screenshots: true, snapshots: true });\n\
+                   await context.tracing.stop({ path: 'trace.zip' });\n";
+        let mut warnings = Vec::new();
+        collect_unsupported_warnings(Path::new("trace.spec.ts"), src, &mut warnings);
+        assert!(warnings.is_empty(), "{warnings:?}");
     }
 }
