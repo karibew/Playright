@@ -1728,10 +1728,8 @@ pub fn parse_live_list_line(raw_line: &str) -> Option<UiLiveTestEvent> {
         ("passed", r)
     } else if let Some(r) = after_lead.strip_prefix("✘  ") {
         ("failed", r)
-    } else if let Some(r) = after_lead.strip_prefix("-  ") {
-        ("skipped", r)
     } else {
-        return None;
+        ("skipped", after_lead.strip_prefix("-  ")?)
     };
 
     let (idx_str, mut body) = after_sym.split_once(' ')?;
