@@ -8,7 +8,7 @@
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 #[cfg(unix)]
 use std::fs::File;
 use std::fs::{self, OpenOptions};
@@ -204,6 +204,92 @@ pub fn load_impact_map(path: &Path) -> ImpactMap {
         return ImpactMap::default();
     };
     serde_json::from_str(&raw).unwrap_or_default()
+}
+
+/// Returns `true` when the persisted impact map has recorded at least one runtime route,
+/// indicating that runtime route coverage is warm rather than a cold/unpopulated cache.
+pub fn impact_map_has_route_coverage(map: &ImpactMap) -> bool {
+    map.specs.values().any(|entry| !entry.routes.is_empty())
+}
+
+/// Resolve the git repository root once (falling back to canonical `cwd` outside git repos)
+/// so watch loops never spawn `git rev-parse` on every file save.
+pub fn resolve_repo_root_once(cwd: &Path) -> PathBuf {
+    git_repo_root_best_effort(cwd)
+        .unwrap_or_else(|| fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf()))
+}
+
+/// Incremental `mtime`-indexed static import graph cache for sub-millisecond watch selection.
+#[derive(Debug, Default, Clone)]
+pub struct ImportGraphCache {
+    entries: HashMap<PathBuf, (Option<SystemTime>, Vec<PathBuf>)>,
+}
+
+impl ImportGraphCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn direct_imports_for(&mut self, file: &Path, boundary_root: &Path) -> Vec<PathBuf> {
+        let meta = fs::metadata(file).ok();
+        let current_mtime = meta.as_ref().and_then(|m| m.modified().ok());
+        if meta.is_none() {
+            // File was deleted; return last known direct imports if cached, then evict on next pass.
+            return self
+                .entries
+                .get(file)
+                .map(|(_, imports)| imports.clone())
+                .unwrap_or_default();
+        }
+        if let Some((cached_mtime, cached_imports)) = self.entries.get(file) {
+            if cached_mtime.is_some() && *cached_mtime == current_mtime {
+                return cached_imports.clone();
+            }
+        }
+        let parsed = parse_direct_imports(file, boundary_root);
+        self.entries
+            .insert(file.to_path_buf(), (current_mtime, parsed.clone()));
+        parsed
+    }
+
+    /// Evict deleted paths from the cache after a delta has been resolved.
+    pub fn evict_deleted(&mut self, deleted: &[PathBuf], raw_root: &Path, canon_root: &Path) {
+        for p in deleted {
+            let rebased = rebase_path(p, raw_root, canon_root);
+            self.entries.remove(p);
+            self.entries.remove(&rebased);
+        }
+    }
+
+    /// Collect all local files transitively imported by `entry_file`, reusing cached AST edges
+    /// for files whose `mtime` has not changed.
+    pub fn collect_transitive_imports(
+        &mut self,
+        entry_file: &Path,
+        boundary_root: &Path,
+    ) -> BTreeSet<PathBuf> {
+        let mut visited: BTreeSet<PathBuf> = BTreeSet::new();
+        let mut queue: VecDeque<(PathBuf, usize)> = VecDeque::new();
+
+        let start = fs::canonicalize(entry_file).unwrap_or_else(|_| entry_file.to_path_buf());
+        queue.push_back((start.clone(), 0));
+        let mut seen: HashSet<PathBuf> = HashSet::new();
+        seen.insert(start);
+
+        while let Some((current, depth)) = queue.pop_front() {
+            if depth >= MAX_IMPORT_DEPTH || visited.len() >= MAX_IMPORT_NODES {
+                break;
+            }
+            for canon in self.direct_imports_for(&current, boundary_root) {
+                if seen.insert(canon.clone()) {
+                    visited.insert(canon.clone());
+                    queue.push_back((canon, depth + 1));
+                }
+            }
+        }
+
+        visited
+    }
 }
 
 fn git_repo_root_best_effort(cwd: &Path) -> Option<PathBuf> {
@@ -495,6 +581,47 @@ pub fn compute_impact_selection(
     impact_map: &ImpactMap,
     specs: &[PathBuf],
 ) -> ImpactSelection {
+    let mut cache = ImportGraphCache::new();
+    select_watch_impacted_specs_with_base(
+        cwd,
+        repo_root,
+        base_used,
+        changed_files,
+        impact_map,
+        specs,
+        &mut cache,
+    )
+}
+
+/// Fast incremental watch-mode selection backed by `ImportGraphCache` (zero `git` subprocesses).
+pub fn select_watch_impacted_specs(
+    cwd: &Path,
+    repo_root: &Path,
+    changed_files: &[PathBuf],
+    impact_map: &ImpactMap,
+    specs: &[PathBuf],
+    cache: &mut ImportGraphCache,
+) -> ImpactSelection {
+    select_watch_impacted_specs_with_base(
+        cwd,
+        repo_root,
+        "watch",
+        changed_files,
+        impact_map,
+        specs,
+        cache,
+    )
+}
+
+fn select_watch_impacted_specs_with_base(
+    cwd: &Path,
+    repo_root: &Path,
+    base_used: &str,
+    changed_files: &[PathBuf],
+    impact_map: &ImpactMap,
+    specs: &[PathBuf],
+    cache: &mut ImportGraphCache,
+) -> ImpactSelection {
     let canon_cwd = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
     let canon_root = fs::canonicalize(repo_root).unwrap_or_else(|_| repo_root.to_path_buf());
     let changed_set: BTreeSet<PathBuf> = changed_files
@@ -555,8 +682,8 @@ pub fn compute_impact_selection(
             spec_reasons.push("spec file modified directly".to_string());
         }
 
-        // Layer 2: transitive static import graph.
-        let transitive_imports = collect_transitive_imports(&canon_spec, &canon_root);
+        // Layer 2: transitive static import graph (mtime-cached).
+        let transitive_imports = cache.collect_transitive_imports(&canon_spec, &canon_root);
         for imp in &transitive_imports {
             if changed_set.contains(imp) {
                 let rel_imp = imp
@@ -656,39 +783,39 @@ fn find_global_config_trigger(changed: &BTreeSet<PathBuf>, repo_root: &Path) -> 
     None
 }
 
-/// Recursively collect all local files transitively imported by `entry_file`.
-pub fn collect_transitive_imports(entry_file: &Path, boundary_root: &Path) -> BTreeSet<PathBuf> {
-    let mut visited: BTreeSet<PathBuf> = BTreeSet::new();
-    let mut queue: VecDeque<(PathBuf, usize)> = VecDeque::new();
-
-    let start = fs::canonicalize(entry_file).unwrap_or_else(|_| entry_file.to_path_buf());
-    queue.push_back((start.clone(), 0));
-    let mut seen: HashSet<PathBuf> = HashSet::new();
-    seen.insert(start);
-
-    while let Some((current, depth)) = queue.pop_front() {
-        if depth >= MAX_IMPORT_DEPTH || visited.len() >= MAX_IMPORT_NODES {
-            break;
-        }
-        let Ok(content) = fs::read_to_string(&current) else {
-            continue;
+fn parse_direct_imports(current: &Path, boundary_root: &Path) -> Vec<PathBuf> {
+    let Ok(content) = fs::read_to_string(current) else {
+        return Vec::new();
+    };
+    let parent_dir = current.parent().unwrap_or(boundary_root);
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for spec in extract_import_specifiers(&content) {
+        let resolved_opt = if spec.starts_with('.') {
+            resolve_local_module(parent_dir, &spec)
+        } else if let Some(sub) = spec
+            .strip_prefix("@/")
+            .or_else(|| spec.strip_prefix("~/"))
+        {
+            resolve_local_module(&boundary_root.join("src"), sub)
+                .or_else(|| resolve_local_module(boundary_root, sub))
+        } else {
+            None
         };
-        let parent_dir = current.parent().unwrap_or(boundary_root);
-        for spec in extract_import_specifiers(&content) {
-            if !spec.starts_with('.') {
-                continue;
-            }
-            if let Some(resolved) = resolve_local_module(parent_dir, &spec) {
-                let canon = fs::canonicalize(&resolved).unwrap_or(resolved);
-                if seen.insert(canon.clone()) {
-                    visited.insert(canon.clone());
-                    queue.push_back((canon, depth + 1));
-                }
+        if let Some(resolved) = resolved_opt {
+            let canon = fs::canonicalize(&resolved).unwrap_or(resolved);
+            if seen.insert(canon.clone()) {
+                out.push(canon);
             }
         }
     }
+    out
+}
 
-    visited
+/// Recursively collect all local files transitively imported by `entry_file`.
+pub fn collect_transitive_imports(entry_file: &Path, boundary_root: &Path) -> BTreeSet<PathBuf> {
+    let mut cache = ImportGraphCache::new();
+    cache.collect_transitive_imports(entry_file, boundary_root)
 }
 
 /// Extract relative/module specifiers from ES `import`/`export ... from`, `require(...)`, and `import(...)`.
@@ -733,7 +860,9 @@ fn resolve_local_module(base_dir: &Path, specifier: &str) -> Option<PathBuf> {
     if candidate.is_file() {
         return Some(candidate);
     }
-    const EXTS: &[&str] = &["ts", "tsx", "js", "jsx", "mjs", "cjs"];
+    const EXTS: &[&str] = &[
+        "ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs", "json", "vue", "svelte",
+    ];
     if let Some(ext) = candidate.extension().and_then(|e| e.to_str()) {
         if ext == "js" || ext == "mjs" || ext == "cjs" {
             for ts_ext in ["ts", "tsx", "mts", "cts"] {
@@ -852,7 +981,68 @@ pub fn derive_route_hints_from_source(rel_path: &str) -> (Vec<String>, Vec<Strin
         }
     }
 
+    // When a component file has a generic stem like `src/components/checkout/Form.tsx`
+    // or `src/features/billing/index.tsx`, derive semantic route tokens from its
+    // immediate feature/domain folder name.
+    if tokens.is_empty() {
+        let parts: Vec<&str> = slash_path.split('/').filter(|s| !s.is_empty()).collect();
+        if parts.len() >= 2 {
+            for dir_seg in parts[..parts.len() - 1].iter().rev() {
+                if is_generic_folder_name(dir_seg) {
+                    continue;
+                }
+                for tok in split_identifier_tokens(dir_seg) {
+                    if tok.len() >= 4 && !is_generic_stopword(&tok) && !is_generic_folder_name(&tok)
+                    {
+                        tokens.push(tok);
+                    }
+                }
+                if !tokens.is_empty() {
+                    break;
+                }
+            }
+        }
+    }
+
     (routes, tokens)
+}
+
+fn is_generic_folder_name(seg: &str) -> bool {
+    matches!(
+        seg.to_ascii_lowercase().as_str(),
+        "src"
+            | "app"
+            | "pages"
+            | "routes"
+            | "components"
+            | "component"
+            | "features"
+            | "feature"
+            | "views"
+            | "view"
+            | "containers"
+            | "container"
+            | "modules"
+            | "module"
+            | "packages"
+            | "package"
+            | "apps"
+            | "ui"
+            | "lib"
+            | "common"
+            | "shared"
+            | "utils"
+            | "helpers"
+            | "hooks"
+            | "stores"
+            | "store"
+            | "styles"
+            | "assets"
+            | "tests"
+            | "test"
+            | "e2e"
+            | "fixtures"
+    )
 }
 
 fn split_identifier_tokens(stem: &str) -> Vec<String> {
@@ -1113,5 +1303,60 @@ mod tests {
         );
         assert_eq!(normalize_route_path("about:blank"), None);
         assert_eq!(normalize_route_path("/"), Some("/".to_string()));
+    }
+
+    #[test]
+    fn alias_imports_and_feature_folder_tokens_resolve_cleanly() {
+        let root = make_temp_dir("alias-watch");
+        fs::create_dir_all(root.join("tests")).unwrap();
+        fs::create_dir_all(root.join("src/helpers")).unwrap();
+        fs::create_dir_all(root.join("src/components/checkout")).unwrap();
+
+        let spec = root.join("tests/checkout.spec.ts");
+        let other = root.join("tests/login.spec.ts");
+        let aliased_helper = root.join("src/helpers/session.mts");
+        let nested_form = root.join("src/components/checkout/Form.tsx");
+
+        fs::write(&spec, "import { boot } from '@/helpers/session';\n").unwrap();
+        fs::write(&other, "import { test } from '@crewkit/playright';\n").unwrap();
+        fs::write(&aliased_helper, "export const boot = () => 1;\n").unwrap();
+        fs::write(&nested_form, "export function Form() { return null; }\n").unwrap();
+
+        let mut cache = ImportGraphCache::new();
+        let sel1 = select_watch_impacted_specs(
+            &root,
+            &root,
+            std::slice::from_ref(&aliased_helper),
+            &ImpactMap::default(),
+            &[spec.clone(), other.clone()],
+            &mut cache,
+        );
+        assert_eq!(sel1.selected, vec![spec.clone()]);
+        assert!(sel1.reasons[&spec][0].contains("src/helpers/session.mts"));
+
+        // Component nested inside `checkout/Form.tsx` derives `checkout` token from parent folder.
+        let mut map = ImpactMap::default();
+        assert!(!impact_map_has_route_coverage(&map));
+        map.specs.insert(
+            "tests/checkout.spec.ts".to_string(),
+            SpecImpactEntry {
+                routes: vec!["/checkout".to_string()],
+                imports: vec![],
+                updated_at: String::new(),
+            },
+        );
+        assert!(impact_map_has_route_coverage(&map));
+
+        let sel2 = select_watch_impacted_specs(
+            &root,
+            &root,
+            &[nested_form],
+            &map,
+            &[spec.clone(), other],
+            &mut cache,
+        );
+        assert_eq!(sel2.selected, vec![spec]);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
