@@ -131,6 +131,34 @@ impl Default for MemoryConfig {
 #[serde(default)]
 pub struct EnginesConfig {
     pub chromium: ChromiumEngineConfig,
+    pub webkit: WebKitEngineConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WebKitEngineConfig {
+    /// `"auto"` to use the bundled `playright-webkit` helper binary, or an explicit path.
+    pub helper_path: String,
+    pub headless: bool,
+    pub default_viewport: ViewportConfig,
+    pub launch_timeout_ms: Option<u64>,
+    pub proxy_server: Option<String>,
+    pub proxy_bypass: Option<String>,
+    pub env: BTreeMap<String, String>,
+}
+
+impl Default for WebKitEngineConfig {
+    fn default() -> Self {
+        Self {
+            helper_path: "auto".to_string(),
+            headless: true,
+            default_viewport: ViewportConfig::default(),
+            launch_timeout_ms: None,
+            proxy_server: None,
+            proxy_bypass: None,
+            env: BTreeMap::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -343,11 +371,18 @@ impl PlayRightConfig {
                 cfg.engines.chromium.binary_path = trimmed.to_string();
             }
         }
+        if let Ok(p) = std::env::var("PLAYRIGHT_WEBKIT_HELPER_PATH") {
+            let trimmed = p.trim();
+            if !trimmed.is_empty() {
+                cfg.engines.webkit.helper_path = trimmed.to_string();
+            }
+        }
         if matches!(
             std::env::var("PLAYRIGHT_HEADED").as_deref(),
             Ok("1") | Ok("true") | Ok("TRUE")
         ) {
             cfg.engines.chromium.headless = false;
+            cfg.engines.webkit.headless = false;
         }
         if matches!(
             std::env::var("PLAYRIGHT_CHROME_GPU").as_deref(),
@@ -387,5 +422,62 @@ mod tests {
         let cfg = PlayRightConfig::load(&paths);
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(cfg.daemon.max_web_servers, 1);
+    }
+
+    #[test]
+    fn webkit_engine_config_defaults_and_backwards_compatible_toml() {
+        let legacy_toml = r#"
+[engines.chromium]
+headless = true
+"#;
+        let parsed: PlayRightConfig = toml::from_str(legacy_toml).expect("parse legacy config");
+        assert_eq!(parsed.engines.webkit.helper_path, "auto");
+        assert!(parsed.engines.webkit.headless);
+        assert_eq!(parsed.engines.webkit.default_viewport, ViewportConfig::default());
+        assert_eq!(parsed.engines.webkit.launch_timeout_ms, None);
+        assert_eq!(parsed.engines.webkit.proxy_server, None);
+        assert_eq!(parsed.engines.webkit.proxy_bypass, None);
+        assert!(parsed.engines.webkit.env.is_empty());
+    }
+
+    #[test]
+    fn webkit_engine_config_parses_custom_fields() {
+        let custom_toml = r#"
+[engines.webkit]
+helper_path = "/opt/playright/playright-webkit"
+headless = false
+default_viewport = { width = 1440, height = 900, device_scale_factor = 2.0 }
+launch_timeout_ms = 12000
+proxy_server = "http://127.0.0.1:8888"
+proxy_bypass = "localhost,127.0.0.1"
+
+[engines.webkit.env]
+PLAYRIGHT_WK_DEBUG = "1"
+"#;
+        let parsed: PlayRightConfig = toml::from_str(custom_toml).expect("parse webkit config");
+        assert_eq!(
+            parsed.engines.webkit.helper_path,
+            "/opt/playright/playright-webkit"
+        );
+        assert!(!parsed.engines.webkit.headless);
+        assert_eq!(parsed.engines.webkit.default_viewport.width, 1440);
+        assert_eq!(parsed.engines.webkit.default_viewport.height, 900);
+        assert_eq!(
+            parsed.engines.webkit.default_viewport.device_scale_factor,
+            2.0
+        );
+        assert_eq!(parsed.engines.webkit.launch_timeout_ms, Some(12000));
+        assert_eq!(
+            parsed.engines.webkit.proxy_server.as_deref(),
+            Some("http://127.0.0.1:8888")
+        );
+        assert_eq!(
+            parsed.engines.webkit.proxy_bypass.as_deref(),
+            Some("localhost,127.0.0.1")
+        );
+        assert_eq!(
+            parsed.engines.webkit.env.get("PLAYRIGHT_WK_DEBUG").map(String::as_str),
+            Some("1")
+        );
     }
 }
