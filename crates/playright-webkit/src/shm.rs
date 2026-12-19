@@ -14,6 +14,21 @@ pub struct MappedSlot {
 unsafe impl Send for MappedSlot {}
 unsafe impl Sync for MappedSlot {}
 
+impl MappedSlot {
+    /// Returns a zero-copy read-only view of the first `byte_len` bytes in this mapped SHM slot.
+    pub fn as_slice(&self, byte_len: usize) -> Result<&[u8], EngineError> {
+        if byte_len == 0 || byte_len > SHM_SLOT_BYTES {
+            return Err(EngineError::Internal(format!(
+                "snapshot buffer size {byte_len} invalid for shm slot capacity {SHM_SLOT_BYTES}"
+            )));
+        }
+        // SAFETY: `self.ptr` is a valid, non-null `MAP_SHARED` `PROT_READ` mapping of
+        // `SHM_SLOT_BYTES` bytes that remains mapped until `MappedSlot::drop`.
+        // `byte_len` is strictly bounded to `1..=SHM_SLOT_BYTES`.
+        Ok(unsafe { std::slice::from_raw_parts(self.ptr as *const u8, byte_len) })
+    }
+}
+
 impl Drop for MappedSlot {
     fn drop(&mut self) {
         unsafe {
@@ -56,14 +71,11 @@ impl ShmRingReader {
         self.slots[slot_idx % SHM_SLOT_COUNT].lock().await
     }
 
-    /// Maps `shm_name` if not yet mapped (closing `fd` and unlinking the kernel SHM entry
-    /// immediately while both writer and reader retain live `MAP_SHARED` mappings) and copies
-    /// `byte_len` bytes into an owned `Vec<u8>`.
-    pub fn read_locked_slot(
-        slot_guard: &mut Option<MappedSlot>,
+    fn ensure_mapped_slot<'a>(
+        slot_guard: &'a mut Option<MappedSlot>,
         shm_name: &str,
         byte_len: usize,
-    ) -> Result<Vec<u8>, EngineError> {
+    ) -> Result<&'a MappedSlot, EngineError> {
         if byte_len == 0 || byte_len > SHM_SLOT_BYTES {
             return Err(EngineError::Internal(format!(
                 "snapshot buffer size {byte_len} invalid for shm slot capacity {SHM_SLOT_BYTES}"
@@ -107,14 +119,35 @@ impl ShmRingReader {
             *slot_guard = Some(MappedSlot { ptr });
         }
 
-        let slot = slot_guard
+        slot_guard
             .as_ref()
-            .ok_or_else(|| EngineError::Internal("missing mapped shm slot".into()))?;
-        let mut out = vec![0u8; byte_len];
-        unsafe {
-            std::ptr::copy_nonoverlapping(slot.ptr as *const u8, out.as_mut_ptr(), byte_len);
-        }
-        Ok(out)
+            .ok_or_else(|| EngineError::Internal("missing mapped shm slot".into()))
+    }
+
+    /// Maps `shm_name` if not yet mapped (closing `fd` and unlinking the kernel SHM entry
+    /// immediately while both writer and reader retain live `MAP_SHARED` mappings) and returns
+    /// a zero-copy `&[u8]` slice borrowing the locked slot guard.
+    ///
+    /// Holding the returned slice keeps `slot_guard` borrowed so no concurrent writer can
+    /// reuse the ring slot and `MappedSlot::drop` cannot unmap the memory while in use.
+    pub fn borrow_locked_slot<'a>(
+        slot_guard: &'a mut Option<MappedSlot>,
+        shm_name: &str,
+        byte_len: usize,
+    ) -> Result<&'a [u8], EngineError> {
+        let slot = Self::ensure_mapped_slot(slot_guard, shm_name, byte_len)?;
+        slot.as_slice(byte_len)
+    }
+
+    /// Maps `shm_name` if not yet mapped (closing `fd` and unlinking the kernel SHM entry
+    /// immediately while both writer and reader retain live `MAP_SHARED` mappings) and copies
+    /// `byte_len` bytes into an owned `Vec<u8>`.
+    pub fn read_locked_slot(
+        slot_guard: &mut Option<MappedSlot>,
+        shm_name: &str,
+        byte_len: usize,
+    ) -> Result<Vec<u8>, EngineError> {
+        Ok(Self::borrow_locked_slot(slot_guard, shm_name, byte_len)?.to_vec())
     }
 }
 
@@ -173,6 +206,69 @@ mod tests {
         }
         let second = ShmRingReader::read_locked_slot(&mut guard, &name, 4).unwrap();
         assert_eq!(&second, b"WXYZ");
+
+        unsafe {
+            libc::munmap(writer_ptr, SHM_SLOT_BYTES);
+        }
+    }
+
+    #[tokio::test]
+    async fn borrow_locked_slot_is_zero_copy_and_enforces_bounds() {
+        let name = format!("/prwk_zc_{}", std::process::id());
+        let cname = CString::new(name.as_str()).unwrap();
+        unsafe {
+            libc::shm_unlink(cname.as_ptr());
+        }
+        let writer_fd = unsafe {
+            libc::shm_open(
+                cname.as_ptr(),
+                libc::O_CREAT | libc::O_EXCL | libc::O_RDWR,
+                0o600,
+            )
+        };
+        assert!(writer_fd >= 0);
+        assert_eq!(unsafe { libc::ftruncate(writer_fd, SHM_SLOT_BYTES as libc::off_t) }, 0);
+        let writer_ptr = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                SHM_SLOT_BYTES,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED,
+                writer_fd,
+                0,
+            )
+        };
+        assert_ne!(writer_ptr, libc::MAP_FAILED);
+        unsafe {
+            libc::close(writer_fd);
+            std::ptr::copy_nonoverlapping(b"RGBA1234".as_ptr(), writer_ptr as *mut u8, 8);
+        }
+
+        let reader = ShmRingReader::new();
+        let mut guard = reader.lock_slot(1).await;
+
+        // Bounds checks reject 0 and > SHM_SLOT_BYTES before mapping.
+        assert!(ShmRingReader::borrow_locked_slot(&mut guard, &name, 0).is_err());
+        assert!(ShmRingReader::borrow_locked_slot(&mut guard, &name, SHM_SLOT_BYTES + 1).is_err());
+
+        // Zero-copy borrow points directly into the mapped slot without allocating.
+        let (ptr_a, bytes_a) = {
+            let slice = ShmRingReader::borrow_locked_slot(&mut guard, &name, 8).unwrap();
+            (slice.as_ptr(), slice.to_vec())
+        };
+        assert_eq!(&bytes_a, b"RGBA1234");
+        let mapped_base = guard.as_ref().expect("slot mapped").ptr as *const u8;
+        assert_eq!(ptr_a, mapped_base, "borrow_locked_slot must return direct SHM pointer");
+
+        // Full capacity slice is accepted cleanly.
+        let full = ShmRingReader::borrow_locked_slot(&mut guard, &name, SHM_SLOT_BYTES).unwrap();
+        assert_eq!(full.len(), SHM_SLOT_BYTES);
+        assert_eq!(&full[..8], b"RGBA1234");
+
+        // Bounds checks on MappedSlot::as_slice also reject 0 and > SHM_SLOT_BYTES.
+        let slot_ref = guard.as_ref().unwrap();
+        assert!(slot_ref.as_slice(0).is_err());
+        assert!(slot_ref.as_slice(SHM_SLOT_BYTES + 1).is_err());
 
         unsafe {
             libc::munmap(writer_ptr, SHM_SLOT_BYTES);
