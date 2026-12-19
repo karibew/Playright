@@ -13,8 +13,10 @@ use crate::test_runner::{NearMatchMeta, TestResultEvent};
 
 pub(crate) const DEFAULT_HEAL_FILE: &str = "test-results/.playright-heal.json";
 pub(crate) const HEAL_FILENAME: &str = ".playright-heal.json";
+pub(crate) const HEAL_VERIFIED_FILENAME: &str = ".playright-heal-verified.json";
 pub(crate) const HEAL_SCHEMA_VERSION: u32 = 1;
 pub(crate) const DEFAULT_MIN_CONFIDENCE: f64 = 0.75;
+pub(crate) const DEFAULT_VERIFY_TIMEOUT_MS: u64 = 30_000;
 
 static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -30,17 +32,31 @@ pub(crate) struct HealSuggestion {
     pub(crate) name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none", alias = "testId")]
     pub(crate) test_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) verified: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub(crate) struct HealEntry {
     pub(crate) file: String,
     pub(crate) line: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "testLine")]
+    pub(crate) test_line: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none", alias = "testTitle")]
     pub(crate) test_title: Option<String>,
     #[serde(alias = "originalLocator")]
     pub(crate) original_locator: String,
     pub(crate) suggestions: Vec<HealSuggestion>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) verified: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "verifiedLocator")]
+    pub(crate) verified_locator: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "verifiedBeforeLine")]
+    pub(crate) verified_before_line: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "verifiedAfterLine")]
+    pub(crate) verified_after_line: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "verificationAttempts")]
+    pub(crate) verification_attempts: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -58,42 +74,71 @@ fn default_schema_version() -> u32 {
 #[derive(Debug, Clone)]
 pub(crate) struct FixCmdOpts {
     pub(crate) path: Option<String>,
+    pub(crate) filter_spec: Option<PathBuf>,
     pub(crate) apply: bool,
     pub(crate) dry_run: bool,
+    pub(crate) verify: bool,
+    pub(crate) timeout_ms: Option<u64>,
     pub(crate) min_confidence: f64,
     pub(crate) json: bool,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
-struct FixItemOutput {
-    file: String,
-    line: u32,
-    status: String,
-    original_locator: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    suggested_locator: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    confidence: Option<f64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    reason: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    before_line: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    after_line: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    skip_reason: Option<String>,
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct VerifyAttemptOutput {
+    pub(crate) locator_expr: String,
+    pub(crate) confidence: f64,
+    pub(crate) passed: bool,
+    pub(crate) duration_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) error: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
-struct FixSummaryOutput {
-    report_path: String,
-    applied: bool,
-    min_confidence: f64,
-    total_entries: usize,
-    matched: usize,
-    applied_count: usize,
-    skipped_count: usize,
-    fixes: Vec<FixItemOutput>,
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct FixItemOutput {
+    pub(crate) file: String,
+    pub(crate) line: u32,
+    pub(crate) status: String,
+    pub(crate) original_locator: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) suggested_locator: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) confidence: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) reason: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) before_line: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) after_line: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) skip_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) verified: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) attempts: Option<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) candidate_attempts: Vec<VerifyAttemptOutput>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct FixSummaryOutput {
+    pub(crate) report_path: String,
+    pub(crate) applied: bool,
+    #[serde(default)]
+    pub(crate) dry_run: bool,
+    #[serde(default)]
+    pub(crate) verify: bool,
+    pub(crate) min_confidence: f64,
+    pub(crate) total_entries: usize,
+    pub(crate) matched: usize,
+    pub(crate) applied_count: usize,
+    #[serde(default)]
+    pub(crate) verified_count: usize,
+    #[serde(default)]
+    pub(crate) verification_failed_count: usize,
+    pub(crate) skipped_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) verified_report_path: Option<String>,
+    pub(crate) fixes: Vec<FixItemOutput>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -190,9 +235,15 @@ pub(crate) fn build_heal_report(results: &[TestResultEvent]) -> HealReport {
                 HealEntry {
                     file,
                     line,
+                    test_line: (r.line > 0).then_some(r.line),
                     test_title: title,
                     original_locator: crate::format::redact_url_secrets(original_locator),
                     suggestions: redacted_suggestions,
+                    verified: None,
+                    verified_locator: None,
+                    verified_before_line: None,
+                    verified_after_line: None,
+                    verification_attempts: None,
                 },
             );
         }
@@ -204,12 +255,12 @@ pub(crate) fn build_heal_report(results: &[TestResultEvent]) -> HealReport {
     }
 }
 
-/// Persists `test-results/.playright-heal.json` atomically after a test run.
+/// Persists `test-results/.playright-heal.json` atomically (`0600`) after a test run.
 pub(crate) fn save_heal_report(results_dir: &Path, results: &[TestResultEvent]) {
     let report = build_heal_report(results);
     let path = results_dir.join(HEAL_FILENAME);
     if let Ok(json) = serde_json::to_string_pretty(&report) {
-        let _ = write_atomic(&path, json.as_bytes());
+        let _ = write_atomic_0600(&path, json.as_bytes());
     }
 }
 
@@ -262,6 +313,7 @@ fn redact_suggestion(s: HealSuggestion) -> HealSuggestion {
         role: s.role,
         name: s.name.map(|n| crate::format::redact_url_secrets(&n)),
         test_id: s.test_id.map(|t| crate::format::redact_url_secrets(&t)),
+        verified: s.verified,
     }
 }
 
@@ -332,6 +384,7 @@ fn score_near_match(parsed: &OriginalLocatorKind, m: &NearMatchMeta) -> Option<H
                 role: role_opt,
                 name: name_opt,
                 test_id: test_id_opt,
+                verified: None,
             })
         }
         OriginalLocatorKind::TestId(orig_id) => {
@@ -349,6 +402,7 @@ fn score_near_match(parsed: &OriginalLocatorKind, m: &NearMatchMeta) -> Option<H
                     role: role_opt,
                     name: name_opt,
                     test_id: test_id_opt,
+                    verified: None,
                 });
             }
             let cand_name = name_opt.as_deref()?;
@@ -368,6 +422,7 @@ fn score_near_match(parsed: &OriginalLocatorKind, m: &NearMatchMeta) -> Option<H
                 role: role_opt,
                 name: name_opt,
                 test_id: None,
+                verified: None,
             })
         }
         OriginalLocatorKind::Text(orig_text) => {
@@ -385,6 +440,7 @@ fn score_near_match(parsed: &OriginalLocatorKind, m: &NearMatchMeta) -> Option<H
                 role: role_opt,
                 name: name_opt,
                 test_id: test_id_opt,
+                verified: None,
             })
         }
         OriginalLocatorKind::Label(orig_label) => {
@@ -402,6 +458,7 @@ fn score_near_match(parsed: &OriginalLocatorKind, m: &NearMatchMeta) -> Option<H
                 role: role_opt,
                 name: name_opt,
                 test_id: test_id_opt,
+                verified: None,
             })
         }
         OriginalLocatorKind::Placeholder(orig_ph) => {
@@ -424,6 +481,7 @@ fn score_near_match(parsed: &OriginalLocatorKind, m: &NearMatchMeta) -> Option<H
                     role: role_opt,
                     name: name_opt,
                     test_id: test_id_opt,
+                    verified: None,
                 });
             }
             let cand_name = name_opt.as_deref()?;
@@ -443,6 +501,7 @@ fn score_near_match(parsed: &OriginalLocatorKind, m: &NearMatchMeta) -> Option<H
                 role: role_opt,
                 name: name_opt,
                 test_id: test_id_opt,
+                verified: None,
             })
         }
         OriginalLocatorKind::AltText(orig)
@@ -473,6 +532,7 @@ fn score_near_match(parsed: &OriginalLocatorKind, m: &NearMatchMeta) -> Option<H
                         role: role_opt,
                         name: name_opt,
                         test_id: test_id_opt,
+                        verified: None,
                     });
                 }
             }
@@ -492,6 +552,7 @@ fn score_near_match(parsed: &OriginalLocatorKind, m: &NearMatchMeta) -> Option<H
                 role: role_opt,
                 name: name_opt,
                 test_id: test_id_opt,
+                verified: None,
             })
         }
     }
@@ -1016,7 +1077,116 @@ fn join_lines_preserving_style(lines: &[String], eol: &str, trailing_newline: bo
     out
 }
 
+/// Rewrites `original_locator` with `candidate_expr` on a single source line, preserving quote style
+/// and ensuring the replacement never introduces raw newlines (preventing line-offset shifts).
+pub(crate) fn rewrite_locator_on_line(
+    before_line: &str,
+    original_locator: &str,
+    candidate_expr: &str,
+) -> Result<(String, String), String> {
+    if candidate_expr.contains("[REDACTED]") {
+        return Err(
+            "refusing to apply suggestion containing redacted secret placeholder".to_string(),
+        );
+    }
+    let collapsed_candidate = collapse_unquoted_newlines(candidate_expr);
+    if let (Some(orig_prefix), _) = split_chained_locator(original_locator.trim()) {
+        let sugg_prefix = split_chained_locator(collapsed_candidate.trim()).0;
+        if sugg_prefix.map(normalize_locator_for_cmp)
+            != Some(normalize_locator_for_cmp(orig_prefix))
+        {
+            return Err("refusing to replace chained locator with unscoped suggestion".to_string());
+        }
+    }
+
+    match find_locator_span_on_line(before_line, original_locator) {
+        LineMatch::Unique {
+            start,
+            end,
+            uses_double_quotes,
+        } => {
+            let replacement = if uses_double_quotes {
+                convert_js_quotes(&collapsed_candidate, '"')
+            } else {
+                convert_js_quotes(&collapsed_candidate, '\'')
+            };
+            if replacement.contains('\n') || replacement.contains('\r') {
+                return Err(
+                    "refusing multi-line locator replacement that would shift spec line numbers"
+                        .to_string(),
+                );
+            }
+            let mut after_line =
+                String::with_capacity(before_line.len() - (end - start) + replacement.len());
+            after_line.push_str(&before_line[..start]);
+            after_line.push_str(&replacement);
+            after_line.push_str(&before_line[end..]);
+            if after_line.contains('\n') || after_line.contains('\r') {
+                return Err(
+                    "refusing multi-line locator replacement that would shift spec line numbers"
+                        .to_string(),
+                );
+            }
+            Ok((replacement, after_line))
+        }
+        LineMatch::Ambiguous => Err(
+            "original locator appears multiple times on line; refusing ambiguous edit".to_string(),
+        ),
+        LineMatch::NotFound => {
+            Err("original locator not found on line (file may have been edited)".to_string())
+        }
+    }
+}
+
+fn collapse_unquoted_newlines(expr: &str) -> String {
+    if !expr.contains(['\n', '\r']) {
+        return expr.to_string();
+    }
+    let mut out = String::with_capacity(expr.len());
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for ch in expr.chars() {
+        if escaped {
+            out.push(ch);
+            escaped = false;
+            continue;
+        }
+        if let Some(q) = quote {
+            if ch == '\\' {
+                out.push(ch);
+                escaped = true;
+            } else if ch == q {
+                out.push(ch);
+                quote = None;
+            } else if ch == '\n' {
+                out.push_str("\\n");
+            } else if ch == '\r' {
+                out.push_str("\\r");
+            } else {
+                out.push(ch);
+            }
+            continue;
+        }
+        match ch {
+            '\'' | '"' => {
+                quote = Some(ch);
+                out.push(ch);
+            }
+            '\n' | '\r' => {
+                if !out.ends_with(' ') {
+                    out.push(' ');
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
 fn write_atomic(path: &Path, contents: &[u8]) -> anyhow::Result<()> {
+    if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        bail!("refusing to overwrite symlink `{}`", path.display());
+    }
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -1055,47 +1225,528 @@ fn write_atomic(path: &Path, contents: &[u8]) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Runs `playright fix [path] [--apply] [--dry-run] [--min-confidence <0.0..1.0>] [--json]`.
+/// Atomically writes an artifact file with owner-only `0600` permissions (`ADR-006`),
+/// rejecting symlinks on both the parent directory and target path.
+pub(crate) fn write_atomic_0600(path: &Path, contents: &[u8]) -> anyhow::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    if fs::symlink_metadata(parent).is_ok_and(|m| m.file_type().is_symlink()) {
+        bail!(
+            "refusing to write artifact through symlink directory `{}`",
+            parent.display()
+        );
+    }
+    fs::create_dir_all(parent)?;
+    if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        bail!("refusing to write artifact to symlink `{}`", path.display());
+    }
+    let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("artifact.json");
+    let tmp_path = parent.join(format!(
+        ".{file_name}.playright-{}-{seq}.tmp",
+        std::process::id()
+    ));
+    let write_res = (|| -> anyhow::Result<()> {
+        let mut open_opts = fs::OpenOptions::new();
+        open_opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            open_opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut f = open_opts.open(&tmp_path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            f.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+        f.write_all(contents)?;
+        f.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err.into());
+    }
+    Ok(())
+}
+
+#[derive(Debug)]
+struct SpecSnapshotState {
+    committed_bytes: Vec<u8>,
+    dirty_on_disk: bool,
+}
+
+/// RAII rollback guard guaranteeing that any spec file temporarily patched during
+/// `playright fix --verify` is atomically restored to its last committed bytes
+/// (or original bytes under `--dry-run` / failure / panic / early error).
+struct SpecRollbackGuard {
+    files: BTreeMap<PathBuf, SpecSnapshotState>,
+}
+
+impl SpecRollbackGuard {
+    fn new() -> Self {
+        Self {
+            files: BTreeMap::new(),
+        }
+    }
+
+    fn ensure_snapshotted(&mut self, path: &Path, original_bytes: &[u8]) {
+        self.files
+            .entry(path.to_path_buf())
+            .or_insert_with(|| SpecSnapshotState {
+                committed_bytes: original_bytes.to_vec(),
+                dirty_on_disk: false,
+            });
+    }
+
+    fn stage_candidate(&mut self, path: &Path, candidate_bytes: &[u8]) -> anyhow::Result<()> {
+        if let Some(st) = self.files.get_mut(path) {
+            st.dirty_on_disk = true;
+        }
+        write_atomic(path, candidate_bytes)
+            .with_context(|| format!("failed to stage candidate patch for {}", path.display()))
+    }
+
+    fn commit(&mut self, path: &Path, verified_bytes: Vec<u8>) {
+        if let Some(st) = self.files.get_mut(path) {
+            st.committed_bytes = verified_bytes;
+            st.dirty_on_disk = false;
+        }
+    }
+
+    fn restore_committed(&mut self, path: &Path) -> anyhow::Result<()> {
+        if let Some(st) = self.files.get_mut(path) {
+            write_atomic(path, &st.committed_bytes)
+                .with_context(|| format!("failed to restore spec {}", path.display()))?;
+            st.dirty_on_disk = false;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for SpecRollbackGuard {
+    fn drop(&mut self) {
+        for (path, st) in &mut self.files {
+            if st.dirty_on_disk {
+                let _ = write_atomic(path, &st.committed_bytes);
+                st.dirty_on_disk = false;
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct VerifyTargetRequest<'a> {
+    pub(crate) cwd: &'a Path,
+    pub(crate) spec_path: &'a Path,
+    pub(crate) statement_line: u32,
+    pub(crate) test_line: Option<u32>,
+    pub(crate) test_title: Option<&'a str>,
+    pub(crate) timeout_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct VerifyOutcome {
+    pub(crate) passed: bool,
+    pub(crate) duration_ms: u64,
+    pub(crate) error: Option<String>,
+}
+
+pub(crate) trait CandidateVerifier {
+    fn verify(&mut self, req: &VerifyTargetRequest<'_>) -> VerifyOutcome;
+}
+
+struct TempVerifyOutputDir(PathBuf);
+
+impl TempVerifyOutputDir {
+    fn create() -> anyhow::Result<Self> {
+        let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "playright-fix-verify-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
+        }
+        Ok(Self(dir))
+    }
+}
+
+impl Drop for TempVerifyOutputDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+pub(crate) fn escape_regex_literal(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for ch in s.chars() {
+        if matches!(
+            ch,
+            '\\' | '^' | '$' | '.' | '|' | '?' | '*' | '+' | '(' | ')' | '[' | ']' | '{' | '}'
+        ) {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// Builds a `--grep` pattern matching `@crewkit/playright`'s `titlePath.join(' ')`
+/// when `HealEntry.test_title` was formatted with `" > "` separators.
+pub(crate) fn build_test_title_grep_regex(test_title: &str) -> Option<String> {
+    let trimmed = test_title.trim();
+    if trimmed.is_empty() || trimmed.contains("[REDACTED]") {
+        return None;
+    }
+    let parts: Vec<String> = trimmed
+        .split(" > ")
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(escape_regex_literal)
+        .collect();
+    if parts.is_empty() {
+        return None;
+    }
+    Some(format!("^{}$", parts.join(r"(?:\s+>\s+|\s+)")))
+}
+
+/// Finds the 1-based line number of the nearest enclosing `test(` / `it(` declaration
+/// at or above `statement_line` (1-based) so `spec.ts:<line>` matches `worker.ts`'s
+/// `Math.abs(t.line - lineFilter) <= 3` filter even when `test_title` is absent.
+fn infer_enclosing_test_line(lines: &[String], statement_line: u32) -> Option<u32> {
+    if statement_line == 0 || lines.is_empty() {
+        return None;
+    }
+    let max_idx = ((statement_line - 1) as usize).min(lines.len() - 1);
+    for idx in (0..=max_idx).rev() {
+        let trimmed = lines[idx].trim_start();
+        let is_test_decl = trimmed.starts_with("test(")
+            || trimmed.starts_with("test.only(")
+            || trimmed.starts_with("test.fixme(")
+            || trimmed.starts_with("it(")
+            || trimmed.starts_with("it.only(");
+        if is_test_decl {
+            return Some((idx + 1) as u32);
+        }
+    }
+    None
+}
+
+pub(crate) struct LivePlayrightVerifier {
+    pub(crate) runtime_dir: Option<PathBuf>,
+}
+
+impl CandidateVerifier for LivePlayrightVerifier {
+    fn verify(&mut self, req: &VerifyTargetRequest<'_>) -> VerifyOutcome {
+        let started = std::time::Instant::now();
+        let exe = match std::env::current_exe() {
+            Ok(p) => p,
+            Err(err) => {
+                return VerifyOutcome {
+                    passed: false,
+                    duration_ms: 0,
+                    error: Some(format!("failed to resolve playright executable: {err}")),
+                };
+            }
+        };
+        let tmp_out = match TempVerifyOutputDir::create() {
+            Ok(d) => d,
+            Err(err) => {
+                return VerifyOutcome {
+                    passed: false,
+                    duration_ms: 0,
+                    error: Some(format!("failed to create temp verification dir: {err}")),
+                };
+            }
+        };
+
+        let per_test_timeout_ms = req
+            .timeout_ms
+            .filter(|&ms| ms > 0)
+            .unwrap_or(DEFAULT_VERIFY_TIMEOUT_MS);
+        let wall_timeout = std::time::Duration::from_millis(
+            per_test_timeout_ms.saturating_add(15_000).clamp(2_000, 300_000),
+        );
+
+        let mut cmd = std::process::Command::new(&exe);
+        if let Some(ref rt) = self.runtime_dir {
+            cmd.env("PLAYRIGHT_RUNTIME_DIR", rt);
+        }
+        cmd.current_dir(req.cwd)
+            .arg("test")
+            .arg("--json")
+            .arg("--retries=0")
+            .arg("--workers=1")
+            .arg("--timeout")
+            .arg(per_test_timeout_ms.to_string())
+            .arg("--output")
+            .arg(&tmp_out.0)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+
+        let grep_opt = req.test_title.and_then(build_test_title_grep_regex);
+        if let Some(ref pattern) = grep_opt {
+            cmd.arg(format!("--grep={pattern}"));
+        }
+
+        let target_arg = match req.test_line.filter(|&l| l > 0) {
+            Some(tl) => format!("{}:{tl}", req.spec_path.display()),
+            None if grep_opt.is_some() => req.spec_path.display().to_string(),
+            None if req.statement_line > 0 => {
+                format!("{}:{}", req.spec_path.display(), req.statement_line)
+            }
+            None => req.spec_path.display().to_string(),
+        };
+        cmd.arg("--").arg(target_arg);
+
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(err) => {
+                return VerifyOutcome {
+                    passed: false,
+                    duration_ms: started.elapsed().as_millis() as u64,
+                    error: Some(format!("failed to spawn `playright test`: {err}")),
+                };
+            }
+        };
+
+        let stdout_pipe = child.stdout.take();
+        let stderr_pipe = child.stderr.take();
+        let stdout_handle = std::thread::spawn(move || -> Vec<u8> {
+            let mut buf = Vec::new();
+            if let Some(mut p) = stdout_pipe {
+                use std::io::Read;
+                let _ = p.read_to_end(&mut buf);
+            }
+            buf
+        });
+        let stderr_handle = std::thread::spawn(move || -> Vec<u8> {
+            let mut buf = Vec::new();
+            if let Some(mut p) = stderr_pipe {
+                use std::io::Read;
+                let _ = p.read_to_end(&mut buf);
+            }
+            buf
+        });
+
+        let deadline = std::time::Instant::now() + wall_timeout;
+        let mut timed_out = false;
+        let exit_status = loop {
+            match child.try_wait() {
+                Ok(Some(status)) => break Some(status),
+                Ok(None) => {
+                    if std::time::Instant::now() >= deadline {
+                        timed_out = true;
+                        // Terminate exact child handle only (never pkill/killall) and reap it.
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        break None;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                }
+                Err(_) => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+            }
+        };
+
+        let stdout_bytes = stdout_handle.join().unwrap_or_default();
+        let stderr_bytes = stderr_handle.join().unwrap_or_default();
+        let duration_ms = started.elapsed().as_millis() as u64;
+
+        if timed_out {
+            return VerifyOutcome {
+                passed: false,
+                duration_ms,
+                error: Some(format!(
+                    "verification timed out after {}ms",
+                    wall_timeout.as_millis()
+                )),
+            };
+        }
+
+        let stdout_str = String::from_utf8_lossy(&stdout_bytes);
+        let stderr_str = String::from_utf8_lossy(&stderr_bytes);
+        let results_file = tmp_out.0.join("results.json");
+        let parsed_json = parse_verify_json_report(&stdout_str).or_else(|| {
+            fs::read_to_string(&results_file)
+                .ok()
+                .and_then(|s| parse_verify_json_report(&s))
+        });
+
+        let status_ok = exit_status.is_some_and(|s| s.success());
+        if let Some((passed_cnt, failed_cnt, interrupted_cnt, first_err)) = parsed_json {
+            if status_ok && passed_cnt >= 1 && failed_cnt == 0 && interrupted_cnt == 0 {
+                return VerifyOutcome {
+                    passed: true,
+                    duration_ms,
+                    error: None,
+                };
+            }
+            let reason = first_err.unwrap_or_else(|| {
+                if passed_cnt == 0 && failed_cnt == 0 {
+                    "target test did not match or zero tests executed".to_string()
+                } else {
+                    format!(
+                        "test run failed (passed={passed_cnt}, failed={failed_cnt}, interrupted={interrupted_cnt})"
+                    )
+                }
+            });
+            return VerifyOutcome {
+                passed: false,
+                duration_ms,
+                error: Some(crate::trace_viewer::redact_ai_prompt_secrets(&reason)),
+            };
+        }
+
+        let fallback_err = if !stderr_str.trim().is_empty() {
+            stderr_str.trim().lines().next().unwrap_or("verification failed").to_string()
+        } else if !stdout_str.trim().is_empty() {
+            stdout_str.trim().lines().next().unwrap_or("verification failed").to_string()
+        } else {
+            format!(
+                "verification exited with status {:?}",
+                exit_status.and_then(|s| s.code())
+            )
+        };
+        VerifyOutcome {
+            passed: false,
+            duration_ms,
+            error: Some(crate::trace_viewer::redact_ai_prompt_secrets(&fallback_err)),
+        }
+    }
+}
+
+fn parse_verify_json_report(raw: &str) -> Option<(u64, u64, u64, Option<String>)> {
+    let val: serde_json::Value = serde_json::from_str(raw).ok().or_else(|| {
+        let start = raw.find('{')?;
+        let end = raw.rfind('}')?;
+        if end < start {
+            return None;
+        }
+        serde_json::from_str(&raw[start..=end]).ok()
+    })?;
+    let stats = val.get("stats")?;
+    let passed = stats.get("passed").and_then(serde_json::Value::as_u64).unwrap_or(0);
+    let failed = stats.get("failed").and_then(serde_json::Value::as_u64).unwrap_or(0);
+    let interrupted = stats
+        .get("interrupted")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let first_err = val
+        .get("tests")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|arr| {
+            arr.iter().find_map(|t| {
+                let st = t.get("status").and_then(serde_json::Value::as_str).unwrap_or("");
+                if st != "passed" && st != "skipped" {
+                    t.get("errorMessage")
+                        .and_then(serde_json::Value::as_str)
+                        .and_then(|m| m.lines().next())
+                        .map(str::to_string)
+                } else {
+                    None
+                }
+            })
+        });
+    Some((passed, failed, interrupted, first_err))
+}
+
+/// Runs `playright fix [path] [--apply] [--dry-run] [--verify] [--timeout-ms <ms>] [--min-confidence <0.0..1.0>] [--json]`.
 pub(crate) fn run_fix_command(opts: FixCmdOpts) -> anyhow::Result<()> {
+    let cwd = std::env::current_dir()?;
+    let mut verifier = LivePlayrightVerifier { runtime_dir: None };
+    let (summary, files_modified) = execute_fix_in_dir(&cwd, &opts, &mut verifier)?;
+    if opts.json {
+        println!("{}", serde_json::to_string_pretty(&summary)?);
+    } else {
+        print_human_fix_summary(&summary, &cwd, files_modified);
+    }
+    Ok(())
+}
+
+pub(crate) fn execute_fix_in_dir(
+    cwd: &Path,
+    opts: &FixCmdOpts,
+    verifier: &mut dyn CandidateVerifier,
+) -> anyhow::Result<(FixSummaryOutput, usize)> {
     if !opts.min_confidence.is_finite() || !(0.0..=1.0).contains(&opts.min_confidence) {
         bail!(
             "--min-confidence must be between 0.0 and 1.0 (got {})",
             opts.min_confidence
         );
     }
-    let should_apply = opts.apply && !opts.dry_run;
-    let cwd = std::env::current_dir()?;
-    let cwd_canon = fs::canonicalize(&cwd).unwrap_or_else(|_| cwd.clone());
-    let (report_path, filter_path) = resolve_report_and_filter(&cwd, opts.path.as_deref())?;
-    let report = load_heal_report(&report_path)?;
+    if let Some(ms) = opts.timeout_ms {
+        if ms == 0 {
+            bail!("--timeout-ms must be greater than 0");
+        }
+    }
 
-    let entries: Vec<HealEntry> = report
+    // `--verify` keeps verified patches unless `--dry-run` was explicitly passed.
+    let should_apply = (opts.apply || opts.verify) && !opts.dry_run;
+    let cwd_canon = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_path_buf());
+    let (report_path, resolved_filter) = resolve_report_and_filter(cwd, opts.path.as_deref())?;
+    let filter_path = opts.filter_spec.clone().or(resolved_filter);
+    let mut report = load_heal_report(&report_path)?;
+
+    let selected_indices: Vec<usize> = report
         .entries
-        .into_iter()
-        .filter(|e| {
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, e)| {
             let Some(ref filt) = filter_path else {
-                return true;
+                return Some(idx);
             };
-            let entry_path = resolve_entry_file(&cwd, &e.file);
-            matches_filter(&entry_path, filt)
+            let entry_path = resolve_entry_file(cwd, &e.file);
+            matches_filter(&entry_path, filt).then_some(idx)
         })
         .collect();
 
     let mut file_cache: BTreeMap<PathBuf, (Vec<String>, &'static str, bool)> = BTreeMap::new();
     let mut dirty_files: HashSet<PathBuf> = HashSet::new();
+    let mut rollback_guard = SpecRollbackGuard::new();
     let mut fixes: Vec<FixItemOutput> = Vec::new();
     let mut matched = 0usize;
     let mut applied_count = 0usize;
+    let mut verified_count = 0usize;
+    let mut verification_failed_count = 0usize;
     let mut skipped_count = 0usize;
 
-    for entry in &entries {
-        let best = entry
+    for &entry_idx in &selected_indices {
+        let entry = report.entries[entry_idx].clone();
+
+        // Collect all candidates meeting `--min-confidence` ranked highest confidence first.
+        let mut ranked_indices: Vec<usize> = entry
             .suggestions
             .iter()
-            .filter(|s| s.confidence >= opts.min_confidence)
-            .max_by(|a, b| a.confidence.total_cmp(&b.confidence));
+            .enumerate()
+            .filter_map(|(i, s)| (s.confidence >= opts.min_confidence).then_some(i))
+            .collect();
+        ranked_indices.sort_by(|&a, &b| {
+            entry.suggestions[b]
+                .confidence
+                .total_cmp(&entry.suggestions[a].confidence)
+        });
 
-        let Some(suggestion) = best else {
+        let Some(&top_idx) = ranked_indices.first() else {
             skipped_count += 1;
             let best_seen = entry.suggestions.first().map(|s| s.confidence);
             let skip_reason = match best_seen {
@@ -1117,53 +1768,14 @@ pub(crate) fn run_fix_command(opts: FixCmdOpts) -> anyhow::Result<()> {
                 before_line: None,
                 after_line: None,
                 skip_reason: Some(skip_reason),
+                verified: None,
+                attempts: None,
+                candidate_attempts: Vec::new(),
             });
             continue;
         };
 
-        if suggestion.locator_expr.contains("[REDACTED]") {
-            skipped_count += 1;
-            fixes.push(FixItemOutput {
-                file: entry.file.clone(),
-                line: entry.line,
-                status: "skipped".to_string(),
-                original_locator: entry.original_locator.clone(),
-                suggested_locator: Some(suggestion.locator_expr.clone()),
-                confidence: Some(suggestion.confidence),
-                reason: Some(suggestion.reason.clone()),
-                before_line: None,
-                after_line: None,
-                skip_reason: Some(
-                    "refusing to apply suggestion containing redacted secret placeholder"
-                        .to_string(),
-                ),
-            });
-            continue;
-        }
-
-        if let (Some(orig_prefix), _) = split_chained_locator(entry.original_locator.trim()) {
-            let sugg_prefix = split_chained_locator(suggestion.locator_expr.trim()).0;
-            if sugg_prefix.map(normalize_locator_for_cmp)
-                != Some(normalize_locator_for_cmp(orig_prefix))
-            {
-                skipped_count += 1;
-                fixes.push(FixItemOutput {
-                    file: entry.file.clone(),
-                    line: entry.line,
-                    status: "skipped".to_string(),
-                    original_locator: entry.original_locator.clone(),
-                    suggested_locator: Some(suggestion.locator_expr.clone()),
-                    confidence: Some(suggestion.confidence),
-                    reason: Some(suggestion.reason.clone()),
-                    before_line: None,
-                    after_line: None,
-                    skip_reason: Some(
-                        "refusing to replace chained locator with unscoped suggestion".to_string(),
-                    ),
-                });
-                continue;
-            }
-        }
+        let top_suggestion = &entry.suggestions[top_idx];
 
         let resolved_file = match validate_workspace_spec_path(&cwd_canon, &entry.file) {
             Ok(p) => p,
@@ -1174,20 +1786,53 @@ pub(crate) fn run_fix_command(opts: FixCmdOpts) -> anyhow::Result<()> {
                     line: entry.line,
                     status: "skipped".to_string(),
                     original_locator: entry.original_locator.clone(),
-                    suggested_locator: Some(suggestion.locator_expr.clone()),
-                    confidence: Some(suggestion.confidence),
-                    reason: Some(suggestion.reason.clone()),
+                    suggested_locator: Some(top_suggestion.locator_expr.clone()),
+                    confidence: Some(top_suggestion.confidence),
+                    reason: Some(top_suggestion.reason.clone()),
                     before_line: None,
                     after_line: None,
                     skip_reason: Some(skip_reason),
+                    verified: None,
+                    attempts: None,
+                    candidate_attempts: Vec::new(),
                 });
                 continue;
             }
         };
+
         if !file_cache.contains_key(&resolved_file) {
-            match fs::read_to_string(&resolved_file) {
-                Ok(content) => {
-                    file_cache.insert(resolved_file.clone(), split_lines_preserving_style(&content));
+            match fs::read(&resolved_file) {
+                Ok(raw_bytes) => {
+                    if opts.verify {
+                        rollback_guard.ensure_snapshotted(&resolved_file, &raw_bytes);
+                    }
+                    match String::from_utf8(raw_bytes) {
+                        Ok(content) => {
+                            file_cache.insert(
+                                resolved_file.clone(),
+                                split_lines_preserving_style(&content),
+                            );
+                        }
+                        Err(err) => {
+                            skipped_count += 1;
+                            fixes.push(FixItemOutput {
+                                file: entry.file.clone(),
+                                line: entry.line,
+                                status: "skipped".to_string(),
+                                original_locator: entry.original_locator.clone(),
+                                suggested_locator: Some(top_suggestion.locator_expr.clone()),
+                                confidence: Some(top_suggestion.confidence),
+                                reason: Some(top_suggestion.reason.clone()),
+                                before_line: None,
+                                after_line: None,
+                                skip_reason: Some(format!("spec file is not valid UTF-8: {err}")),
+                                verified: None,
+                                attempts: None,
+                                candidate_attempts: Vec::new(),
+                            });
+                            continue;
+                        }
+                    }
                 }
                 Err(err) => {
                     skipped_count += 1;
@@ -1196,21 +1841,27 @@ pub(crate) fn run_fix_command(opts: FixCmdOpts) -> anyhow::Result<()> {
                         line: entry.line,
                         status: "skipped".to_string(),
                         original_locator: entry.original_locator.clone(),
-                        suggested_locator: Some(suggestion.locator_expr.clone()),
-                        confidence: Some(suggestion.confidence),
-                        reason: Some(suggestion.reason.clone()),
+                        suggested_locator: Some(top_suggestion.locator_expr.clone()),
+                        confidence: Some(top_suggestion.confidence),
+                        reason: Some(top_suggestion.reason.clone()),
                         before_line: None,
                         after_line: None,
                         skip_reason: Some(format!("could not read spec file: {err}")),
+                        verified: None,
+                        attempts: None,
+                        candidate_attempts: Vec::new(),
                     });
                     continue;
                 }
             }
         }
 
-        let (lines, _, _) = file_cache
+        let (lines, eol, trailing_newline) = file_cache
             .get_mut(&resolved_file)
             .expect("inserted into file_cache above");
+        let eol_copy = *eol;
+        let trailing_copy = *trailing_newline;
+
         if entry.line == 0 || (entry.line as usize) > lines.len() {
             skipped_count += 1;
             fixes.push(FixItemOutput {
@@ -1218,9 +1869,9 @@ pub(crate) fn run_fix_command(opts: FixCmdOpts) -> anyhow::Result<()> {
                 line: entry.line,
                 status: "skipped".to_string(),
                 original_locator: entry.original_locator.clone(),
-                suggested_locator: Some(suggestion.locator_expr.clone()),
-                confidence: Some(suggestion.confidence),
-                reason: Some(suggestion.reason.clone()),
+                suggested_locator: Some(top_suggestion.locator_expr.clone()),
+                confidence: Some(top_suggestion.confidence),
+                reason: Some(top_suggestion.reason.clone()),
                 before_line: None,
                 after_line: None,
                 skip_reason: Some(format!(
@@ -1228,93 +1879,256 @@ pub(crate) fn run_fix_command(opts: FixCmdOpts) -> anyhow::Result<()> {
                     entry.line,
                     lines.len()
                 )),
+                verified: None,
+                attempts: None,
+                candidate_attempts: Vec::new(),
             });
             continue;
         }
 
         let line_idx = (entry.line - 1) as usize;
         let before_line = lines[line_idx].clone();
-        match find_locator_span_on_line(&before_line, &entry.original_locator) {
-            LineMatch::Unique {
-                start,
-                end,
-                uses_double_quotes,
-            } => {
-                let replacement = if uses_double_quotes {
-                    convert_js_quotes(&suggestion.locator_expr, '"')
-                } else {
-                    convert_js_quotes(&suggestion.locator_expr, '\'')
-                };
-                let mut after_line = String::with_capacity(
-                    before_line.len() - (end - start) + replacement.len(),
-                );
-                after_line.push_str(&before_line[..start]);
-                after_line.push_str(&replacement);
-                after_line.push_str(&before_line[end..]);
 
-                matched += 1;
-                let status = if should_apply {
-                    lines[line_idx] = after_line.clone();
-                    dirty_files.insert(resolved_file.clone());
-                    applied_count += 1;
-                    "applied"
-                } else {
-                    "preview"
-                };
+        if !opts.verify {
+            match rewrite_locator_on_line(
+                &before_line,
+                &entry.original_locator,
+                &top_suggestion.locator_expr,
+            ) {
+                Ok((replacement, after_line)) => {
+                    matched += 1;
+                    let status = if should_apply {
+                        lines[line_idx] = after_line.clone();
+                        dirty_files.insert(resolved_file.clone());
+                        applied_count += 1;
+                        "applied"
+                    } else {
+                        "preview"
+                    };
+                    fixes.push(FixItemOutput {
+                        file: entry.file.clone(),
+                        line: entry.line,
+                        status: status.to_string(),
+                        original_locator: entry.original_locator.clone(),
+                        suggested_locator: Some(replacement),
+                        confidence: Some(top_suggestion.confidence),
+                        reason: Some(top_suggestion.reason.clone()),
+                        before_line: Some(before_line),
+                        after_line: Some(after_line),
+                        skip_reason: None,
+                        verified: None,
+                        attempts: None,
+                        candidate_attempts: Vec::new(),
+                    });
+                }
+                Err(reason) => {
+                    let has_before = reason.contains("appears multiple times")
+                        || reason.contains("not found on line");
+                    let formatted_reason = if reason.contains("appears multiple times") {
+                        format!(
+                            "original locator appears multiple times on line {}; refusing ambiguous edit",
+                            entry.line
+                        )
+                    } else if reason.contains("not found on line") {
+                        format!(
+                            "original locator not found on line {} (file may have been edited)",
+                            entry.line
+                        )
+                    } else {
+                        reason
+                    };
+                    skipped_count += 1;
+                    fixes.push(FixItemOutput {
+                        file: entry.file.clone(),
+                        line: entry.line,
+                        status: "skipped".to_string(),
+                        original_locator: entry.original_locator.clone(),
+                        suggested_locator: Some(top_suggestion.locator_expr.clone()),
+                        confidence: Some(top_suggestion.confidence),
+                        reason: Some(top_suggestion.reason.clone()),
+                        before_line: has_before.then_some(before_line),
+                        after_line: None,
+                        skip_reason: Some(formatted_reason),
+                        verified: None,
+                        attempts: None,
+                        candidate_attempts: Vec::new(),
+                    });
+                }
+            }
+            continue;
+        }
 
-                fixes.push(FixItemOutput {
-                    file: entry.file.clone(),
-                    line: entry.line,
-                    status: status.to_string(),
-                    original_locator: entry.original_locator.clone(),
-                    suggested_locator: Some(replacement),
-                    confidence: Some(suggestion.confidence),
-                    reason: Some(suggestion.reason.clone()),
-                    before_line: Some(before_line),
-                    after_line: Some(after_line),
-                    skip_reason: None,
-                });
+        // Closed-loop `--verify` mode: evaluate ranked candidates against live playrightd.
+        let mut eligible_candidates: Vec<(usize, String, String)> = Vec::new();
+        let mut first_rewrite_err: Option<String> = None;
+        for &cand_idx in &ranked_indices {
+            let cand = &entry.suggestions[cand_idx];
+            match rewrite_locator_on_line(&before_line, &entry.original_locator, &cand.locator_expr)
+            {
+                Ok((replacement, after_line)) => {
+                    eligible_candidates.push((cand_idx, replacement, after_line));
+                }
+                Err(err) => {
+                    if first_rewrite_err.is_none() {
+                        first_rewrite_err = Some(err);
+                    }
+                }
             }
-            LineMatch::Ambiguous => {
-                skipped_count += 1;
-                fixes.push(FixItemOutput {
-                    file: entry.file.clone(),
-                    line: entry.line,
-                    status: "skipped".to_string(),
-                    original_locator: entry.original_locator.clone(),
-                    suggested_locator: Some(suggestion.locator_expr.clone()),
-                    confidence: Some(suggestion.confidence),
-                    reason: Some(suggestion.reason.clone()),
-                    before_line: Some(before_line),
-                    after_line: None,
-                    skip_reason: Some(format!(
-                        "original locator appears multiple times on line {}; refusing ambiguous edit",
-                        entry.line
-                    )),
-                });
+        }
+
+        if eligible_candidates.is_empty() {
+            let reason = first_rewrite_err.unwrap_or_else(|| "no valid candidate".to_string());
+            let has_before =
+                reason.contains("appears multiple times") || reason.contains("not found on line");
+            let formatted_reason = if reason.contains("appears multiple times") {
+                format!(
+                    "original locator appears multiple times on line {}; refusing ambiguous edit",
+                    entry.line
+                )
+            } else if reason.contains("not found on line") {
+                format!(
+                    "original locator not found on line {} (file may have been edited)",
+                    entry.line
+                )
+            } else {
+                reason
+            };
+            skipped_count += 1;
+            fixes.push(FixItemOutput {
+                file: entry.file.clone(),
+                line: entry.line,
+                status: "skipped".to_string(),
+                original_locator: entry.original_locator.clone(),
+                suggested_locator: Some(top_suggestion.locator_expr.clone()),
+                confidence: Some(top_suggestion.confidence),
+                reason: Some(top_suggestion.reason.clone()),
+                before_line: has_before.then_some(before_line),
+                after_line: None,
+                skip_reason: Some(formatted_reason),
+                verified: None,
+                attempts: None,
+                candidate_attempts: Vec::new(),
+            });
+            continue;
+        }
+
+        matched += 1;
+        let effective_test_line = entry
+            .test_line
+            .or_else(|| infer_enclosing_test_line(lines, entry.line));
+
+        let mut attempt_records: Vec<VerifyAttemptOutput> = Vec::new();
+        let mut winning: Option<(usize, String, String)> = None;
+
+        for (cand_idx, replacement, after_line) in eligible_candidates {
+            let cand_conf = entry.suggestions[cand_idx].confidence;
+            let mut trial_lines = lines.clone();
+            trial_lines[line_idx] = after_line.clone();
+            let trial_content = join_lines_preserving_style(&trial_lines, eol_copy, trailing_copy);
+
+            rollback_guard.stage_candidate(&resolved_file, trial_content.as_bytes())?;
+
+            let outcome = verifier.verify(&VerifyTargetRequest {
+                cwd: &cwd_canon,
+                spec_path: &resolved_file,
+                statement_line: entry.line,
+                test_line: effective_test_line,
+                test_title: entry.test_title.as_deref(),
+                timeout_ms: opts.timeout_ms,
+            });
+
+            attempt_records.push(VerifyAttemptOutput {
+                locator_expr: crate::trace_viewer::redact_ai_prompt_secrets(&replacement),
+                confidence: cand_conf,
+                passed: outcome.passed,
+                duration_ms: outcome.duration_ms,
+                error: outcome
+                    .error
+                    .map(|e| crate::trace_viewer::redact_ai_prompt_secrets(&e)),
+            });
+
+            if outcome.passed {
+                report.entries[entry_idx].suggestions[cand_idx].verified = Some(true);
+                winning = Some((cand_idx, replacement, after_line));
+                break;
+            } else {
+                report.entries[entry_idx].suggestions[cand_idx].verified = Some(false);
             }
-            LineMatch::NotFound => {
-                skipped_count += 1;
-                fixes.push(FixItemOutput {
-                    file: entry.file.clone(),
-                    line: entry.line,
-                    status: "skipped".to_string(),
-                    original_locator: entry.original_locator.clone(),
-                    suggested_locator: Some(suggestion.locator_expr.clone()),
-                    confidence: Some(suggestion.confidence),
-                    reason: Some(suggestion.reason.clone()),
-                    before_line: Some(before_line),
-                    after_line: None,
-                    skip_reason: Some(format!(
-                        "original locator not found on line {} (file may have been edited)",
-                        entry.line
-                    )),
-                });
-            }
+        }
+
+        let attempts_len = attempt_records.len();
+        if let Some((win_idx, replacement, after_line)) = winning {
+            let win_sugg = &entry.suggestions[win_idx];
+            verified_count += 1;
+            report.entries[entry_idx].verified = Some(true);
+            report.entries[entry_idx].verified_locator =
+                Some(crate::trace_viewer::redact_ai_prompt_secrets(&replacement));
+            report.entries[entry_idx].verified_before_line =
+                Some(crate::trace_viewer::redact_ai_prompt_secrets(&before_line));
+            report.entries[entry_idx].verified_after_line =
+                Some(crate::trace_viewer::redact_ai_prompt_secrets(&after_line));
+            report.entries[entry_idx].verification_attempts = Some(attempts_len);
+
+            let status = if opts.dry_run {
+                rollback_guard.restore_committed(&resolved_file)?;
+                "verified (dry-run)"
+            } else {
+                lines[line_idx] = after_line.clone();
+                let committed_content =
+                    join_lines_preserving_style(lines, eol_copy, trailing_copy);
+                rollback_guard.commit(&resolved_file, committed_content.into_bytes());
+                dirty_files.insert(resolved_file.clone());
+                applied_count += 1;
+                "verified"
+            };
+
+            fixes.push(FixItemOutput {
+                file: entry.file.clone(),
+                line: entry.line,
+                status: status.to_string(),
+                original_locator: entry.original_locator.clone(),
+                suggested_locator: Some(replacement),
+                confidence: Some(win_sugg.confidence),
+                reason: Some(win_sugg.reason.clone()),
+                before_line: Some(before_line),
+                after_line: Some(after_line),
+                skip_reason: None,
+                verified: Some(true),
+                attempts: Some(attempts_len),
+                candidate_attempts: attempt_records,
+            });
+        } else {
+            // Atomically restore the original / pre-entry committed bytes so broken heals never persist.
+            rollback_guard.restore_committed(&resolved_file)?;
+            verification_failed_count += 1;
+            report.entries[entry_idx].verified = Some(false);
+            report.entries[entry_idx].verification_attempts = Some(attempts_len);
+
+            let last_err = attempt_records
+                .last()
+                .and_then(|a| a.error.clone())
+                .unwrap_or_else(|| "all candidate locators failed live verification".to_string());
+            fixes.push(FixItemOutput {
+                file: entry.file.clone(),
+                line: entry.line,
+                status: "verification_failed".to_string(),
+                original_locator: entry.original_locator.clone(),
+                suggested_locator: Some(top_suggestion.locator_expr.clone()),
+                confidence: Some(top_suggestion.confidence),
+                reason: Some(top_suggestion.reason.clone()),
+                before_line: Some(before_line),
+                after_line: None,
+                skip_reason: Some(format!(
+                    "failed live verification after {attempts_len} candidate(s): {last_err}"
+                )),
+                verified: Some(false),
+                attempts: Some(attempts_len),
+                candidate_attempts: attempt_records,
+            });
         }
     }
 
-    if should_apply {
+    if !opts.verify && should_apply {
         for path in &dirty_files {
             if let Some((lines, eol, trailing_newline)) = file_cache.get(path) {
                 let updated = join_lines_preserving_style(lines, eol, *trailing_newline);
@@ -1324,24 +2138,66 @@ pub(crate) fn run_fix_command(opts: FixCmdOpts) -> anyhow::Result<()> {
         }
     }
 
+    let mut verified_report_path: Option<String> = None;
+    if opts.verify {
+        if let Some(v_path) = persist_verified_heal_metadata(&cwd_canon, &report_path, &report) {
+            verified_report_path = Some(v_path.to_string_lossy().to_string());
+        }
+    }
+
     let summary = FixSummaryOutput {
         report_path: report_path.to_string_lossy().to_string(),
-        applied: should_apply,
+        applied: (!opts.verify || applied_count > 0) && should_apply,
+        dry_run: opts.dry_run,
+        verify: opts.verify,
         min_confidence: opts.min_confidence,
-        total_entries: entries.len(),
+        total_entries: selected_indices.len(),
         matched,
         applied_count,
+        verified_count,
+        verification_failed_count,
         skipped_count,
+        verified_report_path,
         fixes,
     };
 
-    if opts.json {
-        println!("{}", serde_json::to_string_pretty(&summary)?);
-    } else {
-        print_human_fix_summary(&summary, &cwd, dirty_files.len());
-    }
+    Ok((summary, dirty_files.len()))
+}
 
-    Ok(())
+fn persist_verified_heal_metadata(
+    cwd_canon: &Path,
+    report_path: &Path,
+    report: &HealReport,
+) -> Option<PathBuf> {
+    let serialized = serde_json::to_string_pretty(report).ok()?;
+    let raw_report_dir = report_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(cwd_canon);
+
+    let target_dir = fs::canonicalize(raw_report_dir)
+        .ok()
+        .filter(|canon| canon.starts_with(cwd_canon) && !path_contains_auth_dir(canon))
+        .unwrap_or_else(|| cwd_canon.join("test-results"));
+
+    // Update `.playright-heal.json` (without clobbering `results.json` if report_path was a test report).
+    let heal_json_path = if report_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.ends_with("heal.json"))
+        && fs::canonicalize(raw_report_dir)
+            .ok()
+            .is_some_and(|c| c.starts_with(cwd_canon) && !path_contains_auth_dir(&c))
+    {
+        report_path.to_path_buf()
+    } else {
+        target_dir.join(HEAL_FILENAME)
+    };
+    let _ = write_atomic_0600(&heal_json_path, serialized.as_bytes());
+
+    let verified_path = target_dir.join(HEAL_VERIFIED_FILENAME);
+    write_atomic_0600(&verified_path, serialized.as_bytes()).ok()?;
+    Some(verified_path)
 }
 
 fn resolve_entry_file(cwd: &Path, raw: &str) -> PathBuf {
@@ -1353,10 +2209,21 @@ fn resolve_entry_file(cwd: &Path, raw: &str) -> PathBuf {
     }
 }
 
+pub(crate) fn path_contains_auth_dir(path: &Path) -> bool {
+    path.components()
+        .any(|c| c.as_os_str().to_str().is_some_and(|s| s.eq_ignore_ascii_case(".auth")))
+}
+
 /// Validates that `raw` points to a regular (non-symlink) file strictly inside `cwd_canon`,
-/// preventing path traversal or symlink overwrite from crafted heal reports.
-fn validate_workspace_spec_path(cwd_canon: &Path, raw: &str) -> Result<PathBuf, String> {
+/// preventing path traversal, `.auth` access, or symlink overwrite from crafted heal reports.
+pub(crate) fn validate_workspace_spec_path(cwd_canon: &Path, raw: &str) -> Result<PathBuf, String> {
+    if raw.contains('\0') {
+        return Err("invalid NUL byte in spec path".to_string());
+    }
     let candidate = resolve_entry_file(cwd_canon, raw);
+    if path_contains_auth_dir(&candidate) {
+        return Err("refusing to access protected .auth directory".to_string());
+    }
     let meta = fs::symlink_metadata(&candidate)
         .map_err(|err| format!("could not inspect spec file: {err}"))?;
     if meta.file_type().is_symlink() {
@@ -1367,6 +2234,9 @@ fn validate_workspace_spec_path(cwd_canon: &Path, raw: &str) -> Result<PathBuf, 
     }
     let canon = fs::canonicalize(&candidate)
         .map_err(|err| format!("could not resolve spec file path: {err}"))?;
+    if path_contains_auth_dir(&canon) {
+        return Err("refusing to access protected .auth directory".to_string());
+    }
     if !canon.starts_with(cwd_canon) {
         return Err("refusing to modify file outside workspace root".to_string());
     }
@@ -1399,11 +2269,27 @@ fn print_human_fix_summary(summary: &FixSummaryOutput, cwd: &Path, files_modifie
             );
             continue;
         }
+        if item.status == "verification_failed" {
+            println!(
+                "FAIL  {rel}:{} — {} (rolled back to original)",
+                item.line,
+                item.skip_reason.as_deref().unwrap_or("verification_failed")
+            );
+            continue;
+        }
         let pct = item.confidence.unwrap_or(0.0) * 100.0;
         let reason = item.reason.as_deref().unwrap_or("");
+        let badge = match item.status.as_str() {
+            "verified" => " [VERIFIED PASS]",
+            "verified (dry-run)" => " [VERIFIED PASS — dry-run]",
+            _ => "",
+        };
         println!("--- {rel}");
         println!("+++ {rel}");
-        println!("@@ -{},1 +{},1 @@  (confidence: {pct:.0}% — {reason})", item.line, item.line);
+        println!(
+            "@@ -{},1 +{},1 @@{badge}  (confidence: {pct:.0}% — {reason})",
+            item.line, item.line
+        );
         if let Some(ref before) = item.before_line {
             println!("-{before}");
         }
@@ -1413,7 +2299,30 @@ fn print_human_fix_summary(summary: &FixSummaryOutput, cwd: &Path, files_modifie
         println!();
     }
 
-    if summary.applied {
+    if summary.verify {
+        if summary.dry_run {
+            println!(
+                "Verified {} fix(es) (dry-run — original files restored; {} verification_failed, {} skipped).",
+                summary.verified_count,
+                summary.verification_failed_count,
+                summary.skipped_count
+            );
+        } else if summary.applied {
+            println!(
+                "Verified and applied {} fix(es) across {} file(s) ({} verification_failed, {} skipped).",
+                summary.applied_count,
+                files_modified,
+                summary.verification_failed_count,
+                summary.skipped_count
+            );
+        } else {
+            println!(
+                "No fixes verified ({} verification_failed, {} skipped; original files untouched).",
+                summary.verification_failed_count,
+                summary.skipped_count
+            );
+        }
+    } else if summary.applied {
         println!(
             "Applied {} fix(es) across {} file(s){}.",
             summary.applied_count,
@@ -1426,7 +2335,7 @@ fn print_human_fix_summary(summary: &FixSummaryOutput, cwd: &Path, files_modifie
         );
     } else if summary.matched > 0 {
         println!(
-            "{} fix(es) ready (dry-run){}. Run `playright fix --apply` to apply.",
+            "{} fix(es) ready (dry-run){}. Run `playright fix --apply` or `playright fix --verify` to apply.",
             summary.matched,
             if summary.skipped_count > 0 {
                 format!(", {} skipped", summary.skipped_count)
@@ -1727,5 +2636,359 @@ mod tests {
             clean_selector_for_similarity("[data-testid=\"checkout-btn\"]"),
             "checkout-btn"
         );
+    }
+
+    struct ClosureVerifier<F>(F);
+
+    impl<F> CandidateVerifier for ClosureVerifier<F>
+    where
+        F: FnMut(&VerifyTargetRequest<'_>) -> VerifyOutcome,
+    {
+        fn verify(&mut self, req: &VerifyTargetRequest<'_>) -> VerifyOutcome {
+            (self.0)(req)
+        }
+    }
+
+    fn make_verify_ws(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "pr-fix-verify-{label}-{}-{}",
+            std::process::id(),
+            ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("tests")).unwrap();
+        fs::create_dir_all(dir.join("test-results")).unwrap();
+        fs::canonicalize(&dir).unwrap_or(dir)
+    }
+
+    #[test]
+    fn verify_keeps_green_fallback_candidate_and_persists_0600_metadata() {
+        let ws = make_verify_ws("fallback-keep");
+        let spec_path = ws.join("tests/checkout.spec.ts");
+        let original_src = "\
+import { test } from '@crewkit/playright';
+
+test('completes checkout', async ({ page }) => {
+  await page.getByRole('button', { name: 'Submit' }).click();
+});
+";
+        fs::write(&spec_path, original_src).unwrap();
+
+        let heal = serde_json::json!({
+            "schema_version": 1,
+            "entries": [{
+                "file": "tests/checkout.spec.ts",
+                "line": 4,
+                "test_line": 3,
+                "test_title": "Checkout > completes checkout",
+                "original_locator": "getByRole('button', { name: 'Submit' })",
+                "suggestions": [
+                    {
+                        "locator_expr": "getByRole('button', { name: 'Wrong Submit' })",
+                        "confidence": 0.94,
+                        "reason": "top unverified candidate"
+                    },
+                    {
+                        "locator_expr": "getByRole('button', { name: 'Pay Now' })",
+                        "confidence": 0.86,
+                        "reason": "second ranked candidate"
+                    }
+                ]
+            }]
+        });
+        fs::write(
+            ws.join("test-results/.playright-heal.json"),
+            serde_json::to_string_pretty(&heal).unwrap(),
+        )
+        .unwrap();
+
+        let mut verifier = ClosureVerifier(|req: &VerifyTargetRequest<'_>| {
+            let disk = fs::read_to_string(req.spec_path).unwrap();
+            assert_eq!(req.test_line, Some(3));
+            if disk.contains("Pay Now") {
+                VerifyOutcome {
+                    passed: true,
+                    duration_ms: 42,
+                    error: None,
+                }
+            } else {
+                VerifyOutcome {
+                    passed: false,
+                    duration_ms: 35,
+                    error: Some("Element 'Wrong Submit' not found".to_string()),
+                }
+            }
+        });
+
+        let (summary, modified_files) = execute_fix_in_dir(
+            &ws,
+            &FixCmdOpts {
+                path: None,
+                filter_spec: None,
+                apply: false,
+                dry_run: false,
+                verify: true,
+                timeout_ms: Some(5_000),
+                min_confidence: 0.75,
+                json: true,
+            },
+            &mut verifier,
+        )
+        .unwrap();
+
+        assert!(summary.applied);
+        assert!(summary.verify);
+        assert_eq!(modified_files, 1);
+        assert_eq!(summary.verified_count, 1);
+        assert_eq!(summary.verification_failed_count, 0);
+        assert_eq!(summary.applied_count, 1);
+        assert_eq!(summary.fixes[0].status, "verified");
+        assert_eq!(summary.fixes[0].verified, Some(true));
+        assert_eq!(summary.fixes[0].attempts, Some(2));
+        assert_eq!(summary.fixes[0].candidate_attempts.len(), 2);
+        assert!(!summary.fixes[0].candidate_attempts[0].passed);
+        assert!(summary.fixes[0].candidate_attempts[1].passed);
+
+        let final_disk = fs::read_to_string(&spec_path).unwrap();
+        assert!(final_disk.contains("getByRole('button', { name: 'Pay Now' })"));
+
+        let verified_report_file = ws.join("test-results/.playright-heal-verified.json");
+        assert!(verified_report_file.is_file());
+        let saved: HealReport =
+            serde_json::from_str(&fs::read_to_string(&verified_report_file).unwrap()).unwrap();
+        assert_eq!(saved.entries[0].verified, Some(true));
+        assert_eq!(saved.entries[0].verification_attempts, Some(2));
+        assert!(saved.entries[0]
+            .verified_after_line
+            .as_deref()
+            .unwrap()
+            .contains("Pay Now"));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&verified_report_file)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+            let heal_mode = fs::metadata(ws.join("test-results/.playright-heal.json"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(heal_mode, 0o600);
+        }
+
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn verify_dry_run_restores_original_bytes_after_proving_green() {
+        let ws = make_verify_ws("dry-run-restore");
+        let spec_path = ws.join("tests/login.spec.ts");
+        let original_src = "\
+import { test } from '@crewkit/playright';\r\n\
+test('signs in', async ({ page }) => {\r\n\
+  await page.getByTestId(\"old-signin\").click();\r\n\
+});\r\n";
+        fs::write(&spec_path, original_src.as_bytes()).unwrap();
+
+        let heal = serde_json::json!({
+            "schema_version": 1,
+            "entries": [{
+                "file": "tests/login.spec.ts",
+                "line": 3,
+                "test_title": "signs in",
+                "original_locator": "getByTestId(\"old-signin\")",
+                "suggestions": [{
+                    "locator_expr": "getByTestId('new-signin')",
+                    "confidence": 0.96,
+                    "reason": "similar data-testid"
+                }]
+            }]
+        });
+        fs::write(
+            ws.join("test-results/.playright-heal.json"),
+            serde_json::to_string_pretty(&heal).unwrap(),
+        )
+        .unwrap();
+
+        let mut saw_patched_on_disk = false;
+        let mut verifier = ClosureVerifier(|req: &VerifyTargetRequest<'_>| {
+            let disk = fs::read_to_string(req.spec_path).unwrap();
+            if disk.contains("getByTestId(\"new-signin\")") {
+                saw_patched_on_disk = true;
+            }
+            VerifyOutcome {
+                passed: true,
+                duration_ms: 19,
+                error: None,
+            }
+        });
+
+        let (summary, modified_files) = execute_fix_in_dir(
+            &ws,
+            &FixCmdOpts {
+                path: None,
+                filter_spec: None,
+                apply: false,
+                dry_run: true,
+                verify: true,
+                timeout_ms: Some(5_000),
+                min_confidence: 0.75,
+                json: true,
+            },
+            &mut verifier,
+        )
+        .unwrap();
+
+        assert!(saw_patched_on_disk, "verifier must inspect staged candidate on disk");
+        assert!(!summary.applied);
+        assert_eq!(modified_files, 0);
+        assert_eq!(summary.verified_count, 1);
+        assert_eq!(summary.applied_count, 0);
+        assert_eq!(summary.fixes[0].status, "verified (dry-run)");
+
+        // Original CRLF bytes must be restored byte-for-byte on disk!
+        assert_eq!(fs::read(&spec_path).unwrap(), original_src.as_bytes());
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn verify_rolls_back_atomically_when_all_candidates_fail_or_verifier_panics() {
+        let ws = make_verify_ws("rollback");
+        let spec_path = ws.join("tests/broken.spec.ts");
+        let original_src = "\
+import { test } from '@crewkit/playright';
+test('first', async ({ page }) => {
+  await page.locator('#missing-a').click();
+});
+test('second', async ({ page }) => {
+  await page.locator('#missing-b').click();
+});
+";
+        fs::write(&spec_path, original_src.as_bytes()).unwrap();
+
+        let heal = serde_json::json!({
+            "schema_version": 1,
+            "entries": [
+                {
+                    "file": "tests/broken.spec.ts",
+                    "line": 3,
+                    "test_title": "first",
+                    "original_locator": "locator('#missing-a')",
+                    "suggestions": [{
+                        "locator_expr": "getByRole('button',\n{ name: 'First OK' })",
+                        "confidence": 0.91,
+                        "reason": "matched role"
+                    }]
+                },
+                {
+                    "file": "tests/broken.spec.ts",
+                    "line": 6,
+                    "test_title": "second",
+                    "original_locator": "locator('#missing-b')",
+                    "suggestions": [
+                        {
+                            "locator_expr": "locator('#still-bad-1')",
+                            "confidence": 0.90,
+                            "reason": "cand 1"
+                        },
+                        {
+                            "locator_expr": "locator('#still-bad-2')",
+                            "confidence": 0.82,
+                            "reason": "cand 2"
+                        }
+                    ]
+                }
+            ]
+        });
+        fs::write(
+            ws.join("test-results/.playright-heal.json"),
+            serde_json::to_string_pretty(&heal).unwrap(),
+        )
+        .unwrap();
+
+        // 1. First entry passes (even with newline inside locator_expr collapsed to single line so line 6 never shifts!),
+        //    second entry fails all candidates and rolls back line 6 while preserving verified line 3!
+        let mut verifier = ClosureVerifier(|req: &VerifyTargetRequest<'_>| {
+            let disk = fs::read_to_string(req.spec_path).unwrap();
+            let pass = req.test_title == Some("first") && disk.contains("First OK");
+            VerifyOutcome {
+                passed: pass,
+                duration_ms: 15,
+                error: (!pass).then(|| "still broken".to_string()),
+            }
+        });
+
+        let (summary, _) = execute_fix_in_dir(
+            &ws,
+            &FixCmdOpts {
+                path: None,
+                filter_spec: None,
+                apply: true,
+                dry_run: false,
+                verify: true,
+                timeout_ms: Some(5_000),
+                min_confidence: 0.75,
+                json: true,
+            },
+            &mut verifier,
+        )
+        .unwrap();
+
+        assert_eq!(summary.verified_count, 1);
+        assert_eq!(summary.verification_failed_count, 1);
+        assert_eq!(summary.fixes[0].status, "verified");
+        assert_eq!(summary.fixes[1].status, "verification_failed");
+        assert_eq!(summary.fixes[1].attempts, Some(2));
+
+        let after_partial = fs::read_to_string(&spec_path).unwrap();
+        assert_eq!(after_partial.lines().count(), original_src.lines().count());
+        assert!(after_partial.contains("First OK"));
+        assert!(after_partial.contains("await page.locator('#missing-b').click();"));
+        assert!(!after_partial.contains("still-bad"));
+
+        // 2. Reset file to original_src and simulate a panic mid-verification: RAII guard MUST restore original_src!
+        fs::write(&spec_path, original_src.as_bytes()).unwrap();
+        let ws_clone = ws.clone();
+        let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let mut panicking = ClosureVerifier(|req: &VerifyTargetRequest<'_>| {
+                let staged = fs::read_to_string(req.spec_path).unwrap();
+                assert!(staged.contains("First OK"), "file must be staged before panic");
+                panic!("simulated verifier crash mid-flight");
+            });
+            let _ = execute_fix_in_dir(
+                &ws_clone,
+                &FixCmdOpts {
+                    path: None,
+                    filter_spec: None,
+                    apply: true,
+                    dry_run: false,
+                    verify: true,
+                    timeout_ms: Some(5_000),
+                    min_confidence: 0.75,
+                    json: true,
+                },
+                &mut panicking,
+            );
+        }));
+        assert!(panic_res.is_err());
+        assert_eq!(
+            fs::read(&spec_path).unwrap(),
+            original_src.as_bytes(),
+            "SpecRollbackGuard must atomically restore original spec bytes on panic"
+        );
+
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn build_test_title_grep_regex_escapes_metachars_and_matches_hierarchy() {
+        let pat = build_test_title_grep_regex("Checkout (v2) > saves $10.00+").unwrap();
+        assert_eq!(pat, r"^Checkout \(v2\)(?:\s+>\s+|\s+)saves \$10\.00\+$");
+        assert!(build_test_title_grep_regex("visits [REDACTED]").is_none());
     }
 }

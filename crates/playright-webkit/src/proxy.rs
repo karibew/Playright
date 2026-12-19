@@ -1047,15 +1047,196 @@ fn looks_like_http_method(prefix: &[u8]) -> bool {
     METHODS.iter().any(|m| prefix.starts_with(m))
 }
 
-async fn emit_telemetry(state: &Arc<Mutex<ProxyState>>, kind: TelemetryEventKind) {
-    // Emit to a single registered page per context (primary/first) so multi-page contexts do not
-    // duplicate `context.on('request'/'response')` N times for the same proxied request.
-    let sender: Option<broadcast::Sender<EngineRawEvent>> = {
-        let st = state.lock().await;
-        st.pages.first().map(|p| p.events_tx.clone())
+#[derive(Clone, Copy, Default)]
+struct TelemetryAttribution<'a> {
+    preferred_page_id: Option<&'a str>,
+    referer: Option<&'a str>,
+    origin: Option<&'a str>,
+    url: Option<&'a str>,
+}
+
+fn strip_url_fragment(raw: &str) -> &str {
+    raw.split('#').next().unwrap_or(raw).trim()
+}
+
+fn score_page_attribution(
+    committed_url: Option<&str>,
+    referer: Option<&str>,
+    origin: Option<&str>,
+    req_url: Option<&str>,
+) -> u8 {
+    let Some(committed) = committed_url.map(strip_url_fragment).filter(|s| !s.is_empty()) else {
+        return 0;
     };
-    if let Some(tx) = sender {
+    let committed_origin = normalize_origin(committed);
+    if let Some(ref_raw) = referer.map(strip_url_fragment).filter(|s| !s.is_empty()) {
+        if committed == ref_raw {
+            return 4;
+        }
+        if let (Some(co), Some(ro)) = (&committed_origin, normalize_origin(ref_raw)) {
+            if co == &ro {
+                return 3;
+            }
+        }
+    }
+    if let Some(orig_raw) = origin.map(str::trim).filter(|s| !s.is_empty()) {
+        if let (Some(co), Some(oo)) = (&committed_origin, normalize_origin(orig_raw)) {
+            if co == &oo {
+                return 2;
+            }
+        }
+    }
+    if let Some(url_raw) = req_url.map(strip_url_fragment).filter(|s| !s.is_empty()) {
+        if committed == url_raw {
+            return 1;
+        }
+        if let (Some(co), Some(uo)) = (&committed_origin, normalize_origin(url_raw)) {
+            if co == &uo {
+                return 1;
+            }
+        }
+    }
+    0
+}
+
+async fn select_attributed_page(
+    state: &Arc<Mutex<ProxyState>>,
+    route_url_filter: Option<&str>,
+    hint: TelemetryAttribution<'_>,
+) -> Option<(String, broadcast::Sender<EngineRawEvent>, Arc<Mutex<PageRouteSink>>)> {
+    let candidates: Vec<(String, broadcast::Sender<EngineRawEvent>, Arc<Mutex<PageRouteSink>>)> = {
+        let st = state.lock().await;
+        if let Some(preferred) = hint.preferred_page_id {
+            if route_url_filter.is_none() {
+                if let Some(p) = st.pages.iter().find(|p| p.page_id == preferred) {
+                    return Some((
+                        p.page_id.clone(),
+                        p.events_tx.clone(),
+                        Arc::clone(&p.route_sink),
+                    ));
+                }
+            }
+        }
+        st.pages
+            .iter()
+            .filter(|p| {
+                route_url_filter.is_none_or(|url| p.patterns.iter().any(|pat| wildcard_match(pat, url)))
+            })
+            .map(|p| (p.page_id.clone(), p.events_tx.clone(), Arc::clone(&p.route_sink)))
+            .collect()
+    };
+
+    if candidates.len() <= 1 {
+        return candidates.into_iter().next();
+    }
+
+    let mut best_idx = 0usize;
+    let mut best_score = 0u8;
+    let mut best_seq = 0u64;
+    for (idx, (_, _, sink)) in candidates.iter().enumerate() {
+        let committed = { sink.lock().await.committed_url.clone() };
+        let (url_opt, seq) = match committed.as_ref() {
+            Some((u, s)) => (Some(u.as_str()), *s),
+            None => (None, 0),
+        };
+        let score = score_page_attribution(url_opt, hint.referer, hint.origin, hint.url);
+        if score > best_score || (score == best_score && score > 0 && seq > best_seq) {
+            best_score = score;
+            best_seq = seq;
+            best_idx = idx;
+        }
+    }
+    candidates.into_iter().nth(best_idx)
+}
+
+async fn emit_telemetry_attributed(
+    state: &Arc<Mutex<ProxyState>>,
+    hint: TelemetryAttribution<'_>,
+    kind: TelemetryEventKind,
+) {
+    // Emit to the single best-attributed registered page so multi-page contexts route telemetry
+    // to the issuing page without duplicating `context.on('request'/'response')` N times.
+    if let Some((_, tx, _)) = select_attributed_page(state, None, hint).await {
         let _ = tx.send(EngineRawEvent::Telemetry(kind));
+    }
+}
+
+/// Apply Playwright-compatible CORS headers when a cross-origin request is fulfilled via
+/// `route.fulfill(...)` without explicit CORS headers (`#207` parity).
+fn apply_cors_fulfill_headers(
+    req_method: &str,
+    req_headers: &[(String, String)],
+    target_origin: &str,
+    resp_headers: &mut Vec<(String, String)>,
+) {
+    let Some(req_origin_raw) = get_header(req_headers, "origin")
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("null"))
+    else {
+        return;
+    };
+    let req_origin_norm = normalize_origin(req_origin_raw);
+    let target_origin_norm = normalize_origin(target_origin);
+    if let (Some(ro), Some(to)) = (&req_origin_norm, &target_origin_norm) {
+        if ro == to {
+            return;
+        }
+    } else if req_origin_raw.eq_ignore_ascii_case(target_origin) {
+        return;
+    }
+
+    if !has_header(resp_headers, "access-control-allow-origin") {
+        resp_headers.push((
+            "Access-Control-Allow-Origin".to_string(),
+            sanitize_header_value(req_origin_raw),
+        ));
+        if !has_header(resp_headers, "access-control-allow-credentials") {
+            resp_headers.push((
+                "Access-Control-Allow-Credentials".to_string(),
+                "true".to_string(),
+            ));
+        }
+        if let Some((_, existing_vary)) = resp_headers
+            .iter_mut()
+            .find(|(k, _)| k.eq_ignore_ascii_case("vary"))
+        {
+            if !existing_vary
+                .split(',')
+                .any(|part| part.trim().eq_ignore_ascii_case("origin"))
+            {
+                if existing_vary.trim().is_empty() {
+                    *existing_vary = "Origin".to_string();
+                } else {
+                    existing_vary.push_str(", Origin");
+                }
+            }
+        } else {
+            resp_headers.push(("Vary".to_string(), "Origin".to_string()));
+        }
+    }
+
+    if req_method.eq_ignore_ascii_case("OPTIONS")
+        && get_header(req_headers, "access-control-request-method").is_some()
+    {
+        if !has_header(resp_headers, "access-control-allow-methods") {
+            let acrm = get_header(req_headers, "access-control-request-method")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(sanitize_header_value)
+                .unwrap_or_else(|| "GET, POST, PUT, PATCH, DELETE, OPTIONS, HEAD".to_string());
+            resp_headers.push(("Access-Control-Allow-Methods".to_string(), acrm));
+        }
+        if !has_header(resp_headers, "access-control-allow-headers") {
+            if let Some(acrh) = get_header(req_headers, "access-control-request-headers")
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                resp_headers.push((
+                    "Access-Control-Allow-Headers".to_string(),
+                    sanitize_header_value(acrh),
+                ));
+            }
+        }
     }
 }
 
@@ -1112,11 +1293,16 @@ async fn handle_client_connection(
             let authority = head.target.clone();
             let offline = { state.lock().await.offline };
             if offline {
-                emit_telemetry(
+                let connect_url = format!("https://{authority}");
+                emit_telemetry_attributed(
                     &state,
+                    TelemetryAttribution {
+                        url: Some(&connect_url),
+                        ..Default::default()
+                    },
                     TelemetryEventKind::RequestFailed {
                         method: "CONNECT".to_string(),
-                        url: format!("https://{authority}"),
+                        url: connect_url.clone(),
                         error_text: "net::ERR_INTERNET_DISCONNECTED".to_string(),
                         request_id: None,
                         detail: NetworkDetail::default(),
@@ -1346,15 +1532,23 @@ async fn handle_http_request(
         .is_some_and(|v| v.eq_ignore_ascii_case("cross-site"));
     let req_seq = ctx.req_counter.fetch_add(1, Ordering::Relaxed);
     let request_id = format!("wk-p-{req_seq}");
+    let req_referer = get_header(&headers, "referer").map(ToString::to_string);
+    let req_origin_hdr = get_header(&headers, "origin").map(ToString::to_string);
 
-    // Check route interception patterns across registered pages.
-    let matched_sink: Option<Arc<Mutex<PageRouteSink>>> = {
-        let st = ctx.state.lock().await;
-        st.pages
-            .iter()
-            .find(|p| p.patterns.iter().any(|pat| wildcard_match(pat, &parsed.full_url)))
-            .map(|p| Arc::clone(&p.route_sink))
-    };
+    // Check route interception patterns across registered pages with Referer/Origin attribution.
+    let matched_page = select_attributed_page(
+        ctx.state,
+        Some(&parsed.full_url),
+        TelemetryAttribution {
+            preferred_page_id: None,
+            referer: req_referer.as_deref(),
+            origin: req_origin_hdr.as_deref(),
+            url: Some(&parsed.full_url),
+        },
+    )
+    .await;
+    let attributed_page_id = matched_page.as_ref().map(|(id, _, _)| id.clone());
+    let matched_sink = matched_page.map(|(_, _, sink)| sink);
 
     if let Some(route_sink) = matched_sink {
         let route_seq = ctx.route_counter.fetch_add(1, Ordering::Relaxed);
@@ -1441,6 +1635,7 @@ async fn handle_http_request(
                             resp_headers.push((k, sanitize_header_value(&v)));
                         }
                     }
+                    apply_cors_fulfill_headers(&method, &headers, &parsed.origin, &mut resp_headers);
                     let content_type = get_header(&resp_headers, "content-type").map(ToString::to_string);
                     let no_body_status = status == 204 || status == 304 || (100..200).contains(&status);
                     if !no_body_status {
@@ -1459,9 +1654,16 @@ async fn handle_http_request(
                     let resp_hdr_map = headers_to_telemetry_map(&resp_headers);
                     let post_preview = post_data_preview(&body);
                     let reason = status_reason(status).to_string();
+                    let attr = TelemetryAttribution {
+                        preferred_page_id: attributed_page_id.as_deref(),
+                        referer: req_referer.as_deref(),
+                        origin: req_origin_hdr.as_deref(),
+                        url: Some(&parsed.full_url),
+                    };
 
-                    emit_telemetry(
+                    emit_telemetry_attributed(
                         ctx.state,
+                        attr,
                         TelemetryEventKind::RequestStarted {
                             method: method.clone(),
                             url: parsed.full_url.clone(),
@@ -1491,8 +1693,9 @@ async fn handle_http_request(
                         } else {
                             Some(clip_str(&String::from_utf8_lossy(&resp_body), 512))
                         };
-                        emit_telemetry(
+                        emit_telemetry_attributed(
                             ctx.state,
+                            attr,
                             TelemetryEventKind::HttpFailure {
                                 method: method.clone(),
                                 url: parsed.full_url.clone(),
@@ -1504,8 +1707,9 @@ async fn handle_http_request(
                         )
                         .await;
                     } else {
-                        emit_telemetry(
+                        emit_telemetry_attributed(
                             ctx.state,
+                            attr,
                             TelemetryEventKind::HttpRequest {
                                 method: method.clone(),
                                 url: parsed.full_url.clone(),
@@ -1538,8 +1742,15 @@ async fn handle_http_request(
                 RouteResolution::Abort { error_reason } => {
                     let req_hdr_map = headers_to_telemetry_map(&headers);
                     let post_preview = post_data_preview(&body);
-                    emit_telemetry(
+                    let attr = TelemetryAttribution {
+                        preferred_page_id: attributed_page_id.as_deref(),
+                        referer: req_referer.as_deref(),
+                        origin: req_origin_hdr.as_deref(),
+                        url: Some(&parsed.full_url),
+                    };
+                    emit_telemetry_attributed(
                         ctx.state,
+                        attr,
                         TelemetryEventKind::RequestStarted {
                             method: method.clone(),
                             url: parsed.full_url.clone(),
@@ -1555,11 +1766,12 @@ async fn handle_http_request(
                         },
                     )
                     .await;
-                    emit_telemetry(
+                    emit_telemetry_attributed(
                         ctx.state,
+                        attr,
                         TelemetryEventKind::RequestFailed {
                             method,
-                            url: parsed.full_url,
+                            url: parsed.full_url.clone(),
                             error_text: error_reason.unwrap_or_else(|| "net::ERR_FAILED".to_string()),
                             request_id: Some(request_id),
                             detail: NetworkDetail {
@@ -1618,11 +1830,18 @@ async fn handle_http_request(
 
     let req_hdr_map = headers_to_telemetry_map(&headers);
     let post_preview = post_data_preview(&body);
+    let attr = TelemetryAttribution {
+        preferred_page_id: attributed_page_id.as_deref(),
+        referer: req_referer.as_deref(),
+        origin: req_origin_hdr.as_deref(),
+        url: Some(&parsed.full_url),
+    };
 
     // Offline simulation: fail request before touching upstream.
     if offline {
-        emit_telemetry(
+        emit_telemetry_attributed(
             ctx.state,
+            attr,
             TelemetryEventKind::RequestStarted {
                 method: method.clone(),
                 url: parsed.full_url.clone(),
@@ -1638,11 +1857,12 @@ async fn handle_http_request(
             },
         )
         .await;
-        emit_telemetry(
+        emit_telemetry_attributed(
             ctx.state,
+            attr,
             TelemetryEventKind::RequestFailed {
                 method,
-                url: parsed.full_url,
+                url: parsed.full_url.clone(),
                 error_text: "net::ERR_INTERNET_DISCONNECTED".to_string(),
                 request_id: Some(request_id),
                 detail: NetworkDetail {
@@ -1675,8 +1895,9 @@ async fn handle_http_request(
         }
     }
 
-    emit_telemetry(
+    emit_telemetry_attributed(
         ctx.state,
+        attr,
         TelemetryEventKind::RequestStarted {
             method: method.clone(),
             url: parsed.full_url.clone(),
@@ -1720,11 +1941,12 @@ async fn handle_http_request(
                     ctx.state.lock().await.in_flight.remove(&req_seq);
                 }
                 let resp_hdr_map = headers_to_telemetry_map(&resp_head.headers);
-                emit_telemetry(
+                emit_telemetry_attributed(
                     ctx.state,
+                    attr,
                     TelemetryEventKind::HttpRequest {
                         method,
-                        url: parsed.full_url,
+                        url: parsed.full_url.clone(),
                         status: resp_head.status,
                         request_id: Some(request_id),
                         detail: NetworkDetail {
@@ -1758,11 +1980,12 @@ async fn handle_http_request(
                     ctx.state.lock().await.in_flight.remove(&req_seq);
                 }
                 let resp_hdr_map = headers_to_telemetry_map(&resp_head.headers);
-                emit_telemetry(
+                emit_telemetry_attributed(
                     ctx.state,
+                    attr,
                     TelemetryEventKind::HttpRequest {
                         method,
-                        url: parsed.full_url,
+                        url: parsed.full_url.clone(),
                         status: resp_head.status,
                         request_id: Some(request_id),
                         detail: NetworkDetail {
@@ -1850,11 +2073,12 @@ async fn handle_http_request(
                 } else {
                     Some(clip_str(&String::from_utf8_lossy(&resp_body), 512))
                 };
-                emit_telemetry(
+                emit_telemetry_attributed(
                     ctx.state,
+                    attr,
                     TelemetryEventKind::HttpFailure {
                         method,
-                        url: parsed.full_url,
+                        url: parsed.full_url.clone(),
                         status: resp_head.status,
                         body_preview: preview,
                         request_id: Some(request_id),
@@ -1863,11 +2087,12 @@ async fn handle_http_request(
                 )
                 .await;
             } else {
-                emit_telemetry(
+                emit_telemetry_attributed(
                     ctx.state,
+                    attr,
                     TelemetryEventKind::HttpRequest {
                         method,
-                        url: parsed.full_url,
+                        url: parsed.full_url.clone(),
                         status: resp_head.status,
                         request_id: Some(request_id),
                         detail: done_detail,
@@ -1913,11 +2138,12 @@ async fn handle_http_request(
             }
         }
         Err(err_msg) => {
-            emit_telemetry(
+            emit_telemetry_attributed(
                 ctx.state,
+                attr,
                 TelemetryEventKind::RequestFailed {
                     method,
-                    url: parsed.full_url,
+                    url: parsed.full_url.clone(),
                     error_text: err_msg,
                     request_id: Some(request_id),
                     detail: NetworkDetail {
@@ -2164,5 +2390,134 @@ mod tests {
             Some("fr-FR,fr;q=0.9")
         );
         assert_eq!(accept_language_for_locale("ja").as_deref(), Some("ja"));
+    }
+
+    #[test]
+    fn cors_fulfill_injects_headers_for_cross_origin_and_respects_overrides() {
+        let req_headers = vec![("Origin".to_string(), "http://app.local:3000".to_string())];
+        let mut resp_headers = vec![("Content-Type".to_string(), "application/json".to_string())];
+        apply_cors_fulfill_headers("GET", &req_headers, "http://api.local:4000", &mut resp_headers);
+        assert_eq!(
+            get_header(&resp_headers, "access-control-allow-origin"),
+            Some("http://app.local:3000")
+        );
+        assert_eq!(
+            get_header(&resp_headers, "access-control-allow-credentials"),
+            Some("true")
+        );
+        assert_eq!(get_header(&resp_headers, "vary"), Some("Origin"));
+
+        // Same-origin requests must not get synthetic CORS headers.
+        let mut same_origin_resp = Vec::new();
+        apply_cors_fulfill_headers(
+            "GET",
+            &req_headers,
+            "http://app.local:3000",
+            &mut same_origin_resp,
+        );
+        assert!(get_header(&same_origin_resp, "access-control-allow-origin").is_none());
+
+        // Explicit user-provided Access-Control-Allow-Origin must not be overwritten.
+        let mut custom_resp = vec![("Access-Control-Allow-Origin".to_string(), "*".to_string())];
+        apply_cors_fulfill_headers("GET", &req_headers, "http://api.local:4000", &mut custom_resp);
+        assert_eq!(get_header(&custom_resp, "access-control-allow-origin"), Some("*"));
+        assert!(get_header(&custom_resp, "access-control-allow-credentials").is_none());
+    }
+
+    #[test]
+    fn cors_fulfill_handles_options_preflight() {
+        let req_headers = vec![
+            ("Origin".to_string(), "http://app.local:3000".to_string()),
+            ("Access-Control-Request-Method".to_string(), "POST".to_string()),
+            (
+                "Access-Control-Request-Headers".to_string(),
+                "authorization, x-custom".to_string(),
+            ),
+        ];
+        let mut resp_headers = Vec::new();
+        apply_cors_fulfill_headers(
+            "OPTIONS",
+            &req_headers,
+            "http://api.local:4000",
+            &mut resp_headers,
+        );
+        assert_eq!(
+            get_header(&resp_headers, "access-control-allow-origin"),
+            Some("http://app.local:3000")
+        );
+        assert_eq!(
+            get_header(&resp_headers, "access-control-allow-credentials"),
+            Some("true")
+        );
+        assert_eq!(
+            get_header(&resp_headers, "access-control-allow-methods"),
+            Some("POST")
+        );
+        assert_eq!(
+            get_header(&resp_headers, "access-control-allow-headers"),
+            Some("authorization, x-custom")
+        );
+    }
+
+    #[tokio::test]
+    async fn multi_page_attribution_picks_matching_page_over_first() {
+        let proxy = ContextProxy::start(BTreeMap::new(), None)
+            .await
+            .expect("start proxy");
+
+        let (tx1, mut rx1) = broadcast::channel(16);
+        let sink1 = Arc::new(Mutex::new(PageRouteSink::new()));
+        sink1.lock().await.committed_url = Some(("http://127.0.0.1:3000/page-a".to_string(), 1));
+        proxy.register_page("page-1", tx1, Arc::clone(&sink1)).await;
+        proxy
+            .set_page_patterns("page-1", vec!["**/api/**".to_string()])
+            .await;
+
+        let (tx2, mut rx2) = broadcast::channel(16);
+        let sink2 = Arc::new(Mutex::new(PageRouteSink::new()));
+        sink2.lock().await.committed_url = Some(("http://127.0.0.1:3000/page-b".to_string(), 2));
+        proxy.register_page("page-2", tx2, Arc::clone(&sink2)).await;
+        proxy
+            .set_page_patterns("page-2", vec!["**/api/**".to_string()])
+            .await;
+
+        // Route selection with Referer matching page-2 must pick page-2, not page-1.
+        let picked = select_attributed_page(
+            &proxy.state,
+            Some("http://127.0.0.1:4000/api/items"),
+            TelemetryAttribution {
+                preferred_page_id: None,
+                referer: Some("http://127.0.0.1:3000/page-b"),
+                origin: Some("http://127.0.0.1:3000"),
+                url: Some("http://127.0.0.1:4000/api/items"),
+            },
+        )
+        .await
+        .expect("attributed page");
+        assert_eq!(picked.0, "page-2");
+
+        // Telemetry emission with Referer matching page-2 must deliver to page-2 only.
+        emit_telemetry_attributed(
+            &proxy.state,
+            TelemetryAttribution {
+                preferred_page_id: None,
+                referer: Some("http://127.0.0.1:3000/page-b"),
+                origin: Some("http://127.0.0.1:3000"),
+                url: Some("http://127.0.0.1:4000/api/items"),
+            },
+            TelemetryEventKind::HttpRequest {
+                method: "GET".to_string(),
+                url: "http://127.0.0.1:4000/api/items".to_string(),
+                status: 200,
+                request_id: Some("req-1".to_string()),
+                detail: NetworkDetail::default(),
+            },
+        )
+        .await;
+
+        assert!(rx2.try_recv().is_ok(), "page-2 should receive telemetry");
+        assert!(rx1.try_recv().is_err(), "page-1 must not receive page-2 telemetry");
+
+        proxy.shutdown().await;
     }
 }

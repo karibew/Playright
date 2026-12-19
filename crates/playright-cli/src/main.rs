@@ -706,16 +706,22 @@ enum Subcommands {
         #[arg(long)]
         dir: Option<String>,
     },
-    /// Preview or apply self-healing locator fixes from the last test run
+    /// Preview, apply, or live-verify self-healing locator fixes from the last test run
     Fix {
         /// Path to a heal report JSON file, test-results directory, or spec file to filter (default: test-results/.playright-heal.json)
         path: Option<String>,
         /// Apply proposed locator replacements directly to spec files
         #[arg(long, conflicts_with = "dry_run")]
         apply: bool,
-        /// Preview proposed locator replacements without modifying files (default)
+        /// Preview proposed locator replacements without keeping file edits on disk
         #[arg(long)]
         dry_run: bool,
+        /// Verify candidate healed locators live against playrightd and roll back unverified candidates atomically
+        #[arg(long)]
+        verify: bool,
+        /// Per-test verification timeout in milliseconds when running with --verify
+        #[arg(long, value_name = "MS")]
+        timeout_ms: Option<u64>,
         /// Minimum confidence score (0.0..=1.0) required to include a suggestion
         #[arg(long, default_value_t = fix_cmd::DEFAULT_MIN_CONFIDENCE, value_name = "SCORE")]
         min_confidence: f64,
@@ -1136,7 +1142,7 @@ async fn real_main() -> anyhow::Result<()> {
     let uses_daemon = !matches!(
         cli.command,
         Subcommands::Init { .. }
-            | Subcommands::Fix { .. }
+            | Subcommands::Fix { verify: false, .. }
             | Subcommands::Codemod { .. }
             | Subcommands::Migrate { .. }
             | Subcommands::Install { .. }
@@ -1283,13 +1289,18 @@ async fn real_main() -> anyhow::Result<()> {
         path,
         apply,
         dry_run,
+        verify,
+        timeout_ms,
         min_confidence,
     } = cli.command
     {
         return fix_cmd::run_fix_command(fix_cmd::FixCmdOpts {
             path,
+            filter_spec: None,
             apply,
             dry_run,
+            verify,
+            timeout_ms: timeout_ms.or(cli.timeout),
             min_confidence,
             json: cli.json,
         });
@@ -2877,22 +2888,29 @@ mod tests {
             "fix",
             "test-results/.playright-heal.json",
             "--apply",
+            "--verify",
+            "--timeout-ms",
+            "15000",
             "--min-confidence",
             "0.85",
             "--json",
         ])
-        .expect("parse fix --apply --min-confidence 0.85 --json");
+        .expect("parse fix --apply --verify --timeout-ms 15000 --min-confidence 0.85 --json");
         assert!(parsed.json);
         match parsed.command {
             Subcommands::Fix {
                 path,
                 apply,
                 dry_run,
+                verify,
+                timeout_ms,
                 min_confidence,
             } => {
                 assert_eq!(path.as_deref(), Some("test-results/.playright-heal.json"));
                 assert!(apply);
                 assert!(!dry_run);
+                assert!(verify);
+                assert_eq!(timeout_ms, Some(15_000));
                 assert!((min_confidence - 0.85).abs() < f64::EPSILON);
             }
             _ => panic!("expected Subcommands::Fix"),
@@ -2904,11 +2922,15 @@ mod tests {
                 path,
                 apply,
                 dry_run,
+                verify,
+                timeout_ms,
                 min_confidence,
             } => {
                 assert!(path.is_none());
                 assert!(!apply);
                 assert!(!dry_run);
+                assert!(!verify);
+                assert!(timeout_ms.is_none());
                 assert!((min_confidence - fix_cmd::DEFAULT_MIN_CONFIDENCE).abs() < f64::EPSILON);
             }
             _ => panic!("expected Subcommands::Fix"),

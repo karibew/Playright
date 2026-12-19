@@ -1,6 +1,7 @@
 pub mod auth;
 pub mod budget;
 pub mod config;
+pub mod flight_recorder;
 pub mod reaper;
 pub mod recorder;
 pub mod remote;

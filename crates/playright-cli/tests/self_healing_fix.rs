@@ -41,6 +41,10 @@ impl TempWorkspace {
 
 impl Drop for TempWorkspace {
     fn drop(&mut self) {
+        if self.0.join(".rt/playrightd.sock").exists() || self.0.join(".rt/playrightd.pid").exists()
+        {
+            let _ = self.cli().args(["daemon", "stop"]).output();
+        }
         let _ = fs::remove_dir_all(&self.0);
     }
 }
@@ -365,4 +369,65 @@ fn fix_apply_rejects_outside_workspace_paths_and_symlinks() {
     assert_eq!(payload["skipped_count"], entries.len());
     assert_eq!(fs::read_to_string(&outside_path).unwrap(), outside_src);
     assert_eq!(fs::read_to_string(&inside_path).unwrap(), inside_src);
+}
+
+#[test]
+fn fix_verify_rolls_back_spec_atomically_when_candidate_fails_verification() {
+    let ws = TempWorkspace::new("verify-rollback");
+    let spec_src = "\
+import { test } from '@crewkit/playright';
+
+test('failing heal candidate', async ({ page }) => {
+  await page.getByRole('button', { name: 'Old Submit' }).click();
+});
+";
+    let spec_path = ws.write("tests/fail.spec.ts", spec_src);
+    // Point config to a non-existent test runtime / broken syntax in candidate run so verification fails fast without starting browsers
+    let heal_report = json!({
+        "schema_version": 1,
+        "entries": [{
+            "file": "tests/fail.spec.ts",
+            "line": 4,
+            "test_line": 3,
+            "test_title": "nonexistent title that matches 0 tests",
+            "original_locator": "getByRole('button', { name: 'Old Submit' })",
+            "suggestions": [{
+                "locator_expr": "getByRole('button', { name: 'Candidate 1' })",
+                "confidence": 0.93,
+                "reason": "similar name"
+            }]
+        }]
+    });
+    ws.write(
+        "test-results/.playright-heal.json",
+        &serde_json::to_string_pretty(&heal_report).unwrap(),
+    );
+
+    let out = ws
+        .cli()
+        .args(["fix", "--verify", "--timeout-ms", "3000", "--json"])
+        .output()
+        .expect("run playright fix --verify --json");
+    assert!(
+        out.status.success(),
+        "playright fix --verify exited non-zero: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let payload: Value = serde_json::from_slice(&out.stdout).expect("parse JSON");
+    assert_eq!(payload["verify"], true);
+    assert_eq!(payload["verified_count"], 0);
+    assert_eq!(payload["verification_failed_count"], 1);
+    assert_eq!(payload["fixes"][0]["status"], "verification_failed");
+
+    // Spec file MUST be atomically restored byte-for-byte to original_src!
+    assert_eq!(fs::read_to_string(&spec_path).unwrap(), spec_src);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let verified_file = ws.0.join("test-results/.playright-heal-verified.json");
+        assert!(verified_file.is_file());
+        let mode = fs::metadata(&verified_file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
 }

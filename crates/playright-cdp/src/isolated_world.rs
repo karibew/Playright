@@ -641,12 +641,14 @@ pub(crate) async fn describe_loc_target_backend_node_id<S: HasIsolatedWorldState
 }
 
 /// Populates `backend_node_id` on interactive elements extracted in the `"playright"` isolated
-/// world (`window.__pr_last_nodes`) and releases all temporary `objectId` handles.
+/// world (`window.__pr_last_nodes`) and releases all temporary handles in O(1) via
+/// `Runtime.releaseObjectGroup`.
 pub(crate) async fn bind_last_nodes_backend_ids<S: HasIsolatedWorldState>(
-    conn: &CdpConnection,
+    conn: &Arc<CdpConnection>,
     state: &Mutex<S>,
     cdp_session_id: &str,
     frame_id: &str,
+    object_group: &str,
     elements: &mut [InteractiveElementRaw],
 ) {
     let Ok(ctx_id) = ensure_playright_context(
@@ -667,6 +669,7 @@ pub(crate) async fn bind_last_nodes_backend_ids<S: HasIsolatedWorldState>(
             Some(json!({
                 "expression": "window.__pr_last_nodes || []",
                 "contextId": ctx_id,
+                "objectGroup": object_group,
                 "returnByValue": false,
             })),
         )
@@ -689,29 +692,50 @@ pub(crate) async fn bind_last_nodes_backend_ids<S: HasIsolatedWorldState>(
         .await
     {
         if let Some(prop_list) = props["result"].as_array() {
+            let mut targets: Vec<(usize, String)> = Vec::new();
             for prop in prop_list {
-                let Some(el_obj_id) = prop["value"]["objectId"].as_str() else {
+                let Some(idx) = prop["name"]
+                    .as_str()
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .filter(|&idx| idx < elements.len())
+                else {
                     continue;
                 };
-                if let Some(idx) = prop["name"].as_str().and_then(|s| s.parse::<usize>().ok()) {
-                    if idx < elements.len() {
-                        if let Ok(desc) = conn
+                if let Some(el_obj_id) = prop["value"]["objectId"].as_str() {
+                    targets.push((idx, el_obj_id.to_string()));
+                }
+            }
+            if !targets.is_empty() {
+                let mut set = tokio::task::JoinSet::new();
+                for (idx, el_obj_id) in targets {
+                    let conn_c = Arc::clone(conn);
+                    let sid_c = cdp_session_id.to_string();
+                    set.spawn(async move {
+                        let bnid = conn_c
                             .call(
-                                Some(cdp_session_id),
+                                Some(&sid_c),
                                 "DOM.describeNode",
                                 Some(json!({ "objectId": el_obj_id })),
                             )
                             .await
-                        {
-                            elements[idx].backend_node_id = desc["node"]["backendNodeId"].as_i64();
-                        }
-                    }
+                            .ok()
+                            .and_then(|desc| desc["node"]["backendNodeId"].as_i64());
+                        (idx, bnid)
+                    });
                 }
-                release_object_quiet(conn, cdp_session_id, el_obj_id).await;
+                while let Some(Ok((idx, bnid))) = set.join_next().await {
+                    elements[idx].backend_node_id = bnid;
+                }
             }
         }
     }
-    release_object_quiet(conn, cdp_session_id, arr_obj_id).await;
+    let _ = conn
+        .call(
+            Some(cdp_session_id),
+            "Runtime.releaseObjectGroup",
+            Some(json!({ "objectGroup": object_group })),
+        )
+        .await;
 }
 
 /// Runs `focused_field_probe_for_cdp_js` inside the `"playright"` isolated world, inspecting any

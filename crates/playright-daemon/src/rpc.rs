@@ -266,7 +266,7 @@ async fn handle_rpc_loop<R, W>(
         let is_ping = matches!(req.command, Command::Ping);
         let has_session_target = target_for_access.is_some();
         let (result, telemetry_delta) =
-            Box::pin(dispatch_command(&state, req, started, peer_pid)).await;
+            Box::pin(dispatch_command_with_flight(&state, req, started, peer_pid)).await;
         // A released, closed, or session-less command has no page left to report.
         // `Ping` is used by `expect.poll(() => page.url())` to refresh a session's URL stamp;
         // report it only when `peer_pid` is authorized for `session_id` (no cross-PID leak).
@@ -578,6 +578,57 @@ async fn cdp_session_page(
             false,
         )
     })
+}
+
+async fn dispatch_command_with_flight(
+    state: &DaemonState,
+    req: RpcRequest,
+    started: Instant,
+    peer_pid: Option<u32>,
+) -> (Result<ResponsePayload, CodedAppError>, Option<TelemetryDelta>) {
+    let flight_draft = crate::flight_recorder::classify_command_for_flight(&req.command);
+    let target_sid = req.session_id.clone();
+    let start_mono_ms = if flight_draft.is_some() {
+        crate::flight_recorder::flight_monotonic_ms()
+    } else {
+        0.0
+    };
+    let url_before = if flight_draft.is_some() {
+        state
+            .get_fast_session(&target_sid)
+            .await
+            .and_then(|f| f.meta.read().ok().map(|m| m.url.clone()))
+    } else {
+        None
+    };
+
+    let (result, telemetry_delta) = dispatch_command(state, req, started, peer_pid).await;
+
+    if let Some(draft) = flight_draft {
+        if let Some(fast) = state.get_fast_session(&target_sid).await {
+            if fast.flight_recorder.is_active() {
+                let end_mono_ms = crate::flight_recorder::flight_monotonic_ms();
+                let url_after = match &result {
+                    Ok(ResponsePayload::Capsule(cap)) => Some(cap.url.clone()),
+                    _ => fast.meta.read().ok().map(|m| m.url.clone()),
+                };
+                let err_info = match &result {
+                    Err(err) => Some(crate::flight_recorder::error_to_flight_info(err)),
+                    Ok(_) => None,
+                };
+                fast.flight_recorder.record_action(draft.into_record(
+                    start_mono_ms,
+                    end_mono_ms,
+                    url_before,
+                    url_after,
+                    None,
+                    err_info,
+                ));
+            }
+        }
+    }
+
+    (result, telemetry_delta)
 }
 
 async fn dispatch_command(
@@ -1969,11 +2020,25 @@ async fn dispatch_command(
                         }
                     }
 
+                    let step_start_mono = crate::flight_recorder::flight_monotonic_ms();
+                    let step_url_before = entry.url.clone();
                     match state
                         .execute_batch_step(&mut entry, step, timeout, strict_settle)
                         .await
                     {
                         Ok((s, w)) => {
+                            if entry.flight_recorder.is_active() {
+                                let draft =
+                                    crate::flight_recorder::classify_batch_step_for_flight(step);
+                                entry.flight_recorder.record_action(draft.into_record(
+                                    step_start_mono,
+                                    crate::flight_recorder::flight_monotonic_ms(),
+                                    Some(step_url_before),
+                                    Some(entry.url.clone()),
+                                    None,
+                                    None,
+                                ));
+                            }
                             settled = s;
                             settle_warning = w;
                             // An `open` step is a page change the caller asked for: the next
@@ -1986,6 +2051,20 @@ async fn dispatch_command(
                             }
                         }
                         Err(mut err) => {
+                            if entry.flight_recorder.is_active() {
+                                let draft =
+                                    crate::flight_recorder::classify_batch_step_for_flight(step);
+                                let err_info =
+                                    crate::flight_recorder::error_to_flight_info(&err);
+                                entry.flight_recorder.record_action(draft.into_record(
+                                    step_start_mono,
+                                    crate::flight_recorder::flight_monotonic_ms(),
+                                    Some(step_url_before),
+                                    Some(entry.url.clone()),
+                                    None,
+                                    Some(err_info),
+                                ));
+                            }
                             let saved_prev_ref_url = entry.prev_ref_url.clone();
                             let saved_seen_ref_url = entry.seen_ref_url.clone();
                             // Capture failure screenshot if live
@@ -2209,6 +2288,11 @@ async fn dispatch_command(
         }
         Command::ReleaseTestContext {
             capture_failure_snap,
+            failed,
+            flight_output_dir,
+            flight_trace_path,
+            attempt,
+            dump_flight_record,
         } => {
             if let Some(ref snap_path) = capture_failure_snap {
                 let arc_opt = { state.sessions.lock().await.get(&session_id).cloned() };
@@ -2228,6 +2312,73 @@ async fn dispatch_command(
                             None,
                         )
                         .await;
+                }
+            }
+            let inferred_failed = failed.unwrap_or_else(|| {
+                capture_failure_snap.is_some()
+                    || flight_output_dir.is_some()
+                    || flight_trace_path.is_some()
+            });
+            let attempt_idx = attempt.unwrap_or(0);
+            let should_dump_flight = match dump_flight_record {
+                Some(explicit) => explicit,
+                None => inferred_failed && attempt_idx == 0,
+            };
+            if should_dump_flight {
+                let arc_opt = { state.sessions.lock().await.get(&session_id).cloned() };
+                if let Some(arc) = arc_opt {
+                    let snapshot_ctx = {
+                        let mut entry = arc.lock().await;
+                        if entry.flight_recorder.is_active() {
+                            crate::flight_recorder::capture_live_failure_context(
+                                &mut entry,
+                                capture_failure_snap.is_none(),
+                            )
+                            .await;
+                            Some((
+                                entry.flight_recorder.clone(),
+                                entry.url.clone(),
+                                entry.title.clone(),
+                                capture_failure_snap
+                                    .clone()
+                                    .or_else(|| entry.last_frame_path.clone()),
+                            ))
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some((handle, page_url, page_title, screenshot_path)) = snapshot_ctx {
+                        let derived_dir = flight_output_dir.or_else(|| {
+                            capture_failure_snap
+                                .as_deref()
+                                .and_then(|p| std::path::Path::new(p).parent())
+                                .filter(|p| !p.as_os_str().is_empty())
+                                .map(|p| p.to_string_lossy().to_string())
+                        });
+                        let export_opts = playright_protocol::ExportFlightRecordOpts {
+                            output_dir: derived_dir,
+                            trace_path: flight_trace_path,
+                            capsule_path: None,
+                            title: None,
+                            attempt: attempt_idx,
+                            failure_message: None,
+                            capture_final_state: false,
+                        };
+                        if let Err(e) = crate::flight_recorder::materialize_flight_record(
+                            &state.paths,
+                            &handle,
+                            &page_url,
+                            &page_title,
+                            screenshot_path.as_deref(),
+                            &export_opts,
+                            "flight-trace.zip",
+                        ) {
+                            warn!(
+                                "failed to materialize Attempt-{attempt_idx} flight record for {session_id}: {}",
+                                e.message
+                            );
+                        }
+                    }
                 }
             }
             let recent_events = {
@@ -2357,10 +2508,20 @@ async fn dispatch_command(
                         should_settle = true;
                     }
                     LocatorActionKind::Fill { value } => {
+                        let secret_before = if entry.flight_recorder.is_active() {
+                            typed_field_is_secret(live.page.as_ref(), Some((bnid, None))).await
+                        } else {
+                            false
+                        };
                         live.page
                             .fill_target(x, y, bnid, None, &value, true)
                             .await
                             .map_err(CodedAppError::from_engine)?;
+                        if entry.flight_recorder.is_active()
+                            && (secret_before || focused_field_is_secret(live.page.as_ref()).await)
+                        {
+                            entry.flight_recorder.mark_current_action_secret();
+                        }
                     }
                     LocatorActionKind::Clear => {
                         live.page
@@ -2371,11 +2532,11 @@ async fn dispatch_command(
                     LocatorActionKind::PressSequentially { text, delay_ms } => {
                         // Focus the target only if it is not already the active element so an
                         // existing text selection (e.g. from `selectText()`) is preserved.
-                        let focused = live.page
+                        let focus_res = live.page
                             .eval_internal_json(
                                 r#"(() => {
                                   const el = window.__pr_loc_target;
-                                  if (!el?.isConnected) return false;
+                                  if (!el?.isConnected) return { focused: false, secret: false };
                                   const frames = [];
                                   let f = el.ownerDocument?.defaultView?.frameElement;
                                   while (f) {
@@ -2389,23 +2550,38 @@ async fn dispatch_command(
                                   if (el.getRootNode().activeElement !== el) {
                                     el.focus?.();
                                   }
-                                  return el.isConnected;
+                                  const t = (el.getAttribute?.('type') || el.type || '').toLowerCase();
+                                  const ac = (el.getAttribute?.('autocomplete') || '').toLowerCase();
+                                  const secret = t === 'password'
+                                    || ac.includes('password')
+                                    || ac.includes('one-time-code')
+                                    || ac.includes('cc-');
+                                  return { focused: el.isConnected, secret };
                                 })()"#,
                                 false,
                             )
                             .await
                             .map_err(CodedAppError::from_engine)?;
-                        if focused.as_bool() != Some(true) {
+                        if focus_res.get("focused").and_then(|v| v.as_bool()) != Some(true) {
                             return Err(CodedAppError::simple(
                                 ErrorCode::InvalidRequest,
                                 "locator.pressSequentially could not focus the target element",
                                 false,
                             ));
                         }
+                        let secret_before = focus_res
+                            .get("secret")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(false);
                         live.page
                             .type_text(&text, delay_ms)
                             .await
                             .map_err(CodedAppError::from_engine)?;
+                        if entry.flight_recorder.is_active()
+                            && (secret_before || focused_field_is_secret(live.page.as_ref()).await)
+                        {
+                            entry.flight_recorder.mark_current_action_secret();
+                        }
                     }
                     LocatorActionKind::SelectOption { values, specs } => {
                         let selected = live
@@ -4917,10 +5093,20 @@ async fn dispatch_command(
             let res = async {
                 let _ = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
                 let live = entry.live.as_ref().unwrap();
+                let secret_before = if entry.flight_recorder.is_active() {
+                    focused_field_is_secret(live.page.as_ref()).await
+                } else {
+                    false
+                };
                 live.page
                     .type_text(&text, delay_ms)
                     .await
                     .map_err(CodedAppError::from_engine)?;
+                if entry.flight_recorder.is_active()
+                    && (secret_before || focused_field_is_secret(live.page.as_ref()).await)
+                {
+                    entry.flight_recorder.mark_current_action_secret();
+                }
                 if let Ok(cur_url) = live.page.current_url().await {
                     entry.url = cur_url;
                     entry.sync_meta();
@@ -4987,10 +5173,20 @@ async fn dispatch_command(
             let res = async {
                 let _ = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
                 let live = entry.live.as_ref().unwrap();
+                let secret_before = if entry.flight_recorder.is_active() {
+                    focused_field_is_secret(live.page.as_ref()).await
+                } else {
+                    false
+                };
                 live.page
                     .insert_text(&text)
                     .await
                     .map_err(CodedAppError::from_engine)?;
+                if entry.flight_recorder.is_active()
+                    && (secret_before || focused_field_is_secret(live.page.as_ref()).await)
+                {
+                    entry.flight_recorder.mark_current_action_secret();
+                }
                 Ok(ResponsePayload::Ack {
                     message: "ok".to_string(),
                 })
@@ -5255,6 +5451,52 @@ async fn dispatch_command(
                     }),
                 Err(e) => Err(e),
             };
+            (res, None)
+        }
+        Command::ExportFlightRecord(opts) => {
+            let arc_opt = { state.sessions.lock().await.get(&session_id).cloned() };
+            let Some(arc) = arc_opt else {
+                return (
+                    Err(CodedAppError::simple(
+                        ErrorCode::SessionNotFound,
+                        format!("session '{session_id}' not found"),
+                        false,
+                    )),
+                    None,
+                );
+            };
+            let (handle, page_url, page_title, screenshot_path) = {
+                let mut entry = arc.lock().await;
+                if opts.capture_final_state && entry.live.is_some() {
+                    crate::flight_recorder::capture_live_failure_context(&mut entry, true).await;
+                }
+                (
+                    entry.flight_recorder.clone(),
+                    entry.url.clone(),
+                    entry.title.clone(),
+                    entry.last_frame_path.clone(),
+                )
+            };
+            let res = crate::flight_recorder::materialize_flight_record(
+                &state.paths,
+                &handle,
+                &page_url,
+                &page_title,
+                screenshot_path.as_deref(),
+                &opts,
+                "trace.zip",
+            )
+            .and_then(|exported| {
+                serde_json::to_value(exported)
+                    .map(ResponsePayload::QueryResult)
+                    .map_err(|e| {
+                        CodedAppError::simple(
+                            ErrorCode::InvalidRequest,
+                            format!("failed to serialize flight record export: {e}"),
+                            false,
+                        )
+                    })
+            });
             (res, None)
         }
     }
