@@ -320,10 +320,206 @@ pub const INIT_BOOTSTRAP_JS: &str = r#"(() => {
   }
 })();"#;
 
+/// Zero-global main-world password-toggle and closed-shadow-host tracker.
+///
+/// Holds all state inside a private IIFE closure with uncurried built-ins (leaving zero
+/// `window.__pr_*` properties detectable by page scripts) and relays DOM element references
+/// to the `"playright"` isolated world via composed capture-phase DOM events.
+pub const MAIN_WORLD_SECRET_TRACK_JS: &str = r#"(() => {
+  try {
+    const uncurry = (f) => Function.prototype.call.bind(f);
+    const Str = String, WeakSetC = WeakSet, EventC = Event, defProp = Object.defineProperty;
+    const wsAdd = uncurry(WeakSetC.prototype.add), wsHas = uncurry(WeakSetC.prototype.has);
+    const etAdd = uncurry(EventTarget.prototype.addEventListener);
+    const etDispatch = uncurry(EventTarget.prototype.dispatchEvent);
+    const composedPath = uncurry(EventC.prototype.composedPath);
+    const elGetAttr = uncurry(Element.prototype.getAttribute);
+    const origSetAttr = Element.prototype.setAttribute;
+    const origAttach = Element.prototype.attachShadow;
+    const sLower = uncurry(String.prototype.toLowerCase);
+    const nodeConnDesc = Object.getOwnPropertyDescriptor(Node.prototype, 'isConnected');
+    const isConn = nodeConnDesc && nodeConnDesc.get ? uncurry(nodeConnDesc.get) : () => true;
+    const tagDesc = Object.getOwnPropertyDescriptor(Element.prototype, 'tagName');
+    const getTag = tagDesc && tagDesc.get ? uncurry(tagDesc.get) : () => '';
+    const qsa = uncurry(DocumentFragment.prototype.querySelectorAll);
+    const pwSeen = new WeakSetC();
+    const closedSeen = new WeakSetC();
+    const isPw = (el) => {
+      try { return !!el && getTag(el) === 'INPUT' && sLower(Str(elGetAttr(el, 'type') || '')) === 'password'; }
+      catch (_) { return false; }
+    };
+    const notify = (el) => {
+      try {
+        wsAdd(pwSeen, el);
+        if (isConn(el)) etDispatch(el, new EventC('__pr_pw_mark', { bubbles: true, composed: true }));
+      } catch (_) {}
+    };
+    const notifyClosed = (el) => {
+      try {
+        wsAdd(closedSeen, el);
+        if (isConn(el)) etDispatch(el, new EventC('__pr_closed_host', { bubbles: true, composed: true }));
+      } catch (_) {}
+    };
+    if (typeof origSetAttr === 'function') {
+      Element.prototype.setAttribute = function setAttribute(name, val) {
+        const hit = this && getTag(this) === 'INPUT' && sLower(Str(name || '')) === 'type'
+          && (isPw(this) || sLower(Str(val || '')) === 'password');
+        const r = origSetAttr.apply(this, arguments);
+        if (hit) notify(this);
+        return r;
+      };
+    }
+    const typeDesc = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'type');
+    if (typeDesc && typeDesc.set) {
+      defProp(HTMLInputElement.prototype, 'type', {
+        configurable: true,
+        enumerable: typeDesc.enumerable,
+        get: typeDesc.get,
+        set(v) {
+          const hit = isPw(this) || sLower(Str(v || '')) === 'password';
+          const r = typeDesc.set.call(this, v);
+          if (hit) notify(this);
+          return r;
+        },
+      });
+    }
+    if (typeof origAttach === 'function') {
+      Element.prototype.attachShadow = function attachShadow(init) {
+        const sr = origAttach.apply(this, arguments);
+        if (init && init.mode === 'open') {
+          try {
+            const list = qsa(sr, 'input');
+            for (let i = 0; i < list.length; i++) if (isPw(list[i])) notify(list[i]);
+          } catch (_) {}
+        } else if (init && init.mode === 'closed' && this) {
+          notifyClosed(this);
+        }
+        return sr;
+      };
+    }
+    const onInteract = (e) => {
+      try {
+        const path = composedPath(e);
+        const t = path && path[0];
+        if (t && (wsHas(pwSeen, t) || isPw(t))) notify(t);
+        if (path) {
+          for (let i = 0; i < path.length; i++) {
+            if (wsHas(closedSeen, path[i])) notifyClosed(path[i]);
+          }
+        }
+      } catch (_) {}
+    };
+    etAdd(window, 'focusin', onInteract, true);
+    etAdd(window, 'mousedown', onInteract, true);
+  } catch (_) {}
+})();"#;
+
+/// Isolated `"playright"` world bootstrap for Smart Settle mutation tracking, native timer
+/// preservation, and secret/closed-shadow-host tracking relayed from the main world.
+pub const PLAYRIGHT_WORLD_BOOTSTRAP_JS: &str = r#"(() => {
+  if (window.__pr_bootstrapped) return;
+  window.__pr_bootstrapped = true;
+  const nativeNow = performance.now.bind(performance);
+  Object.defineProperty(window, '__pr_native', {
+    value: Object.freeze({
+      setTimeout: window.setTimeout.bind(window),
+      clearTimeout: window.clearTimeout.bind(window),
+      requestAnimationFrame: typeof window.requestAnimationFrame === 'function'
+        ? window.requestAnimationFrame.bind(window) : undefined,
+      now: nativeNow,
+    }),
+    enumerable: false,
+  });
+  window.__pr_last_mutation = nativeNow();
+  const seen = (window.__prSecretSeen = window.__prSecretSeen || new WeakSet());
+  const roots = (window.__prSecretRoots = window.__prSecretRoots || new WeakSet());
+  const closedHosts = (window.__prClosedShadowHosts = window.__prClosedShadowHosts || new WeakSet());
+  const isPwInput = (n) => n && n.nodeType === 1 && n.tagName === 'INPUT' && (n.getAttribute('type') || '').toLowerCase() === 'password';
+  window.addEventListener('__pr_pw_mark', (e) => {
+    try {
+      const n = e.composedPath ? e.composedPath()[0] : e.target;
+      if (n && n.nodeType === 1) seen.add(n);
+    } catch (_) {}
+  }, true);
+  window.addEventListener('__pr_closed_host', (e) => {
+    try {
+      const n = e.composedPath ? e.composedPath()[0] : e.target;
+      if (n && n.nodeType === 1) closedHosts.add(n);
+    } catch (_) {}
+  }, true);
+  const sweepSecretNode = (node) => {
+    try {
+      if (isPwInput(node)) seen.add(node);
+      if (node.shadowRoot) watchSecretRoot(node.shadowRoot);
+      if (node.querySelectorAll) {
+        node.querySelectorAll('*').forEach((n) => {
+          if (isPwInput(n)) seen.add(n);
+          if (n.shadowRoot) watchSecretRoot(n.shadowRoot);
+        });
+      }
+    } catch (_) {}
+  };
+  const watchSecretRoot = (root) => {
+    if (!root) return;
+    if (!roots.has(root)) {
+      roots.add(root);
+      try {
+        new MutationObserver((records) => {
+          for (const r of records) {
+            if (r.type === 'attributes') {
+              if ((r.oldValue || '').toLowerCase() === 'password' || isPwInput(r.target)) seen.add(r.target);
+            } else {
+              r.addedNodes.forEach((n) => { if (n.nodeType === 1) sweepSecretNode(n); });
+            }
+          }
+        }).observe(root, {
+          subtree: true, childList: true, attributes: true, attributeFilter: ['type'], attributeOldValue: true,
+        });
+      } catch (_) {}
+    }
+    sweepSecretNode(root);
+  };
+  const touch = () => { window.__pr_last_mutation = nativeNow(); };
+  const bindObserver = () => {
+    watchSecretRoot(document);
+    const target = document.documentElement || document;
+    if (!target) return;
+    if (window.__pr_observer && window.__pr_observer_root === target) return;
+    if (window.__pr_observer && typeof window.__pr_observer.disconnect === 'function') {
+      try { window.__pr_observer.disconnect(); } catch (_) {}
+    }
+    const obs = new MutationObserver(touch);
+    obs.observe(target, { childList: true, subtree: true, attributes: true, characterData: true });
+    window.__pr_observer = obs;
+    window.__pr_observer_root = target;
+    window.__pr_last_mutation = nativeNow();
+  };
+  window.addEventListener('__pr_doc_rebuilt', () => { try { bindObserver(); } catch (_) {} }, true);
+  if (document.documentElement) {
+    bindObserver();
+  } else {
+    document.addEventListener('DOMContentLoaded', bindObserver, { once: true });
+  }
+})();"#;
+
 /// Settle probe: last DOM mutation timestamp plus the number of running *finite* animations
 /// (entrance fades/slides <= 2.5s). Infinite animations (spinners, WebGL loops) are excluded so
 /// they can never stall settling.
 pub const SETTLE_PROBE_JS: &str = r#"(() => {
+  const nowFn = () => (window.__pr_native ? window.__pr_native.now() : performance.now());
+  try {
+    const target = document.documentElement || document;
+    if (target && window.__pr_observer_root !== target && typeof MutationObserver === 'function') {
+      if (window.__pr_observer && typeof window.__pr_observer.disconnect === 'function') {
+        try { window.__pr_observer.disconnect(); } catch (_) {}
+      }
+      const obs = new MutationObserver(() => { window.__pr_last_mutation = nowFn(); });
+      obs.observe(target, { childList: true, subtree: true, attributes: true, characterData: true });
+      window.__pr_observer = obs;
+      window.__pr_observer_root = target;
+      if (!window.__pr_last_mutation) window.__pr_last_mutation = nowFn();
+    }
+  } catch (_) {}
   let anims = 0;
   try {
     if (document.getAnimations) {
@@ -336,7 +532,7 @@ pub const SETTLE_PROBE_JS: &str = r#"(() => {
       }
     }
   } catch (_) {}
-  return { last: window.__pr_last_mutation || 0, now: (window.__pr_native ? window.__pr_native.now() : performance.now()), anims };
+  return { last: window.__pr_last_mutation || 0, now: nowFn(), anims };
 })()"#;
 
 /// Count-only variant of [`SETTLE_PROBE_JS`] for engines whose host reports mutation timing itself.
@@ -391,8 +587,8 @@ pub fn build_set_content_js(html: &str, wait_until: &str, timeout_ms: u64) -> St
   try {{
     if (window.__pr_observer && typeof window.__pr_observer.disconnect === 'function') {{
       window.__pr_observer.disconnect();
+      window.__pr_observer = null;
     }}
-    window.__pr_observer = null;
   }} catch (_) {{}}
   document.open();
   const loaded = new Promise((resolve, reject) => {{
@@ -427,13 +623,16 @@ pub fn build_set_content_js(html: &str, wait_until: &str, timeout_ms: u64) -> St
   document.write(html);
   document.close();
   try {{
-    const target = document.documentElement || document;
-    if (target && typeof MutationObserver === 'function') {{
-      const obs = new MutationObserver(() => {{ window.__pr_last_mutation = nativeNow(); }});
-      obs.observe(target, {{ childList: true, subtree: true, attributes: true, characterData: true }});
-      window.__pr_observer = obs;
-      window.__pr_last_mutation = nativeNow();
+    if (window.__pr_bootstrapped) {{
+      const target = document.documentElement || document;
+      if (target && typeof MutationObserver === 'function') {{
+        const obs = new MutationObserver(() => {{ window.__pr_last_mutation = nativeNow(); }});
+        obs.observe(target, {{ childList: true, subtree: true, attributes: true, characterData: true }});
+        window.__pr_observer = obs;
+        window.__pr_last_mutation = nativeNow();
+      }}
     }}
+    document.dispatchEvent(new Event('__pr_doc_rebuilt', {{ bubbles: true, composed: true }}));
   }} catch (_) {{}}
   await loaded;
   return true;
