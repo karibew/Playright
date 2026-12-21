@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import { expect } from './expect.ts';
 import type {
   BuiltinFixtures,
   PlayRightUseOptions,
@@ -17,10 +19,10 @@ export type FixtureDef<Fixtures, V> = (
 
 export interface FixtureOptions {
   /** Run for every test, whether or not the test asks for it. */
-  auto?: boolean;
+  auto?: boolean | 'all-hooks-included';
   /** Declares a plain value that `test.use({ name: value })` can override. */
   option?: boolean;
-  /** Accepted for compatibility; worker-scoped fixtures are set up per test. */
+  /** Lifetime of the fixture, defaulting to the overridden scope or one test. */
   scope?: 'test' | 'worker';
   timeout?: number;
 }
@@ -49,7 +51,9 @@ export interface RegisteredFixture {
   fn?: FixtureDef<Record<string, unknown>, unknown>;
   optionDefault?: unknown;
   isOption: boolean;
-  auto: boolean;
+  auto: boolean | 'all-hooks-included';
+  scope: 'worker' | 'test';
+  timeout?: number;
   /** Fixture names the setup function destructures; `null` = unknown, give it everything. */
   deps: string[] | null;
   /** The definition this one overrides (an earlier `extend` of the same name), if any. */
@@ -64,18 +68,24 @@ export interface RegisteredFixture {
  * no fixtures and `null` when the parameter is not a plain destructuring pattern (then every
  * fixture must be provided).
  */
-export function fixtureParamNames(fn: unknown): string[] | null {
+export function fixtureParamNames(fn: unknown, invalid?: (message: string) => void): string[] | null {
   if (typeof fn !== 'function') return [];
   const src = Function.prototype.toString.call(fn);
   const head = src.match(/^\s*(?:async\s*)?(?:function\s*\*?\s*[\w$]*|[\w$]+)?\s*\(/);
   if (!head) {
-    // `x => …` / `async x => …`: a single bare parameter that receives the whole fixture bag.
-    return /^\s*(?:async\s+)?[\w$]+\s*=>/.test(src) ? null : [];
+    const bare = src.match(/^\s*(?:async\s+)?([\w$]+)\s*=>/);
+    if (!bare) return [];
+    invalid?.('First argument must use the object destructuring pattern: ' + bare[1]);
+    return null;
   }
   let i = head[0].length;
   while (i < src.length && /\s/.test(src[i])) i++;
   if (src[i] === ')') return [];
-  if (src[i] !== '{') return null;
+  if (src[i] !== '{') {
+    const bare = src.slice(i).match(/^([\w$]+)\s*(?=[,)=])/);
+    if (bare) invalid?.('First argument must use the object destructuring pattern: ' + bare[1]);
+    return null;
+  }
   // Scan the balanced `{ … }` pattern, splitting on top-level commas.
   const names: string[] = [];
   let depth = 0;
@@ -84,7 +94,10 @@ export function fixtureParamNames(fn: unknown): string[] | null {
     const part = token.trim();
     token = '';
     if (!part) return true;
-    if (part.startsWith('...')) return false;
+    if (part.startsWith('...')) {
+      invalid?.(`Rest property "${part}" is not supported. List all used fixtures explicitly, separated by comma.`);
+      return false;
+    }
     const key = part.split(/[:=]/)[0].trim().replace(/^['"]|['"]$/g, '');
     // Anything that is not a plain property name means the pattern was not understood:
     // the caller then falls back to setting up every fixture.
@@ -94,6 +107,14 @@ export function fixtureParamNames(fn: unknown): string[] | null {
   };
   for (; i < src.length; i++) {
     const ch = src[i];
+    if (ch === "'" || ch === '"' || ch === '`') {
+      const start = i;
+      while (++i < src.length && src[i] !== ch) {
+        if (src[i] === '\\') i++;
+      }
+      token += src.slice(start, i + 1);
+      continue;
+    }
     if (ch === '/' && src[i + 1] === '/') {
       const eol = src.indexOf('\n', i);
       i = eol < 0 ? src.length : eol;
@@ -166,6 +187,7 @@ export interface RegisteredTest {
 
 
 interface DescribeScope {
+  fixtures?: Record<string, RegisteredFixture>;
   scopeId: number;
   titlePath: string[];
   useOptions: PlayRightUseOptions;
@@ -271,7 +293,7 @@ function isInternalFrame(rawLine: string): boolean {
   );
 }
 
-function callerLine(): number {
+function callerLocation(): { line: number; column: number } {
   const stack = new Error().stack ?? '';
   const lines = stack.split('\n');
   const currentFileNorm = getRegistry().currentFile.replace(/\\/g, '/');
@@ -280,8 +302,8 @@ function callerLine(): number {
     if (!line) continue;
     const norm = line.replace(/\\/g, '/');
     if (norm.includes(currentFileNorm)) {
-      const m = line.match(/:(\d+)(?::\d+)?\)?$/);
-      if (m) return parseInt(m[1], 10);
+      const m = line.match(/:(\d+)(?::(\d+))?\)?$/);
+      if (m) return { line: Number(m[1]), column: Number(m[2] ?? 1) };
     }
   }
   for (let i = 1; i < lines.length; i++) {
@@ -289,10 +311,88 @@ function callerLine(): number {
     if (!line || isInternalFrame(line)) {
       continue;
     }
-    const m = line.match(/:(\d+)(?::\d+)?\)?$/);
-    if (m) return parseInt(m[1], 10);
+    const m = line.match(/:(\d+)(?::(\d+))?\)?$/);
+    if (m) return { line: Number(m[1]), column: Number(m[2] ?? 1) };
   }
-  return 1;
+  return { line: 1, column: 1 };
+}
+
+function sourceLine(file: string, line: number): string {
+  try {
+    return readFileSync(file, 'utf8').split('\n')[line - 1] ?? '';
+  } catch {
+    return '';
+  }
+}
+
+// Registration and execution may come from distinct SDK bundles in one
+// process. Keep the weak map shared across those copies and registry resets.
+const HOOK_LOCATIONS = Symbol.for('playright.hookLocations');
+type HookLocation = { file: string; line: number; column: number; kind: string };
+const hookStore = globalThis as { [HOOK_LOCATIONS]?: WeakMap<Function, HookLocation> };
+const hookLocations = hookStore[HOOK_LOCATIONS] ??= new WeakMap<Function, HookLocation>();
+
+export function hookLocation(fn: Function): { file: string; line: number; column: number } | undefined {
+  const loc = hookLocations.get(fn);
+  if (!loc) return;
+  const { file, line, column, kind } = loc;
+  const method = sourceLine(file, line).indexOf('.' + kind);
+  return { file, line, column: method === -1 ? column : method + 2 };
+}
+
+// Keep the supported keys checked against the public fixture contract.
+const builtinNames = {
+  page: true, context: true, request: true, baseURL: true, browserName: true, browser: true,
+  playwright: true, storageState: true, extraHTTPHeaders: true, ignoreHTTPSErrors: true,
+  viewport: true, deviceScaleFactor: true, locale: true, timezoneId: true, colorScheme: true,
+  offline: true, geolocation: true, userAgent: true, isMobile: true, hasTouch: true,
+  httpCredentials: true, javaScriptEnabled: true, recordHar: true,
+} satisfies Record<keyof BuiltinFixtures, true>;
+// A valid Playwright option is not a misspelled custom fixture, even when
+// a particular engine does not implement its behavior.
+const builtinKeys = new Set([
+  ...Object.keys(builtinNames), 'trace', 'video', 'mock', 'screenshot',
+  'defaultBrowserType', 'headless', 'channel', 'launchOptions', 'connectOptions',
+  'acceptDownloads', 'bypassCSP', 'permissions', 'proxy', 'clientCertificates',
+  'actionTimeout', 'testIdAttribute', 'navigationTimeout', 'serviceWorkers', 'contextOptions',
+]);
+const testResources = new Set(['page', 'context', 'request']);
+
+/** Check all signatures after import so one invalid declaration prevents partial execution. */
+export function validateFixtureSignatures(reg: SuiteRegistry): string[] {
+  const errors = new Set<string>();
+  const checkedPools = new Set<RegisteredTest['customFixtures']>();
+  for (const test of reg.tests) {
+    const report = (message: string) => {
+      const line = sourceLine(test.file, test.line);
+      errors.add(`${message}\n  at ${test.file}:${test.line}\n> ${test.line} | ${line}`);
+    };
+    const names = fixtureParamNames(test.fn, report);
+    for (const name of names ?? []) {
+      if (!builtinKeys.has(name) && !Object.hasOwn(test.customFixtures, name)) {
+        report(`Test has unknown parameter "${name}".`);
+      }
+    }
+    // An inherited worker fixture may resolve the same dependency to a
+    // different override in another branch. Validate each complete pool.
+    const pool = test.customFixtures;
+    if (checkedPools.has(pool)) continue;
+    checkedPools.add(pool);
+    for (const [name, def] of Object.entries(pool)) {
+      for (let layer: RegisteredFixture | undefined = def; layer; layer = layer.parent) {
+        const deps = fixtureParamNames(layer.fn, report);
+        for (const dep of deps ?? []) {
+          const target = dep === name ? layer.parent : Object.hasOwn(pool, dep) ? pool[dep] : undefined;
+          if (!target && !builtinKeys.has(dep)) {
+            report(`Fixture "${name}" has unknown parameter "${dep}".`);
+          } else if (layer.scope === 'worker' && (target?.scope === 'test' || testResources.has(dep))) {
+            report(`worker fixture "${name}" cannot depend on a test fixture "${dep}".`);
+          }
+        }
+      }
+    }
+  }
+  return [...errors];
 }
 
 export interface DescribeFn {
@@ -319,6 +419,7 @@ export interface TestType<Fixtures = BuiltinFixtures> {
     details: TestDetails,
     fn: (fixtures: Fixtures, testInfo: TestInfo) => Promise<void> | void
   ): void;
+  expect: typeof expect;
   describe: DescribeFn;
   beforeAll(
     fn: (fixtures: Omit<Fixtures, 'page' | 'context'>, workerInfo: WorkerInfo) => Promise<void> | void
@@ -373,6 +474,33 @@ export type MergedTestFixtures<T extends readonly TestType<any>[]> =
 /* eslint-enable @typescript-eslint/no-explicit-any */
 
 const CUSTOM_FIXTURES = Symbol.for('playright.customFixtures');
+
+function fixtureDefinition(raw: unknown, parent?: RegisteredFixture): RegisteredFixture {
+  const tuple = Array.isArray(raw) && raw.length === 2 && raw[1] && typeof raw[1] === 'object'
+    && (typeof raw[0] === 'function' || ['scope', 'auto', 'timeout', 'option', 'box', 'title'].some(k => k in raw[1]));
+  const [value, opts] = tuple ? raw as [unknown, FixtureOptions] : [raw, undefined];
+  const metadata: Pick<RegisteredFixture, 'scope' | 'auto' | 'timeout' | 'parent'> = {
+    scope: opts?.scope ?? parent?.scope ?? 'test',
+    auto: opts?.auto ?? parent?.auto ?? false,
+    timeout: opts?.timeout ?? parent?.timeout,
+    parent,
+  };
+  if (opts?.option || typeof value !== 'function') {
+    return { ...metadata, optionDefault: value, isOption: true, deps: [] };
+  }
+  return { ...metadata, fn: value as RegisteredFixture['fn'], isOption: false, deps: fixtureParamNames(value) };
+}
+
+function scopedFixtures(base: Record<string, RegisteredFixture>, owners: DescribeScope[]) {
+  if (!owners.some(owner => owner.fixtures)) return base;
+  const result = { ...base };
+  for (const owner of owners) {
+    for (const [name, def] of Object.entries(owner.fixtures ?? {})) {
+      result[name] = mergeFixtureLayers(result[name], def);
+    }
+  }
+  return result;
+}
 
 function buildTestFn<Fixtures>(
   customFixtures: Record<string, RegisteredFixture>,
@@ -468,10 +596,9 @@ function buildTestFn<Fixtures>(
       throw new Error('test(title, fn) requires a test title string and a test body function');
     }
 
-    const allBeforeEach = reg.scopeStack.flatMap((s) => s.beforeEachHooks);
-    const allAfterEach = [...reg.scopeStack].reverse().flatMap((s) => s.afterEachHooks);
-    const allBeforeAll = reg.scopeStack.flatMap((s) => s.beforeAllHooks);
-    const allAfterAll = [...reg.scopeStack].reverse().flatMap((s) => s.afterAllHooks);
+    // A hook declared after a test still applies to it. Capture the scopes, not a copy of their arrays.
+    const owners = [...reg.scopeStack];
+    const reverse = [...owners].reverse();
     const allSkipConditions = reg.scopeStack.flatMap((s) => s.skipConditions ?? []);
     const allFailConditions = reg.scopeStack.flatMap((s) => s.failConditions ?? []);
     const scopeSkip = reg.scopeStack.some((s) => !!s.skip || !!s.fixme);
@@ -496,7 +623,7 @@ function buildTestFn<Fixtures>(
       title: titleOrCond,
       titlePath: [...scope.titlePath, titleOrCond],
       file: reg.currentFile,
-      line: callerLine(),
+      line: callerLocation().line,
       skip: !!mode.skip || !!mode.fixme || scopeSkip,
       only: !!mode.only || scopeOnly,
       fixme: !!mode.fixme || scopeFixme,
@@ -504,11 +631,11 @@ function buildTestFn<Fixtures>(
       timeoutMs: mergedTimeoutMs(),
       slow: mergedSlow(),
       useOptions: mergedUseOptions(),
-      customFixtures,
-      beforeEachHooks: allBeforeEach,
-      afterEachHooks: allAfterEach,
-      beforeAllHooks: allBeforeAll,
-      afterAllHooks: allAfterAll,
+      customFixtures: scopedFixtures(customFixtures, owners),
+      get beforeEachHooks() { return owners.flatMap((s) => s.beforeEachHooks); },
+      get afterEachHooks() { return reverse.flatMap((s) => s.afterEachHooks); },
+      get beforeAllHooks() { return owners.flatMap((s) => s.beforeAllHooks); },
+      get afterAllHooks() { return reverse.flatMap((s) => s.afterAllHooks); },
       skipConditions: allSkipConditions.length > 0 ? allSkipConditions : undefined,
       failConditions: allFailConditions.length > 0 ? allFailConditions : undefined,
       scopes,
@@ -597,27 +724,47 @@ function buildTestFn<Fixtures>(
     pushDescribe(title, body, { only: true });
   describeFn.fixme = (title: string, body: () => void) =>
     pushDescribe(title, body, { fixme: true });
+  fnObj.expect = expect;
   fnObj.describe = describeFn;
 
   fnObj.beforeAll = (fn) => {
+    hookLocations.set(fn, { ...callerLocation(), file: getRegistry().currentFile, kind: 'beforeAll' });
     topScope().beforeAllHooks.push(fn as RegisteredTest['beforeAllHooks'][number]);
   };
 
   fnObj.afterAll = (fn) => {
+    hookLocations.set(fn, { ...callerLocation(), file: getRegistry().currentFile, kind: 'afterAll' });
     topScope().afterAllHooks.push(fn as RegisteredTest['afterAllHooks'][number]);
   };
 
   fnObj.beforeEach = (fn) => {
+    hookLocations.set(fn, { ...callerLocation(), file: getRegistry().currentFile, kind: 'beforeEach' });
     topScope().beforeEachHooks.push(fn as RegisteredTest['beforeEachHooks'][number]);
   };
 
   fnObj.afterEach = (fn) => {
+    hookLocations.set(fn, { ...callerLocation(), file: getRegistry().currentFile, kind: 'afterEach' });
     topScope().afterEachHooks.push(fn as RegisteredTest['afterEachHooks'][number]);
   };
 
   fnObj.use = (options) => {
     const scope = topScope();
-    scope.useOptions = { ...scope.useOptions, ...options };
+    const values = { ...scope.useOptions };
+    for (const [name, raw] of Object.entries(options)) {
+      if (typeof raw === 'function' || (Array.isArray(raw) && typeof raw[0] === 'function')) {
+        const defs = scope.fixtures ??= {};
+        const previous = defs[name];
+        const def = fixtureDefinition(raw, previous);
+        const inherited = previous ?? customFixtures[name];
+        // Scope overrides are shared by tests from different extend() branches.
+        // Inherit their lifetime without attaching a branch's parent chain here.
+        if (inherited && !(Array.isArray(raw) && raw[1]?.scope)) def.scope = inherited.scope;
+        defs[name] = def;
+      } else {
+        (values as Record<string, unknown>)[name] = raw;
+      }
+    }
+    scope.useOptions = values;
   };
 
   fnObj.setTimeout = (ms: number) => {
@@ -666,27 +813,7 @@ function buildTestFn<Fixtures>(
   ): TestType<Fixtures & Custom> => {
     const added: Record<string, RegisteredFixture> = {};
     for (const [name, raw] of Object.entries(fixtures as Record<string, unknown>)) {
-      const [value, opts] = Array.isArray(raw)
-        ? (raw as [unknown, FixtureOptions | undefined])
-        : [raw, undefined];
-      if (opts?.option || typeof value !== 'function') {
-        added[name] = {
-          optionDefault: value,
-          isOption: true,
-          auto: false,
-          deps: [],
-          parent: customFixtures[name],
-        };
-      } else {
-        added[name] = {
-          fn: value as FixtureDef<Record<string, unknown>, unknown>,
-          isOption: false,
-          auto: !!opts?.auto,
-          deps: fixtureParamNames(value),
-          // Overriding an earlier override chains to it: `{ page }` is what that one provides.
-          parent: customFixtures[name],
-        };
-      }
+      added[name] = fixtureDefinition(raw, customFixtures[name]);
     }
     return buildTestFn<Fixtures & Custom>({ ...customFixtures, ...added }, mode);
   };

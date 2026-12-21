@@ -241,28 +241,28 @@ class DaemonSocketClient {
       }
       if (remote) {
         const remoteCfg = remote;
-        const sock2 = net.createConnection({ host: remoteCfg.host, port: remoteCfg.port }, () => {
+        const sock = net.createConnection({ host: remoteCfg.host, port: remoteCfg.port }, () => {
           if (this.closed) {
-            sock2.destroy();
+            sock.destroy();
             if (!settled) {
               settled = true;
               reject(new Error("DaemonSocketClient closed"));
             }
             return;
           }
-          sock2.setNoDelay(true);
+          sock.setNoDelay(true);
           const timer = setTimeout(() => {
-            if (this.authPending?.sock === sock2) {
+            if (this.authPending?.sock === sock) {
               this.authPending = null;
             }
             if (!settled) {
               settled = true;
-              sock2.destroy();
+              sock.destroy();
               reject(new Error(`Timed out authenticating with remote playrightd at ${remoteCfg.displayUrl}`));
             }
           }, REMOTE_AUTH_TIMEOUT_MS);
           this.authPending = {
-            sock: sock2,
+            sock,
             timer,
             displayUrl: remoteCfg.displayUrl,
             resolve: () => {
@@ -282,14 +282,14 @@ class DaemonSocketClient {
           const header = Buffer.allocUnsafe(5);
           header[0] = 74;
           header.writeUInt32LE(authBytes.length, 1);
-          sock2.write(Buffer.concat([header, authBytes]));
+          sock.write(Buffer.concat([header, authBytes]));
         });
-        this.connectingSock = sock2;
-        sock2.on("error", (err) => {
-          if (this.connectingSock === sock2) {
+        this.connectingSock = sock;
+        sock.on("error", (err) => {
+          if (this.connectingSock === sock) {
             this.connectingSock = null;
           }
-          if (this.authPending?.sock === sock2) {
+          if (this.authPending?.sock === sock) {
             clearTimeout(this.authPending.timer);
             this.authPending = null;
           }
@@ -300,17 +300,17 @@ class DaemonSocketClient {
           }
           this.rejectAllPending(wrapped);
         });
-        sock2.on("data", (chunk) => this.onData(chunk));
-        sock2.on("close", () => {
-          if (this.connectingSock === sock2) {
+        sock.on("data", (chunk) => this.onData(chunk));
+        sock.on("close", () => {
+          if (this.connectingSock === sock) {
             this.connectingSock = null;
           }
-          if (this.authPending?.sock === sock2) {
+          if (this.authPending?.sock === sock) {
             clearTimeout(this.authPending.timer);
             this.authPending = null;
           }
           this.buffer = Buffer.alloc(0);
-          if (this.socket === sock2) {
+          if (this.socket === sock) {
             this.socket = null;
           }
           if (!settled) {
@@ -423,9 +423,9 @@ class DaemonSocketClient {
         const parseErr = err instanceof Error ? err : new Error(String(err));
         const firstKey = this.pending.keys().next().value;
         if (firstKey !== undefined) {
-          const item2 = this.pending.get(firstKey);
+          const item = this.pending.get(firstKey);
           this.pending.delete(firstKey);
-          item2?.reject(parseErr);
+          item?.reject(parseErr);
         }
         continue;
       }
@@ -712,143 +712,6 @@ class CDPSessionImpl {
       return;
     this.detached = true;
     this.host.client.setSessionHook(this.host.sessionId, null, this.hookKey);
-    this.loopClient.close();
-    this.drainClient.close();
-  }
-}
-
-class BrowserCDPSessionImpl {
-  host;
-  id;
-  loopClient;
-  drainClient;
-  listeners = new Map;
-  delivered = 0;
-  detached = false;
-  static async attach(host) {
-    const resp = await host.client.send("default", "browser_cdp_session_attach", {
-      engine: host.engine
-    });
-    const id = resp.data?.payload?.cdp_session_id;
-    if (!id)
-      throw new Error("newBrowserCDPSession: playrightd returned no CDP session id");
-    return new BrowserCDPSessionImpl(host, id);
-  }
-  constructor(host, id) {
-    this.host = host;
-    this.id = id;
-    this.loopClient = new DaemonSocketClient(host.socketPath);
-    this.drainClient = new DaemonSocketClient(host.socketPath);
-    this.runLoop();
-  }
-  async send(method, params) {
-    if (this.detached) {
-      throw new Error(`CDPSession.send(${method}): the CDP session is detached`);
-    }
-    const resp = await this.host.client.send("default", "browser_cdp_session_send", {
-      engine: this.host.engine,
-      cdp_session_id: this.id,
-      method,
-      params: params ?? {}
-    });
-    await this.read(this.drainClient, 0).catch(() => {
-      return;
-    });
-    return resp.data?.payload ?? {};
-  }
-  on(event, listener) {
-    return this.add(event, listener, false);
-  }
-  addListener(event, listener) {
-    return this.add(event, listener, false);
-  }
-  once(event, listener) {
-    return this.add(event, listener, true);
-  }
-  off(event, listener) {
-    const list = this.listeners.get(event);
-    if (!list)
-      return this;
-    const i = list.findIndex((l) => l.fn === listener);
-    if (i >= 0)
-      list.splice(i, 1);
-    if (list.length === 0)
-      this.listeners.delete(event);
-    return this;
-  }
-  removeListener(event, listener) {
-    return this.off(event, listener);
-  }
-  removeAllListeners(event) {
-    if (event === undefined)
-      this.listeners.clear();
-    else
-      this.listeners.delete(event);
-    return this;
-  }
-  async detach() {
-    if (this.detached)
-      return;
-    this.stop();
-    await this.host.client.send("default", "browser_cdp_session_detach", {
-      engine: this.host.engine,
-      cdp_session_id: this.id
-    }, { privileged: true });
-  }
-  add(event, fn, once) {
-    let list = this.listeners.get(event);
-    if (!list)
-      this.listeners.set(event, list = []);
-    list.push({ fn, once });
-    return this;
-  }
-  async runLoop() {
-    while (!this.detached) {
-      try {
-        await this.read(this.loopClient, POLL_WAIT_MS);
-      } catch {
-        break;
-      }
-    }
-    this.stop();
-  }
-  async read(client, timeoutMs) {
-    if (this.detached)
-      return;
-    const resp = await client.send("default", "browser_cdp_session_poll", {
-      engine: this.host.engine,
-      cdp_session_id: this.id,
-      after_seq: this.delivered,
-      timeout_ms: timeoutMs
-    });
-    const payload = resp.data?.payload;
-    for (const ev of payload?.events ?? []) {
-      if (this.detached)
-        return;
-      if (ev.seq <= this.delivered)
-        continue;
-      this.delivered = ev.seq;
-      this.emit(ev.method, ev.params);
-    }
-    if (payload?.detached)
-      this.stop();
-  }
-  emit(event, params) {
-    const list = this.listeners.get(event);
-    if (!list)
-      return;
-    for (const l of [...list]) {
-      if (l.once)
-        this.off(event, l.fn);
-      try {
-        l.fn(params);
-      } catch {}
-    }
-  }
-  stop() {
-    if (this.detached)
-      return;
-    this.detached = true;
     this.loopClient.close();
     this.drainClient.close();
   }
@@ -1854,12 +1717,12 @@ class CookieJar {
   add(cookies) {
     for (const c of cookies ?? []) {
       let domain = c.domain;
-      let path2 = c.path;
+      let path = c.path;
       let secure = c.secure;
       if (c.url) {
         const u = new URL(c.url);
         domain = domain ?? u.hostname;
-        path2 = path2 ?? "/";
+        path = path ?? "/";
         secure = secure ?? u.protocol === "https:";
       }
       if (!domain)
@@ -1868,7 +1731,7 @@ class CookieJar {
         name: c.name,
         value: c.value,
         domain: domain.toLowerCase(),
-        path: path2 ?? "/",
+        path: path ?? "/",
         expires: c.expires ?? -1,
         httpOnly: !!c.httpOnly,
         secure: !!secure,
@@ -2085,11 +1948,11 @@ function readZipArchive(buf) {
   }
   const minPos = Math.max(0, buf.length - 65557);
   let eocdOffset = -1;
-  for (let pos2 = buf.length - 22;pos2 >= minPos; pos2--) {
-    if (buf.readUInt32LE(pos2) === 101010256) {
-      const commentLen = buf.readUInt16LE(pos2 + 20);
-      if (pos2 + 22 + commentLen === buf.length) {
-        eocdOffset = pos2;
+  for (let pos = buf.length - 22;pos >= minPos; pos--) {
+    if (buf.readUInt32LE(pos) === 101010256) {
+      const commentLen = buf.readUInt16LE(pos + 20);
+      if (pos + 22 + commentLen === buf.length) {
+        eocdOffset = pos;
         break;
       }
     }
@@ -4334,33 +4197,33 @@ function unquoteSelectorText(raw) {
 }
 function extractTextPseudos(segment) {
   {
-    let br2 = 0;
-    let pr2 = 0;
-    let q2 = "";
-    for (let i2 = 0;i2 < segment.length; i2++) {
-      const c = segment[i2];
-      if (q2) {
+    let br = 0;
+    let pr = 0;
+    let q = "";
+    for (let i = 0;i < segment.length; i++) {
+      const c = segment[i];
+      if (q) {
         if (c === "\\")
-          i2++;
-        else if (c === q2)
-          q2 = "";
+          i++;
+        else if (c === q)
+          q = "";
         continue;
       }
       if (c === "\\") {
-        i2++;
+        i++;
         continue;
       }
       if (c === '"' || c === "'")
-        q2 = c;
+        q = c;
       else if (c === "[")
-        br2++;
-      else if (c === "]" && br2 > 0)
-        br2--;
+        br++;
+      else if (c === "]" && br > 0)
+        br--;
       else if (c === "(")
-        pr2++;
-      else if (c === ")" && pr2 > 0)
-        pr2--;
-      else if (br2 === 0 && pr2 === 0 && c === ",") {
+        pr++;
+      else if (c === ")" && pr > 0)
+        pr--;
+      else if (br === 0 && pr === 0 && c === ",") {
         return { css: segment.trim(), pseudos: [] };
       }
     }
@@ -5161,9 +5024,9 @@ class LocatorImpl {
     return this.runQuery({ query: "is_checked" }, options?.timeout);
   }
   async waitFor(options) {
-    const state2 = options?.state ?? "visible";
+    const state = options?.state ?? "visible";
     let assertion;
-    switch (state2) {
+    switch (state) {
       case "visible":
         assertion = { assert: "to_be_visible" };
         break;
@@ -5177,7 +5040,7 @@ class LocatorImpl {
         assertion = { assert: "to_be_attached", attached: false };
         break;
       default:
-        throw new Error(`locator.waitFor: state must be one of "attached", "detached", "visible", "hidden"; got ${JSON.stringify(state2)}`);
+        throw new Error(`locator.waitFor: state must be one of "attached", "detached", "visible", "hidden"; got ${JSON.stringify(state)}`);
     }
     let rawTimeout = options?.timeout;
     if (rawTimeout === undefined) {
@@ -5196,7 +5059,7 @@ class LocatorImpl {
       timeout_ms: timeout
     }).catch((err) => {
       if (err instanceof PlayRightRpcError && err.code === "ASSERTION_FAILED") {
-        err.message = `locator.waitFor: Timeout ${timeout}ms exceeded waiting for ${this.describe()} to be ${state2}`;
+        err.message = `locator.waitFor: Timeout ${timeout}ms exceeded waiting for ${this.describe()} to be ${state}`;
       }
       return this.noteFailure(err);
     });
@@ -5887,11 +5750,11 @@ class RemoteJSHandleImpl {
         handle_id: this.handleId
       });
       const entries = resp.data?.payload ?? [];
-      const map2 = new Map;
+      const map = new Map;
       for (const entry of entries) {
-        map2.set(entry.name, createHandleFromDescriptor(this.host, entry.descriptor));
+        map.set(entry.name, createHandleFromDescriptor(this.host, entry.descriptor));
       }
-      return map2;
+      return map;
     }
     if (this.localUnserializable) {
       throw new Error("JSHandle.getProperties: value is not JSON-serializable");
@@ -6321,7 +6184,7 @@ class ElementHandleImpl extends RemoteJSHandleImpl {
     this.requireHost("isEditable");
     return Boolean(await this.callSelf(ELEMENT_EDITABLE_FN));
   }
-  async waitForElementState(state2, options) {
+  async waitForElementState(state, options) {
     const { host } = this.requireHost("waitForElementState");
     const timeout = options?.timeout ?? host.defaultTimeout();
     const deadline = timeout === 0 ? Infinity : Date.now() + timeout;
@@ -6329,7 +6192,7 @@ class ElementHandleImpl extends RemoteJSHandleImpl {
     while (true) {
       let satisfied = false;
       try {
-        switch (state2) {
+        switch (state) {
           case "visible":
             satisfied = await this.isVisible();
             break;
@@ -6354,19 +6217,19 @@ class ElementHandleImpl extends RemoteJSHandleImpl {
             break;
           }
           default:
-            throw new Error(`elementHandle.waitForElementState: unknown state ${JSON.stringify(state2)}`);
+            throw new Error(`elementHandle.waitForElementState: unknown state ${JSON.stringify(state)}`);
         }
       } catch (err) {
         if (isTestAbortedError(err))
           throw err;
-        if (state2 === "hidden")
+        if (state === "hidden")
           return;
         throw err;
       }
       if (satisfied)
         return;
       if (Date.now() >= deadline) {
-        throw new Error(`elementHandle.waitForElementState: Timeout ${timeout}ms exceeded waiting for element to be ${state2}`);
+        throw new Error(`elementHandle.waitForElementState: Timeout ${timeout}ms exceeded waiting for element to be ${state}`);
       }
       await new Promise((r) => setTimeout(r, 25));
     }
@@ -6561,9 +6424,9 @@ async function doubleDollarEvalOnHost(host, selector, pageFunction, arg, opts) {
   }
 }
 async function waitForSelectorOnHost(host, selector, options, opts) {
-  const state2 = options?.state ?? "visible";
-  if (state2 !== "attached" && state2 !== "detached" && state2 !== "visible" && state2 !== "hidden") {
-    throw new Error(`waitForSelector: state must be one of "attached", "detached", "visible", "hidden"; got ${JSON.stringify(state2)}`);
+  const state = options?.state ?? "visible";
+  if (state !== "attached" && state !== "detached" && state !== "visible" && state !== "hidden") {
+    throw new Error(`waitForSelector: state must be one of "attached", "detached", "visible", "hidden"; got ${JSON.stringify(state)}`);
   }
   const rawTimeout = options?.timeout ?? host.defaultTimeout();
   const timeout = rawTimeout === 0 ? 300000 : rawTimeout;
@@ -6571,18 +6434,18 @@ async function waitForSelectorOnHost(host, selector, options, opts) {
   while (true) {
     try {
       const handle = await queryHandleOnHost(host, selector, opts);
-      if (state2 === "detached") {
+      if (state === "detached") {
         if (!handle)
           return null;
         await handle.dispose();
-      } else if (state2 === "hidden") {
+      } else if (state === "hidden") {
         if (!handle)
           return null;
         const hidden = await handle.isHidden();
         await handle.dispose();
         if (hidden)
           return null;
-      } else if (state2 === "attached") {
+      } else if (state === "attached") {
         if (handle)
           return handle;
       } else {
@@ -6597,7 +6460,7 @@ async function waitForSelectorOnHost(host, selector, options, opts) {
         throw err;
     }
     if (Date.now() >= deadline) {
-      throw new Error(`waitForSelector: Timeout ${timeout}ms exceeded waiting for selector ${JSON.stringify(selector)} to be ${state2}`);
+      throw new Error(`waitForSelector: Timeout ${timeout}ms exceeded waiting for selector ${JSON.stringify(selector)} to be ${state}`);
     }
     await new Promise((r) => setTimeout(r, 25));
   }
@@ -6752,14 +6615,14 @@ class FrameImpl {
     this.tree.refresh().catch(() => {});
     return null;
   }
-  async waitForLoadState(state2 = "load", options) {
+  async waitForLoadState(state = "load", options) {
     this.assertAttached("waitForLoadState");
     if (this.isMain && !this.frameId) {
-      await this.page().waitForLoadState(state2, options);
+      await this.page().waitForLoadState(state, options);
       return;
     }
     const timeout = options?.timeout ?? this.tree.host.defaultTimeout();
-    await this.tree.host.waitForFrameLoadState(this.frameId, state2, timeout);
+    await this.tree.host.waitForFrameLoadState(this.frameId, state, timeout);
   }
   scope() {
     if (this.isMain || !this.parent) {
@@ -7776,18 +7639,18 @@ class WsRouteManager {
         existing.dispose();
         this.connections.delete(id);
       }
-      const conn2 = new WsConnection(id, url, rawProtocols, this.ignoreHTTPSErrors);
-      this.connections.set(id, conn2);
+      const conn = new WsConnection(id, url, rawProtocols, this.ignoreHTTPSErrors);
+      this.connections.set(id, conn);
       let handlerPromise;
       try {
-        handlerPromise = Promise.resolve(matched.handler(conn2.pageRoute));
+        handlerPromise = Promise.resolve(matched.handler(conn.pageRoute));
       } catch (err) {
         handlerPromise = Promise.reject(err);
       }
       handlerPromise.then(() => {
-        conn2.onHandlerSettled();
+        conn.onHandlerSettled();
       }).catch(() => {
-        conn2.onHandlerSettled();
+        conn.onHandlerSettled();
       });
       return { matched: true };
     }
@@ -9019,10 +8882,10 @@ class PageImpl {
         const payload = resp.data?.payload;
         return { url: typeof payload?.url === "string" ? payload.url : url };
       },
-      waitForFrameLoadState: async (frameId, state2, timeoutMs) => {
+      waitForFrameLoadState: async (frameId, state, timeoutMs) => {
         await this.client.send(this.sessionId, "wait_for_frame_load_state", {
           frame_id: frameId,
-          state: state2,
+          state,
           ...timeoutMs !== undefined ? { timeout_ms: timeoutMs } : {}
         });
       },
@@ -10154,10 +10017,10 @@ ${rawExpr}
           break;
         }
         if (isNavInterruptedError(err)) {
-          const left2 = hasTimeout ? deadline - Date.now() : 25;
-          if (hasTimeout && left2 <= 0)
+          const left = hasTimeout ? deadline - Date.now() : 25;
+          if (hasTimeout && left <= 0)
             break;
-          await abortableDelay(Math.min(25, Math.max(1, left2)));
+          await abortableDelay(Math.min(25, Math.max(1, left)));
           continue;
         }
         throw err;
@@ -10403,7 +10266,7 @@ ${rawExpr}
       throw new Error("page.addStyleTag: Provide an object with a `url`, `path` or `content` property");
     }
     if (typeof options.url === "string") {
-      const result2 = await this.evaluate(async ({ url }) => {
+      const result = await this.evaluate(async ({ url }) => {
         const link = document.createElement("link");
         link.rel = "stylesheet";
         link.href = url;
@@ -10413,8 +10276,8 @@ ${rawExpr}
           (document.head || document.documentElement).appendChild(link);
         });
       }, { url: options.url });
-      if (!result2.ok) {
-        throw new Error(`page.addStyleTag: ${result2.error}`);
+      if (!result.ok) {
+        throw new Error(`page.addStyleTag: ${result.error}`);
       }
       return;
     }
@@ -10709,10 +10572,10 @@ ${rawExpr}
 `);
     }
   }
-  async waitForLoadState(state2 = "load", options) {
+  async waitForLoadState(state = "load", options) {
     await this.waitDialogReady();
     await this.client.send(this.sessionId, "wait_for_load_state", {
-      state: state2,
+      state,
       timeout_ms: this.resolveNavTimeout(options?.timeout)
     });
   }
@@ -11076,10 +10939,10 @@ ${rawExpr}
                   }
                   const sock = new DaemonSocketClient(this.socketPath);
                   try {
-                    const resp2 = await sock.send(this.sessionId, "context_get_cookies", {
+                    const resp = await sock.send(this.sessionId, "context_get_cookies", {
                       urls: [url]
                     });
-                    const list = resp2.data?.payload ?? [];
+                    const list = resp.data?.payload ?? [];
                     const header = list.map((c) => `${c.name}=${c.value}`).join("; ");
                     return header || undefined;
                   } catch {
@@ -11091,7 +10954,7 @@ ${rawExpr}
                 store: async (url, setCookies) => {
                   contextStore.store(url, setCookies).catch(() => {});
                 },
-                storageState: (opts2) => contextStore.storageState(opts2)
+                storageState: (opts) => contextStore.storageState(opts)
               }
             });
             return fetcher.fetch(opts?.url ?? reqObj.url(), {
@@ -12522,18 +12385,18 @@ class BrowserContextImpl {
   async storageState(options) {
     const resp = await this.primaryPage.client.send(this.primaryPage.sessionId, "context_storage_state", { indexed_db: !!options?.indexedDB });
     const raw = resp.data?.payload ?? {};
-    const state2 = {
+    const state = {
       cookies: this.normalizeCookies(raw.cookies),
       origins: Array.isArray(raw.origins) ? raw.origins : []
     };
     if (options?.path) {
       await fs7.mkdir(path6.dirname(options.path), { recursive: true });
-      await fs7.writeFile(options.path, JSON.stringify(state2, null, 2), { mode: 384 });
+      await fs7.writeFile(options.path, JSON.stringify(state, null, 2), { mode: 384 });
       try {
         await fs7.chmod(options.path, 384);
       } catch {}
     }
-    return state2;
+    return state;
   }
   async newCDPSession(page) {
     if (!(page instanceof PageImpl) || !this.openPages.includes(page)) {
@@ -12691,15 +12554,15 @@ class APIRequestContextImpl {
     if (this.disposed !== null) {
       throw new Error(`apiRequestContext.storageState: ${this.disposed}`);
     }
-    const state2 = await this.cookieStore.storageState(options?.indexedDB !== undefined ? { indexedDB: options.indexedDB } : undefined);
+    const state = await this.cookieStore.storageState(options?.indexedDB !== undefined ? { indexedDB: options.indexedDB } : undefined);
     if (options?.path) {
       await fs7.mkdir(path6.dirname(options.path), { recursive: true });
-      await fs7.writeFile(options.path, JSON.stringify(state2, null, 2), { mode: 384 });
+      await fs7.writeFile(options.path, JSON.stringify(state, null, 2), { mode: 384 });
       try {
         await fs7.chmod(options.path, 384);
       } catch {}
     }
-    return state2;
+    return state;
   }
   async dispose(options) {
     this.disposed = options?.reason ?? "Request context disposed.";
@@ -13009,15 +12872,15 @@ instrumentApi(VideoImpl.prototype, "video", undefined, [
 async function createStandaloneRequestContext(options = {}) {
   const jar = new CookieJar;
   if (options.storageState) {
-    let state2;
+    let state;
     if (typeof options.storageState === "string") {
       const raw = await fs7.readFile(path6.resolve(process.cwd(), options.storageState), "utf8");
-      state2 = JSON.parse(raw);
+      state = JSON.parse(raw);
     } else {
-      state2 = options.storageState;
+      state = options.storageState;
     }
-    if (Array.isArray(state2?.cookies)) {
-      jar.add(state2.cookies);
+    if (Array.isArray(state?.cookies)) {
+      jar.add(state.cookies);
     }
   }
   return new APIRequestContextImpl({
@@ -13900,8 +13763,8 @@ class YamlReader {
       let anchor;
       let tag;
       while (cursor.line < this.rawLines.length) {
-        const ch2 = peek();
-        if (ch2 === "&") {
+        const ch = peek();
+        if (ch === "&") {
           const ln = this.rawLines[cursor.line];
           const p = readProps(ln, cursor.col, lineNo);
           if (p.anchor !== undefined)
@@ -13912,7 +13775,7 @@ class YamlReader {
           skipWsAndComments();
           continue;
         }
-        if (ch2 === "!") {
+        if (ch === "!") {
           const ln = this.rawLines[cursor.line];
           const p = readProps(ln, cursor.col, lineNo);
           if (p.anchor !== undefined)
@@ -14735,8 +14598,8 @@ async function runAccessibilityAudit(target, options = {}) {
       return parts.join(" > ") || el.tagName.toLowerCase();
     };
     const htmlSnippet = (el) => {
-      const raw2 = el.outerHTML || `<${el.tagName.toLowerCase()}>`;
-      const single = raw2.replace(/\s+/g, " ").trim();
+      const raw = el.outerHTML || `<${el.tagName.toLowerCase()}>`;
+      const single = raw.replace(/\s+/g, " ").trim();
       return single.length > 160 ? single.slice(0, 157) + "..." : single;
     };
     const visibleTextOf = (node) => {
@@ -15337,7 +15200,7 @@ async function runSecurityAudit(page, options = {}) {
   const disableChecks = new Set(options.disableChecks ?? []);
   const domScan = await page.evaluate((cfg) => {
     const disabled = new Set(cfg.disabled);
-    const findings2 = [];
+    const findings = [];
     const href = window.location.href;
     const proto = window.location.protocol;
     const host = window.location.hostname.toLowerCase();
@@ -15346,7 +15209,7 @@ async function runSecurityAudit(page, options = {}) {
     const add = (ruleId, severity, message, location, help) => {
       if (disabled.has(ruleId))
         return;
-      findings2.push({ ruleId, severity, message, location, help });
+      findings.push({ ruleId, severity, message, location, help });
     };
     const SECRET_PATTERNS = [
       { name: "Stripe live key", re: /\bsk_live_[A-Za-z0-9]{16,}\b/ },
@@ -15484,7 +15347,7 @@ async function runSecurityAudit(page, options = {}) {
         } catch {}
       }
     }
-    return { findings: findings2, url: href, proto, isLocalhost };
+    return { findings, url: href, proto, isLocalhost };
   }, {
     allowHttpLocalhost,
     allowedThirdPartyHosts,
@@ -16220,9 +16083,9 @@ Received: ${received}`), soft);
     toMatchAriaSnapshot: async (expectedOrOpts, opts) => {
       const ctx = getActiveExpectContext();
       if (typeof expectedOrOpts === "string") {
-        let assertion2;
+        let assertion;
         try {
-          assertion2 = ariaSnapshotAssertion(expectedOrOpts);
+          assertion = ariaSnapshotAssertion(expectedOrOpts);
         } catch (err) {
           if (!soft)
             clearTransientErrorMeta(ctx);
@@ -16237,7 +16100,7 @@ Error: ${detail}`);
           }
           return;
         }
-        return runAssert(assertion2, opts?.timeout);
+        return runAssert(assertion, opts?.timeout);
       }
       if (expectedOrOpts !== undefined && (typeof expectedOrOpts !== "object" || expectedOrOpts === null || Array.isArray(expectedOrOpts))) {
         if (!soft)
@@ -17089,8 +16952,8 @@ Matcher error: received value must be a string or Buffer
         clearTransientErrorMeta(ctx);
       const response = actual;
       if (!response || typeof response !== "object" || response._apiName !== "APIResponse" || typeof response.ok !== "function" || typeof response.status !== "function") {
-        const received2 = typeof actual === "object" && actual !== null ? `${actual.constructor?.name ?? "Object"} ${fmtValue(actual)}` : String(actual);
-        handleSoftOrThrow(new Error(`toBeOK can be only used with APIResponse object, was called with ${received2}`), soft);
+        const received = typeof actual === "object" && actual !== null ? `${actual.constructor?.name ?? "Object"} ${fmtValue(actual)}` : String(actual);
+        handleSoftOrThrow(new Error(`toBeOK can be only used with APIResponse object, was called with ${received}`), soft);
         return;
       }
       const ok = !!response.ok();
@@ -17189,8 +17052,8 @@ function makePollAssertions(fn, negate, options, soft = false, customMatchers = 
         await refreshPageUrls();
         const val = await fn();
         lastVal = val;
-        const assertions2 = makeValueAssertions(val, negate, false, true, customMatchers);
-        await op(assertions2);
+        const assertions = makeValueAssertions(val, negate, false, true, customMatchers);
+        await op(assertions);
         return;
       } catch (err) {
         if (isTestAbortedError(err))
@@ -17326,9 +17189,9 @@ function attachCustomMatchers(target, actual, negate, soft, inPoll, customMatche
       if (!soft && !inPoll) {
         clearTransientErrorMeta(getActiveExpectContext());
       }
-      const state2 = makeMatcherState(negate);
+      const state = makeMatcherState(negate);
       try {
-        const raw = matcher.call(state2, actual, ...args);
+        const raw = matcher.call(state, actual, ...args);
         if (raw && (typeof raw === "object" || typeof raw === "function") && typeof raw.then === "function") {
           return Promise.resolve(raw).then((resolved) => {
             handleCustomMatcherResult(resolved, negate, soft, inPoll);
@@ -17416,11 +17279,11 @@ function expectImpl(actual, soft = false, message, customMatchers = {}) {
 }
 function createExpect(customMatchers) {
   const softFn = Object.assign((actual, message) => expectImpl(actual, true, message, customMatchers), {
-    poll: (fn2, options) => trackAssertions(makePollAssertions(fn2, false, options, true, customMatchers), "expect.poll")
+    poll: (fn, options) => trackAssertions(makePollAssertions(fn, false, options, true, customMatchers), "expect.poll")
   });
   const fn = Object.assign((actual, message) => expectImpl(actual, false, message, customMatchers), {
     soft: softFn,
-    poll: (fn2, options) => trackAssertions(makePollAssertions(fn2, false, options, false, customMatchers), "expect.poll"),
+    poll: (fn, options) => trackAssertions(makePollAssertions(fn, false, options, false, customMatchers), "expect.poll"),
     extend: (matchers) => createExpect({ ...customMatchers, ...matchers }),
     ...asymmetricFactories
   });
@@ -17444,21 +17307,29 @@ function mergeExpects(...expects) {
 }
 var expect = createExpect({});
 // src/runner.ts
-function fixtureParamNames(fn) {
+function fixtureParamNames(fn, invalid) {
   if (typeof fn !== "function")
     return [];
   const src = Function.prototype.toString.call(fn);
   const head = src.match(/^\s*(?:async\s*)?(?:function\s*\*?\s*[\w$]*|[\w$]+)?\s*\(/);
   if (!head) {
-    return /^\s*(?:async\s+)?[\w$]+\s*=>/.test(src) ? null : [];
+    const bare = src.match(/^\s*(?:async\s+)?([\w$]+)\s*=>/);
+    if (!bare)
+      return [];
+    invalid?.("First argument must use the object destructuring pattern: " + bare[1]);
+    return null;
   }
   let i = head[0].length;
   while (i < src.length && /\s/.test(src[i]))
     i++;
   if (src[i] === ")")
     return [];
-  if (src[i] !== "{")
+  if (src[i] !== "{") {
+    const bare = src.slice(i).match(/^([\w$]+)\s*(?=[,)=])/);
+    if (bare)
+      invalid?.("First argument must use the object destructuring pattern: " + bare[1]);
     return null;
+  }
   const names = [];
   let depth = 0;
   let token = "";
@@ -17467,8 +17338,10 @@ function fixtureParamNames(fn) {
     token = "";
     if (!part)
       return true;
-    if (part.startsWith("..."))
+    if (part.startsWith("...")) {
+      invalid?.(`Rest property "${part}" is not supported. List all used fixtures explicitly, separated by comma.`);
       return false;
+    }
     const key = part.split(/[:=]/)[0].trim().replace(/^['"]|['"]$/g, "");
     if (!/^[A-Za-z_$][\w$]*$/.test(key))
       return false;
@@ -17477,6 +17350,15 @@ function fixtureParamNames(fn) {
   };
   for (;i < src.length; i++) {
     const ch = src[i];
+    if (ch === "'" || ch === '"' || ch === "`") {
+      const start = i;
+      while (++i < src.length && src[i] !== ch) {
+        if (src[i] === "\\")
+          i++;
+      }
+      token += src.slice(start, i + 1);
+      continue;
+    }
     if (ch === "/" && src[i + 1] === "/") {
       const eol = src.indexOf(`
 `, i);
@@ -17567,7 +17449,7 @@ function isInternalFrame(rawLine) {
   const norm = rawLine.replace(/\\/g, "/");
   return norm.includes("node:internal") || norm.includes("/node_modules/") || norm.includes("/@crewkit/playright/") || norm.includes("/@playright/test/") || norm.includes("/packages/test/src/") || norm.includes("/packages/test/dist/") || norm.includes("/sdk/test/src/") || norm.includes("/sdk/test/dist/");
 }
-function callerLine() {
+function callerLocation() {
   const stack = new Error().stack ?? "";
   const lines = stack.split(`
 `);
@@ -17578,9 +17460,9 @@ function callerLine() {
       continue;
     const norm = line.replace(/\\/g, "/");
     if (norm.includes(currentFileNorm)) {
-      const m = line.match(/:(\d+)(?::\d+)?\)?$/);
+      const m = line.match(/:(\d+)(?::(\d+))?\)?$/);
       if (m)
-        return parseInt(m[1], 10);
+        return { line: Number(m[1]), column: Number(m[2] ?? 1) };
     }
   }
   for (let i = 1;i < lines.length; i++) {
@@ -17588,13 +17470,89 @@ function callerLine() {
     if (!line || isInternalFrame(line)) {
       continue;
     }
-    const m = line.match(/:(\d+)(?::\d+)?\)?$/);
+    const m = line.match(/:(\d+)(?::(\d+))?\)?$/);
     if (m)
-      return parseInt(m[1], 10);
+      return { line: Number(m[1]), column: Number(m[2] ?? 1) };
   }
-  return 1;
+  return { line: 1, column: 1 };
 }
+var HOOK_LOCATIONS = Symbol.for("playright.hookLocations");
+var hookStore = globalThis;
+var hookLocations = hookStore[HOOK_LOCATIONS] ??= new WeakMap;
+var builtinNames = {
+  page: true,
+  context: true,
+  request: true,
+  baseURL: true,
+  browserName: true,
+  browser: true,
+  playwright: true,
+  storageState: true,
+  extraHTTPHeaders: true,
+  ignoreHTTPSErrors: true,
+  viewport: true,
+  deviceScaleFactor: true,
+  locale: true,
+  timezoneId: true,
+  colorScheme: true,
+  offline: true,
+  geolocation: true,
+  userAgent: true,
+  isMobile: true,
+  hasTouch: true,
+  httpCredentials: true,
+  javaScriptEnabled: true,
+  recordHar: true
+};
+var builtinKeys = new Set([
+  ...Object.keys(builtinNames),
+  "trace",
+  "video",
+  "mock",
+  "screenshot",
+  "defaultBrowserType",
+  "headless",
+  "channel",
+  "launchOptions",
+  "connectOptions",
+  "acceptDownloads",
+  "bypassCSP",
+  "permissions",
+  "proxy",
+  "clientCertificates",
+  "actionTimeout",
+  "testIdAttribute",
+  "navigationTimeout",
+  "serviceWorkers",
+  "contextOptions"
+]);
+var testResources = new Set(["page", "context", "request"]);
 var CUSTOM_FIXTURES = Symbol.for("playright.customFixtures");
+function fixtureDefinition(raw, parent) {
+  const tuple = Array.isArray(raw) && raw.length === 2 && raw[1] && typeof raw[1] === "object" && (typeof raw[0] === "function" || ["scope", "auto", "timeout", "option", "box", "title"].some((k) => (k in raw[1])));
+  const [value, opts] = tuple ? raw : [raw, undefined];
+  const metadata = {
+    scope: opts?.scope ?? parent?.scope ?? "test",
+    auto: opts?.auto ?? parent?.auto ?? false,
+    timeout: opts?.timeout ?? parent?.timeout,
+    parent
+  };
+  if (opts?.option || typeof value !== "function") {
+    return { ...metadata, optionDefault: value, isOption: true, deps: [] };
+  }
+  return { ...metadata, fn: value, isOption: false, deps: fixtureParamNames(value) };
+}
+function scopedFixtures(base, owners) {
+  if (!owners.some((owner) => owner.fixtures))
+    return base;
+  const result = { ...base };
+  for (const owner of owners) {
+    for (const [name, def] of Object.entries(owner.fixtures ?? {})) {
+      result[name] = mergeFixtureLayers(result[name], def);
+    }
+  }
+  return result;
+}
 function buildTestFn(customFixtures, mode = {}) {
   const register = (titleOrCond, fnOrReasonOrDetails, maybeFn) => {
     let details;
@@ -17670,10 +17628,8 @@ function buildTestFn(customFixtures, mode = {}) {
     if (typeof titleOrCond !== "string" || typeof fnOrReason !== "function") {
       throw new Error("test(title, fn) requires a test title string and a test body function");
     }
-    const allBeforeEach = reg.scopeStack.flatMap((s) => s.beforeEachHooks);
-    const allAfterEach = [...reg.scopeStack].reverse().flatMap((s) => s.afterEachHooks);
-    const allBeforeAll = reg.scopeStack.flatMap((s) => s.beforeAllHooks);
-    const allAfterAll = [...reg.scopeStack].reverse().flatMap((s) => s.afterAllHooks);
+    const owners = [...reg.scopeStack];
+    const reverse = [...owners].reverse();
     const allSkipConditions = reg.scopeStack.flatMap((s) => s.skipConditions ?? []);
     const allFailConditions = reg.scopeStack.flatMap((s) => s.failConditions ?? []);
     const scopeSkip = reg.scopeStack.some((s) => !!s.skip || !!s.fixme);
@@ -17695,7 +17651,7 @@ function buildTestFn(customFixtures, mode = {}) {
       title: titleOrCond,
       titlePath: [...scope.titlePath, titleOrCond],
       file: reg.currentFile,
-      line: callerLine(),
+      line: callerLocation().line,
       skip: !!mode.skip || !!mode.fixme || scopeSkip,
       only: !!mode.only || scopeOnly,
       fixme: !!mode.fixme || scopeFixme,
@@ -17703,11 +17659,19 @@ function buildTestFn(customFixtures, mode = {}) {
       timeoutMs: mergedTimeoutMs(),
       slow: mergedSlow(),
       useOptions: mergedUseOptions(),
-      customFixtures,
-      beforeEachHooks: allBeforeEach,
-      afterEachHooks: allAfterEach,
-      beforeAllHooks: allBeforeAll,
-      afterAllHooks: allAfterAll,
+      customFixtures: scopedFixtures(customFixtures, owners),
+      get beforeEachHooks() {
+        return owners.flatMap((s) => s.beforeEachHooks);
+      },
+      get afterEachHooks() {
+        return reverse.flatMap((s) => s.afterEachHooks);
+      },
+      get beforeAllHooks() {
+        return owners.flatMap((s) => s.beforeAllHooks);
+      },
+      get afterAllHooks() {
+        return reverse.flatMap((s) => s.afterAllHooks);
+      },
       skipConditions: allSkipConditions.length > 0 ? allSkipConditions : undefined,
       failConditions: allFailConditions.length > 0 ? allFailConditions : undefined,
       scopes,
@@ -17785,22 +17749,41 @@ function buildTestFn(customFixtures, mode = {}) {
   describeFn.skip = (title, body) => pushDescribe(title, body, { skip: true });
   describeFn.only = (title, body) => pushDescribe(title, body, { only: true });
   describeFn.fixme = (title, body) => pushDescribe(title, body, { fixme: true });
+  fnObj.expect = expect;
   fnObj.describe = describeFn;
   fnObj.beforeAll = (fn) => {
+    hookLocations.set(fn, { ...callerLocation(), file: getRegistry().currentFile, kind: "beforeAll" });
     topScope().beforeAllHooks.push(fn);
   };
   fnObj.afterAll = (fn) => {
+    hookLocations.set(fn, { ...callerLocation(), file: getRegistry().currentFile, kind: "afterAll" });
     topScope().afterAllHooks.push(fn);
   };
   fnObj.beforeEach = (fn) => {
+    hookLocations.set(fn, { ...callerLocation(), file: getRegistry().currentFile, kind: "beforeEach" });
     topScope().beforeEachHooks.push(fn);
   };
   fnObj.afterEach = (fn) => {
+    hookLocations.set(fn, { ...callerLocation(), file: getRegistry().currentFile, kind: "afterEach" });
     topScope().afterEachHooks.push(fn);
   };
   fnObj.use = (options) => {
     const scope = topScope();
-    scope.useOptions = { ...scope.useOptions, ...options };
+    const values = { ...scope.useOptions };
+    for (const [name, raw] of Object.entries(options)) {
+      if (typeof raw === "function" || Array.isArray(raw) && typeof raw[0] === "function") {
+        const defs = scope.fixtures ??= {};
+        const previous = defs[name];
+        const def = fixtureDefinition(raw, previous);
+        const inherited = previous ?? customFixtures[name];
+        if (inherited && !(Array.isArray(raw) && raw[1]?.scope))
+          def.scope = inherited.scope;
+        defs[name] = def;
+      } else {
+        values[name] = raw;
+      }
+    }
+    scope.useOptions = values;
   };
   fnObj.setTimeout = (ms) => {
     const setter = globalThis.__playrightSetActiveTestTimeout;
@@ -17838,24 +17821,7 @@ function buildTestFn(customFixtures, mode = {}) {
   fnObj.extend = (fixtures) => {
     const added = {};
     for (const [name, raw] of Object.entries(fixtures)) {
-      const [value, opts] = Array.isArray(raw) ? raw : [raw, undefined];
-      if (opts?.option || typeof value !== "function") {
-        added[name] = {
-          optionDefault: value,
-          isOption: true,
-          auto: false,
-          deps: [],
-          parent: customFixtures[name]
-        };
-      } else {
-        added[name] = {
-          fn: value,
-          isOption: false,
-          auto: !!opts?.auto,
-          deps: fixtureParamNames(value),
-          parent: customFixtures[name]
-        };
-      }
+      added[name] = fixtureDefinition(raw, customFixtures[name]);
     }
     return buildTestFn({ ...customFixtures, ...added }, mode);
   };
@@ -17981,21 +17947,21 @@ function defineConfig(config) {
   return config;
 }
 export {
-  webkit,
-  test,
-  selectors,
-  runSecurityAudit,
-  runPerformanceBudget,
-  runAccessibilityAudit,
-  request,
-  mergeTests,
-  mergeExpects,
-  firefox,
-  expect,
-  errors,
-  devices,
-  defineConfig,
-  src_default as default,
+  TimeoutError,
   chromium,
-  TimeoutError
+  src_default as default,
+  defineConfig,
+  devices,
+  errors,
+  expect,
+  firefox,
+  mergeExpects,
+  mergeTests,
+  request,
+  runAccessibilityAudit,
+  runPerformanceBudget,
+  runSecurityAudit,
+  selectors,
+  test,
+  webkit
 };

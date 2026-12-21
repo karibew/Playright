@@ -249,3 +249,75 @@ export default defineConfig({
     );
     assert_eq!(listed, ran, "list disagreed with run:\nlist:\n{list_text}\nrun:\n{ran_text}");
 }
+
+#[test]
+fn unnamed_projects_keep_distinct_files_repeats_and_dependencies() {
+    let env = RunnerEnv::new("unnamed");
+    env.write(
+        "playright.config.ts",
+        r#"export default {
+  testDir: './specs',
+  workers: 1,
+  projects: [
+    { testMatch: /a\.spec\.ts$/, dependencies: ['setup'] },
+    { name: 'setup', testMatch: /setup\.spec\.ts$/ },
+    { testMatch: /b\.spec\.ts$/, repeatEach: 2 },
+  ],
+};"#,
+    );
+    env.write("specs/setup.spec.ts", &spec(&["prepare"]));
+    env.write("specs/a.spec.ts", &spec(&["first"]));
+    env.write("specs/b.spec.ts", &spec(&["second"]));
+    let (ran, text) = env.ran(&[]);
+    assert_eq!(ran, ["[] first", "[] second", "[] second", "[setup] prepare"], "{text}");
+    let (ran, text) = env.ran(&["--project", "setup"]);
+    assert_eq!(ran, ["[setup] prepare"], "{text}");
+}
+
+#[test]
+fn unnamed_projects_filter_and_write_artifacts_independently() {
+    let env = RunnerEnv::new("unnamed-grep");
+    env.write(
+        "playright.config.ts",
+        r#"export default {
+  testDir: './specs',
+  workers: 1,
+  projects: [{ grep: /alpha|shared/ }, { grep: /beta|shared/ }],
+};"#,
+    );
+    env.write(
+        "specs/filters.spec.ts",
+        r#"import { test } from '@crewkit/playright';
+import fs from 'node:fs';
+test('alpha', () => {});
+test('beta', () => {});
+test('shared', ({}, info) => fs.appendFileSync('paths.txt', info.outputDir + '\n'));
+"#,
+    );
+    let (ran, text) = env.ran(&[]);
+    assert_eq!(ran, ["[] alpha", "[] beta", "[] shared", "[] shared"], "{text}");
+    let paths = std::fs::read_to_string(env.project_dir.join("paths.txt")).unwrap();
+    assert_eq!(paths.lines().collect::<std::collections::HashSet<_>>().len(), 2);
+}
+
+#[test]
+fn unnamed_projects_select_their_own_dependencies() {
+    let env = RunnerEnv::new("unnamed-deps");
+    env.write(
+        "playright.config.ts",
+        r#"export default {
+  testDir: './specs',
+  workers: 1,
+  projects: [
+    { name: 'setup', testMatch: /setup\.spec\.ts$/ },
+    { testMatch: /a\.spec\.ts$/, grep: /alpha/, dependencies: ['setup'] },
+    { testMatch: /b\.spec\.ts$/, grep: /beta/, dependencies: ['setup'] },
+  ],
+};"#,
+    );
+    env.write("specs/setup.spec.ts", &spec(&["prepare"]));
+    env.write("specs/a.spec.ts", &spec(&["alpha"]));
+    env.write("specs/b.spec.ts", &spec(&["beta"]));
+    let (ran, text) = env.ran(&["specs/a.spec.ts", "specs/b.spec.ts"]);
+    assert_eq!(ran, ["[] alpha", "[] beta", "[setup] prepare"], "{text}");
+}

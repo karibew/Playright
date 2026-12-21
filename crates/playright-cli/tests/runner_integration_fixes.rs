@@ -232,10 +232,10 @@ test('worker was not killed and respawned', async () => {
     let (code, report, text) = env.test_json_bounded(&["tests/after-each-timeout.spec.ts"], 60);
     let slow = find(&report, "slow afterEach exceeds 2s timeout");
     assert_eq!(slow["status"], "failed", "{text}\n{report:#}");
-    assert_eq!(slow["errorMessage"], "Test timeout of 2000ms exceeded.", "{report:#}");
+    assert_eq!(slow["errorMessage"], r#"Test timeout of 2000ms exceeded while running "afterEach" hook."#, "{report:#}");
     let hanging = find(&report, "hanging afterEach fails in JS");
     assert_eq!(hanging["status"], "failed", "{text}\n{report:#}");
-    assert_eq!(hanging["errorMessage"], "Test timeout of 2000ms exceeded.", "{report:#}");
+    assert_eq!(hanging["errorMessage"], r#"Test timeout of 2000ms exceeded while running "afterEach" hook."#, "{report:#}");
     let same_worker = find(&report, "worker was not killed and respawned");
     assert_eq!(same_worker["status"], "passed", "{text}\n{report:#}");
     assert_eq!(code, Some(1), "{text}");
@@ -528,7 +528,7 @@ test.describe('group', () => {
     assert_eq!(code, Some(1), "{text}");
 }
 
-/// R-runner-2: a file's last afterAll has no test in flight and used to have no bound at all.
+/// R-runner-2: the last test owns its suite teardown, including any timeout.
 #[test]
 fn never_ending_final_after_all_fails_with_a_hook_timeout() {
     let env = RunnerEnv::new("aah");
@@ -542,13 +542,13 @@ test('fine', async () => {});
 "#,
     );
     let (code, report, text) = env.test_json_bounded(&["tests/after.spec.ts"], 60);
-    assert_eq!(find(&report, "fine")["status"], "passed", "{report:#}");
-    assert!(text.contains("Test timeout of 1500ms exceeded while running \"afterAll\" hook"), "{text}");
+    assert_eq!(find(&report, "fine")["status"], "failed", "{report:#}");
+    assert!(find(&report, "fine")["errorMessage"].as_str().unwrap().contains(r#""afterAll" hook timeout of 1500ms exceeded."#), "{text}");
     assert_eq!(code, Some(1), "{text}");
 }
 
 /// R-runner-2, the watchdog side: a final afterAll that blocks the event loop is killed
-/// although no test is in flight, and the run ends.
+/// while the final test is still in flight, and the run ends.
 #[test]
 fn blocking_final_after_all_is_killed_by_the_watchdog() {
     let env = RunnerEnv::new("aab");
@@ -564,7 +564,7 @@ test('fine', async () => {});
 "#,
     );
     let (code, report, text) = env.test_json_bounded(&["tests/after.spec.ts"], 60);
-    assert_eq!(find(&report, "fine")["status"], "passed", "{report:#}");
+    assert_eq!(find(&report, "fine")["status"], "failed", "{report:#}");
     assert_eq!(code, Some(1), "{text}");
 }
 
@@ -659,4 +659,103 @@ console.log(JSON.stringify({{ stalled, failed, missingSid, ready, ms: Date.now()
     assert_eq!(v["missingSid"], "failed", "{v}");
     assert_eq!(v["ready"], "ready", "{v}");
     assert!(v["ms"].as_u64().unwrap() < 5000, "{v}");
+}
+
+#[test]
+fn failure_limit_waits_for_worker_fixture_cleanup() {
+    let env = RunnerEnv::new("max-worker-cleanup");
+    env.write("playright.config.ts", &config(""));
+    env.write(
+        "tests/cleanup.spec.ts",
+        r#"import { test as base } from '@crewkit/playright';
+import fs from 'node:fs';
+const test = base.extend({
+  service: [async ({}, use) => {
+    await use('ready');
+    await new Promise(resolve => setTimeout(resolve, 150));
+    fs.writeFileSync('closed.txt', 'closed');
+  }, {scope: 'worker'}],
+});
+test('fails', ({service}) => { throw new Error(service); });
+test('never started', () => { throw new Error('unexpected'); });
+"#,
+    );
+    let (code, report, text) = env.test_json_bounded(&["-x"], 30);
+    assert_eq!(code, Some(1), "{text}");
+    assert_eq!(report["stats"]["failed"], 1, "{report:#}");
+    assert!(env.project_dir.join("closed.txt").exists(), "{text}");
+    assert!(text.contains("1 did not run"), "{text}");
+}
+
+#[test]
+fn worker_fixture_shutdown_cannot_hang_or_exit_silently() {
+    for (name, shutdown) in [("fixture-exit", "process.exit(0)"), ("fixture-loop", "for (;;) {}")] {
+        let env = RunnerEnv::new(name);
+        env.write("playright.config.ts", &config("timeout: 2000,"));
+        env.write(
+            "tests/cleanup.spec.ts",
+            &format!(r#"import {{ test as base }} from '@crewkit/playright';
+const test = base.extend({{
+  service: [async ({{}}, use) => {{ await use('ready'); {shutdown} }}, {{scope: 'worker'}}],
+}});
+test('finishes', ({{service}}) => {{}});
+"#),
+        );
+        let (code, _, text) = env.test_json_bounded(&[], 30);
+        assert_eq!(code, Some(1), "{text}");
+        assert!(text.contains("worker process exited unexpectedly") || text.contains("Worker fixture teardown timeout"), "{text}");
+    }
+}
+
+#[test]
+fn worker_context_survives_between_tests() {
+    let env = RunnerEnv::new("worker-context");
+    env.write(
+        "tests/contexts.spec.ts",
+        r#"import { test as base, expect } from '@crewkit/playright';
+const test = base.extend({
+  ctx: [async ({browser}, use) => {
+    const ctx = await browser.newContext();
+    await use(ctx);
+    await ctx.close();
+  }, {scope: 'worker'}],
+});
+let page;
+test('first', async ({ctx}) => {
+  page = await ctx.newPage();
+  await page.setContent('<title>still open</title>');
+});
+test('second', async ({ctx}) => {
+  expect(await page.title()).toBe('still open');
+  await (await ctx.newPage()).close();
+});
+"#,
+    );
+    let (code, report, text) = env.test_json_bounded(&[], 45);
+    assert_eq!(code, Some(0), "{text}");
+    assert_eq!(report["stats"]["passed"], 2, "{report:#}");
+}
+
+#[test]
+fn failure_limit_preserves_results_and_teardown_errors() {
+    let env = RunnerEnv::new("limit-teardown");
+    env.write(
+        "tests/fail.spec.ts",
+        r#"import { test as base } from '@crewkit/playright';
+const test = base.extend({
+  service: [async ({}, use) => {
+    await use('ready');
+    throw new Error('shutdown marker');
+  }, {scope: 'worker'}],
+});
+test('first', ({service}) => { throw new Error('first failure'); });
+test('second', ({service}) => { throw new Error('second failure'); });
+test('never started', () => {});
+"#,
+    );
+    let (code, report, text) = env.test_json_bounded(&["--max-failures=2"], 30);
+    assert_eq!(code, Some(1), "{text}");
+    assert_eq!(report["stats"]["failed"], 2, "{report:#}");
+    assert!(text.contains("shutdown marker"), "{text}");
+    assert!(text.contains("1 did not run"), "{text}");
 }
