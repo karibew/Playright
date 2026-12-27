@@ -60,19 +60,24 @@ jobs:
           key: playright-browsers-${{ runner.os }}-${{ runner.arch }}-${{ steps.browser-pin.outputs.version }}
       - name: Install the pinned chrome-headless-shell
         shell: bash
+        env:
+          PINNED_CHROME_VERSION: ${{ steps.browser-pin.outputs.version }}
         # Always use the build pinned by this release (PINNED_CHROME_HEADLESS_SHELL_VERSION),
         # even though the runner ships Google Chrome. On Linux the launcher prefers
         # `chrome-headless-shell` on PATH over `google-chrome`.
         run: |
-          EXPECTED="chrome-headless-shell-${{ steps.browser-pin.outputs.version }}"
+          EXPECTED="chrome-headless-shell-$PINNED_CHROME_VERSION"
           ACTIVE="$(cat "$HOME/.playright/browsers/.active" 2>/dev/null || true)"
           SHELL_BIN="$HOME/.playright/browsers/$ACTIVE/chrome-headless-shell"
-          if [ "$ACTIVE" != "$EXPECTED" ] || [ ! -x "$SHELL_BIN" ]; then
+          VERIFIED_MARKER="$HOME/.playright/browsers/$ACTIVE/.verified-sha256"
+          if [ "$ACTIVE" != "$EXPECTED" ] || [ ! -x "$SHELL_BIN" ] || [ ! -s "$VERIFIED_MARKER" ]; then
             cargo run -p playright-cli -- install chromium
             ACTIVE="$(cat "$HOME/.playright/browsers/.active")"
             SHELL_BIN="$HOME/.playright/browsers/$ACTIVE/chrome-headless-shell"
+            VERIFIED_MARKER="$HOME/.playright/browsers/$ACTIVE/.verified-sha256"
           fi
           test -x "$SHELL_BIN"
+          test -s "$VERIFIED_MARKER"
           "$SHELL_BIN" --version
           mkdir -p "$HOME/.local/bin"
           ln -sf "$SHELL_BIN" "$HOME/.local/bin/chrome-headless-shell"
@@ -128,16 +133,21 @@ jobs:
       # The runner's installed Chrome is still available for headed tests.
       - name: Install the pinned chrome-headless-shell
         shell: bash
+        env:
+          PINNED_CHROME_VERSION: ${{ steps.browser-pin.outputs.version }}
         run: |
-          EXPECTED="chrome-headless-shell-${{ steps.browser-pin.outputs.version }}"
+          EXPECTED="chrome-headless-shell-$PINNED_CHROME_VERSION"
           ACTIVE="$(cat "$HOME/.playright/browsers/.active" 2>/dev/null || true)"
           SHELL_BIN="$HOME/.playright/browsers/$ACTIVE/chrome-headless-shell"
-          if [ "$ACTIVE" != "$EXPECTED" ] || [ ! -x "$SHELL_BIN" ]; then
+          VERIFIED_MARKER="$HOME/.playright/browsers/$ACTIVE/.verified-sha256"
+          if [ "$ACTIVE" != "$EXPECTED" ] || [ ! -x "$SHELL_BIN" ] || [ ! -s "$VERIFIED_MARKER" ]; then
             cargo run -p playright-cli -- install chromium
             ACTIVE="$(cat "$HOME/.playright/browsers/.active")"
             SHELL_BIN="$HOME/.playright/browsers/$ACTIVE/chrome-headless-shell"
+            VERIFIED_MARKER="$HOME/.playright/browsers/$ACTIVE/.verified-sha256"
           fi
           test -x "$SHELL_BIN"
+          test -s "$VERIFIED_MARKER"
           "$SHELL_BIN" --version
       # The WebKit proxy resolves upstream hosts through the system resolver.
       # Bare loopback addresses bypass the proxy and cannot exercise interception.

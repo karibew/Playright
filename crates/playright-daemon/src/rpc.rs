@@ -3671,7 +3671,7 @@ async fn dispatch_command(
                         &actual.webp_bytes,
                         threshold,
                         false,
-                        negate,
+                        false,
                     ) {
                         Ok(report) => {
                             let raw_failed = if let Some(max_px) = max_diff_pixels {

@@ -2012,11 +2012,79 @@ pub(crate) struct DiffPathsMeta {
     pub(crate) diff: Option<String>,
 }
 
+fn pid_is_alive(pid: u32) -> bool {
+    if pid == 0 || pid > i32::MAX as u32 {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        // SAFETY: `kill(pid, 0)` only probes process existence without sending a signal.
+        unsafe { libc::kill(pid as i32, 0) == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM) }
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn dir_has_dead_pid_scratch(dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let dead_pid = if let Some(rest) = name_str
+            .strip_prefix(".playright-")
+            .and_then(|s| s.strip_suffix(".tmp"))
+        {
+            rest.split_once('-')
+                .and_then(|(pid, nonce)| (!nonce.is_empty()).then_some(pid))
+                .and_then(|p| p.parse::<u32>().ok())
+        } else if let Some(rest) = name_str.strip_prefix("pr-") {
+            rest.split_once('-')
+                .and_then(|(pid, tail)| (!tail.is_empty()).then_some(pid))
+                .and_then(|p| p.parse::<u32>().ok())
+        } else {
+            None
+        };
+        if let Some(pid) = dead_pid {
+            if !pid_is_alive(pid) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn has_dead_pid_scratch(paths: &RuntimePaths) -> bool {
+    dir_has_dead_pid_scratch(&paths.runtime_dir)
+        || dir_has_dead_pid_scratch(&paths.hibernated_dir)
+        || dir_has_dead_pid_scratch(&paths.frames_dir)
+        || dir_has_dead_pid_scratch(&paths.chrome_profile_dir)
+        || dir_has_dead_pid_scratch(&paths.runtime_dir.join("playright-downloads"))
+}
+
+fn run_lock_held(paths: &RuntimePaths) -> bool {
+    match std::fs::File::open(&paths.runtime_dir) {
+        Ok(f) => f.try_lock().is_err(),
+        Err(_) => true,
+    }
+}
+
 /// Fast-path cooldown + dirty-marker check for §6.3 startup retention collection.
-/// Skips a redundant full disk walk ONLY when a collection ran recently (< 15s) AND neither
-/// the retention index directory nor `playright.toml` changed since that sweep.
-fn should_run_startup_retention_collect(paths: &RuntimePaths) -> bool {
+/// Skips a redundant full disk walk ONLY when:
+/// - `cfg` is valid and no retention kind sets `max_age_days = 0`,
+/// - a clean full collection (no errors, no concurrent run lock) ran < 15s ago,
+/// - neither `retention-v1` nor `config.toml` has mtime `>=` the stamp (coarse-mtime safe),
+/// - no dead-PID scratch files/dirs exist in managed runtime directories.
+fn should_run_startup_retention_collect(paths: &RuntimePaths, cfg: &PlayRightConfig) -> bool {
     const STARTUP_COLLECT_COOLDOWN: Duration = Duration::from_secs(15);
+    if cfg.invalid_retention || cfg.retention.values().any(|l| l.max_age_days == Some(0)) {
+        return true;
+    }
     let stamp = paths.runtime_dir.join(".retention-last-collect");
     let Ok(stamp_mtime) = std::fs::metadata(&stamp).and_then(|m| m.modified()) else {
         return true;
@@ -2029,14 +2097,17 @@ fn should_run_startup_retention_collect(paths: &RuntimePaths) -> bool {
     }
     let index_dir = paths.runtime_dir.join("retention-v1");
     if let Ok(index_mtime) = std::fs::metadata(&index_dir).and_then(|m| m.modified()) {
-        if index_mtime > stamp_mtime {
+        if index_mtime >= stamp_mtime {
             return true;
         }
     }
     if let Ok(cfg_mtime) = std::fs::metadata(&paths.config_path).and_then(|m| m.modified()) {
-        if cfg_mtime > stamp_mtime {
+        if cfg_mtime >= stamp_mtime {
             return true;
         }
+    }
+    if has_dead_pid_scratch(paths) || run_lock_held(paths) {
+        return true;
     }
     false
 }
@@ -2064,13 +2135,20 @@ pub async fn run_test_command(paths: &RuntimePaths, mut opts: TestCmdOpts) -> an
     let suite_started = Instant::now();
     paths.ensure_dirs()?;
     // §6.3: startup retention collection runs BEFORE `begin_run`, skipped only for `--list`
-    // (which never creates artifacts) and fast-pathed when a recent sweep is still clean.
+    // (which never creates artifacts) and fast-pathed when a recent clean full sweep is still valid.
     let _run = if !opts.list {
-        if should_run_startup_retention_collect(paths) {
-            if let Err(e) = retention::collect(paths, &PlayRightConfig::load(paths), false) {
-                eprintln!("[playright] disk cleanup skipped: {e}");
-            } else {
-                touch_startup_retention_stamp(paths);
+        let cfg = PlayRightConfig::load(paths);
+        if should_run_startup_retention_collect(paths, &cfg) {
+            let other_run_active_before = run_lock_held(paths);
+            match retention::collect(paths, &cfg, false) {
+                Err(e) => eprintln!("[playright] disk cleanup skipped: {e}"),
+                Ok(report) => {
+                    // Only stamp cooldown after a clean full collect with no errors and no
+                    // concurrent run lock that prevented `Kind::Results` collection.
+                    if report.errors == 0 && !other_run_active_before && !run_lock_held(paths) {
+                        touch_startup_retention_stamp(paths);
+                    }
+                }
             }
         }
         Some(retention::begin_run(paths)?)
@@ -4083,10 +4161,10 @@ async fn collect_listed_tests(
     }
 }
 
-/// Best-effort lookup of prior spec-file durations from `.playright/flake-history.jsonl`
+/// Best-effort lookup of prior spec-file durations from `.playright/history.jsonl`
 /// so multi-unit / parallel queues schedule longest jobs first (LPT) to minimize tail latency.
 fn load_prior_file_durations(cwd: &Path) -> HashMap<String, u64> {
-    let history_path = cwd.join(".playright").join("flake-history.jsonl");
+    let history_path = crate::flakes_cmd::history_path_for(cwd);
     let Ok(raw) = std::fs::read_to_string(&history_path) else {
         return HashMap::new();
     };
@@ -4235,17 +4313,23 @@ async fn run_jobs_on_worker_slots(
                     (next_seq, next_job)
                 });
             }
+            let mut slot_shutdown_errors: Vec<String> = Vec::new();
             if let Some(worker) = pooled_worker.take() {
-                worker.shutdown().await;
+                if let Some(err) = worker.shutdown(machine_stdout).await {
+                    slot_shutdown_errors.push(err);
+                }
             }
-            outcomes
+            (outcomes, slot_shutdown_errors)
         }));
     }
     let mut outcomes: Vec<JobOutcome> = Vec::new();
     let mut task_failures = Vec::new();
     for h in join_handles {
         match h.await {
-            Ok(v) => outcomes.extend(v),
+            Ok((v, shutdown_errs)) => {
+                outcomes.extend(v);
+                task_failures.extend(shutdown_errs);
+            }
             Err(err) => task_failures.push(format!("worker task failed: {err}")),
         }
     }
@@ -4294,6 +4378,7 @@ async fn run_worker_slot(
                 stop,
                 live_list,
                 pooled_worker,
+                &mut crash_msgs,
             )
             .await
         } else {
@@ -4307,6 +4392,7 @@ async fn run_worker_slot(
                 },
             }
         };
+        crash_msgs.extend(std::mem::take(&mut run.teardown_errors));
         let made_progress = !run.results.is_empty() || run.in_flight.is_some() || !run.done_files.is_empty();
         job.exclude_tests.extend(run.results.iter().map(TestKey::of));
         results.extend(run.results);
@@ -4431,6 +4517,8 @@ struct WorkerRun {
     done_files: Vec<String>,
     /// Why the worker exited abnormally.
     crash: Option<String>,
+    /// Worker-scoped fixture teardown errors emitted before worker exit.
+    teardown_errors: Vec<String>,
     /// Set when the runner killed the worker because a test stayed blocked past its timeout
     /// (`(timeout_ms, elapsed_ms)`).
     timed_out: Option<(u64, u64)>,
@@ -4490,8 +4578,14 @@ enum WorkerEvent {
     JobDone {
         #[serde(default)]
         ok: bool,
+        #[serde(default, alias = "hadFailure")]
+        had_failure: bool,
         #[serde(default)]
         error: Option<String>,
+    },
+    WorkerTeardownError {
+        #[serde(default)]
+        error: String,
     },
     TestResult(Box<TestResultEvent>),
 }
@@ -4586,28 +4680,110 @@ impl PersistentWorker {
             .unwrap_or_default()
     }
 
-    async fn shutdown(mut self) {
+    async fn shutdown(mut self, machine_stdout: bool) -> Option<String> {
         if let Some(mut stdin) = self.stdin.take() {
             let _ = stdin.write_all(b"{\"type\":\"shutdown\"}\n").await;
             let _ = stdin.flush().await;
             drop(stdin);
         }
-        let exited = tokio::time::timeout(Duration::from_secs(5), self.child.wait()).await;
-        if !matches!(exited, Ok(Ok(_))) {
-            let _ = self.child.kill().await;
-            let _ = self.child.wait().await;
+        let grace_ms = teardown_watchdog_grace_ms();
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(grace_ms);
+        let mut teardown_errors: Vec<String> = Vec::new();
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(remaining, self.lines.next_line()).await {
+                Ok(Ok(Some(line))) => {
+                    if let Some((prefix, json_str)) = line.split_once("__PR_EVENT__:") {
+                        if !prefix.is_empty() {
+                            forward_line(machine_stdout, prefix);
+                        }
+                        if let Ok(WorkerEvent::WorkerTeardownError { error }) =
+                            serde_json::from_str::<WorkerEvent>(json_str)
+                        {
+                            let msg = if error.trim().is_empty() {
+                                "worker fixture teardown failed".to_string()
+                            } else {
+                                error
+                            };
+                            teardown_errors.push(msg);
+                        }
+                    } else {
+                        forward_line(machine_stdout, &line);
+                    }
+                }
+                Ok(Ok(None)) | Ok(Err(_)) | Err(_) => break,
+            }
         }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let exited = tokio::time::timeout(remaining, self.child.wait()).await;
+        let exit_err = match exited {
+            Ok(Ok(status)) if status.success() => None,
+            Ok(Ok(status)) => Some(format!("worker exited abnormally during teardown ({status})")),
+            Ok(Err(e)) => Some(format!("failed waiting for worker teardown: {e}")),
+            Err(_) => {
+                let _ = self.child.kill().await;
+                let _ = self.child.wait().await;
+                Some(format!(
+                    "worker teardown timed out after {grace_ms}ms: worker killed"
+                ))
+            }
+        };
         drop(self.untrack.take());
         if let Some(task) = self.stderr_task.take() {
             let _ = tokio::time::timeout(Duration::from_millis(500), task).await;
         }
+        if !teardown_errors.is_empty() {
+            return Some(format!(
+                "worker fixture teardown error: {}",
+                teardown_errors.join("; ")
+            ));
+        }
+        if let Some(err) = exit_err {
+            let stderr = self
+                .stderr_buf
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default();
+            return Some(if stderr.trim().is_empty() {
+                err
+            } else {
+                format!("{err}:\n{stderr}")
+            });
+        }
+        None
     }
+}
+
+fn should_recycle_persistent_worker(
+    job: &WorkerJobPayload,
+    run: &WorkerRun,
+    ok: bool,
+    had_failure: bool,
+    stopped: bool,
+) -> bool {
+    if stopped || !ok || had_failure || run.timed_out.is_some() || run.crash.is_some() {
+        return true;
+    }
+    if job.repeat_each_index > 0 || !job.resume_attempts.is_empty() {
+        return true;
+    }
+    run.results
+        .iter()
+        .any(|r| r.status != "passed" && r.status != "skipped")
 }
 
 enum EventStep {
     Continue,
     StopEarly,
-    JobDone { ok: bool, error: Option<String> },
+    JobDone {
+        ok: bool,
+        had_failure: bool,
+        error: Option<String>,
+    },
+    WorkerTeardownError(String),
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4679,7 +4855,23 @@ fn apply_worker_event(
             run.done_files.push(file);
             EventStep::Continue
         }
-        WorkerEvent::JobDone { ok, error } => EventStep::JobDone { ok, error },
+        WorkerEvent::JobDone {
+            ok,
+            had_failure,
+            error,
+        } => EventStep::JobDone {
+            ok,
+            had_failure,
+            error,
+        },
+        WorkerEvent::WorkerTeardownError { error } => {
+            let msg = if error.trim().is_empty() {
+                "worker fixture teardown failed".to_string()
+            } else {
+                format!("worker fixture teardown error: {error}")
+            };
+            EventStep::WorkerTeardownError(msg)
+        }
         WorkerEvent::TestResult(boxed_ev) => {
             let mut ev = *boxed_ev;
             run.in_flight = None;
@@ -4706,6 +4898,7 @@ fn apply_worker_event(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_on_persistent_worker(
     launcher: &JsLauncher,
     worker_script: &Path,
@@ -4714,12 +4907,18 @@ async fn run_on_persistent_worker(
     stop: &RunStopState,
     live_list: Option<&LiveListReporter>,
     pooled_worker: &mut Option<PersistentWorker>,
+    shutdown_errors: &mut Vec<String>,
 ) -> WorkerRun {
     let scope_key = worker_scope_key(job);
     if let Some(existing) = pooled_worker.as_ref() {
-        if existing.scope_key != scope_key {
+        if existing.scope_key != scope_key
+            || job.repeat_each_index > 0
+            || !job.resume_attempts.is_empty()
+        {
             if let Some(old) = pooled_worker.take() {
-                old.shutdown().await;
+                if let Some(err) = old.shutdown(machine_stdout).await {
+                    shutdown_errors.push(err);
+                }
             }
         }
     }
@@ -4829,7 +5028,20 @@ async fn run_on_persistent_worker(
         };
         let Ok(Some(line)) = next_line else {
             // Worker closed stdout unexpectedly before emitting `job_done`.
-            let status = worker.child.wait().await;
+            // Drop stdin immediately and bound `child.wait()` so a hung child cannot stall the runner.
+            drop(worker.stdin.take());
+            let status_desc =
+                match tokio::time::timeout(Duration::from_secs(2), worker.child.wait()).await {
+                    Ok(Ok(s)) => s.to_string(),
+                    Ok(Err(e)) => e.to_string(),
+                    Err(_) => {
+                        let _ = worker.child.kill().await;
+                        match worker.child.wait().await {
+                            Ok(s) => format!("{s} (killed after stdout EOF hang)"),
+                            Err(e) => format!("{e} (killed after stdout EOF hang)"),
+                        }
+                    }
+                };
             drop(worker.untrack.take());
             if let Some(task) = worker.stderr_task.take() {
                 let _ = tokio::time::timeout(Duration::from_millis(500), task).await;
@@ -4839,10 +5051,6 @@ async fn run_on_persistent_worker(
                 .lock()
                 .map(|g| g.clone())
                 .unwrap_or_default();
-            let status_desc = match status {
-                Ok(s) => s.to_string(),
-                Err(e) => e.to_string(),
-            };
             run.crash = Some(if err_out.trim().is_empty() {
                 format!("test worker exited abnormally ({status_desc})")
             } else {
@@ -4871,13 +5079,32 @@ async fn run_on_persistent_worker(
                 post_body_ms,
             ) {
                 EventStep::Continue => {}
+                EventStep::WorkerTeardownError(err) => {
+                    shutdown_errors.push(err);
+                }
                 EventStep::StopEarly => {
                     worker.kill_and_reap().await;
                     return run;
                 }
-                EventStep::JobDone { ok, error } => {
-                    if ok && !stop.is_stopped() {
+                EventStep::JobDone {
+                    ok,
+                    had_failure,
+                    error,
+                } => {
+                    if !should_recycle_persistent_worker(
+                        job,
+                        &run,
+                        ok,
+                        had_failure,
+                        stop.is_stopped(),
+                    ) {
                         *pooled_worker = Some(worker);
+                    } else if ok && !stop.is_stopped() {
+                        // Recycle cleanly on test failure, retry, or repeat so worker-scoped
+                        // fixture teardown runs and any teardown error is captured.
+                        if let Some(err) = worker.shutdown(machine_stdout).await {
+                            shutdown_errors.push(err);
+                        }
                     } else {
                         let err_out = worker.kill_and_reap().await;
                         if !ok {
@@ -5018,6 +5245,9 @@ async fn run_single_worker(
                 post_body_ms,
             ) {
                 EventStep::Continue | EventStep::JobDone { .. } => {}
+                EventStep::WorkerTeardownError(err) => {
+                    run.teardown_errors.push(err);
+                }
                 EventStep::StopEarly => {
                     stopped_early = true;
                     break;
@@ -7758,5 +7988,144 @@ mod tests {
         assert_eq!(numeric.workers, Some(3));
 
         assert!(serde_json::from_value::<LoadedConfigMeta>(serde_json::json!({ "workers": "0%" })).is_err());
+    }
+
+    #[test]
+    fn worker_events_and_recycling_predicate_handle_failures_and_teardown_errors() {
+        let done_snake: WorkerEvent =
+            serde_json::from_str(r#"{"type":"job_done","ok":true,"had_failure":true}"#).unwrap();
+        assert!(matches!(
+            done_snake,
+            WorkerEvent::JobDone {
+                ok: true,
+                had_failure: true,
+                error: None
+            }
+        ));
+        let done_camel: WorkerEvent =
+            serde_json::from_str(r#"{"type":"job_done","ok":true,"hadFailure":true}"#).unwrap();
+        assert!(matches!(
+            done_camel,
+            WorkerEvent::JobDone {
+                ok: true,
+                had_failure: true,
+                ..
+            }
+        ));
+        let td: WorkerEvent = serde_json::from_str(
+            r#"{"type":"worker_teardown_error","error":"BOOM_WORKER_TEARDOWN"}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            td,
+            WorkerEvent::WorkerTeardownError { ref error } if error == "BOOM_WORKER_TEARDOWN"
+        ));
+
+        let base_job = WorkerJobPayload {
+            socket_path: "/tmp/test.sock".to_string(),
+            web_server_origins: Vec::new(),
+            config_path: None,
+            spec_files: vec!["a.spec.ts".to_string()],
+            grep: None,
+            grep_invert: None,
+            line_filter: None,
+            line_filters: HashMap::new(),
+            project_name: None,
+            project_use: None,
+            engine_override: None,
+            update_snapshots: false,
+            retries: 0,
+            forbid_only: false,
+            results_dir: "test-results".to_string(),
+            retention_dir: PathBuf::from("/tmp"),
+            global_hooks: None,
+            worker_index: 0,
+            parallel_index: 0,
+            exclude_tests: Vec::new(),
+            include_tests: Vec::new(),
+            resume_attempts: Vec::new(),
+            collect_only: false,
+            list_only: false,
+            collect_units: false,
+            only_test_ids: Vec::new(),
+            repeat_each_index: 0,
+            timeout_ms: Some(30_000),
+            metadata: None,
+            matrix_cell: None,
+        };
+        let clean_run = WorkerRun::default();
+        assert!(!should_recycle_persistent_worker(
+            &base_job, &clean_run, true, false, false
+        ));
+        assert!(should_recycle_persistent_worker(
+            &base_job, &clean_run, true, true, false
+        ));
+        assert!(should_recycle_persistent_worker(
+            &base_job, &clean_run, false, false, false
+        ));
+        let mut repeat_job = base_job.clone();
+        repeat_job.repeat_each_index = 1;
+        assert!(should_recycle_persistent_worker(
+            &repeat_job, &clean_run, true, false, false
+        ));
+        let mut retry_job = base_job.clone();
+        retry_job.resume_attempts.push(ResumeAttempt {
+            file: "a.spec.ts".to_string(),
+            line: 1,
+            title_path: vec!["t".to_string()],
+            attempt: 1,
+            error_message: "boom".to_string(),
+            duration_ms: 10,
+        });
+        assert!(should_recycle_persistent_worker(
+            &retry_job, &clean_run, true, false, false
+        ));
+    }
+
+    #[test]
+    fn startup_retention_cooldown_respects_max_age_zero_and_dead_pid_scratch() {
+        let dir = std::env::temp_dir().join(format!("pr-ret-cd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = RuntimePaths::from_root(dir.clone());
+        paths.ensure_dirs().unwrap();
+
+        let mut cfg = PlayRightConfig::default();
+        // No stamp yet -> must collect.
+        assert!(should_run_startup_retention_collect(&paths, &cfg));
+
+        touch_startup_retention_stamp(&paths);
+        // With `max_age_days = 0`, cooldown must NEVER skip collection.
+        cfg.retention.insert(
+            Kind::Results,
+            playright_daemon::retention::Limits {
+                max_age_days: Some(0),
+                max_mb: None,
+            },
+        );
+        assert!(should_run_startup_retention_collect(&paths, &cfg));
+
+        // Dead-PID `.playright-<pid>-*.tmp` scratch forces collection.
+        cfg.retention.clear();
+        std::fs::write(paths.runtime_dir.join(".playright-999999-1.tmp"), b"x").unwrap();
+        assert!(has_dead_pid_scratch(&paths));
+        assert!(should_run_startup_retention_collect(&paths, &cfg));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_prior_file_durations_reads_canonical_history_jsonl() {
+        let dir = std::env::temp_dir().join(format!("pr-lpt-hist-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let hist = dir.join(".playright").join("history.jsonl");
+        std::fs::create_dir_all(hist.parent().unwrap()).unwrap();
+        std::fs::write(
+            &hist,
+            "{\"runId\":\"r1\",\"timestampSecs\":1,\"tests\":[{\"testId\":\"t1\",\"file\":\"tests/slow.spec.ts\",\"title\":\"slow\",\"engine\":\"chromium\",\"status\":\"passed\",\"retries\":0,\"durationMs\":4200}]}\n",
+        )
+        .unwrap();
+        let durations = load_prior_file_durations(&dir);
+        assert_eq!(durations.get("tests/slow.spec.ts"), Some(&4200));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

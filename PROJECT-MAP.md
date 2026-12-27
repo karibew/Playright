@@ -53,7 +53,7 @@ Verified with `astack map` (Phase 8B engine, 512 KiB limit for JS/TS/Rust/Swift)
 - Rust test coordinator (including `--matrix` expansion, `v0.8.0`), HTML/blob/merge reporters: `crates/playright-cli/src/test_runner.rs`, `crates/playright-cli/src/html_reporter.rs`, `crates/playright-cli/src/blob_report.rs`.
 - TypeScript SDK entry, runner, worker, page, locator, expect, frame, handles, network/HAR/WS, tracing, clock, CDP session:
   `packages/test/src/index.ts`, `packages/test/src/runner.ts`, `packages/test/src/worker.ts`, `packages/test/src/page.ts`, `packages/test/src/locator.ts`, `packages/test/src/expect.ts`, `packages/test/src/frame.ts`, `packages/test/src/handles.ts`, `packages/test/src/har.ts`, `packages/test/src/ws_route.ts`, `packages/test/src/tracing.ts`, `packages/test/src/clock.ts`, `packages/test/src/cdpSession.ts`, `packages/test/src/types.ts`, `packages/test/src/ariaTemplate.ts`, `packages/test/src/selectors.ts`, `packages/test/src/cookieJar.ts`, `packages/test/src/download.ts`, `packages/test/src/apiCall.ts`, `packages/test/src/warmup.ts`.
-- SDK build & CLI shim: `packages/test/scripts/build.mjs`, `packages/test/scripts/pack-npm.mjs`, `packages/test/bin/playright.mjs`, `packages/test/index.ts`.
+- SDK build & CLI shim: `packages/test/scripts/build.mjs`, `packages/test/scripts/pack-npm.mjs`, `packages/test/bin/playright.mjs`.
 - Tests: `packages/test/tests/aria-snapshot-files.test.ts`, `packages/test/tests/expect-extend-merge.test.ts`, `packages/test/tests/expect-generic-matchers.test.ts`, `crates/playright-cli/tests/phase2_acceptance.rs`, `crates/playright-cli/tests/blob_merge_reports.rs`, `crates/playright-cli/tests/reporters_list_github.rs`.
 
 ## F-009 · Built-in Quality Gates, Regression Diff & CI Summary (v0.6.0, v1.1.0, v1.4.0)

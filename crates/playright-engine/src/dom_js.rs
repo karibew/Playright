@@ -377,11 +377,11 @@ pub const PLAYRIGHT_WORLD_BOOTSTRAP_JS: &str = r#"(() => {
     try {
       if (isPwInput(node)) seen.add(node);
       if (node.shadowRoot) watchSecretRoot(node.shadowRoot, true);
-      if (node.querySelectorAll) {
+      if (node.querySelectorAll && (node.nodeType !== 1 || node.firstElementChild)) {
         const pws = node.querySelectorAll('input[type="password" i]');
         for (let i = 0; i < pws.length; i++) seen.add(pws[i]);
       }
-      if (scanShadows) scanDeclarativeShadows(node);
+      if (scanShadows || node.firstElementChild) scanDeclarativeShadows(node);
     } catch (_) {}
   };
   const watchSecretRoot = (root, scanShadows) => {
@@ -2900,5 +2900,126 @@ console.log(resolved.id);
         assert!(js.contains("\"https://app.example.com\""));
         assert!(js.contains("firebaseLocalStorageDb"));
         assert!(js.contains("\"keyPath\":\"fbase_key\""));
+    }
+
+    #[test]
+    fn playright_world_bootstrap_scans_declarative_and_open_shadow_roots_on_non_leaf_mutations() {
+        use std::process::Command;
+
+        let harness = format!(
+            r#"
+const observers = [];
+class FakeMutationObserver {{
+  constructor(cb) {{ this.cb = cb; this.target = null; observers.push(this); }}
+  observe(target) {{ this.target = target; }}
+  disconnect() {{}}
+}}
+const makeEl = (tag, attrs = {{}}, children = [], shadowRoot = null) => {{
+  const el = {{
+    nodeType: 1,
+    tagName: tag.toUpperCase(),
+    attrs: Object.assign({{}}, attrs),
+    children,
+    shadowRoot,
+    get firstElementChild() {{ return this.children.find(c => c.nodeType === 1) || null; }},
+    getAttribute(k) {{ return this.attrs[k] ?? null; }},
+    querySelectorAll(sel) {{
+      const out = [];
+      const walk = (n) => {{
+        for (const c of (n.children || [])) {{
+          if (c.nodeType === 1 && c.tagName === 'INPUT' && (c.getAttribute('type') || '').toLowerCase() === 'password') {{
+            out.push(c);
+          }}
+          walk(c);
+        }}
+      }};
+      walk(this);
+      return out;
+    }},
+  }};
+  return el;
+}};
+
+let walkerCalls = 0;
+const html = makeEl('html', {{}}, []);
+globalThis.MutationObserver = FakeMutationObserver;
+globalThis.performance = {{ now: () => 100 }};
+globalThis.window = globalThis;
+globalThis.addEventListener = () => {{}};
+globalThis.document = {{
+  nodeType: 9,
+  documentElement: html,
+  children: [html],
+  addEventListener() {{}},
+  querySelectorAll(sel) {{ return html.querySelectorAll(sel); }},
+  createTreeWalker(root) {{
+    walkerCalls++;
+    const flat = [];
+    const collect = (n) => {{
+      for (const c of (n.children || [])) {{
+        if (c.nodeType === 1) flat.push(c);
+        collect(c);
+      }}
+    }};
+    collect(root);
+    let idx = 0;
+    return {{ nextNode() {{ return idx < flat.length ? flat[idx++] : null; }} }};
+  }},
+}};
+
+{bootstrap}
+
+const walkerAfterInit = walkerCalls;
+const docSecretObserver = observers.find(o => o.target === globalThis.document);
+if (!docSecretObserver) {{
+  console.error('Missing document secret observer');
+  process.exit(1);
+}}
+
+// 1. Leaf element without children must NOT invoke TreeWalker.
+const leafDiv = makeEl('div', {{}}, []);
+docSecretObserver.cb([{{ type: 'childList', addedNodes: [leafDiv] }}]);
+if (walkerCalls !== walkerAfterInit) {{
+  console.error('Leaf mutation unexpectedly ran TreeWalker:', walkerCalls, walkerAfterInit);
+  process.exit(1);
+}}
+
+// 2. Non-leaf wrapper containing a nested declarative/open shadow host with <input type="password">
+// MUST be scanned so both shadowRoot and password input are tracked.
+const pwInput = makeEl('input', {{ type: 'password' }});
+const nestedShadow = {{
+  nodeType: 11,
+  children: [pwInput],
+  querySelectorAll() {{ return [pwInput]; }},
+}};
+const shadowHost = makeEl('my-login-box', {{}}, [], nestedShadow);
+const wrapper = makeEl('div', {{}}, [shadowHost]);
+docSecretObserver.cb([{{ type: 'childList', addedNodes: [wrapper] }}]);
+
+if (!window.__prSecretRoots.has(nestedShadow)) {{
+  console.error('Nested declarative/open shadowRoot was not registered in __prSecretRoots');
+  process.exit(1);
+}}
+if (!window.__prSecretSeen.has(pwInput)) {{
+  console.error('Password input inside nested shadowRoot was not registered in __prSecretSeen');
+  process.exit(1);
+}}
+console.log('ok');
+"#,
+            bootstrap = PLAYRIGHT_WORLD_BOOTSTRAP_JS,
+        );
+
+        let output = Command::new("node")
+            .arg("-e")
+            .arg(&harness)
+            .output()
+            .expect("node must be available to run dom_js bootstrap test");
+        assert!(
+            output.status.success(),
+            "node harness failed: stdout={}, stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "ok");
     }
 }

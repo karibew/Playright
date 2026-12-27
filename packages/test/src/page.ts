@@ -861,7 +861,6 @@ export class PageImpl implements Page {
   private wsRouteInstalled = false;
   private bindingLoopActive = false;
   private knownWorkers: Map<string, WorkerImpl> = new Map();
-  private workersQueried = false;
   private readonly workerFeed: PollingFeed;
   private readonly openerPage: PageImpl | null = null;
   private popupClient: DaemonSocketClient | null = null;
@@ -1219,22 +1218,19 @@ export class PageImpl implements Page {
   }
 
   /**
-   * After a navigation, refresh the frame tree (for synchronous `frames()` / `frame()` /
-   * `mainFrame()`) and lazily sync workers/service workers only when consumers exist.
-   * Bounded so a page held by a dialog cannot stall navigation.
+   * After a navigation, refresh frames, dedicated workers, and service workers so synchronous
+   * `frames()` / `frame()` / `mainFrame()` / `workers()` / `context.serviceWorkers()` see the
+   * new document immediately. Reuses existing UDS clients (0 ephemeral sockets) and is bounded
+   * so a page held by a dialog cannot stall navigation.
    */
   private async refreshFramesAfterNavigation(): Promise<void> {
-    const tasks: Array<Promise<void>> = [this.frameTreeOf().refresh().catch(() => {})];
-    if (this.hasWorkerListeners() || this.knownWorkers.size > 0 || this.workersQueried) {
-      tasks.push(this.syncWorkers().catch(() => {}));
-    }
-    if (this.browserContext?.hasServiceWorkerInterest()) {
-      tasks.push(this.browserContext.syncServiceWorkers().catch(() => {}));
-    }
+    const refresh = this.frameTreeOf().refresh().catch(() => {});
+    const workers = this.syncWorkers().catch(() => {});
+    const sw = this.browserContext?.syncServiceWorkers().catch(() => {}) ?? Promise.resolve();
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       await Promise.race([
-        Promise.all(tasks),
+        Promise.all([refresh, workers, sw]),
         new Promise<void>((r) => {
           timer = setTimeout(r, 300);
         }),
@@ -1478,7 +1474,6 @@ export class PageImpl implements Page {
   }
 
   workers(): Worker[] {
-    this.workersQueried = true;
     if (!this.closed) {
       void this.syncWorkers();
     }
@@ -2287,12 +2282,15 @@ export class PageImpl implements Page {
         waitMs !== undefined
           ? `await new Promise((__res, __rej) => {
     let __settled = false;
-    const __t = setTimeout(() => { if (!__settled) { __settled = true; __res({ __pr_timeout: true }); } }, ${waitMs});
+    const __g = globalThis;
+    const __setT = (__g.__prClock && __g.__prClock.builtins && __g.__prClock.builtins.setTimeout) || (__g.__pr_native && __g.__pr_native.setTimeout) || setTimeout;
+    const __clrT = (__g.__prClock && __g.__prClock.builtins && __g.__prClock.builtins.clearTimeout) || (__g.__pr_native && __g.__pr_native.clearTimeout) || clearTimeout;
+    const __t = __setT(() => { if (!__settled) { __settled = true; __res({ __pr_timeout: true }); } }, ${waitMs});
     Promise.resolve().then(() => (
 ${rawExpr}
     )).then(
-      (__val) => { if (!__settled) { __settled = true; clearTimeout(__t); __res({ __pr_ok: true, __pr_v: __val }); } },
-      (__err) => { if (!__settled) { __settled = true; clearTimeout(__t); __rej(__err); } }
+      (__val) => { if (!__settled) { __settled = true; __clrT(__t); __res({ __pr_ok: true, __pr_v: __val }); } },
+      (__err) => { if (!__settled) { __settled = true; __clrT(__t); __rej(__err); } }
     );
   })`
           : `{ __pr_ok: true, __pr_v: await (\n${rawExpr}\n  ) }`;
@@ -2357,21 +2355,16 @@ ${rawExpr}
         }
         if (
           hasTimeout &&
-          err instanceof Error &&
-          err.message.includes('Completion handler for function call is no longer reachable')
-        ) {
-          const left = deadline - Date.now();
-          if (left > 0) await abortableDelay(left);
-          break;
-        }
-        if (
-          hasTimeout &&
           (Date.now() >= deadline ||
             (err instanceof Error && err.message.includes('evaluation did not finish within')))
         ) {
           break;
         }
-        if (isNavInterruptedError(err)) {
+        if (
+          isNavInterruptedError(err) ||
+          (err instanceof Error &&
+            err.message.includes('Completion handler for function call is no longer reachable'))
+        ) {
           const left = hasTimeout ? deadline - Date.now() : 25;
           if (hasTimeout && left <= 0) break;
           await abortableDelay(Math.min(25, Math.max(1, left)));
@@ -4651,7 +4644,6 @@ export class BrowserContextImpl implements BrowserContext {
   private closeHook: (() => Promise<void>) | null = null;
   private closed = false;
   private knownServiceWorkers: Map<string, WorkerImpl> = new Map();
-  private serviceWorkersQueried = false;
   private readonly serviceWorkerFeed: PollingFeed;
 
   routeEntries(): RouteEntry[] {
@@ -4936,16 +4928,7 @@ export class BrowserContextImpl implements BrowserContext {
     return this.activePages();
   }
 
-  hasServiceWorkerInterest(): boolean {
-    return (
-      this.hasListeners('serviceworker') ||
-      this.knownServiceWorkers.size > 0 ||
-      this.serviceWorkersQueried
-    );
-  }
-
   serviceWorkers(): Worker[] {
-    this.serviceWorkersQueried = true;
     if (!this.closed) {
       void this.syncServiceWorkers();
     }
@@ -5485,7 +5468,6 @@ instrumentApi(PageImpl.prototype, 'page', undefined, [
 instrumentApi(BrowserContextImpl.prototype, 'browserContext', undefined, [
   'attachChildSession',
   'syncPageRoutes',
-  'hasServiceWorkerInterest',
   'syncServiceWorkers',
   'flushServiceWorkers',
   'videos',

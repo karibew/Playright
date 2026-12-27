@@ -1797,6 +1797,12 @@ mod tests {
             redact_embedded_urls("GET https://api.test/v1?api_key=abc -> 500 Internal"),
             "GET https://api.test/v1?api_key=<redacted> -> 500 Internal"
         );
+        assert_eq!(
+            redact_url_secrets(
+                "https://app.test/s?url_sig=S1&x_amz_sig=S2&user_pwd=P1&token_v2=T1&bearer_val=B1&page=3"
+            ),
+            "https://app.test/s?url_sig=<redacted>&x_amz_sig=<redacted>&user_pwd=<redacted>&token_v2=<redacted>&bearer_val=<redacted>&page=3"
+        );
         assert_eq!(origin_of("https://user:pw@Example.COM:443/a"), Some("https://example.com".to_string()));
         assert_eq!(
             normalize_crawl_url("https://Example.COM:443/search/?path=/foo/#top"),

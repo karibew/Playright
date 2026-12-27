@@ -158,9 +158,52 @@ fn next_authority_start(text: &str) -> Option<usize> {
     None
 }
 
+fn percent_decode_key_lower(raw_key: &str) -> String {
+    let bytes = raw_key.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_ascii_lowercase()
+}
+
+fn is_sensitive_query_key_substring(raw_key: &str) -> bool {
+    let lower = percent_decode_key_lower(raw_key);
+    const SUBSTRINGS: &[&str] = &[
+        "token",
+        "secret",
+        "password",
+        "passwd",
+        "pwd",
+        "api_key",
+        "apikey",
+        "api-key",
+        "private_key",
+        "auth",
+        "jwt",
+        "bearer",
+        "session",
+        "sig",
+        "signature",
+        "code",
+    ];
+    SUBSTRINGS.iter().any(|needle| lower.contains(needle))
+}
+
 /// Redacts URL userinfo (`scheme://user:pass@host`) and sensitive query/fragment/matrix parameter
 /// values using `placeholder`. When `include_field_names` is true, also treats keys matching
-/// [`is_sensitive_field_name`] as sensitive.
+/// [`is_sensitive_field_name`] or substring secret-key patterns (percent-decoded) as sensitive.
 pub fn redact_url_secrets_with_placeholder(
     text: &str,
     placeholder: &str,
@@ -200,7 +243,8 @@ pub fn redact_url_secrets_with_placeholder(
         let is_sensitive = !key.is_empty()
             && after_key.starts_with('=')
             && (is_sensitive_query_key(key)
-                || (include_field_names && is_sensitive_field_name(key)));
+                || (include_field_names
+                    && (is_sensitive_field_name(key) || is_sensitive_query_key_substring(key))));
         if is_sensitive {
             let value = &after_key[1..];
             let value_len = value
@@ -241,7 +285,7 @@ pub fn redact_auth_vault_paths(input: &str) -> String {
         if bytes[i].is_ascii_whitespace()
             || matches!(
                 bytes[i],
-                b'"' | b'\'' | b'`' | b'(' | b')' | b'[' | b']' | b'<' | b'>' | b',' | b';'
+                b'"' | b'\'' | b'`' | b'(' | b')' | b'[' | b']' | b'<' | b'>' | b',' | b';' | b'='
             )
         {
             out.push(bytes[i] as char);
@@ -253,7 +297,7 @@ pub fn redact_auth_vault_paths(input: &str) -> String {
             && !bytes[i].is_ascii_whitespace()
             && !matches!(
                 bytes[i],
-                b'"' | b'\'' | b'`' | b'(' | b')' | b'[' | b']' | b'<' | b'>' | b',' | b';'
+                b'"' | b'\'' | b'`' | b'(' | b')' | b'[' | b']' | b'<' | b'>' | b',' | b';' | b'='
             )
         {
             i += 1;
@@ -887,5 +931,43 @@ pub fn redact_json_value(
             Value::Object(out)
         }
         other => other.clone(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn redact_auth_vault_paths_handles_equals_boundaries() {
+        assert_eq!(
+            redact_auth_vault_paths("storageState=.auth/admin.json"),
+            "storageState=[REDACTED_AUTH_PATH]"
+        );
+        assert_eq!(
+            redact_auth_vault_paths("--storage-state=.auth/prod.json --headed"),
+            "--storage-state=[REDACTED_AUTH_PATH] --headed"
+        );
+        assert_eq!(
+            redact_auth_vault_paths("AUTH_FILE=.auth/cookies.json"),
+            "AUTH_FILE=[REDACTED_AUTH_PATH]"
+        );
+        assert_eq!(
+            redact_auth_vault_paths("AUTH_FILE=/home/alice/.auth/cookies.json"),
+            "AUTH_FILE=[REDACTED_AUTH_PATH]"
+        );
+    }
+
+    #[test]
+    fn redact_url_secrets_substring_keys_cover_explore_patterns() {
+        let url = "https://app.test/cb?url_sig=S1&x_amz_sig=S2&user_pwd=P1&token_v2=T1&bearer_val=B1&url_%73ig=S3&page=2";
+        let redacted = redact_url_secrets_with_placeholder(url, "<redacted>", true);
+        assert_eq!(
+            redacted,
+            "https://app.test/cb?url_sig=<redacted>&x_amz_sig=<redacted>&user_pwd=<redacted>&token_v2=<redacted>&bearer_val=<redacted>&url_%73ig=<redacted>&page=2"
+        );
+        for leak in ["S1", "S2", "P1", "T1", "B1", "S3"] {
+            assert!(!redacted.contains(leak), "leaked {leak} in {redacted}");
+        }
     }
 }

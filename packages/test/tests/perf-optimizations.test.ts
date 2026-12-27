@@ -6,9 +6,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { describe, it } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { DaemonSocketClient } from '../src/ipc.ts';
+import { DaemonSocketClient, onPageUrl } from '../src/ipc.ts';
 import { redactBodyTextCanonical, redactSecrets, redactUrl } from '../src/audits/redact.ts';
-import { test } from '../src/index.ts';
+import { expect, test } from '../src/index.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const pkgRoot = path.resolve(__dirname, '..');
@@ -287,14 +287,14 @@ test('request only', ({ request }) => {
     const logPath = path.join(tmpDir, 'lifecycle.log');
     const { server } = await startMockDaemon(sockPath);
 
-    const specPath = path.join(tmpDir, 'worker-scope.spec.mjs');
+    const fixturesPath = path.join(tmpDir, 'fixtures.mjs');
     fs.writeFileSync(
-      specPath,
+      fixturesPath,
       `import fs from 'node:fs';
 import { test as base, expect } from ${distIndexUrl};
 
 let setupCount = 0;
-const test = base.extend({
+export const test = base.extend({
   sharedDb: [async ({}, use) => {
     setupCount++;
     fs.appendFileSync(${JSON.stringify(logPath)}, 'setup:' + setupCount + '\\n');
@@ -302,6 +302,15 @@ const test = base.extend({
     fs.appendFileSync(${JSON.stringify(logPath)}, 'teardown:' + setupCount + '\\n');
   }, { scope: 'worker' }],
 });
+export { expect };
+`,
+      'utf8'
+    );
+
+    const specPath = path.join(tmpDir, 'worker-scope.spec.mjs');
+    fs.writeFileSync(
+      specPath,
+      `import { test, expect } from './fixtures.mjs';
 
 test('first test', ({ sharedDb }) => {
   expect(sharedDb.id).toBe(1);
@@ -405,11 +414,411 @@ test('second test', ({ sharedDb }) => {
       assert.equal(testResults[1].status, 'passed');
       assert.equal(jobDoneEvents.length, 2);
       assert.equal(jobDoneEvents[0].ok, true);
+      assert.equal(jobDoneEvents[0].had_failure, false);
       assert.equal(jobDoneEvents[1].ok, true);
+      assert.equal(jobDoneEvents[1].had_failure, false);
 
       const lifecycle = fs.readFileSync(logPath, 'utf8').trim().split('\n');
       assert.deepEqual(lifecycle, ['setup:1', 'teardown:1']);
     } finally {
+      server.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('recreates scope:worker fixtures when describe test.use() option overrides change (Qual B-1)', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pr-worker-opt-'));
+    const sockPath = path.join(tmpDir, 'mock.sock');
+    const logPath = path.join(tmpDir, 'opt-lifecycle.log');
+    const { server } = await startMockDaemon(sockPath);
+
+    const specPath = path.join(tmpDir, 'tenant.spec.mjs');
+    fs.writeFileSync(
+      specPath,
+      `import fs from 'node:fs';
+import { test as base, expect } from ${distIndexUrl};
+
+const test = base.extend({
+  tenant: ['default', { option: true, scope: 'worker' }],
+  db: [async ({ tenant }, use) => {
+    const val = 'db-for-' + tenant;
+    fs.appendFileSync(${JSON.stringify(logPath)}, 'setup:' + val + '\\n');
+    await use(val);
+    fs.appendFileSync(${JSON.stringify(logPath)}, 'teardown:' + val + '\\n');
+  }, { scope: 'worker' }],
+});
+
+test.describe('acme', () => {
+  test.use({ tenant: 'acme' });
+  test('acme 1', ({ db }) => {
+    expect(db).toBe('db-for-acme');
+  });
+  test('acme 2 reuses cached acme db', ({ db }) => {
+    expect(db).toBe('db-for-acme');
+  });
+});
+
+test.describe('globex', () => {
+  test.use({ tenant: 'globex' });
+  test('globex 1 gets fresh globex db', ({ db }) => {
+    expect(db).toBe('db-for-globex');
+  });
+});
+`,
+      'utf8'
+    );
+
+    const job = {
+      socketPath: sockPath,
+      specFiles: [specPath],
+      resultsDir: path.join(tmpDir, 'results'),
+      retries: 0,
+      updateSnapshots: false,
+      workerIndex: 0,
+    };
+
+    try {
+      const res = await new Promise<{ status: number | null; stdout: string; stderr: string }>(
+        (resolve, reject) => {
+          const child = spawn(process.execPath, [distWorkerJs], {
+            env: { ...process.env, PLAYRIGHT_WORKER_JOB: JSON.stringify(job) },
+            stdio: ['ignore', 'pipe', 'pipe'],
+          });
+          let stdout = '';
+          let stderr = '';
+          child.stdout.on('data', (c) => {
+            stdout += c.toString('utf8');
+          });
+          child.stderr.on('data', (c) => {
+            stderr += c.toString('utf8');
+          });
+          const timer = setTimeout(() => {
+            child.kill('SIGKILL');
+            reject(new Error(`worker timed out\nstdout:\n${stdout}\nstderr:\n${stderr}`));
+          }, 15_000);
+          child.on('close', (code) => {
+            clearTimeout(timer);
+            resolve({ status: code, stdout, stderr });
+          });
+        }
+      );
+
+      assert.equal(res.status, 0, `worker failed:\nstdout:\n${res.stdout}\nstderr:\n${res.stderr}`);
+      const results = res.stdout
+        .split('\n')
+        .filter((l) => l.startsWith('__PR_EVENT__:'))
+        .map((l) => JSON.parse(l.slice('__PR_EVENT__:'.length)))
+        .filter((ev) => ev.type === 'test_result');
+      assert.equal(results.length, 3);
+      for (const r of results) {
+        assert.equal(r.status, 'passed', `${r.title}: ${r.errorMessage ?? ''}`);
+      }
+      const lifecycle = fs.readFileSync(logPath, 'utf8').trim().split('\n');
+      assert.deepEqual(lifecycle, [
+        'setup:db-for-acme',
+        'teardown:db-for-acme',
+        'setup:db-for-globex',
+        'teardown:db-for-globex',
+      ]);
+    } finally {
+      server.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('re-imports spec modules fresh per persistent job so module state resets and reports had_failure (Qual B-2)', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pr-fresh-mod-'));
+    const sockPath = path.join(tmpDir, 'mock.sock');
+    const { server } = await startMockDaemon(sockPath);
+
+    const specPath = path.join(tmpDir, 'stateful.spec.mjs');
+    fs.writeFileSync(
+      specPath,
+      `import { test, expect } from ${distIndexUrl};
+
+let count = 0;
+
+test('module state resets across jobs', () => {
+  count += 1;
+  expect(count).toBe(1);
+});
+
+test('failing test sets had_failure', () => {
+  expect(1).toBe(2);
+});
+`,
+      'utf8'
+    );
+
+    try {
+      const res = await new Promise<{ status: number | null; stdout: string; stderr: string }>(
+        (resolve, reject) => {
+          const childEnv: Record<string, string | undefined> = {
+            ...process.env,
+            PLAYRIGHT_WORKER_PERSISTENT: '1',
+          };
+          delete childEnv.PLAYRIGHT_WORKER_JOB;
+          const child = spawn(process.execPath, [distWorkerJs], {
+            env: childEnv,
+            stdio: ['pipe', 'pipe', 'pipe'],
+          });
+          let stdout = '';
+          let stderr = '';
+          let stage = 0;
+          child.stdout.on('data', (c) => {
+            stdout += c.toString('utf8');
+            const completeLines = stdout.split('\n').slice(0, -1);
+            const doneCount = completeLines.filter((l) => {
+              if (!l.startsWith('__PR_EVENT__:')) return false;
+              try {
+                return JSON.parse(l.slice('__PR_EVENT__:'.length)).type === 'job_done';
+              } catch {
+                return false;
+              }
+            }).length;
+            if (doneCount === 1 && stage === 0) {
+              stage = 1;
+              // Re-run test id 1 on the exact same spec file in the same persistent worker
+              child.stdin.write(
+                JSON.stringify({
+                  type: 'run',
+                  job: {
+                    socketPath: sockPath,
+                    specFiles: [specPath],
+                    onlyTestIds: [1],
+                    resultsDir: path.join(tmpDir, 'results-2'),
+                    retries: 0,
+                    updateSnapshots: false,
+                    workerIndex: 0,
+                  },
+                }) + '\n'
+              );
+            } else if (doneCount === 2 && stage === 1) {
+              stage = 2;
+              // Run failing test id 2 to verify `had_failure: true`
+              child.stdin.write(
+                JSON.stringify({
+                  type: 'run',
+                  job: {
+                    socketPath: sockPath,
+                    specFiles: [specPath],
+                    onlyTestIds: [2],
+                    resultsDir: path.join(tmpDir, 'results-3'),
+                    retries: 0,
+                    updateSnapshots: false,
+                    workerIndex: 0,
+                  },
+                }) + '\n'
+              );
+            } else if (doneCount === 3 && stage === 2) {
+              stage = 3;
+              child.stdin.write(JSON.stringify({ type: 'shutdown' }) + '\n');
+              child.stdin.end();
+            }
+          });
+          child.stderr.on('data', (c) => {
+            stderr += c.toString('utf8');
+          });
+          const timer = setTimeout(() => {
+            child.kill('SIGKILL');
+            reject(new Error(`persistent worker timed out\nstdout:\n${stdout}\nstderr:\n${stderr}`));
+          }, 15_000);
+          child.on('close', (code) => {
+            clearTimeout(timer);
+            resolve({ status: code, stdout, stderr });
+          });
+
+          child.stdin.write(
+            JSON.stringify({
+              type: 'run',
+              job: {
+                socketPath: sockPath,
+                specFiles: [specPath],
+                onlyTestIds: [1],
+                resultsDir: path.join(tmpDir, 'results-1'),
+                retries: 0,
+                updateSnapshots: false,
+                workerIndex: 0,
+              },
+            }) + '\n'
+          );
+        }
+      );
+
+      assert.equal(res.status, 0, `worker failed:\nstdout:\n${res.stdout}\nstderr:\n${res.stderr}`);
+      const events = res.stdout
+        .split('\n')
+        .filter((l) => l.startsWith('__PR_EVENT__:'))
+        .map((l) => JSON.parse(l.slice('__PR_EVENT__:'.length)));
+      const testResults = events.filter((e) => e.type === 'test_result');
+      const jobDones = events.filter((e) => e.type === 'job_done');
+
+      assert.equal(testResults.length, 3);
+      assert.equal(testResults[0].status, 'passed');
+      assert.equal(testResults[1].status, 'passed');
+      assert.equal(testResults[2].status, 'failed');
+      assert.equal(jobDones.length, 3);
+      assert.equal(jobDones[0].had_failure, false);
+      assert.equal(jobDones[1].had_failure, false);
+      assert.equal(jobDones[2].had_failure, true);
+    } finally {
+      server.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('surfaces scope:worker teardown errors on persistent shutdown with worker_teardown_error and non-zero exit (Qual B-3)', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pr-worker-td-err-'));
+    const sockPath = path.join(tmpDir, 'mock.sock');
+    const { server } = await startMockDaemon(sockPath);
+
+    const specPath = path.join(tmpDir, 'teardown-boom.spec.mjs');
+    fs.writeFileSync(
+      specPath,
+      `import { test as base, expect } from ${distIndexUrl};
+
+const test = base.extend({
+  explosive: [async ({}, use) => {
+    await use('ready');
+    throw new Error('BOOM_WORKER_TEARDOWN');
+  }, { scope: 'worker' }],
+});
+
+test('passes body before worker teardown fails', ({ explosive }) => {
+  expect(explosive).toBe('ready');
+});
+`,
+      'utf8'
+    );
+
+    try {
+      const res = await new Promise<{ status: number | null; stdout: string; stderr: string }>(
+        (resolve, reject) => {
+          const childEnv: Record<string, string | undefined> = {
+            ...process.env,
+            PLAYRIGHT_WORKER_PERSISTENT: '1',
+          };
+          delete childEnv.PLAYRIGHT_WORKER_JOB;
+          const child = spawn(process.execPath, [distWorkerJs], {
+            env: childEnv,
+            stdio: ['pipe', 'pipe', 'pipe'],
+          });
+          let stdout = '';
+          let stderr = '';
+          let shutSent = false;
+          child.stdout.on('data', (c) => {
+            stdout += c.toString('utf8');
+            if (!shutSent && stdout.includes('"type":"job_done"')) {
+              shutSent = true;
+              child.stdin.write(JSON.stringify({ type: 'shutdown' }) + '\n');
+              child.stdin.end();
+            }
+          });
+          child.stderr.on('data', (c) => {
+            stderr += c.toString('utf8');
+          });
+          const timer = setTimeout(() => {
+            child.kill('SIGKILL');
+            reject(new Error(`persistent worker timed out\nstdout:\n${stdout}\nstderr:\n${stderr}`));
+          }, 15_000);
+          child.on('close', (code) => {
+            clearTimeout(timer);
+            resolve({ status: code, stdout, stderr });
+          });
+
+          child.stdin.write(
+            JSON.stringify({
+              type: 'run',
+              job: {
+                socketPath: sockPath,
+                specFiles: [specPath],
+                resultsDir: path.join(tmpDir, 'results'),
+                retries: 0,
+                updateSnapshots: false,
+                workerIndex: 0,
+              },
+            }) + '\n'
+          );
+        }
+      );
+
+      assert.notEqual(res.status, 0, 'persistent worker must exit non-zero on teardown failure');
+      const events = res.stdout
+        .split('\n')
+        .filter((l) => l.startsWith('__PR_EVENT__:'))
+        .map((l) => JSON.parse(l.slice('__PR_EVENT__:'.length)));
+      const tdEvents = events.filter((e) => e.type === 'worker_teardown_error');
+      assert.equal(tdEvents.length, 1, `expected worker_teardown_error event, got:\n${res.stdout}`);
+      assert.match(String(tdEvents[0].error), /BOOM_WORKER_TEARDOWN/);
+    } finally {
+      server.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('expect.poll refreshes page URLs on attempt 0 (no stale .not false-pass) and across multi-page popups (Qual S-2)', async () => {
+    // 1. Stale `.not.toContain('/dashboard')` on attempt 0 must NOT false-pass
+    let mainUrl = 'http://app.test/login';
+    onPageUrl('poll-s2-single', {
+      listener: (u) => {
+        mainUrl = u;
+      },
+      refresh: async () => {
+        mainUrl = 'http://app.test/dashboard';
+      },
+    });
+    try {
+      await assert.rejects(
+        () =>
+          expect
+            .poll(() => mainUrl, { timeout: 100, intervals: [20] })
+            .not.toContain('/dashboard'),
+        /dashboard/
+      );
+    } finally {
+      onPageUrl('poll-s2-single', null);
+    }
+
+    // 2. Multi-page (main + popup): even when `fn()` issues real daemon IPCs on `main`,
+    // `popup` URLs must keep refreshing on subsequent iterations!
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pr-poll-s2-multi-'));
+    const sockPath = path.join(tmpDir, 'mock.sock');
+    const { server } = await startMockDaemon(sockPath);
+    const client = new DaemonSocketClient(sockPath);
+    let popupUrl = 'http://app.test/pending';
+    let popupRefreshes = 0;
+
+    onPageUrl('poll-s2-main', {
+      listener: () => {},
+      refresh: async () => {},
+    });
+    onPageUrl('poll-s2-popup', {
+      listener: (u) => {
+        popupUrl = u;
+      },
+      refresh: async () => {
+        popupRefreshes++;
+        if (popupRefreshes >= 3) {
+          popupUrl = 'http://app.test/popup-done';
+        }
+      },
+    });
+    try {
+      await expect
+        .poll(
+          async () => {
+            // Issues a real daemon IPC that increments `pageUrlIpcCount` on every iteration
+            await client.send('poll-s2-main', 'status');
+            return popupUrl;
+          },
+          { timeout: 1000, intervals: [15] }
+        )
+        .toContain('/popup-done');
+      assert.ok(popupRefreshes >= 3, `expected >= 3 popup refreshes, got ${popupRefreshes}`);
+    } finally {
+      onPageUrl('poll-s2-main', null);
+      onPageUrl('poll-s2-popup', null);
+      client.close();
       server.close();
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

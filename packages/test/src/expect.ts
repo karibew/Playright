@@ -5,8 +5,8 @@ import path from 'node:path';
 import {
   abortableDelay,
   getPageUrlIpcCount,
-  hasPageUrlListeners,
   isTestAbortedError,
+  pageUrlListenerCount,
   PlayRightRpcError,
   refreshPageUrls,
 } from './ipc.ts';
@@ -2476,9 +2476,11 @@ function makePollAssertions<T>(
       await op(assertions as unknown as Record<string, unknown>);
     };
     while (true) {
-      // Only ping open pages when a previous iteration showed `fn()` does not issue IPCs of
-      // its own (e.g. `expect.poll(() => page.url())`); skip completely when no page is open.
-      if (attempt > 0 && !fnDidIpc && hasPageUrlListeners()) {
+      const openPages = pageUrlListenerCount();
+      // Always refresh on attempt 0 when any page is open (prevents stale `.not` false-passes),
+      // and on later iterations whenever multiple pages/popups are open OR `fn()` did not issue
+      // its own IPC on the previous iteration. Skip completely when 0 pages are open.
+      if (openPages > 0 && (attempt === 0 || openPages > 1 || !fnDidIpc)) {
         await refreshPageUrls();
       }
       // Snapshot the IPC counter AFTER our own `refreshPageUrls()` ping so only IPCs made by
@@ -2491,21 +2493,8 @@ function makePollAssertions<T>(
         if (isTestAbortedError(err)) throw err;
         if (getPageUrlIpcCount() > ipcBefore) {
           fnDidIpc = true;
-          lastErr = err;
-        } else if (attempt === 0 && hasPageUrlListeners()) {
-          // First sync failure without any IPC: refresh `page.url()` once immediately so a
-          // redirect that already happened before `expect.poll` does not pay an interval sleep.
-          try {
-            await refreshPageUrls();
-            await evaluateOnce();
-            return;
-          } catch (retryErr) {
-            if (isTestAbortedError(retryErr)) throw retryErr;
-            lastErr = retryErr;
-          }
-        } else {
-          lastErr = err;
         }
+        lastErr = err;
       }
       if (Date.now() >= deadline) {
         if (ctx && !soft) {

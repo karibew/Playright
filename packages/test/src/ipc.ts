@@ -78,6 +78,11 @@ export function hasPageUrlListeners(): boolean {
   return pageUrlListeners().size > 0;
 }
 
+/** Number of open pages currently registered for `page_url` stamp updates. */
+export function pageUrlListenerCount(): number {
+  return pageUrlListeners().size;
+}
+
 /** Calls `listener` with every new main-frame URL the daemon reports for `sessionId`. */
 export function onPageUrl(sessionId: string, watch: PageUrlWatch | null): void {
   if (watch) pageUrlListeners().set(sessionId, watch);

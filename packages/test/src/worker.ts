@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import path from 'node:path';
 import readline from 'node:readline';
 import { pathToFileURL } from 'node:url';
@@ -166,7 +167,8 @@ type WorkerProgressEvent =
   | { type: 'test_teardown'; timedOut?: boolean }
   | { type: 'file_loaded'; file: string }
   | { type: 'file_done'; file: string }
-  | { type: 'job_done'; ok: boolean; error?: string };
+  | { type: 'job_done'; ok: boolean; had_failure?: boolean; error?: string }
+  | { type: 'worker_teardown_error'; error: string };
 
 /** Lower bound of the engine warm-up: a cold Chromium or WebKit can take a while to start. */
 const WARMUP_MIN_BOUND_MS = 60_000;
@@ -763,14 +765,118 @@ const CONTEXT_OPTION_KEYS = [
 
 interface CachedWorkerFixture {
   key: string;
+  optionSig: string;
   name: string;
   value: unknown;
   teardown: () => Promise<void>;
 }
 
+const canonicalObjectIds = new WeakMap<object, number>();
+let nextCanonicalObjectId = 1;
+
+function canonicalValue(val: unknown, seen = new Set<unknown>()): unknown {
+  if (val === null || val === undefined) return val;
+  if (typeof val === 'string' || typeof val === 'boolean') return val;
+  if (typeof val === 'number') {
+    if (Number.isNaN(val)) return '__pr_NaN__';
+    if (!Number.isFinite(val)) return val > 0 ? '__pr_Inf__' : '__pr_-Inf__';
+    return Object.is(val, -0) ? '__pr_-0__' : val;
+  }
+  if (typeof val === 'bigint') return `__pr_bigint__:${val.toString()}`;
+  if (typeof val === 'symbol') return `__pr_symbol__:${String(val)}`;
+  if (typeof val === 'function') {
+    let id = canonicalObjectIds.get(val);
+    if (!id) {
+      id = nextCanonicalObjectId++;
+      canonicalObjectIds.set(val, id);
+    }
+    return `__pr_fn__:${id}`;
+  }
+  if (val instanceof RegExp) return `__pr_re__:${val.source}/${val.flags}`;
+  if (val instanceof Date) return `__pr_date__:${val.getTime()}`;
+  if (val instanceof URL) return `__pr_url__:${val.href}`;
+  if (typeof val === 'object') {
+    if (seen.has(val)) return '__pr_cycle__';
+    seen.add(val);
+    try {
+      if (Array.isArray(val)) {
+        return val.map((item) => canonicalValue(item, seen));
+      }
+      const proto = Object.getPrototypeOf(val);
+      if (proto === Object.prototype || proto === null) {
+        const out: Record<string, unknown> = {};
+        for (const k of Object.keys(val as Record<string, unknown>).sort()) {
+          out[k] = canonicalValue((val as Record<string, unknown>)[k], seen);
+        }
+        return out;
+      }
+      let id = canonicalObjectIds.get(val);
+      if (!id) {
+        id = nextCanonicalObjectId++;
+        canonicalObjectIds.set(val, id);
+      }
+      return `__pr_obj__:${id}`;
+    } finally {
+      seen.delete(val);
+    }
+  }
+  return String(val);
+}
+
+/**
+ * Computes a deterministic option signature for a worker-scoped fixture from all
+ * transitive option/use dependencies active in `resolved`.
+ */
+function workerFixtureOptionSignature(
+  name: string,
+  defs: Record<string, RegisteredFixture>,
+  resolved: Record<string, unknown>
+): string {
+  const optionKeys = new Set<string>();
+  const visited = new Set<string>();
+  const walk = (cur: string) => {
+    if (visited.has(cur)) return;
+    visited.add(cur);
+    const def = defs[cur];
+    if (!def) {
+      if (cur !== 'browser' && cur !== 'playwright') {
+        optionKeys.add(cur);
+      }
+      return;
+    }
+    if (def.isOption) {
+      optionKeys.add(cur);
+      return;
+    }
+    for (let layer: RegisteredFixture | undefined = def; layer; layer = layer.parent) {
+      if (layer.isOption) {
+        optionKeys.add(cur);
+        break;
+      }
+      for (const dep of layer.deps ?? []) {
+        if (dep !== cur) walk(dep);
+      }
+    }
+  };
+  walk(name);
+  // Also include every active worker-scoped option fixture so `test.use(...)` overrides
+  // across `describe` blocks consistently partition worker fixture state.
+  for (const [k, def] of Object.entries(defs)) {
+    if (def.isOption && def.scope === 'worker') {
+      optionKeys.add(k);
+    }
+  }
+  if (optionKeys.size === 0) return '';
+  const sigObj: Record<string, unknown> = {};
+  for (const k of [...optionKeys].sort()) {
+    sigObj[k] = canonicalValue(resolved[k]);
+  }
+  return JSON.stringify(sigObj);
+}
+
 /**
  * Caches `scope: 'worker'` fixtures across tests (and across jobs in a persistent worker
- * while config/project/engine match) and tears them down in reverse setup (LIFO) order.
+ * while config/project/engine and option values match) and tears them down in reverse setup (LIFO) order.
  */
 class WorkerFixtureStore {
   private scopeKey = '';
@@ -787,13 +893,39 @@ class WorkerFixtureStore {
 
   async resolveLayer(
     key: string,
+    optionSig: string,
     name: string,
     fn: NonNullable<RegisteredFixture['fn']>,
     deps: Record<string, unknown>,
     workerInfo: WorkerInfo
   ): Promise<unknown> {
     const existing = this.entries.get(key);
-    if (existing) return existing.value;
+    if (existing) {
+      if (existing.optionSig === optionSig) {
+        return existing.value;
+      }
+      // Option override changed (e.g. across `describe` blocks with `test.use(...)`):
+      // tear down this cached worker fixture and any later fixtures that may depend on it
+      // in LIFO order before re-running setup with the new option value.
+      const idx = this.order.indexOf(existing);
+      const stale = idx >= 0 ? this.order.splice(idx).reverse() : [existing];
+      for (const item of stale) {
+        this.entries.delete(item.key);
+      }
+      let firstErr: unknown = null;
+      let hasErr = false;
+      for (const item of stale) {
+        try {
+          await item.teardown();
+        } catch (err) {
+          if (!hasErr) {
+            firstErr = err;
+            hasErr = true;
+          }
+        }
+      }
+      if (hasErr) throw firstErr;
+    }
 
     let resolveValue!: (v: unknown) => void;
     let rejectValue!: (err: unknown) => void;
@@ -841,6 +973,7 @@ class WorkerFixtureStore {
     const value = await valueReady;
     const entry: CachedWorkerFixture = {
       key,
+      optionSig,
       name,
       value,
       teardown: async () => {
@@ -1169,7 +1302,15 @@ async function runWithFixtures(
           // layered under any already-resolved worker/option fixtures so resources created here
           // outlive individual tests.
           const workerDeps: Record<string, unknown> = { ...resolved, ...workerBuiltin };
-          const val = await workerFixtures.resolveLayer(workerKey, k, def.fn!, workerDeps, workerInfo);
+          const optionSig = workerFixtureOptionSignature(k, t.customFixtures, resolved);
+          const val = await workerFixtures.resolveLayer(
+            workerKey,
+            optionSig,
+            k,
+            def.fn!,
+            workerDeps,
+            workerInfo
+          );
           resolved[k] = val;
         } catch (err) {
           if (primaryError === null) primaryError = err;
@@ -1544,7 +1685,7 @@ interface WorkerRuntime {
   warmedEngines: Set<string>;
   warnedWebkitLocale: boolean;
   configCache: Map<string, PlayRightConfig>;
-  suiteCache: Map<string, SuiteRegistry>;
+  importSeq: number;
   workerFixtures: WorkerFixtureStore;
   workerContexts: BrowserContextImpl[];
   workerRequestContexts: APIRequestContextImpl[];
@@ -1559,7 +1700,7 @@ function createWorkerRuntime(persistent: boolean): WorkerRuntime {
     warmedEngines: new Set<string>(),
     warnedWebkitLocale: false,
     configCache: new Map<string, PlayRightConfig>(),
-    suiteCache: new Map<string, SuiteRegistry>(),
+    importSeq: 0,
     workerFixtures: new WorkerFixtureStore(),
     workerContexts: [],
     workerRequestContexts: [],
@@ -1628,7 +1769,40 @@ async function ensureEngineWarmed(
   emitEvent({ type: 'test_timeout', timeoutMs: 0 });
 }
 
-async function executeJob(job: WorkerJob, runtime: WorkerRuntime): Promise<void> {
+const workerRequire = createRequire(import.meta.url);
+
+/**
+ * Evicts a spec file (both logical and realpath keys) from Bun's unified ESM/CJS module
+ * registry so a persistent worker re-executes the spec fresh on subsequent jobs while
+ * keeping shared imported fixture modules cached. Node.js uses the `?t=...` query string.
+ */
+function evictSpecModuleCache(absFile: string): void {
+  const candidates = new Set<string>([absFile]);
+  try {
+    candidates.add(fsSync.realpathSync(absFile));
+  } catch {
+    // Ignore if missing; `import()` will report the load error cleanly.
+  }
+  const loader = (globalThis as { Loader?: { registry?: Map<string, unknown> } }).Loader;
+  for (const key of candidates) {
+    try {
+      delete workerRequire.cache[key];
+    } catch {
+      // Ignore
+    }
+    try {
+      loader?.registry?.delete(key);
+    } catch {
+      // Ignore
+    }
+  }
+}
+
+async function executeJob(
+  job: WorkerJob,
+  runtime: WorkerRuntime
+): Promise<{ hadFailure: boolean }> {
+  let hadFailure = false;
   // As Playwright sets them for the worker process.
   process.env.TEST_WORKER_INDEX = String(job.workerIndex ?? 0);
   process.env.TEST_PARALLEL_INDEX = String(job.parallelIndex ?? 0);
@@ -1700,12 +1874,12 @@ async function executeJob(job: WorkerJob, runtime: WorkerRuntime): Promise<void>
 
   if (job.globalHooks) {
     await runGlobalHooks(job.globalHooks, config);
-    return;
+    return { hadFailure: false };
   }
 
   if (job.collectOnly) {
     await collectTests(job, config);
-    return;
+    return { hadFailure: false };
   }
 
   const scopeKey = `${job.configPath ?? ''}::${job.projectName ?? ''}::${job.engineOverride ?? ''}::${job.matrixCell?.id ?? ''}`;
@@ -1713,53 +1887,56 @@ async function executeJob(job: WorkerJob, runtime: WorkerRuntime): Promise<void>
     teardownWorkerResources(runtime)
   );
   const hookFailures: unknown[] = [...scopeErrors];
+  if (scopeErrors.length > 0) {
+    hadFailure = true;
+    const msg = scopeErrors
+      .map((e) => (e instanceof Error ? (e.stack ?? e.message) : String(e)))
+      .join('\n');
+    emitEvent({ type: 'worker_teardown_error', error: msg });
+  }
 
   const client = await ensureRuntimeClient(runtime, job.socketPath);
 
   const loadedSuites: Array<{ absFile: string; rawFile: string; reg: SuiteRegistry }> = [];
   for (const file of job.specFiles) {
     const absFile = path.resolve(file);
-    let reg: SuiteRegistry;
-    const cachedSuite = runtime.persistent ? runtime.suiteCache.get(absFile) : undefined;
-    if (cachedSuite) {
-      reg = cachedSuite;
-    } else {
-      reg = resetRegistry(absFile);
-      try {
-        await import(`${pathToFileURL(absFile).href}?t=${Date.now()}`);
-      } catch (loadErr) {
-        // A file that cannot load fails on its own; the other files still run.
-        const engine =
-          job.engineOverride ??
-          job.matrixCell?.engine ??
-          job.projectUse?.engine ??
-          config.use?.engine ??
-          'chromium';
-        emitEvent({
-          type: 'test_result',
-          file: absFile,
-          line: 0,
-          title: `${path.relative(process.cwd(), absFile)}: failed to load`,
-          titlePath: [],
-          projectName: job.projectName ?? engine,
-          engine,
-          status: 'failed',
-          durationMs: 0,
-          errorMessage:
-            loadErr instanceof Error ? (loadErr.stack ?? loadErr.message) : String(loadErr),
-          telemetryEvents: [],
-        });
-        emitEvent({ type: 'file_done', file });
-        continue;
-      }
-      if ((job.forbidOnly || config.forbidOnly) && (reg.hasOnly || reg.tests.some((t) => t.only))) {
-        throw new Error(
-          `forbidOnly is enabled in configuration, but test.only / describe.only was found in ${absFile}`
-        );
-      }
-      if (runtime.persistent) {
-        runtime.suiteCache.set(absFile, reg);
-      }
+    // Always import each spec file fresh per job (unique monotonic bust query) so
+    // module-level state resets cleanly across retries / `--repeat-each` / persistent jobs,
+    // while shared fixture modules imported by specs remain cached in ESM module graph.
+    const reg = resetRegistry(absFile);
+    try {
+      evictSpecModuleCache(absFile);
+      await import(`${pathToFileURL(absFile).href}?t=${Date.now()}-${++runtime.importSeq}`);
+    } catch (loadErr) {
+      hadFailure = true;
+      // A file that cannot load fails on its own; the other files still run.
+      const engine =
+        job.engineOverride ??
+        job.matrixCell?.engine ??
+        job.projectUse?.engine ??
+        config.use?.engine ??
+        'chromium';
+      emitEvent({
+        type: 'test_result',
+        file: absFile,
+        line: 0,
+        title: `${path.relative(process.cwd(), absFile)}: failed to load`,
+        titlePath: [],
+        projectName: job.projectName ?? engine,
+        engine,
+        status: 'failed',
+        durationMs: 0,
+        errorMessage:
+          loadErr instanceof Error ? (loadErr.stack ?? loadErr.message) : String(loadErr),
+        telemetryEvents: [],
+      });
+      emitEvent({ type: 'file_done', file });
+      continue;
+    }
+    if ((job.forbidOnly || config.forbidOnly) && (reg.hasOnly || reg.tests.some((t) => t.only))) {
+      throw new Error(
+        `forbidOnly is enabled in configuration, but test.only / describe.only was found in ${absFile}`
+      );
     }
     loadedSuites.push({ absFile, rawFile: file, reg });
     // Should the worker die before its first test, the coordinator blames the first file
@@ -1994,8 +2171,14 @@ async function executeJob(job: WorkerJob, runtime: WorkerRuntime): Promise<void>
                 ...baseHookFixtures,
                 ...workerBuiltin,
               };
+              const optionSig = workerFixtureOptionSignature(
+                name,
+                customDefs ?? {},
+                baseHookFixtures
+              );
               baseHookFixtures[name] = await runtime.workerFixtures.resolveLayer(
                 workerKey,
+                optionSig,
                 name,
                 fn,
                 workerDeps,
@@ -2118,6 +2301,7 @@ async function executeJob(job: WorkerJob, runtime: WorkerRuntime): Promise<void>
               r.titlePath.every((part, i) => part === t.titlePath[i])
           );
           if (resumed && resumed.attempt >= maxAttempts) {
+            hadFailure = true;
             emitEvent({
               type: 'test_result',
               file: absFile,
@@ -2210,6 +2394,7 @@ async function executeJob(job: WorkerJob, runtime: WorkerRuntime): Promise<void>
             continue;
           }
           if (scopeBeforeAllErr !== null) {
+            hadFailure = true;
             if (t.serialScopeId !== undefined) failedSerial.add(t.serialScopeId);
             const errMsg =
               scopeBeforeAllErr instanceof Error
@@ -2944,8 +3129,11 @@ async function executeJob(job: WorkerJob, runtime: WorkerRuntime): Promise<void>
 
           if (finalEvent) {
             emitEvent(finalEvent);
-            if (finalEvent.status === 'failed' && t.serialScopeId !== undefined) {
-              failedSerial.add(t.serialScopeId);
+            if (finalEvent.status === 'failed') {
+              hadFailure = true;
+              if (t.serialScopeId !== undefined) {
+                failedSerial.add(t.serialScopeId);
+              }
             }
           }
         }
@@ -2960,6 +3148,7 @@ async function executeJob(job: WorkerJob, runtime: WorkerRuntime): Promise<void>
     if (hookFailures.length > 0) {
       throw hookFailures[0];
     }
+    return { hadFailure };
 }
 
 async function runPersistentLoop(runtime: WorkerRuntime): Promise<void> {
@@ -2975,6 +3164,7 @@ async function runPersistentLoop(runtime: WorkerRuntime): Promise<void> {
         emitEvent({
           type: 'job_done',
           ok: false,
+          had_failure: true,
           error: `Invalid persistent worker command: ${parseErr instanceof Error ? parseErr.message : String(parseErr)}`,
         });
         continue;
@@ -2984,12 +3174,13 @@ async function runPersistentLoop(runtime: WorkerRuntime): Promise<void> {
       }
       if (msg.type === 'run' && msg.job) {
         try {
-          await executeJob(msg.job, runtime);
-          emitEvent({ type: 'job_done', ok: true });
+          const { hadFailure } = await executeJob(msg.job, runtime);
+          emitEvent({ type: 'job_done', ok: true, had_failure: hadFailure });
         } catch (err) {
           emitEvent({
             type: 'job_done',
             ok: false,
+            had_failure: true,
             error: err instanceof Error ? (err.stack ?? err.message) : String(err),
           });
         }
@@ -3019,7 +3210,12 @@ async function main(): Promise<void> {
       await runPersistentLoop(runtime);
       const teardownErrors = await teardownWorkerScope(runtime);
       if (teardownErrors.length > 0) {
-        for (const err of teardownErrors) console.error(err);
+        const msg = teardownErrors
+          .map((err) => (err instanceof Error ? (err.stack ?? err.message) : String(err)))
+          .join('\n');
+        emitEvent({ type: 'worker_teardown_error', error: msg });
+        console.error(msg);
+        process.exitCode = 1;
       }
       return;
     }
@@ -3073,7 +3269,7 @@ const exitWhenFlushed = (code: number) => {
 };
 
 main().then(
-  () => exitWhenFlushed(0),
+  () => exitWhenFlushed(typeof process.exitCode === 'number' ? process.exitCode : 0),
   (err) => {
     console.error(err);
     exitWhenFlushed(1);

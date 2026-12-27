@@ -113,14 +113,7 @@ pub(crate) fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
         .unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
     let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("file");
-    let tmp_path = parent.join(format!(
-        ".{file_name}.playright-{}-{seq}.tmp",
-        std::process::id()
-    ));
+    let tmp_path = parent.join(format!(".playright-{}-{seq}.tmp", std::process::id()));
     let orig_perms = fs::metadata(path).ok().map(|m| m.permissions());
     let write_res = (|| -> Result<()> {
         let mut f = OpenOptions::new()
@@ -164,14 +157,7 @@ pub(crate) fn write_atomic_0600(path: &Path, contents: &[u8]) -> Result<()> {
         bail!("refusing to write artifact to symlink `{}`", path.display());
     }
     let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("artifact.json");
-    let tmp_path = parent.join(format!(
-        ".{file_name}.playright-{}-{seq}.tmp",
-        std::process::id()
-    ));
+    let tmp_path = parent.join(format!(".playright-{}-{seq}.tmp", std::process::id()));
     let write_res = (|| -> Result<()> {
         let mut open_opts = OpenOptions::new();
         open_opts.write(true).create_new(true);
@@ -202,4 +188,35 @@ pub(crate) fn write_atomic_0600(path: &Path, contents: &[u8]) -> Result<()> {
             .with_context(|| format!("failed to rename {} -> {}", tmp_path.display(), path.display()));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_atomic_and_0600_write_cleanly_without_leftover_tmp() {
+        let dir = std::env::temp_dir().join(format!("pr-util-ut-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let p1 = dir.join("plain.txt");
+        let p2 = dir.join("secret.json");
+        write_atomic(&p1, b"hello").unwrap();
+        write_atomic_0600(&p2, b"{\"ok\":true}").unwrap();
+        assert_eq!(fs::read(&p1).unwrap(), b"hello");
+        assert_eq!(fs::read(&p2).unwrap(), b"{\"ok\":true}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&p2).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
