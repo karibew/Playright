@@ -45,21 +45,23 @@ pub async fn register_target_bootstraps(
 ) -> Result<(), EngineError> {
     Box::pin(async move {
         let sid = Some(cdp_session_id);
-        conn.call(
-            sid,
-            "Page.addScriptToEvaluateOnNewDocument",
-            Some(json!({ "source": MAIN_WORLD_SECRET_TRACK_JS })),
-        )
-        .await?;
-        conn.call(
-            sid,
-            "Page.addScriptToEvaluateOnNewDocument",
-            Some(json!({
-                "source": playright_world_new_document_js(),
-                "worldName": PLAYRIGHT_WORLD_NAME,
-            })),
-        )
-        .await?;
+        let (main_res, isolated_res) = tokio::join!(
+            conn.call(
+                sid,
+                "Page.addScriptToEvaluateOnNewDocument",
+                Some(json!({ "source": MAIN_WORLD_SECRET_TRACK_JS })),
+            ),
+            conn.call(
+                sid,
+                "Page.addScriptToEvaluateOnNewDocument",
+                Some(json!({
+                    "source": playright_world_new_document_js(),
+                    "worldName": PLAYRIGHT_WORLD_NAME,
+                })),
+            ),
+        );
+        main_res?;
+        isolated_res?;
         Ok(())
     })
     .await
@@ -860,34 +862,28 @@ async fn probe_focused_field_is_secret_inner<S: HasIsolatedWorldState>(
 }
 
 pub(crate) async fn release_object_quiet(conn: &CdpConnection, sid: &str, object_id: &str) {
-    let _ = tokio::time::timeout(
-        Duration::from_millis(250),
-        conn.call(
-            Some(sid),
-            "Runtime.releaseObject",
-            Some(json!({ "objectId": object_id })),
-        ),
-    )
-    .await;
+    conn.send_fire_and_forget(
+        Some(sid),
+        "Runtime.releaseObject",
+        Some(json!({ "objectId": object_id })),
+    );
 }
 
-/// Spawns a non-blocking release for any `RemoteObject` `objectId`s (e.g. uncaught exception
-/// handles or console arguments skipped past `MAX_CONSOLE_ARGS` / budget expiry).
+/// Enqueues fire-and-forget `Runtime.releaseObject` commands for temporary `RemoteObject`
+/// `objectId`s (e.g. uncaught exception handles or console arguments skipped past
+/// `MAX_CONSOLE_ARGS` / budget expiry) so `writer_loop` coalesces them without blocking.
 pub(crate) fn spawn_release_object_ids(
     conn: &Arc<CdpConnection>,
     sid: &str,
     object_ids: Vec<String>,
 ) {
-    if object_ids.is_empty() {
-        return;
+    for oid in object_ids {
+        conn.send_fire_and_forget(
+            Some(sid),
+            "Runtime.releaseObject",
+            Some(json!({ "objectId": oid })),
+        );
     }
-    let conn_c = Arc::clone(conn);
-    let sid_c = sid.to_string();
-    tokio::spawn(async move {
-        for oid in object_ids {
-            release_object_quiet(&conn_c, &sid_c, &oid).await;
-        }
-    });
 }
 
 /// Collects every `objectId` present in `args` starting from `start_index`.

@@ -181,17 +181,10 @@ struct UiServerCtx {
     sse_sem: Arc<Semaphore>,
 }
 
-enum ReadReqOutcome {
-    Eof,
-    BadRequest(&'static str),
-    PayloadTooLarge,
-    Request {
-        method: String,
-        target: String,
-        headers: HashMap<String, String>,
-        body: Vec<u8>,
-    },
-}
+use crate::local_http::{
+    browser_open_url, format_host_url, is_allowed_post_origin, open_in_os_browser,
+    read_http_request as read_local_http_request, write_http_resp, write_json_resp, ReadReqOutcome,
+};
 
 const UI_HTML: &str = r##"<!doctype html>
 <html lang="en">
@@ -1681,21 +1674,7 @@ fn phase_label(phase: TopPhase) -> &'static str {
 
 /// Strip ANSI CSI escape sequences so reporter output parses deterministically.
 fn strip_ansi_codes(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut chars = raw.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '\x1b' && chars.peek() == Some(&'[') {
-            let _ = chars.next();
-            for next in chars.by_ref() {
-                if ('@'..='~').contains(&next) {
-                    break;
-                }
-            }
-            continue;
-        }
-        out.push(ch);
-    }
-    out
+    crate::util::strip_ansi(raw)
 }
 
 fn parse_short_duration_ms(raw: &str) -> Option<u64> {
@@ -2282,95 +2261,7 @@ fn extract_json_report(raw: &str) -> Option<Value> {
 }
 
 async fn read_http_request(stream: &mut TcpStream) -> anyhow::Result<ReadReqOutcome> {
-    let mut buf = Vec::with_capacity(4096);
-    let mut tmp = [0u8; 4096];
-    let header_end = loop {
-        if let Some(pos) = find_double_crlf(&buf) {
-            break pos;
-        }
-        if buf.len() >= MAX_UI_HEADER_BYTES {
-            return Ok(ReadReqOutcome::BadRequest("headers too large"));
-        }
-        let n = stream.read(&mut tmp).await?;
-        if n == 0 {
-            return Ok(ReadReqOutcome::Eof);
-        }
-        buf.extend_from_slice(&tmp[..n]);
-    };
-
-    let head_str = String::from_utf8_lossy(&buf[..header_end]);
-    let mut lines = head_str.split("\r\n");
-    let first = lines.next().unwrap_or("");
-    let mut parts = first.split_whitespace();
-    let Some(method) = parts.next().map(ToString::to_string) else {
-        return Ok(ReadReqOutcome::BadRequest("missing HTTP method"));
-    };
-    let Some(target) = parts.next().map(ToString::to_string) else {
-        return Ok(ReadReqOutcome::BadRequest("missing HTTP target"));
-    };
-
-    let mut headers: HashMap<String, String> = HashMap::new();
-    for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
-        }
-    }
-
-    let content_len: usize = match headers.get("content-length") {
-        Some(raw) => match raw.parse::<usize>() {
-            Ok(n) => n,
-            Err(_) => return Ok(ReadReqOutcome::BadRequest("invalid content-length")),
-        },
-        None => 0,
-    };
-    if content_len > MAX_UI_BODY_BYTES {
-        return Ok(ReadReqOutcome::PayloadTooLarge);
-    }
-
-    let mut body = buf[header_end + 4..].to_vec();
-    while body.len() < content_len {
-        let n = stream.read(&mut tmp).await?;
-        if n == 0 {
-            break;
-        }
-        body.extend_from_slice(&tmp[..n]);
-        if body.len() > MAX_UI_BODY_BYTES {
-            return Ok(ReadReqOutcome::PayloadTooLarge);
-        }
-    }
-    body.truncate(content_len);
-
-    Ok(ReadReqOutcome::Request {
-        method,
-        target,
-        headers,
-        body,
-    })
-}
-
-fn is_allowed_post_origin(
-    headers: &HashMap<String, String>,
-    bound_host: &str,
-    bound_port: u16,
-) -> bool {
-    if let Some(sfs) = headers.get("sec-fetch-site") {
-        let sfs_l = sfs.trim().to_ascii_lowercase();
-        if sfs_l != "same-origin" && sfs_l != "none" {
-            return false;
-        }
-    }
-    if let Some(origin) = headers.get("origin") {
-        let origin = origin.trim();
-        let bound_origin = format_host_url(bound_host, bound_port);
-        let allowed = origin == bound_origin
-            || origin == format!("http://127.0.0.1:{bound_port}")
-            || origin == format!("http://localhost:{bound_port}")
-            || origin == format!("http://[::1]:{bound_port}");
-        if !allowed {
-            return false;
-        }
-    }
-    true
+    read_local_http_request(stream, MAX_UI_HEADER_BYTES, MAX_UI_BODY_BYTES, false).await
 }
 
 fn truncate_output(mut s: String, max_bytes: usize) -> String {
@@ -2413,77 +2304,6 @@ fn validate_run_request(req: &RunRequestBody) -> Result<(), &'static str> {
         }
     }
     Ok(())
-}
-
-fn find_double_crlf(buf: &[u8]) -> Option<usize> {
-    buf.windows(4).position(|w| w == b"\r\n\r\n")
-}
-
-async fn write_http_resp(
-    stream: &mut TcpStream,
-    status: &str,
-    content_type: &str,
-    extra_headers: &[(&str, &str)],
-    body: &[u8],
-) -> anyhow::Result<()> {
-    let mut hdr = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nConnection: close\r\n",
-        body.len()
-    );
-    for (k, v) in extra_headers {
-        hdr.push_str(&format!("{k}: {v}\r\n"));
-    }
-    hdr.push_str("\r\n");
-    stream.write_all(hdr.as_bytes()).await?;
-    stream.write_all(body).await?;
-    Ok(())
-}
-
-async fn write_json_resp(stream: &mut TcpStream, status: &str, val: &Value) -> anyhow::Result<()> {
-    let bytes = serde_json::to_vec(val)?;
-    write_http_resp(
-        stream,
-        status,
-        "application/json; charset=utf-8",
-        &[("Cache-Control", "no-store")],
-        &bytes,
-    )
-    .await
-}
-
-fn format_host_url(host: &str, port: u16) -> String {
-    let stripped = host.trim_start_matches('[').trim_end_matches(']');
-    if stripped.contains(':') {
-        format!("http://[{stripped}]:{port}")
-    } else {
-        format!("http://{stripped}:{port}")
-    }
-}
-
-fn browser_open_url(host: &str, port: u16) -> String {
-    let stripped = host.trim_start_matches('[').trim_end_matches(']');
-    if stripped == "0.0.0.0" || stripped == "::" {
-        format!("http://localhost:{port}")
-    } else {
-        format_host_url(host, port)
-    }
-}
-
-fn open_in_os_browser(url: &str) {
-    #[cfg(target_os = "macos")]
-    {
-        let _ = std::process::Command::new("open").arg(url).spawn();
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
-    }
-    #[cfg(target_os = "windows")]
-    {
-        let _ = std::process::Command::new("cmd")
-            .args(["/C", "start", "", url])
-            .spawn();
-    }
 }
 
 #[cfg(test)]

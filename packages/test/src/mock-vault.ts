@@ -2,8 +2,14 @@ import { createHash, randomUUID } from 'node:crypto';
 import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { redactUrl } from './audits/redact.ts';
+import {
+  redactBodyTextCanonical,
+  redactHeadersMap,
+  redactSecrets,
+  redactUrl,
+} from './audits/redact.ts';
 import type { BrowserContext, MockMode, MockOptions, Request, Route } from './types.ts';
+import { isTextMimeType } from './utils.ts';
 
 export interface MockVaultRequestRecord {
   method: string;
@@ -80,60 +86,9 @@ const DEFAULT_VOLATILE_BODY_FIELDS = new Set([
   'client_timestamp',
 ]);
 
-const SENSITIVE_HEADERS = new Set([
-  'authorization',
-  'proxy-authorization',
-  'cookie',
-  'set-cookie',
-  'x-api-key',
-  'x-auth-token',
-  'x-csrf-token',
-  'x-xsrf-token',
-  'x-session-token',
-  'x-access-token',
-  'api-key',
-]);
-
-const SENSITIVE_BODY_KEYS = new Set([
-  'password',
-  'passwd',
-  'pwd',
-  'secret',
-  'token',
-  'access_token',
-  'accesstoken',
-  'refresh_token',
-  'refreshtoken',
-  'id_token',
-  'idtoken',
-  'api_key',
-  'apikey',
-  'private_key',
-  'privatekey',
-  'client_secret',
-  'clientsecret',
-  'credit_card',
-  'creditcard',
-  'card_number',
-  'cardnumber',
-  'cvv',
-  'ssn',
-]);
-
 const UUID_RE = /\b[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi;
 const ISO_TS_RE = /\b\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})\b/g;
 const EPOCH_MS_RE = /\b1[5-9]\d{11}\b/g;
-
-const INLINE_SECRET_PATTERNS: RegExp[] = [
-  /eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g,
-  /\b(?:sk_live_|sk_test_|rk_live_)[A-Za-z0-9_]{8,}\b/g,
-  /\b(?:ghp_|gho_|github_pat_)[A-Za-z0-9_]{12,}\b/g,
-  /\bAIza[0-9A-Za-z_-]{20,}\b/g,
-  /\bxox[baprs]-[0-9A-Za-z-]{10,}\b/g,
-  /-----BEGIN(?: RSA)? PRIVATE KEY-----[\s\S]*?-----END(?: RSA)? PRIVATE KEY-----/g,
-];
-
-const BEARER_RE = /\bBearer\s+(?!<redacted>)[A-Za-z0-9._~+/=-]{8,}/g;
 
 const STRIP_RESPONSE_HEADERS = new Set([
   'content-encoding',
@@ -282,76 +237,15 @@ export function buildMockKey(
 }
 
 export function redactHeaders(headers: Record<string, string>): Record<string, string> {
-  const out: Record<string, string> = {};
-  for (const key of Object.keys(headers).sort((a, b) => a.toLowerCase().localeCompare(b.toLowerCase()))) {
-    const kl = key.toLowerCase();
-    if (SENSITIVE_HEADERS.has(kl)) {
-      out[kl] = '<redacted>';
-    } else {
-      out[kl] = redactInlineSecrets(headers[key]);
-    }
-  }
-  return out;
+  return redactHeadersMap(headers, '<redacted>');
 }
-
-const INLINE_JSON_SECRET_KV_RE =
-  /("(?:password|passwd|pwd|secret|token|api_key|apiKey|access_token|accessToken|refresh_token|refreshToken|cvv|ssn|credit_card|creditCard|card_number|cardNumber|authorization|private_key|privateKey|client_secret|clientSecret|cookie)"\s*:\s*")((?:\\.|[^"\\])*)(")/gi;
-
-const INLINE_JSON_SECRET_NUM_RE =
-  /("(?:cvv|ssn|credit_card|creditCard|card_number|cardNumber|pin)"\s*:\s*)(-?\d+(?:\.\d+)?)/gi;
 
 export function redactInlineSecrets(text: string): string {
-  let out = text.replace(BEARER_RE, 'Bearer <redacted>');
-  for (const re of INLINE_SECRET_PATTERNS) {
-    out = out.replace(re, '<redacted>');
-  }
-  out = out.replace(INLINE_JSON_SECRET_KV_RE, '$1<redacted>$3');
-  out = out.replace(INLINE_JSON_SECRET_NUM_RE, '$1"<redacted>"');
-  return out;
-}
-
-function redactJsonValue(val: unknown): unknown {
-  if (val === null || val === undefined) return val;
-  if (typeof val === 'string') return redactInlineSecrets(val);
-  if (typeof val !== 'object') return val;
-  if (Array.isArray(val)) return val.map(redactJsonValue);
-  const obj = val as Record<string, unknown>;
-  const out: Record<string, unknown> = {};
-  for (const key of Object.keys(obj)) {
-    if (SENSITIVE_BODY_KEYS.has(key.toLowerCase())) {
-      out[key] = '<redacted>';
-    } else {
-      out[key] = redactJsonValue(obj[key]);
-    }
-  }
-  return out;
+  return redactSecrets(text, '<redacted>');
 }
 
 export function redactBodyText(text: string, contentType?: string): string {
-  if (!text) return text;
-  const ct = (contentType || '').toLowerCase();
-  const trimmed = text.trimStart();
-  if (ct.includes('json') || trimmed.startsWith('{') || trimmed.startsWith('[')) {
-    try {
-      const parsed = JSON.parse(text);
-      return JSON.stringify(redactJsonValue(parsed));
-    } catch {
-      // Fall through to inline redaction
-    }
-  }
-  if (ct.includes('form-urlencoded')) {
-    const params = new URLSearchParams(text);
-    const out = new URLSearchParams();
-    for (const [k, v] of params.entries()) {
-      if (SENSITIVE_BODY_KEYS.has(k.toLowerCase())) {
-        out.append(k, '<redacted>');
-      } else {
-        out.append(k, redactInlineSecrets(v));
-      }
-    }
-    return out.toString();
-  }
-  return redactInlineSecrets(text);
+  return redactBodyTextCanonical(text, contentType, '<redacted>');
 }
 
 export function vaultFileNameForTest(testId: string): string {
@@ -362,20 +256,6 @@ export function vaultFileNameForTest(testId: string): string {
     .replace(/^-+|-+$/g, '')
     .slice(0, 64) || 'test';
   return `${slug}-${hash}.mock.json`;
-}
-
-function isTextContentType(ct: string): boolean {
-  const lower = ct.toLowerCase();
-  return (
-    !lower ||
-    lower.startsWith('text/') ||
-    lower.includes('json') ||
-    lower.includes('xml') ||
-    lower.includes('javascript') ||
-    lower.includes('ecmascript') ||
-    lower.includes('form-urlencoded') ||
-    lower.includes('graphql')
-  );
 }
 
 export class MockVaultSession {
@@ -542,7 +422,7 @@ export class MockVaultSession {
 
     let storedBody: string;
     let bodyEncoding: 'utf8' | 'base64';
-    if (isTextContentType(contentType)) {
+    if (isTextMimeType(contentType)) {
       storedBody = redactBodyText(liveBodyBuf.toString('utf8'), contentType);
       bodyEncoding = 'utf8';
     } else {

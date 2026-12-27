@@ -42,6 +42,8 @@ export interface RpcResponseEnvelope {
   error?: RpcErrorPayload;
   /** The session's main-frame URL after its latest navigation, numbered (see `onPageUrl`). */
   page_url?: { url: string; seq: number };
+  /** Lowercase pathnames visited by a leased test context, returned on `ReleaseTestContext`. */
+  visited_routes?: string[];
 }
 
 type PageUrlListener = (url: string, seq: number) => void;
@@ -61,6 +63,21 @@ function pageUrlListeners(): Map<string, PageUrlWatch> {
   return (g.__playrightPageUrlListeners ??= new Map());
 }
 
+function pageUrlCounterState(): { count: number } {
+  const g = globalThis as { __playrightPageUrlIpcCount?: { count: number } };
+  return (g.__playrightPageUrlIpcCount ??= { count: 0 });
+}
+
+/** Monotonic count of daemon replies that carried a `page_url` stamp. */
+export function getPageUrlIpcCount(): number {
+  return pageUrlCounterState().count;
+}
+
+/** True when at least one open page is registered for `page_url` stamp updates. */
+export function hasPageUrlListeners(): boolean {
+  return pageUrlListeners().size > 0;
+}
+
 /** Calls `listener` with every new main-frame URL the daemon reports for `sessionId`. */
 export function onPageUrl(sessionId: string, watch: PageUrlWatch | null): void {
   if (watch) pageUrlListeners().set(sessionId, watch);
@@ -72,7 +89,9 @@ export function onPageUrl(sessionId: string, watch: PageUrlWatch | null): void {
  * `expect.poll(() => page.url())`): no other command would bring the daemon's stamp back.
  */
 export async function refreshPageUrls(): Promise<void> {
-  await Promise.all([...pageUrlListeners().values()].map((w) => w.refresh().catch(() => undefined)));
+  const listeners = pageUrlListeners();
+  if (listeners.size === 0) return;
+  await Promise.all([...listeners.values()].map((w) => w.refresh().catch(() => undefined)));
 }
 
 export class PlayRightRpcError extends Error {
@@ -383,12 +402,90 @@ export class DaemonSocketClient {
   private socketPath: string;
   private socket: net.Socket | null = null;
   private connectingSock: net.Socket | null = null;
-  private buffer: Buffer = Buffer.alloc(0);
+  private rxChunks: Buffer[] = [];
+  private rxOffset = 0;
+  private rxBytes = 0;
   private nextReqId = 1;
   private pending = new Map<number, PendingCall>();
   private authPending: PendingAuth | null = null;
   private connecting: Promise<void> | null = null;
   private closed = false;
+
+  private clearRxBuffer(): void {
+    this.rxChunks.length = 0;
+    this.rxOffset = 0;
+    this.rxBytes = 0;
+  }
+
+  private peekUInt32LE(): number {
+    const first = this.rxChunks[0];
+    if (first.length - this.rxOffset >= 4) {
+      return first.readUInt32LE(this.rxOffset);
+    }
+    let val = 0;
+    let shift = 0;
+    let idx = 0;
+    let off = this.rxOffset;
+    for (let i = 0; i < 4; i++) {
+      while (off >= this.rxChunks[idx].length) {
+        idx++;
+        off = 0;
+      }
+      val |= this.rxChunks[idx][off++] << shift;
+      shift += 8;
+    }
+    return val >>> 0;
+  }
+
+  private skipRxBytes(n: number): void {
+    let rem = n;
+    this.rxBytes -= n;
+    while (rem > 0) {
+      const head = this.rxChunks[0];
+      const avail = head.length - this.rxOffset;
+      if (rem < avail) {
+        this.rxOffset += rem;
+        return;
+      }
+      rem -= avail;
+      this.rxChunks.shift();
+      this.rxOffset = 0;
+    }
+  }
+
+  private readRxUtf8(n: number): string {
+    if (n === 0) return '';
+    const head = this.rxChunks[0];
+    const avail = head.length - this.rxOffset;
+    if (avail >= n) {
+      const str = head.toString('utf8', this.rxOffset, this.rxOffset + n);
+      this.rxBytes -= n;
+      if (avail === n) {
+        this.rxChunks.shift();
+        this.rxOffset = 0;
+      } else {
+        this.rxOffset += n;
+      }
+      return str;
+    }
+    const out = Buffer.allocUnsafe(n);
+    let written = 0;
+    this.rxBytes -= n;
+    while (written < n) {
+      const chunk = this.rxChunks[0];
+      const chunkAvail = chunk.length - this.rxOffset;
+      const take = Math.min(chunkAvail, n - written);
+      chunk.copy(out, written, this.rxOffset, this.rxOffset + take);
+      written += take;
+      if (take === chunkAvail) {
+        this.rxChunks.shift();
+        this.rxOffset = 0;
+      } else {
+        this.rxOffset += take;
+      }
+    }
+    return out.toString('utf8');
+  }
 
   constructor(socketPath: string) {
     this.socketPath = socketPath;
@@ -426,7 +523,7 @@ export class DaemonSocketClient {
 
     this.connecting = new Promise<void>((resolve, reject) => {
       let settled = false;
-      this.buffer = Buffer.alloc(0);
+      this.clearRxBuffer();
 
       let remote: RemoteTcpConfig | null;
       try {
@@ -483,11 +580,13 @@ export class DaemonSocketClient {
               },
             };
             // Negotiate UTF-8 JSON framing ('J' = 0x4A) followed by length-prefixed AuthHandshake frame.
-            const authBytes = Buffer.from(JSON.stringify({ token: remoteCfg.token }), 'utf8');
-            const header = Buffer.allocUnsafe(5);
-            header[0] = 0x4a;
-            header.writeUInt32LE(authBytes.length, 1);
-            sock.write(Buffer.concat([header, authBytes]));
+            const authJson = JSON.stringify({ token: remoteCfg.token });
+            const authLen = Buffer.byteLength(authJson, 'utf8');
+            const authFrame = Buffer.allocUnsafe(5 + authLen);
+            authFrame[0] = 0x4a;
+            authFrame.writeUInt32LE(authLen, 1);
+            authFrame.write(authJson, 5, authLen, 'utf8');
+            sock.write(authFrame);
           }
         );
         this.connectingSock = sock;
@@ -517,7 +616,7 @@ export class DaemonSocketClient {
             clearTimeout(this.authPending.timer);
             this.authPending = null;
           }
-          this.buffer = Buffer.alloc(0);
+          this.clearRxBuffer();
           if (this.socket === sock) {
             this.socket = null;
           }
@@ -569,7 +668,7 @@ export class DaemonSocketClient {
         if (this.connectingSock === sock) {
           this.connectingSock = null;
         }
-        this.buffer = Buffer.alloc(0);
+        this.clearRxBuffer();
         if (this.socket === sock) {
           this.socket = null;
         }
@@ -588,14 +687,17 @@ export class DaemonSocketClient {
   }
 
   private onData(chunk: Buffer): void {
-    this.buffer = Buffer.concat([this.buffer, chunk]);
-    while (this.buffer.length >= 4) {
-      const frameLen = this.buffer.readUInt32LE(0);
+    if (chunk.length > 0) {
+      this.rxChunks.push(chunk);
+      this.rxBytes += chunk.length;
+    }
+    while (this.rxBytes >= 4) {
+      const frameLen = this.peekUInt32LE();
       if (frameLen > MAX_FRAME_BYTES) {
         const err = new Error(
           `playrightd frame length ${frameLen} exceeds maximum allowed ${MAX_FRAME_BYTES}`
         );
-        this.buffer = Buffer.alloc(0);
+        this.clearRxBuffer();
         if (this.authPending) {
           clearTimeout(this.authPending.timer);
           const pendingAuth = this.authPending;
@@ -608,9 +710,9 @@ export class DaemonSocketClient {
         this.rejectAllPending(err);
         return;
       }
-      if (this.buffer.length < 4 + frameLen) break;
-      const payload = this.buffer.subarray(4, 4 + frameLen).toString('utf8');
-      this.buffer = this.buffer.subarray(4 + frameLen);
+      if (this.rxBytes < 4 + frameLen) break;
+      this.skipRxBytes(4);
+      const payload = this.readRxUtf8(frameLen);
       if (this.authPending) {
         const pendingAuth = this.authPending;
         this.authPending = null;
@@ -661,6 +763,7 @@ export class DaemonSocketClient {
         continue;
       }
       if (resp.page_url) {
+        pageUrlCounterState().count++;
         // Before the caller resumes: `page.url()` right after this command sees the new URL.
         try {
           pageUrlListeners().get(resp.session_id)?.listener(resp.page_url.url, resp.page_url.seq);
@@ -754,10 +857,17 @@ export class DaemonSocketClient {
     if (this.closed) {
       throw new Error('DaemonSocketClient is closed');
     }
-    // Daemon errors are created when the reply arrives, far from the spec line that asked:
-    // remember the caller's stack so the failure can point at it.
-    const callSite = new Error();
     const privileged = !!opts?.privileged;
+    // Reuse the outermost tracked ApiCall's stack when available so happy-path commands never
+    // allocate a duplicate `Error` (and never format `.stack` unless the daemon returns an error).
+    const activeApiCall = privileged
+      ? undefined
+      : (
+          globalThis as {
+            __playrightApiCalls?: { calls?: { getStore(): { stack: string } | undefined } };
+          }
+        ).__playrightApiCalls?.calls?.getStore();
+    const callSite = !privileged && !activeApiCall ? new Error() : null;
     const abortState = testAbortState();
     if (!privileged && abortState.abortedSessions.has(sessionId)) {
       return rejectOnNextTick(
@@ -796,9 +906,11 @@ export class DaemonSocketClient {
       client_pid: process.pid,
       command: args !== undefined ? { type: cmdType, args } : { type: cmdType },
     };
-    const jsonBytes = Buffer.from(JSON.stringify(req), 'utf8');
-    const lenBuf = Buffer.allocUnsafe(4);
-    lenBuf.writeUInt32LE(jsonBytes.length, 0);
+    const jsonStr = JSON.stringify(req);
+    const payloadLen = Buffer.byteLength(jsonStr, 'utf8');
+    const frame = Buffer.allocUnsafe(4 + payloadLen);
+    frame.writeUInt32LE(payloadLen, 0);
+    frame.write(jsonStr, 4, payloadLen, 'utf8');
 
     const resp = await new Promise<RpcResponseEnvelope>((resolve, reject) => {
       if (this.closed || !this.socket || this.socket.destroyed) {
@@ -806,7 +918,7 @@ export class DaemonSocketClient {
         return;
       }
       this.pending.set(reqId, { resolve, reject, sessionId, privileged });
-      this.socket.write(Buffer.concat([lenBuf, jsonBytes]), (writeErr) => {
+      this.socket.write(frame, (writeErr) => {
         if (writeErr) {
           const entry = this.pending.get(reqId);
           if (entry) {
@@ -819,7 +931,8 @@ export class DaemonSocketClient {
 
     if (resp.status === 'error' && resp.error) {
       const err = new PlayRightRpcError(resp.error);
-      const frames = (callSite.stack ?? '').split('\n').slice(1).join('\n');
+      const rawStack = activeApiCall ? activeApiCall.stack : (callSite?.stack ?? '');
+      const frames = rawStack ? rawStack.split('\n').slice(1).join('\n') : '';
       if (frames) err.stack = `${err.name}: ${err.message}\n${frames}`;
       throw err;
     }
@@ -840,7 +953,7 @@ export class DaemonSocketClient {
       this.connectingSock.destroy();
     }
     this.connectingSock = null;
-    this.buffer = Buffer.alloc(0);
+    this.clearRxBuffer();
     this.rejectAllPending(new Error('DaemonSocketClient closed'));
     if (this.socket && !this.socket.destroyed) {
       this.socket.end();

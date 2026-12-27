@@ -1,6 +1,11 @@
 pub mod dom_js;
 pub mod locator_js;
 pub mod process_mem;
+pub mod shared;
+
+pub use shared::{
+    parse_png_dimensions, parse_webp_dimensions, CachedPatternMatcher, MediaEmulationState,
+};
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -735,13 +740,30 @@ pub trait EnginePage: Send + Sync {
     ) -> Result<(), EngineError>;
 
     async fn capture_frame(&self, opts: CaptureOptions) -> Result<CapturedFrame, EngineError>;
+    /// Optional native WebP screenshot fast-path (e.g. Chromium CDP `Page.captureScreenshot`
+    /// with `format: "webp"`), returning `(webp_bytes, width, height)` without PNG->RGBA->WebP
+    /// re-encoding. Engines without native WebP capture return `Ok(None)`.
+    async fn capture_frame_webp(
+        &self,
+        _opts: CaptureOptions,
+        _quality: u8,
+    ) -> Result<Option<(Vec<u8>, u32, u32)>, EngineError> {
+        Ok(None)
+    }
     /// Native viewport JPEG for tracing, already base64 encoded. Engines without native
     /// encoding use the regular capture_frame and image conversion path.
     async fn capture_trace_jpeg(&self, _quality: u8) -> Result<Option<String>, EngineError> {
         Ok(None)
     }
-    async fn capture_page_state(&self) -> Result<(Vec<OriginStorageSnapshot>, ScrollSnapshot, Vec<FormFieldDraft>, bool), EngineError>;
-    async fn extract_framework_overlay(&self) -> Result<Option<(String, String)>, EngineError>;
+    async fn capture_page_state(
+        &self,
+    ) -> Result<(Vec<OriginStorageSnapshot>, ScrollSnapshot, Vec<FormFieldDraft>, bool), EngineError>
+    {
+        shared::capture_page_state_via_page(self).await
+    }
+    async fn extract_framework_overlay(&self) -> Result<Option<(String, String)>, EngineError> {
+        shared::extract_framework_overlay_via_page(self).await
+    }
     async fn wait_for_raf(&self, count: u8) -> Result<(), EngineError>;
     async fn settle_probe(&self, ignore_patterns: &[String]) -> Result<SettleStateSnapshot, EngineError>;
     fn subscribe_events(&self) -> broadcast::Receiver<EngineRawEvent>;
@@ -928,7 +950,9 @@ pub trait EnginePage: Send + Sync {
     async fn locator_bounding_boxes(
         &self,
         chains: &[LocatorChain],
-    ) -> Result<Vec<Option<ElementBoundingBox>>, EngineError>;
+    ) -> Result<Vec<Option<ElementBoundingBox>>, EngineError> {
+        shared::locator_bounding_boxes_via_page(self, chains).await
+    }
 
     /// Returns bounding boxes for every visible element matching any chain in `chains`.
     async fn locator_all_bounding_boxes(

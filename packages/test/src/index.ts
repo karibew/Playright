@@ -1,5 +1,5 @@
 import type { APIRequest, PlayRightConfig, PlayRightUseOptions } from './types.ts';
-import { createStandaloneRequestContext } from './page.ts';
+import { createStandaloneRequestContext } from './apiRequest.ts';
 
 export const request: APIRequest = {
   newContext: createStandaloneRequestContext,

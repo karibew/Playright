@@ -4,6 +4,7 @@ pub mod config;
 pub mod flight_recorder;
 pub mod reaper;
 pub mod recorder;
+pub mod redact;
 pub mod remote;
 pub mod retention;
 pub mod rpc;

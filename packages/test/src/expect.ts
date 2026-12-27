@@ -2,11 +2,19 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import { STATUS_CODES } from 'node:http';
 import path from 'node:path';
-import { abortableDelay, isTestAbortedError, PlayRightRpcError, refreshPageUrls } from './ipc.ts';
-import { trackApiCall } from './apiCall.ts';
+import {
+  abortableDelay,
+  getPageUrlIpcCount,
+  hasPageUrlListeners,
+  isTestAbortedError,
+  PlayRightRpcError,
+  refreshPageUrls,
+} from './ipc.ts';
+import { hasActiveApiCallTracking, trackApiCall } from './apiCall.ts';
 import { parseAriaTemplate, unshiftAriaTemplate } from './ariaTemplate.ts';
 import { isLocatorLike, LocatorImpl, toStringMatcher } from './locator.ts';
-import { isPageLike, PageImpl } from './page.ts';
+import type { PageImpl } from './page.ts';
+import { isPageBrand, sanitizeForFilePath } from './utils.ts';
 import {
   formatAccessibilityFailure,
   formatPerformanceFailure,
@@ -1337,18 +1345,21 @@ function makePageAssertions(
 ): PageAssertions {
   const defaultTimeout = getActiveExpectContext()?.defaultExpectTimeout ?? 5000;
 
-  /** True when the assertion passed. */
-  const runAssert = async (assertion: unknown, timeout?: number): Promise<boolean> => {
+  /** True when the assertion passed, along with whether the reply already stamped `page_url`. */
+  const runAssert = async (
+    assertion: unknown,
+    timeout?: number
+  ): Promise<{ passed: boolean; hasPageUrl: boolean }> => {
     if (!soft) {
       clearTransientErrorMeta(getActiveExpectContext());
     }
     try {
-      await page.client.send(page.sessionId, 'assert_page', {
+      const resp = await page.client.send(page.sessionId, 'assert_page', {
         assertion,
         negate,
         timeout_ms: timeout ?? defaultTimeout,
       });
-      return true;
+      return { passed: true, hasPageUrl: Boolean(resp.page_url) };
     } catch (err) {
       if (isTestAbortedError(err)) throw err;
       try {
@@ -1356,7 +1367,7 @@ function makePageAssertions(
       } catch (recorded) {
         handleSoftOrThrow(recorded, soft);
       }
-      return false;
+      return { passed: false, hasPageUrl: false };
     }
   };
 
@@ -1439,11 +1450,11 @@ function makePageAssertions(
           ? new URL(urlOrRegExp, page.baseURL).toString()
           : urlOrRegExp;
       return (async () => {
-        const passed = await runAssert(
+        const { passed, hasPageUrl } = await runAssert(
           { assert: 'to_have_url', expected: toStringMatcher(resolved, true) },
           opts?.timeout
         );
-        if (passed && !negate) await syncPageUrl();
+        if (passed && !negate && !hasPageUrl) await syncPageUrl();
       })();
     },
     toHaveTitle: async (titleOrRegExp, opts) => {
@@ -1582,9 +1593,8 @@ async function runMatchScreenshot(
     // Playwright's default baseline for a named screenshot, kept by a migrated suite:
     // `<spec>-snapshots/<name>-<project>-<platform>.png` (read only, until PlayRight has its own).
     if (typeof nameOrOpts === 'string' && /\.png$/i.test(rawName)) {
-      const sanitize = (v: string) => v.replace(/[\x00-\x2C\x2E-\x2F\x3A-\x40\x5B-\x60\x7B-\x7F]+/g, '-');
-      const arg = rawName.replace(/\.png$/i, '').split('/').map(sanitize).join(path.sep);
-      const project = ctx?.testInfo.project?.name ? `-${sanitize(ctx.testInfo.project.name)}` : '';
+      const arg = rawName.replace(/\.png$/i, '').split('/').map(sanitizeForFilePath).join(path.sep);
+      const project = ctx?.testInfo.project?.name ? `-${sanitizeForFilePath(ctx.testInfo.project.name)}` : '';
       playwrightBaselinePath = path.join(specDir, `${specBase}-snapshots`, `${arg}${project}-${process.platform}.png`);
     }
   }
@@ -2458,19 +2468,44 @@ function makePollAssertions<T>(
     let attempt = 0;
     let lastErr: unknown;
     let lastVal: unknown;
+    let fnDidIpc = false;
+    const evaluateOnce = async (): Promise<void> => {
+      const val = await fn();
+      lastVal = val;
+      const assertions = makeValueAssertions(val, negate, false, true, customMatchers);
+      await op(assertions as unknown as Record<string, unknown>);
+    };
     while (true) {
-      try {
-        // The polled function may only read `page.url()`, which follows navigations through
-        // daemon replies: ask for them first.
+      // Only ping open pages when a previous iteration showed `fn()` does not issue IPCs of
+      // its own (e.g. `expect.poll(() => page.url())`); skip completely when no page is open.
+      if (attempt > 0 && !fnDidIpc && hasPageUrlListeners()) {
         await refreshPageUrls();
-        const val = await fn();
-        lastVal = val;
-        const assertions = makeValueAssertions(val, negate, false, true, customMatchers);
-        await op(assertions as unknown as Record<string, unknown>);
+      }
+      // Snapshot the IPC counter AFTER our own `refreshPageUrls()` ping so only IPCs made by
+      // `fn()` itself mark `fnDidIpc = true`.
+      const ipcBefore = getPageUrlIpcCount();
+      try {
+        await evaluateOnce();
         return;
       } catch (err) {
         if (isTestAbortedError(err)) throw err;
-        lastErr = err;
+        if (getPageUrlIpcCount() > ipcBefore) {
+          fnDidIpc = true;
+          lastErr = err;
+        } else if (attempt === 0 && hasPageUrlListeners()) {
+          // First sync failure without any IPC: refresh `page.url()` once immediately so a
+          // redirect that already happened before `expect.poll` does not pay an interval sleep.
+          try {
+            await refreshPageUrls();
+            await evaluateOnce();
+            return;
+          } catch (retryErr) {
+            if (isTestAbortedError(retryErr)) throw retryErr;
+            lastErr = retryErr;
+          }
+        } else {
+          lastErr = err;
+        }
       }
       if (Date.now() >= deadline) {
         if (ctx && !soft) {
@@ -2535,50 +2570,48 @@ const CUSTOM_MATCHERS = Symbol.for('playright.customMatchers');
 
 const identityColor = (str: string) => str;
 
-function makeMatcherUtils(): ExpectMatcherUtils {
-  return {
-    matcherHint(
-      matcherName: string,
-      received = 'received',
-      expected = 'expected',
-      options?: {
-        isNot?: boolean;
-        promise?: string;
-        secondArgument?: string;
-        comment?: string;
-      }
-    ): string {
-      const clean = matcherName.startsWith('.') ? matcherName.slice(1) : matcherName;
-      let hint = `expect(${received})`;
-      if (options?.promise) hint += `.${options.promise}`;
-      if (options?.isNot) hint += '.not';
-      hint += `.${clean}(`;
-      if (expected) {
-        hint += expected;
-        if (options?.secondArgument) hint += `, ${options.secondArgument}`;
-      }
-      hint += ')';
-      if (options?.comment) hint += ` // ${options.comment}`;
-      return hint;
-    },
-    printReceived: (object: unknown) => fmtValue(object),
-    printExpected: (value: unknown) => fmtValue(value),
-    stringify: (object: unknown) => fmtValue(object),
-    printDiffOrStringify: (
-      expected: unknown,
-      received: unknown,
-      expectedLabel = 'Expected',
-      receivedLabel = 'Received'
-    ) => `${expectedLabel}: ${fmtValue(expected)}\n${receivedLabel}: ${fmtValue(received)}`,
-    diff: (a: unknown, b: unknown) => `Expected: ${fmtValue(a)}\nReceived: ${fmtValue(b)}`,
-    pluralize: (word: string, count: number) => `${count} ${word}${count === 1 ? '' : 's'}`,
-    EXPECTED_COLOR: identityColor,
-    RECEIVED_COLOR: identityColor,
-    DIM_COLOR: identityColor,
-    INVERTED_COLOR: identityColor,
-    BOLD_WEIGHT: identityColor,
-  };
-}
+const SHARED_MATCHER_UTILS: ExpectMatcherUtils = {
+  matcherHint(
+    matcherName: string,
+    received = 'received',
+    expected = 'expected',
+    options?: {
+      isNot?: boolean;
+      promise?: string;
+      secondArgument?: string;
+      comment?: string;
+    }
+  ): string {
+    const clean = matcherName.startsWith('.') ? matcherName.slice(1) : matcherName;
+    let hint = `expect(${received})`;
+    if (options?.promise) hint += `.${options.promise}`;
+    if (options?.isNot) hint += '.not';
+    hint += `.${clean}(`;
+    if (expected) {
+      hint += expected;
+      if (options?.secondArgument) hint += `, ${options.secondArgument}`;
+    }
+    hint += ')';
+    if (options?.comment) hint += ` // ${options.comment}`;
+    return hint;
+  },
+  printReceived: (object: unknown) => fmtValue(object),
+  printExpected: (value: unknown) => fmtValue(value),
+  stringify: (object: unknown) => fmtValue(object),
+  printDiffOrStringify: (
+    expected: unknown,
+    received: unknown,
+    expectedLabel = 'Expected',
+    receivedLabel = 'Received'
+  ) => `${expectedLabel}: ${fmtValue(expected)}\n${receivedLabel}: ${fmtValue(received)}`,
+  diff: (a: unknown, b: unknown) => `Expected: ${fmtValue(a)}\nReceived: ${fmtValue(b)}`,
+  pluralize: (word: string, count: number) => `${count} ${word}${count === 1 ? '' : 's'}`,
+  EXPECTED_COLOR: identityColor,
+  RECEIVED_COLOR: identityColor,
+  DIM_COLOR: identityColor,
+  INVERTED_COLOR: identityColor,
+  BOLD_WEIGHT: identityColor,
+};
 
 function makeMatcherState(negate: boolean): ExpectMatcherState {
   return {
@@ -2588,7 +2621,7 @@ function makeMatcherState(negate: boolean): ExpectMatcherState {
     expand: true,
     equals: (a: unknown, b: unknown, _customTesters?: unknown[], strictCheck?: boolean) =>
       recursiveEquals(a, b, new Map(), !!strictCheck),
-    utils: makeMatcherUtils(),
+    utils: SHARED_MATCHER_UTILS,
   };
 }
 
@@ -2661,13 +2694,15 @@ function attachCustomMatchers<T extends object>(
  * timeout names the assertion it interrupted (`expect.toBeVisible`, `expect.not.toHaveText`).
  */
 function trackAssertions<T extends object>(target: T, name: string, locator?: LocatorImpl): T {
+  if (!hasActiveApiCallTracking()) return target;
+  const describe = locator ? () => locator.describe() : undefined;
   return new Proxy(target, {
     get(t, prop, receiver) {
       const value = Reflect.get(t, prop, receiver);
       if (typeof prop !== 'string') return value;
       if (typeof value === 'function') {
         return (...args: unknown[]) =>
-          trackApiCall(`${name}.${prop}`, locator ? () => locator.describe() : undefined, () =>
+          trackApiCall(`${name}.${prop}`, describe, () =>
             (value as (...a: unknown[]) => unknown).apply(t, args)
           );
       }
@@ -2738,9 +2773,9 @@ function expectImpl(
       message
     );
   }
-  if (isPageLike(actual)) {
+  if (isPageBrand(actual)) {
     return withMessage(
-      trackAssertions(makePageAssertions(actual, false, soft, customMatchers), 'expect'),
+      trackAssertions(makePageAssertions(actual as PageImpl, false, soft, customMatchers), 'expect'),
       message
     );
   }

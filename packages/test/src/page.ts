@@ -1,14 +1,39 @@
 import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
-import https from 'node:https';
 import path from 'node:path';
-import zlib from 'node:zlib';
+import {
+  APIRequestContextImpl,
+  contextCookieStore,
+  createStandaloneRequestContext,
+  jarCookieStore,
+  type APIRequestContextInit,
+  type RequestCookieStore,
+} from './apiRequest.ts';
 import { CDPSessionImpl } from './cdpSession.ts';
 import { ClockImpl } from './clock.ts';
 import { DownloadFeed } from './download.ts';
-import { CookieJar } from './cookieJar.ts';
 import { HarRecorder, HarRouter } from './har.ts';
 import { TracingImpl } from './tracing.ts';
+import {
+  globToRegex,
+  installSelectorShorthands,
+  isPageBrand,
+  matchesStringOrRegexUrl,
+  normalizeFnSource,
+  PAGE_BRAND,
+  PollingFeed,
+  SimpleEventEmitter,
+  type SelectorShorthandMethods,
+} from './utils.ts';
+export {
+  APIRequestContextImpl,
+  contextCookieStore,
+  createStandaloneRequestContext,
+  jarCookieStore,
+  PAGE_BRAND,
+  type APIRequestContextInit,
+  type RequestCookieStore,
+};
 import {
   containsJSHandle,
   dollarEvalOnHost,
@@ -55,10 +80,6 @@ import type {
   AddScriptTagOptions,
   AddStyleTagOptions,
   APIRequestContext,
-  APIRequestNewContextOptions,
-  APIRequestOptions,
-  APIResponse,
-  ClickOptions,
   Clock,
   Frame,
   AriaRole,
@@ -76,11 +97,9 @@ import type {
   EngineName,
   ExposeBindingOptions,
   FileChooser,
-  FilePayload,
   ForceTimeoutOptions,
   FrameLocator,
   Geolocation,
-  HoverOptions,
   JSHandle,
   Keyboard,
   LoadState,
@@ -89,7 +108,6 @@ import type {
   Mouse,
   Page,
   PdfOptions,
-  PressOptions,
   RecordHarOptions,
   Request,
   Response,
@@ -97,7 +115,6 @@ import type {
   RouteFromHAROptions,
   RouteFulfillOptions,
   ScreenshotOptions,
-  SelectOptionInput,
   BinaryBuffer,
   StorageState,
   StorageStateOptions,
@@ -228,51 +245,9 @@ interface InterceptPayload {
   post_data?: string | null;
 }
 
-function globToRegex(glob: string): RegExp {
-  let out = '';
-  for (let i = 0; i < glob.length; i++) {
-    const ch = glob[i];
-    if (ch === '*' && glob[i + 1] === '*') {
-      if (glob[i + 2] === '/') {
-        out += '(?:.*/)?';
-        i += 2;
-      } else {
-        out += '.*';
-        i++;
-      }
-    } else if (ch === '*') {
-      out += '[^/]*';
-    } else if (ch === '?') {
-      out += '.';
-    } else if ('/.+^$()[]{}|\\'.includes(ch)) {
-      out += '\\' + ch;
-    } else {
-      out += ch;
-    }
-  }
-  return new RegExp(`^${out}$`);
-}
-
 function matchesUrlPattern(url: string, pattern: UrlMatcher): boolean {
   if (typeof pattern === 'function') return safeUrlPredicate(url, pattern);
-  if (pattern instanceof RegExp) {
-    pattern.lastIndex = 0;
-    return pattern.test(url);
-  }
-  if (!pattern.includes('*') && !pattern.includes('?')) {
-    return url.includes(pattern);
-  }
-  const rx = globToRegex(pattern);
-  if (rx.test(url)) return true;
-  if (pattern.startsWith('/')) {
-    try {
-      const parsed = new URL(url);
-      return rx.test(`${parsed.pathname}${parsed.search}`);
-    } catch {
-      return false;
-    }
-  }
-  return false;
+  return matchesStringOrRegexUrl(url, pattern);
 }
 
 /** A RegExp or a predicate intercepts everything; the handler chain filters in JS. */
@@ -292,27 +267,6 @@ function toCdpFetchPattern(pattern: UrlMatcher): string {
 function sameUrlMatcher(a: UrlMatcher, b: UrlMatcher): boolean {
   if (a instanceof RegExp && b instanceof RegExp) return a.source === b.source && a.flags === b.flags;
   return a === b;
-}
-
-function normalizeFnSource(raw: string): string {
-  const trimmed = raw.trim();
-  if (
-    /^(?:async\s+)?[A-Za-z_$][\w$]*\s*=>/.test(trimmed) ||
-    /^(?:async\s*)?\([^)]*\)\s*=>/.test(trimmed) ||
-    /^(?:async\s+)?function\b/.test(trimmed) ||
-    /^\(/.test(trimmed)
-  ) {
-    return trimmed;
-  }
-  if (/^async\b/.test(trimmed)) {
-    const rest = trimmed.slice('async'.length).trimStart();
-    if (/^[A-Za-z_$][\w$]*\s*\(/.test(rest) || rest.startsWith('(')) {
-      return `async function ${rest}`;
-    }
-  } else if (/^[A-Za-z_$][\w$]*\s*\(/.test(trimmed)) {
-    return `function ${trimmed}`;
-  }
-  return trimmed;
 }
 
 async function resolveInitScriptSource<Arg = unknown>(
@@ -338,8 +292,6 @@ async function resolveInitScriptSource<Arg = unknown>(
   }
   throw new Error('addInitScript requires a function, string, or { path | content }');
 }
-
-export const PAGE_BRAND = Symbol.for('playright.PageImpl');
 
 function isNavInterruptedError(err: unknown): boolean {
   if (!(err instanceof Error)) return false;
@@ -373,12 +325,7 @@ export class JSHandleImpl<T = unknown> extends RemoteJSHandleImpl<T> {
 }
 
 export function isPageLike(val: unknown): val is PageImpl {
-  return (
-    val instanceof PageImpl ||
-    (typeof val === 'object' &&
-      val !== null &&
-      (val as Record<symbol, unknown>)[PAGE_BRAND] === true)
-  );
+  return val instanceof PageImpl || isPageBrand(val);
 }
 
 export class DialogImpl implements Dialog {
@@ -594,8 +541,7 @@ class WorkerImpl implements Worker {
   private readonly defaultTimeout: () => number;
   private readonly onListen?: () => void;
   private closed = false;
-  private listeners: Map<string, Array<(...args: any[]) => unknown>> = new Map();
-  private onceListeners: Map<string, Array<(...args: any[]) => unknown>> = new Map();
+  private readonly emitter = new SimpleEventEmitter();
 
   constructor(
     client: DaemonSocketClient,
@@ -614,11 +560,7 @@ class WorkerImpl implements Worker {
   }
 
   hasCloseListeners(): boolean {
-    return (
-      !this.closed &&
-      ((this.listeners.get('close')?.length ?? 0) > 0 ||
-        (this.onceListeners.get('close')?.length ?? 0) > 0)
-    );
+    return !this.closed && this.emitter.hasListeners('close');
   }
 
   url(): string {
@@ -670,9 +612,7 @@ class WorkerImpl implements Worker {
   on(event: 'close', listener: (worker: Worker) => void | Promise<void>): this;
   on(event: string, listener: (...args: unknown[]) => void): this;
   on(event: string, listener: (...args: any[]) => unknown): this {
-    const list = this.listeners.get(event) ?? [];
-    list.push(listener);
-    this.listeners.set(event, list);
+    this.emitter.addEventListener(event, listener, false);
     if (event === 'close' && !this.closed) this.onListen?.();
     return this;
   }
@@ -680,9 +620,7 @@ class WorkerImpl implements Worker {
   once(event: 'close', listener: (worker: Worker) => void | Promise<void>): this;
   once(event: string, listener: (...args: unknown[]) => void): this;
   once(event: string, listener: (...args: any[]) => unknown): this {
-    const list = this.onceListeners.get(event) ?? [];
-    list.push(listener);
-    this.onceListeners.set(event, list);
+    this.emitter.addEventListener(event, listener, true);
     if (event === 'close' && !this.closed) this.onListen?.();
     return this;
   }
@@ -690,20 +628,7 @@ class WorkerImpl implements Worker {
   off(event: 'close', listener: (worker: Worker) => void | Promise<void>): this;
   off(event: string, listener: (...args: unknown[]) => void): this;
   off(event: string, listener: (...args: any[]) => unknown): this {
-    const list = this.listeners.get(event);
-    if (list) {
-      this.listeners.set(
-        event,
-        list.filter((fn) => fn !== listener)
-      );
-    }
-    const onceList = this.onceListeners.get(event);
-    if (onceList) {
-      this.onceListeners.set(
-        event,
-        onceList.filter((fn) => fn !== listener)
-      );
-    }
+    this.emitter.removeEventListener(event, listener);
     return this;
   }
 
@@ -766,16 +691,7 @@ class WorkerImpl implements Worker {
   markClosed(): void {
     if (this.closed) return;
     this.closed = true;
-    const onceFns = [...(this.onceListeners.get('close') ?? [])];
-    if (onceFns.length > 0) this.onceListeners.delete('close');
-    const persistentFns = [...(this.listeners.get('close') ?? [])];
-    for (const fn of [...onceFns, ...persistentFns]) {
-      try {
-        fn(this);
-      } catch {
-        // Ignore listener error
-      }
-    }
+    this.emitter.emitEvent('close', [this]);
   }
 }
 
@@ -944,22 +860,21 @@ export class PageImpl implements Page {
   private wsRouteManager: WsRouteManager | null = null;
   private wsRouteInstalled = false;
   private bindingLoopActive = false;
-  private workerClient: DaemonSocketClient | null = null;
   private knownWorkers: Map<string, WorkerImpl> = new Map();
-  private workerTimer: ReturnType<typeof setInterval> | null = null;
-  private workerFlushing = false;
+  private workersQueried = false;
+  private readonly workerFeed: PollingFeed;
   private readonly openerPage: PageImpl | null = null;
   private popupClient: DaemonSocketClient | null = null;
   private popupLoopActive = false;
   private popupWaiters: Array<(page: Page) => void> = [];
-  private listeners: Map<string, Array<(...args: any[]) => unknown>> = new Map();
-  private onceListeners: Map<string, Array<(...args: any[]) => unknown>> = new Map();
+  private readonly emitter = new SimpleEventEmitter();
   private locatorHandlers: LocatorHandlerEntry[] = [];
   private activeLocatorHandlerEntry: LocatorHandlerEntry | null = null;
   private lastWaitResponseSeq = 0;
   private lastWaitRequestSeq = 0;
   private claimedResponseSeqs = new Set<number>();
   private claimedRequestSeqs = new Set<number>();
+  private cachedRootLocator: LocatorImpl | null = null;
 
   /** The size the engine emulates, kept in sync by `setViewportSize`. */
   private viewport: ViewportSize | null = null;
@@ -999,6 +914,62 @@ export class PageImpl implements Page {
     this.openerPage = options.opener ?? null;
     this.viewport = viewportOf(options.viewport);
     this.videoImpl = options.videoPath ? new VideoImpl(options.videoPath) : null;
+    this.workerFeed = new PollingFeed({
+      socketPath,
+      isClosed: () => this.closed,
+      onPoll: async (feed) => {
+        const resp = await feed.send(this.sessionId, 'list_workers');
+        this.reconcileWorkers(resp.data?.payload);
+      },
+      onStateChange: () => this.syncSessionHook(),
+    });
+    this.consoleFeed = new PollingFeed({
+      socketPath,
+      isClosed: () => this.closed,
+      onStart: async (feed, fromStart) => {
+        if (fromStart) return;
+        const list = await this.readConsole(feed);
+        for (const ev of list) this.consoleSeq = Math.max(this.consoleSeq, ev.seq);
+      },
+      onPoll: (feed) => this.deliverConsole(feed),
+      onStateChange: () => this.syncSessionHook(),
+    });
+    this.networkFeed = new PollingFeed({
+      socketPath,
+      isClosed: () => this.closed,
+      onStart: async (feed, fromStart) => {
+        if (fromStart) return;
+        const list = await this.readNetwork(feed, this.networkSeq);
+        for (const ev of list) this.networkSeq = Math.max(this.networkSeq, ev.seq);
+      },
+      onPoll: (feed) => this.deliverNetwork(feed),
+      onStateChange: () => this.syncSessionHook(),
+    });
+    this.frameFeed = new PollingFeed({
+      socketPath,
+      isClosed: () => this.closed,
+      onStart: async (feed, fromStart) => {
+        if (fromStart) return;
+        const list = await this.readFrameEvents(feed, this.frameSeq);
+        const tree = this.frameTreeOf();
+        for (const ev of list) {
+          this.frameSeq = Math.max(this.frameSeq, ev.seq);
+          tree.applyEvent(ev.kind);
+        }
+        // Seed from daemon snapshot via the dedicated feed socket (never `this.client`,
+        // whose `before` hook awaits `frameFeed.waitReady()` and would deadlock) so frames
+        // attached before any ring eviction are present when `framedetached` arrives.
+        const snapResp = await feed
+          .send(this.sessionId, 'list_frames', {}, { privileged: true })
+          .catch(() => null);
+        const snap = snapResp?.data?.payload;
+        if (Array.isArray(snap) && snap.length > 0) {
+          tree.applySnapshot(snap as DaemonFrameSnapshot[]);
+        }
+      },
+      onPoll: (feed) => this.deliverFrames(feed),
+      onStateChange: () => this.syncSessionHook(),
+    });
     // Like Playwright, `page.url()` follows navigations the page makes on its own (a redirect
     // after an async request, the History API), not only those of our commands.
     onPageUrl(sessionId, {
@@ -1248,17 +1219,29 @@ export class PageImpl implements Page {
   }
 
   /**
-   * After a navigation, so that the synchronous `frames()` / `frame()` / `mainFrame()` read the
-   * new document. Bounded: a page held by a dialog must not hold the navigation.
+   * After a navigation, refresh the frame tree (for synchronous `frames()` / `frame()` /
+   * `mainFrame()`) and lazily sync workers/service workers only when consumers exist.
+   * Bounded so a page held by a dialog cannot stall navigation.
    */
   private async refreshFramesAfterNavigation(): Promise<void> {
-    const refresh = this.frameTreeOf().refresh().catch(() => {});
-    const workers = this.syncWorkers().catch(() => {});
-    const sw = this.browserContext?.syncServiceWorkers().catch(() => {}) ?? Promise.resolve();
-    await Promise.race([
-      Promise.all([refresh, workers, sw]),
-      new Promise<void>((r) => setTimeout(r, 300)),
-    ]);
+    const tasks: Array<Promise<void>> = [this.frameTreeOf().refresh().catch(() => {})];
+    if (this.hasWorkerListeners() || this.knownWorkers.size > 0 || this.workersQueried) {
+      tasks.push(this.syncWorkers().catch(() => {}));
+    }
+    if (this.browserContext?.hasServiceWorkerInterest()) {
+      tasks.push(this.browserContext.syncServiceWorkers().catch(() => {}));
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        Promise.all(tasks),
+        new Promise<void>((r) => {
+          timer = setTimeout(r, 300);
+        }),
+      ]);
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
   }
 
   /** The main frame; its URL and title come from the last frame snapshot. */
@@ -1299,11 +1282,7 @@ export class PageImpl implements Page {
   }
 
   private hasFileChooserConsumers(): boolean {
-    return (
-      (this.listeners.get('filechooser')?.length ?? 0) > 0 ||
-      (this.onceListeners.get('filechooser')?.length ?? 0) > 0 ||
-      this.fileChooserWaiters.length > 0
-    );
+    return this.emitter.hasListeners('filechooser') || this.fileChooserWaiters.length > 0;
   }
 
   private ensureFileChooserLoop(): Promise<void> {
@@ -1379,18 +1358,7 @@ export class PageImpl implements Page {
             // Handled inside waitForEvent fail()
           }
         }
-        const onceFns = [...(this.onceListeners.get('filechooser') ?? [])];
-        if (onceFns.length > 0) {
-          this.onceListeners.delete('filechooser');
-        }
-        const persistentFns = [...(this.listeners.get('filechooser') ?? [])];
-        for (const fn of [...onceFns, ...persistentFns]) {
-          try {
-            await Promise.resolve(fn(fileChooser));
-          } catch {
-            // Avoid wedging loop if user listener throws
-          }
-        }
+        await this.emitter.emitEventAsync('filechooser', [fileChooser]);
         if (!this.hasFileChooserConsumers()) {
           this.stopFileChooserLoop();
           break;
@@ -1426,10 +1394,7 @@ export class PageImpl implements Page {
   }
 
   private hasWorkerListeners(): boolean {
-    if (
-      (this.listeners.get('worker')?.length ?? 0) > 0 ||
-      (this.onceListeners.get('worker')?.length ?? 0) > 0
-    ) {
+    if (this.emitter.hasListeners('worker')) {
       return true;
     }
     for (const w of this.knownWorkers.values()) {
@@ -1439,53 +1404,26 @@ export class PageImpl implements Page {
   }
 
   private ensureWorkerFeed(): void {
-    if (this.workerClient || this.closed) return;
-    this.workerClient = new DaemonSocketClient(this.socketPath);
-    this.syncSessionHook();
-    this.workerTimer = setInterval(() => {
-      if (!this.workerFlushing) void this.flushWorkers();
-    }, 100);
-    (this.workerTimer as { unref?: () => void }).unref?.();
-    void this.flushWorkers();
+    this.workerFeed.ensure(true);
   }
 
   private stopWorkerFeed(): void {
-    if (this.workerTimer) {
-      clearInterval(this.workerTimer);
-      this.workerTimer = null;
-    }
-    const c = this.workerClient;
-    this.workerClient = null;
-    c?.close();
-    this.syncSessionHook();
+    this.workerFeed.stop();
   }
 
   private async syncWorkers(): Promise<void> {
     if (this.closed) return;
-    const sock = this.workerClient ?? new DaemonSocketClient(this.socketPath);
-    const ephemeral = sock !== this.workerClient;
+    const sock = this.workerFeed.client ?? this.client;
     try {
       const resp = await sock.send(this.sessionId, 'list_workers');
       this.reconcileWorkers(resp.data?.payload);
     } catch {
       // Best-effort worker sync
-    } finally {
-      if (ephemeral) sock.close();
     }
   }
 
-  private async flushWorkers(): Promise<void> {
-    const feed = this.workerClient;
-    if (!feed || this.closed || this.workerFlushing) return;
-    this.workerFlushing = true;
-    try {
-      const resp = await feed.send(this.sessionId, 'list_workers');
-      this.reconcileWorkers(resp.data?.payload);
-    } catch {
-      // Best-effort worker sync
-    } finally {
-      this.workerFlushing = false;
-    }
+  private flushWorkers(): Promise<void> {
+    return this.workerFeed.flush();
   }
 
   private reconcileWorkers(raw: unknown): void {
@@ -1540,6 +1478,7 @@ export class PageImpl implements Page {
   }
 
   workers(): Worker[] {
+    this.workersQueried = true;
     if (!this.closed) {
       void this.syncWorkers();
     }
@@ -1562,8 +1501,7 @@ export class PageImpl implements Page {
 
   private hasPopupConsumers(): boolean {
     return (
-      (this.listeners.get('popup')?.length ?? 0) > 0 ||
-      (this.onceListeners.get('popup')?.length ?? 0) > 0 ||
+      this.emitter.hasListeners('popup') ||
       this.popupWaiters.length > 0 ||
       this.browserContext.hasPageWaiters()
     );
@@ -1616,11 +1554,7 @@ export class PageImpl implements Page {
   }
 
   private hasDialogConsumers(): boolean {
-    return (
-      (this.listeners.get('dialog')?.length ?? 0) > 0 ||
-      (this.onceListeners.get('dialog')?.length ?? 0) > 0 ||
-      this.dialogWaiters.length > 0
-    );
+    return this.emitter.hasListeners('dialog') || this.dialogWaiters.length > 0;
   }
 
   private ensureDialogLoop(): Promise<void> {
@@ -1676,18 +1610,7 @@ export class PageImpl implements Page {
         for (const waiter of waiters) {
           waiter(dialog);
         }
-        const onceFns = [...(this.onceListeners.get('dialog') ?? [])];
-        if (onceFns.length > 0) {
-          this.onceListeners.delete('dialog');
-        }
-        const persistentFns = [...(this.listeners.get('dialog') ?? [])];
-        for (const fn of [...onceFns, ...persistentFns]) {
-          try {
-            await Promise.resolve(fn(dialog));
-          } catch {
-            // Avoid wedging browser modal if user listener throws
-          }
-        }
+        await this.emitter.emitEventAsync('dialog', [dialog]);
         await dialog.waitSettled();
         if (!hadWaiter && !dialog.isHandled()) {
           try {
@@ -1715,30 +1638,18 @@ export class PageImpl implements Page {
   // The daemon already records what the page logs. Listeners are fed from that record: after
   // every command of this page (so a check written on the next line sees what the command
   // produced) and on a short timer for what the page logs on its own.
-  private consoleClient: DaemonSocketClient | null = null;
+  private readonly consoleFeed: PollingFeed;
   private consoleSeq = 0;
-  private consoleReady: Promise<void> = Promise.resolve();
-  private consolePump: Promise<void> = Promise.resolve();
-  private consoleTimer: ReturnType<typeof setInterval> | null = null;
-  private consoleFlushing = false;
   // --- page.on('request' | 'response' | 'requestfinished' | 'requestfailed') ------------
-  private networkClient: DaemonSocketClient | null = null;
+  private readonly networkFeed: PollingFeed;
   private networkSeq = 0;
-  private networkReady: Promise<void> = Promise.resolve();
-  private networkPump: Promise<void> = Promise.resolve();
-  private networkTimer: ReturnType<typeof setInterval> | null = null;
-  private networkFlushing = false;
   // --- page.on('frameattached' | 'framenavigated' | 'framedetached') --------------------
-  private frameClient: DaemonSocketClient | null = null;
+  private readonly frameFeed: PollingFeed;
   private frameSeq = 0;
-  private frameReady: Promise<void> = Promise.resolve();
-  private framePump: Promise<void> = Promise.resolve();
-  private frameTimer: ReturnType<typeof setInterval> | null = null;
-  private frameFlushing = false;
   private downloadFeed: DownloadFeed | null = null;
 
   private hasDownloadConsumers(): boolean {
-    return (this.listeners.get('download')?.length ?? 0) + (this.onceListeners.get('download')?.length ?? 0) > 0;
+    return this.emitter.hasListeners('download');
   }
 
   private ensureDownloadFeed(): void {
@@ -1786,67 +1697,35 @@ export class PageImpl implements Page {
   }
 
   private syncSessionHook(): void {
-    const hasConsole = this.consoleClient !== null;
-    const hasNetwork = this.networkClient !== null;
-    const hasWorkers = this.workerClient !== null;
-    const hasFrames = this.frameClient !== null;
+    const hasConsole = this.consoleFeed.active;
+    const hasNetwork = this.networkFeed.active;
+    const hasWorkers = this.workerFeed.active;
+    const hasFrames = this.frameFeed.active;
     if (!hasConsole && !hasNetwork && !hasWorkers && !hasFrames) {
       this.client.setSessionHook(this.sessionId, null);
       return;
     }
     this.client.setSessionHook(this.sessionId, {
       before: async () => {
-        if (this.consoleClient) await this.consoleReady;
-        if (this.networkClient) await this.networkReady;
-        if (this.frameClient) await this.frameReady;
+        if (this.consoleFeed.active) await this.consoleFeed.waitReady();
+        if (this.networkFeed.active) await this.networkFeed.waitReady();
+        if (this.frameFeed.active) await this.frameFeed.waitReady();
       },
       after: async () => {
-        if (this.consoleClient) await this.flushConsole();
-        if (this.networkClient) await this.flushNetwork();
-        if (this.workerClient) await this.flushWorkers();
-        if (this.frameClient) await this.flushFrames();
+        if (this.consoleFeed.active) await this.consoleFeed.flush();
+        if (this.networkFeed.active) await this.networkFeed.flush();
+        if (this.workerFeed.active) await this.workerFeed.flush();
+        if (this.frameFeed.active) await this.frameFeed.flush();
       },
     });
   }
 
   private ensureConsoleFeed(fromStart = false): void {
-    if (this.consoleClient || this.closed) return;
-    const feed = new DaemonSocketClient(this.socketPath);
-    this.consoleClient = feed;
-    // Only what is logged from now on is delivered, unless `fromStart` (a brand-new child page
-    // whose context already had listeners before it opened).
-    this.consoleReady = fromStart
-      ? Promise.resolve()
-      : this.readConsole(feed)
-          .then((list) => {
-            for (const ev of list) this.consoleSeq = Math.max(this.consoleSeq, ev.seq);
-          })
-          .catch(() => undefined);
-    this.syncSessionHook();
-    this.consoleTimer = setInterval(() => {
-      // Never queue a read behind one that is still running.
-      if (!this.consoleFlushing) void this.flushConsole();
-    }, 100);
-    (this.consoleTimer as { unref?: () => void }).unref?.();
-    if (fromStart) {
-      void this.flushConsole();
-    }
+    this.consoleFeed.ensure(fromStart);
   }
 
   private flushConsole(): Promise<void> {
-    const run = async () => {
-      const feed = this.consoleClient;
-      if (!feed || this.closed) return;
-      this.consoleFlushing = true;
-      try {
-        await this.consoleReady;
-        await this.deliverConsole(feed);
-      } finally {
-        this.consoleFlushing = false;
-      }
-    };
-    this.consolePump = this.consolePump.then(run, run).catch(() => undefined);
-    return this.consolePump;
+    return this.consoleFeed.flush();
   }
 
   private async deliverConsole(feed: DaemonSocketClient): Promise<void> {
@@ -1891,18 +1770,11 @@ export class PageImpl implements Page {
   }
 
   private hasConsoleListeners(): boolean {
-    return ['console', 'pageerror'].some(
-      (e) => (this.listeners.get(e)?.length ?? 0) > 0 || (this.onceListeners.get(e)?.length ?? 0) > 0
-    );
+    return this.emitter.hasAnyListeners(['console', 'pageerror']);
   }
 
   private stopConsoleFeed(): void {
-    if (this.consoleTimer) clearInterval(this.consoleTimer);
-    this.consoleTimer = null;
-    const feed = this.consoleClient;
-    this.consoleClient = null;
-    this.syncSessionHook();
-    feed?.close();
+    this.consoleFeed.stop();
   }
 
   private async readNetwork(
@@ -1929,40 +1801,11 @@ export class PageImpl implements Page {
   }
 
   private ensureNetworkFeed(fromStart = false): void {
-    if (this.networkClient || this.closed) return;
-    const feed = new DaemonSocketClient(this.socketPath);
-    this.networkClient = feed;
-    this.networkReady = fromStart
-      ? Promise.resolve()
-      : this.readNetwork(feed, this.networkSeq)
-          .then((list) => {
-            for (const ev of list) this.networkSeq = Math.max(this.networkSeq, ev.seq);
-          })
-          .catch(() => undefined);
-    this.syncSessionHook();
-    this.networkTimer = setInterval(() => {
-      if (!this.networkFlushing) void this.flushNetwork();
-    }, 100);
-    (this.networkTimer as { unref?: () => void }).unref?.();
-    if (fromStart) {
-      void this.flushNetwork();
-    }
+    this.networkFeed.ensure(fromStart);
   }
 
   private flushNetwork(): Promise<void> {
-    const run = async () => {
-      const feed = this.networkClient;
-      if (!feed || this.closed) return;
-      this.networkFlushing = true;
-      try {
-        await this.networkReady;
-        await this.deliverNetwork(feed);
-      } finally {
-        this.networkFlushing = false;
-      }
-    };
-    this.networkPump = this.networkPump.then(run, run).catch(() => undefined);
-    return this.networkPump;
+    return this.networkFeed.flush();
   }
 
   private async deliverNetwork(feed: DaemonSocketClient): Promise<void> {
@@ -1986,12 +1829,14 @@ export class PageImpl implements Page {
         const method = String(k.method ?? 'GET');
         const reqHeaders = headerRecord(k.request_headers);
         const errorText = String(k.error_text ?? 'failed');
+        const resourceType =
+          typeof k.resource_type === 'string' && k.resource_type ? k.resource_type : 'fetch';
         const reqObj = makeRequest({
           url: () => reqUrl,
           method: () => method,
           headers: () => reqHeaders,
           postData: () => (typeof k.post_data === 'string' ? k.post_data : null),
-          resourceType: () => 'fetch',
+          resourceType: () => resourceType,
           response: async () => null,
           failure: () => ({ errorText }),
         });
@@ -2001,18 +1846,16 @@ export class PageImpl implements Page {
   }
 
   private hasNetworkListeners(): boolean {
-    return ['request', 'response', 'requestfinished', 'requestfailed'].some(
-      (e) => (this.listeners.get(e)?.length ?? 0) > 0 || (this.onceListeners.get(e)?.length ?? 0) > 0
-    );
+    return this.emitter.hasAnyListeners([
+      'request',
+      'response',
+      'requestfinished',
+      'requestfailed',
+    ]);
   }
 
   private stopNetworkFeed(): void {
-    if (this.networkTimer) clearInterval(this.networkTimer);
-    this.networkTimer = null;
-    const feed = this.networkClient;
-    this.networkClient = null;
-    this.syncSessionHook();
-    feed?.close();
+    this.networkFeed.stop();
   }
 
   private async readFrameEvents(
@@ -2033,54 +1876,11 @@ export class PageImpl implements Page {
   }
 
   private ensureFrameFeed(fromStart = false): void {
-    if (this.frameClient || this.closed) return;
-    const feed = new DaemonSocketClient(this.socketPath);
-    this.frameClient = feed;
-    this.frameReady = fromStart
-      ? Promise.resolve()
-      : this.readFrameEvents(feed, this.frameSeq)
-          .then(async (list) => {
-            const tree = this.frameTreeOf();
-            for (const ev of list) {
-              this.frameSeq = Math.max(this.frameSeq, ev.seq);
-              tree.applyEvent(ev.kind);
-            }
-            // Seed from daemon snapshot via the dedicated feed socket (never `this.client`,
-            // whose `before` hook awaits `this.frameReady` and would deadlock) so frames
-            // attached before any ring eviction are present when `framedetached` arrives.
-            const snapResp = await feed
-              .send(this.sessionId, 'list_frames', {}, { privileged: true })
-              .catch(() => null);
-            const snap = snapResp?.data?.payload;
-            if (Array.isArray(snap) && snap.length > 0) {
-              tree.applySnapshot(snap as DaemonFrameSnapshot[]);
-            }
-          })
-          .catch(() => undefined);
-    this.syncSessionHook();
-    this.frameTimer = setInterval(() => {
-      if (!this.frameFlushing) void this.flushFrames();
-    }, 100);
-    (this.frameTimer as { unref?: () => void }).unref?.();
-    if (fromStart) {
-      void this.flushFrames();
-    }
+    this.frameFeed.ensure(fromStart);
   }
 
   private flushFrames(): Promise<void> {
-    const run = async () => {
-      const feed = this.frameClient;
-      if (!feed || this.closed) return;
-      this.frameFlushing = true;
-      try {
-        await this.frameReady;
-        await this.deliverFrames(feed);
-      } finally {
-        this.frameFlushing = false;
-      }
-    };
-    this.framePump = this.framePump.then(run, run).catch(() => undefined);
-    return this.framePump;
+    return this.frameFeed.flush();
   }
 
   private async deliverFrames(feed: DaemonSocketClient): Promise<void> {
@@ -2097,53 +1897,38 @@ export class PageImpl implements Page {
   }
 
   private hasFrameListeners(): boolean {
-    return ['frameattached', 'framenavigated', 'framedetached'].some(
-      (e) => (this.listeners.get(e)?.length ?? 0) > 0 || (this.onceListeners.get(e)?.length ?? 0) > 0
-    );
+    return this.emitter.hasAnyListeners([
+      'frameattached',
+      'framenavigated',
+      'framedetached',
+    ]);
   }
 
   private stopFrameFeed(): void {
-    if (this.frameTimer) clearInterval(this.frameTimer);
-    this.frameTimer = null;
-    const feed = this.frameClient;
-    this.frameClient = null;
-    this.syncSessionHook();
-    feed?.close();
+    this.frameFeed.stop();
   }
 
   private emit(event: string, ...args: unknown[]): void {
-    const onceFns = [...(this.onceListeners.get(event) ?? [])];
-    if (onceFns.length > 0) {
-      this.onceListeners.delete(event);
-      if ((event === 'console' || event === 'pageerror') && !this.hasConsoleListeners()) {
+    this.emitter.emitEvent(event, args, (ev) => {
+      if ((ev === 'console' || ev === 'pageerror') && !this.hasConsoleListeners()) {
         this.stopConsoleFeed();
       }
       if (
-        (event === 'request' ||
-          event === 'response' ||
-          event === 'requestfinished' ||
-          event === 'requestfailed') &&
+        (ev === 'request' ||
+          ev === 'response' ||
+          ev === 'requestfinished' ||
+          ev === 'requestfailed') &&
         !this.hasNetworkListeners()
       ) {
         this.stopNetworkFeed();
       }
       if (
-        (event === 'frameattached' ||
-          event === 'framenavigated' ||
-          event === 'framedetached') &&
+        (ev === 'frameattached' || ev === 'framenavigated' || ev === 'framedetached') &&
         !this.hasFrameListeners()
       ) {
         this.stopFrameFeed();
       }
-    }
-    const persistentFns = [...(this.listeners.get(event) ?? [])];
-    for (const fn of [...onceFns, ...persistentFns]) {
-      try {
-        fn(...args);
-      } catch {
-        // Listener error ignored
-      }
-    }
+    });
   }
 
   private async syncTelemetryWatermark(): Promise<void> {
@@ -2243,104 +2028,6 @@ export class PageImpl implements Page {
     if (!this.baseURL) return target;
     if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(target)) return target;
     return new URL(target, this.baseURL).toString();
-  }
-
-  private targetLocator(selector: string, options?: { strict?: boolean }): Locator {
-    const loc = this.locator(selector);
-    return options?.strict ? loc : loc.first();
-  }
-
-  /** Shorthand for `page.locator(selector).fill(value)` (non-strict by default, matching Playwright). */
-  async fill(selector: string, value: string, options?: ForceTimeoutOptions & { strict?: boolean }): Promise<void> {
-    await this.targetLocator(selector, options).fill(value, options);
-  }
-
-  async click(selector: string, options?: ClickOptions & { strict?: boolean }): Promise<void> {
-    await this.targetLocator(selector, options).click(options);
-  }
-
-  async dblclick(selector: string, options?: ClickOptions & { strict?: boolean }): Promise<void> {
-    await this.targetLocator(selector, options).dblclick(options);
-  }
-
-  async focus(selector: string, options?: TimeoutOption & { strict?: boolean }): Promise<void> {
-    await this.targetLocator(selector, options).focus(options);
-  }
-
-  async hover(selector: string, options?: HoverOptions & { strict?: boolean }): Promise<void> {
-    await this.targetLocator(selector, options).hover(options);
-  }
-
-  async press(selector: string, key: string, options?: PressOptions & { strict?: boolean }): Promise<void> {
-    await this.targetLocator(selector, options).press(key, options);
-  }
-
-  async check(selector: string, options?: ForceTimeoutOptions & { strict?: boolean }): Promise<void> {
-    await this.targetLocator(selector, options).check(options);
-  }
-
-  async uncheck(selector: string, options?: ForceTimeoutOptions & { strict?: boolean }): Promise<void> {
-    await this.targetLocator(selector, options).uncheck(options);
-  }
-
-  async selectOption(
-    selector: string,
-    values: string | string[] | SelectOptionInput | SelectOptionInput[] | null,
-    options?: TimeoutOption & { strict?: boolean }
-  ): Promise<string[]> {
-    return this.targetLocator(selector, options).selectOption(values === null ? [] : values, options);
-  }
-
-  async setInputFiles(
-    selector: string,
-    files: string | string[] | FilePayload | FilePayload[],
-    options?: TimeoutOption & { strict?: boolean }
-  ): Promise<void> {
-    await this.targetLocator(selector, options).setInputFiles(files, options);
-  }
-
-  async textContent(selector: string, options?: TimeoutOption & { strict?: boolean }): Promise<string | null> {
-    return this.targetLocator(selector, options).textContent(options);
-  }
-
-  async innerText(selector: string, options?: TimeoutOption & { strict?: boolean }): Promise<string> {
-    return this.targetLocator(selector, options).innerText(options);
-  }
-
-  async innerHTML(selector: string, options?: TimeoutOption & { strict?: boolean }): Promise<string> {
-    return this.targetLocator(selector, options).innerHTML(options);
-  }
-
-  async getAttribute(selector: string, name: string, options?: TimeoutOption & { strict?: boolean }): Promise<string | null> {
-    return this.targetLocator(selector, options).getAttribute(name, options);
-  }
-
-  async inputValue(selector: string, options?: TimeoutOption & { strict?: boolean }): Promise<string> {
-    return this.targetLocator(selector, options).inputValue(options);
-  }
-
-  async isVisible(selector: string, options?: TimeoutOption & { strict?: boolean }): Promise<boolean> {
-    return this.targetLocator(selector, options).isVisible(options);
-  }
-
-  async isHidden(selector: string, options?: TimeoutOption & { strict?: boolean }): Promise<boolean> {
-    return this.targetLocator(selector, options).isHidden(options);
-  }
-
-  async isEnabled(selector: string, options?: TimeoutOption & { strict?: boolean }): Promise<boolean> {
-    return this.targetLocator(selector, options).isEnabled(options);
-  }
-
-  async isDisabled(selector: string, options?: TimeoutOption & { strict?: boolean }): Promise<boolean> {
-    return this.targetLocator(selector, options).isDisabled(options);
-  }
-
-  async isChecked(selector: string, options?: TimeoutOption & { strict?: boolean }): Promise<boolean> {
-    return this.targetLocator(selector, options).isChecked(options);
-  }
-
-  async isEditable(selector: string, options?: TimeoutOption & { strict?: boolean }): Promise<boolean> {
-    return this.targetLocator(selector, options).isEditable(options);
   }
 
   /**
@@ -2494,26 +2181,25 @@ export class PageImpl implements Page {
           ? `(${fn})(${serializeEvaluateArg(arg)})`
           : fn;
     const expression = wrapBox
-      ? `(async () => { const __v = await (${rawExpr}); return __v === undefined ? { __pr_undef: 1 } : { __pr_val: __v }; })()`
+      ? `(async () => { const __v = await (${rawExpr}); const __u = typeof location === 'object' && location ? location.href : ''; return __v === undefined ? { __pr_undef: 1, __pr_url: __u } : { __pr_val: __v, __pr_url: __u }; })()`
       : rawExpr;
+    const urlBefore = this.currentUrl;
     const resp = await this.client.send(this.sessionId, 'eval', { expression });
-    try {
-      const uResp = await this.client.send(this.sessionId, 'locator_query', {
-        query: { query: 'page_url' },
-      });
-      if (uResp.data?.payload) {
-        this.currentUrl = String(uResp.data.payload);
-      }
-    } catch {
-      // Best-effort URL sync after evaluate
-    }
     const rawPayload = resp.data?.payload;
     if (wrapBox && rawPayload && typeof rawPayload === 'object') {
-      if ('__pr_undef' in (rawPayload as Record<string, unknown>)) {
+      const box = rawPayload as { __pr_undef?: number; __pr_val?: R; __pr_url?: string };
+      if (
+        typeof box.__pr_url === 'string' &&
+        box.__pr_url &&
+        (box.__pr_url !== urlBefore || this.currentUrl === urlBefore)
+      ) {
+        this.currentUrl = box.__pr_url;
+      }
+      if ('__pr_undef' in box) {
         return undefined as R;
       }
-      if ('__pr_val' in (rawPayload as Record<string, unknown>)) {
-        return (rawPayload as { __pr_val: R }).__pr_val;
+      if ('__pr_val' in box) {
+        return box.__pr_val as R;
       }
     }
     return rawPayload as R;
@@ -2596,10 +2282,24 @@ export class PageImpl implements Page {
           ? `(${pageFunction})(${serializeEvaluateArg(arg)})`
           : pageFunction;
 
-    const expression = `(async () => {
-  const __v = await (
+    const buildExpression = (waitMs?: number) => {
+      const awaitExpr =
+        waitMs !== undefined
+          ? `await new Promise((__res, __rej) => {
+    let __settled = false;
+    const __t = setTimeout(() => { if (!__settled) { __settled = true; __res({ __pr_timeout: true }); } }, ${waitMs});
+    Promise.resolve().then(() => (
 ${rawExpr}
-  );
+    )).then(
+      (__val) => { if (!__settled) { __settled = true; clearTimeout(__t); __res({ __pr_ok: true, __pr_v: __val }); } },
+      (__err) => { if (!__settled) { __settled = true; clearTimeout(__t); __rej(__err); } }
+    );
+  })`
+          : `{ __pr_ok: true, __pr_v: await (\n${rawExpr}\n  ) }`;
+      return `(async () => {
+  const __r = ${awaitExpr};
+  if (__r && __r.__pr_timeout) return { __pr_timeout: true };
+  const __v = __r.__pr_v;
   if (!__v) return { __pr_done: false };
   try {
     const __s = JSON.stringify(__v);
@@ -2609,6 +2309,7 @@ ${rawExpr}
     return { __pr_done: true, __pr_unserializable: true };
   }
 })()`;
+    };
 
     await this.waitDialogReady();
 
@@ -2622,15 +2323,24 @@ ${rawExpr}
         break;
       }
 
+      const clampedRemaining = remaining !== undefined ? Math.max(1, Math.ceil(remaining)) : undefined;
       try {
         const resp = await this.client.send(this.sessionId, 'eval', {
-          expression,
-          ...(remaining !== undefined ? { timeout_ms: Math.max(1, Math.ceil(remaining)) } : {}),
+          expression: buildExpression(clampedRemaining),
+          ...(clampedRemaining !== undefined ? { timeout_ms: clampedRemaining } : {}),
         });
         const payload = resp.data?.payload as
-          | { __pr_done?: boolean; __pr_val?: Awaited<R>; __pr_unserializable?: boolean }
+          | {
+              __pr_done?: boolean;
+              __pr_timeout?: boolean;
+              __pr_val?: Awaited<R>;
+              __pr_unserializable?: boolean;
+            }
           | null
           | undefined;
+        if (payload && typeof payload === 'object' && payload.__pr_timeout) {
+          break;
+        }
         if (payload && typeof payload === 'object' && payload.__pr_done) {
           return new JSHandleImpl<Awaited<R>>(
             this,
@@ -2644,6 +2354,15 @@ ${rawExpr}
         }
         if (isTestAbortedError(err)) {
           throw err;
+        }
+        if (
+          hasTimeout &&
+          err instanceof Error &&
+          err.message.includes('Completion handler for function call is no longer reachable')
+        ) {
+          const left = deadline - Date.now();
+          if (left > 0) await abortableDelay(left);
+          break;
         }
         if (
           hasTimeout &&
@@ -3478,13 +3197,15 @@ ${rawExpr}
     const text = async () => Buffer.from(await body()).toString('utf8');
     const resHeaders = headerRecord(kind.response_headers);
     const method = String(kind.method ?? 'GET');
+    const resourceType =
+      typeof kind.resource_type === 'string' && kind.resource_type ? kind.resource_type : 'fetch';
     let resObj: Response;
     const request = makeRequest({
       url: () => reqUrl,
       method: () => method,
       headers: () => headerRecord(kind.request_headers),
       postData: () => (typeof kind.post_data === 'string' ? kind.post_data : null),
-      resourceType: () => 'fetch',
+      resourceType: () => resourceType,
       response: async () => resObj,
     });
     resObj = {
@@ -3630,7 +3351,7 @@ ${rawExpr}
   }
 
   async flushNetworkNow(): Promise<void> {
-    if (this.networkClient && !this.closed) {
+    if (this.networkFeed.active && !this.closed) {
       await this.flushNetwork();
     }
   }
@@ -4188,7 +3909,7 @@ ${rawExpr}
   async flushTelemetryForTrace(): Promise<void> {
     if (this.closed) return;
     await this.flushNetworkNow().catch(() => undefined);
-    if (this.consoleClient) {
+    if (this.consoleFeed.active) {
       await this.flushConsole().catch(() => undefined);
     }
   }
@@ -4250,9 +3971,7 @@ ${rawExpr}
   on(event: 'framedetached', listener: (frame: Frame) => void | Promise<void>): void;
   on(event: string, listener: (...args: unknown[]) => void): void;
   on(event: string, listener: (...args: any[]) => unknown): void {
-    const list = this.listeners.get(event) ?? [];
-    list.push(listener);
-    this.listeners.set(event, list);
+    this.emitter.addEventListener(event, listener, false);
     if (event === 'dialog') {
       void this.ensureDialogLoop();
     } else if (event === 'filechooser') {
@@ -4297,9 +4016,7 @@ ${rawExpr}
   once(event: 'framedetached', listener: (frame: Frame) => void | Promise<void>): void;
   once(event: string, listener: (...args: unknown[]) => void): void;
   once(event: string, listener: (...args: any[]) => unknown): void {
-    const list = this.onceListeners.get(event) ?? [];
-    list.push(listener);
-    this.onceListeners.set(event, list);
+    this.emitter.addEventListener(event, listener, true);
     if (event === 'dialog') {
       void this.ensureDialogLoop();
     } else if (event === 'filechooser') {
@@ -4344,20 +4061,7 @@ ${rawExpr}
   off(event: 'framedetached', listener: (frame: Frame) => void | Promise<void>): void;
   off(event: string, listener: (...args: unknown[]) => void): void;
   off(event: string, listener: (...args: any[]) => unknown): void {
-    const list = this.listeners.get(event);
-    if (list) {
-      this.listeners.set(
-        event,
-        list.filter((fn) => fn !== listener)
-      );
-    }
-    const onceList = this.onceListeners.get(event);
-    if (onceList) {
-      this.onceListeners.set(
-        event,
-        onceList.filter((fn) => fn !== listener)
-      );
-    }
+    this.emitter.removeEventListener(event, listener);
     if ((event === 'console' || event === 'pageerror') && !this.hasConsoleListeners()) {
       this.stopConsoleFeed();
     }
@@ -4445,20 +4149,12 @@ ${rawExpr}
   }
 
   removeAllListeners(event?: string): void {
-    const events =
-      event !== undefined
-        ? [event]
-        : Array.from(new Set([...this.listeners.keys(), ...this.onceListeners.keys()]));
+    const events = event !== undefined ? [event] : this.emitter.eventNames();
     for (const ev of events) {
-      const fns = [
-        ...(this.listeners.get(ev) ?? []),
-        ...(this.onceListeners.get(ev) ?? []),
-      ];
-      for (const fn of fns) {
+      for (const fn of this.emitter.listenersFor(ev)) {
         this.off(ev, fn);
       }
-      this.listeners.delete(ev);
-      this.onceListeners.delete(ev);
+      this.emitter.removeAllEventListeners(ev);
     }
   }
 
@@ -4631,9 +4327,7 @@ ${rawExpr}
     listener: (...args: any[]) => unknown,
     fromStart = false
   ): void {
-    const list = this.listeners.get(event) ?? [];
-    list.push(listener);
-    this.listeners.set(event, list);
+    this.emitter.addEventListener(event, listener, false);
     if (event === 'dialog') {
       void this.ensureDialogLoop();
     } else if (event === 'popup') {
@@ -4768,7 +4462,7 @@ ${rawExpr}
   };
 
   private rootLocator(): LocatorImpl {
-    return new LocatorImpl(
+    return (this.cachedRootLocator ??= new LocatorImpl(
       this.client,
       this.sessionId,
       [],
@@ -4782,7 +4476,7 @@ ${rawExpr}
       this.handleHost(),
       this,
       () => this.hasExplicitActionTimeout()
-    );
+    ));
   }
 
   frameLocator(selector: string): FrameLocator {
@@ -4830,6 +4524,8 @@ ${rawExpr}
   }
 }
 
+export interface PageImpl extends SelectorShorthandMethods {}
+
 const FORWARDED_PAGE_EVENTS = new Set([
   'console',
   'pageerror',
@@ -4846,8 +4542,7 @@ export class BrowserContextImpl implements BrowserContext {
   private primaryPage: PageImpl;
   private openPages: PageImpl[];
   private recordedVideos: VideoImpl[] = [];
-  private listeners: Map<string, Array<(...args: any[]) => unknown>> = new Map();
-  private onceListeners: Map<string, Array<(...args: any[]) => unknown>> = new Map();
+  private readonly emitter = new SimpleEventEmitter();
   private pageForwarders: Map<PageImpl, Map<string, (...args: any[]) => unknown>> = new Map();
   /** `browser.newContext()`: the leased page is handed out by the first `newPage()`. */
   private primaryDeferred = false;
@@ -4955,10 +4650,9 @@ export class BrowserContextImpl implements BrowserContext {
   }
   private closeHook: (() => Promise<void>) | null = null;
   private closed = false;
-  private serviceWorkerClient: DaemonSocketClient | null = null;
   private knownServiceWorkers: Map<string, WorkerImpl> = new Map();
-  private serviceWorkerTimer: ReturnType<typeof setInterval> | null = null;
-  private serviceWorkerFlushing = false;
+  private serviceWorkersQueried = false;
+  private readonly serviceWorkerFeed: PollingFeed;
 
   routeEntries(): RouteEntry[] {
     return this.contextRoutes;
@@ -5064,6 +4758,14 @@ export class BrowserContextImpl implements BrowserContext {
     if (page.initOptions.navigationTimeout !== undefined) {
       this.defaultNavigationTimeoutOverride = page.initOptions.navigationTimeout;
     }
+    this.serviceWorkerFeed = new PollingFeed({
+      socketPath: page.socketPath,
+      isClosed: () => this.closed || this.primaryPage.isClosed(),
+      onPoll: async (feed) => {
+        const resp = await feed.send(this.primaryPage.sessionId, 'list_service_workers');
+        this.reconcileServiceWorkers(resp.data?.payload);
+      },
+    });
     page.setBrowserContext(this);
   }
 
@@ -5122,10 +4824,7 @@ export class BrowserContextImpl implements BrowserContext {
   }
 
   private hasListeners(event: string): boolean {
-    return (
-      (this.listeners.get(event)?.length ?? 0) > 0 ||
-      (this.onceListeners.get(event)?.length ?? 0) > 0
-    );
+    return this.emitter.hasListeners(event);
   }
 
   private activePages(): PageImpl[] {
@@ -5181,39 +4880,19 @@ export class BrowserContextImpl implements BrowserContext {
   }
 
   private emit(event: string, ...args: unknown[]): void {
-    const onceFns = [...(this.onceListeners.get(event) ?? [])];
-    if (onceFns.length > 0) {
-      this.onceListeners.delete(event);
-      if (FORWARDED_PAGE_EVENTS.has(event) && !this.hasListeners(event)) {
-        this.detachForwarderFromAllPages(event);
+    this.emitter.emitEvent(event, args, (ev) => {
+      if (FORWARDED_PAGE_EVENTS.has(ev) && !this.hasListeners(ev)) {
+        this.detachForwarderFromAllPages(ev);
       }
-    }
-    const persistentFns = [...(this.listeners.get(event) ?? [])];
-    for (const fn of [...onceFns, ...persistentFns]) {
-      try {
-        fn(...args);
-      } catch {
-        // Listener error ignored
-      }
-    }
+    });
   }
 
   private async emitAsync(event: string, ...args: unknown[]): Promise<void> {
-    const onceFns = [...(this.onceListeners.get(event) ?? [])];
-    if (onceFns.length > 0) {
-      this.onceListeners.delete(event);
-      if (FORWARDED_PAGE_EVENTS.has(event) && !this.hasListeners(event)) {
-        this.detachForwarderFromAllPages(event);
+    await this.emitter.emitEventAsync(event, args, (ev) => {
+      if (FORWARDED_PAGE_EVENTS.has(ev) && !this.hasListeners(ev)) {
+        this.detachForwarderFromAllPages(ev);
       }
-    }
-    const persistentFns = [...(this.listeners.get(event) ?? [])];
-    for (const fn of [...onceFns, ...persistentFns]) {
-      try {
-        await Promise.resolve(fn(...args));
-      } catch {
-        // Listener error ignored
-      }
-    }
+    });
   }
 
   hasPageWaiters(): boolean {
@@ -5257,7 +4936,16 @@ export class BrowserContextImpl implements BrowserContext {
     return this.activePages();
   }
 
+  hasServiceWorkerInterest(): boolean {
+    return (
+      this.hasListeners('serviceworker') ||
+      this.knownServiceWorkers.size > 0 ||
+      this.serviceWorkersQueried
+    );
+  }
+
   serviceWorkers(): Worker[] {
+    this.serviceWorkersQueried = true;
     if (!this.closed) {
       void this.syncServiceWorkers();
     }
@@ -5265,51 +4953,26 @@ export class BrowserContextImpl implements BrowserContext {
   }
 
   private ensureServiceWorkerFeed(): void {
-    if (this.serviceWorkerClient || this.closed) return;
-    this.serviceWorkerClient = new DaemonSocketClient(this.primaryPage.socketPath);
-    this.serviceWorkerTimer = setInterval(() => {
-      if (!this.serviceWorkerFlushing) void this.flushServiceWorkers();
-    }, 100);
-    (this.serviceWorkerTimer as { unref?: () => void }).unref?.();
-    void this.flushServiceWorkers();
+    this.serviceWorkerFeed.ensure(true);
   }
 
   private stopServiceWorkerFeed(): void {
-    if (this.serviceWorkerTimer) {
-      clearInterval(this.serviceWorkerTimer);
-      this.serviceWorkerTimer = null;
-    }
-    const c = this.serviceWorkerClient;
-    this.serviceWorkerClient = null;
-    c?.close();
+    this.serviceWorkerFeed.stop();
   }
 
   async syncServiceWorkers(): Promise<void> {
     if (this.closed || this.primaryPage.isClosed()) return;
-    const sock = this.serviceWorkerClient ?? new DaemonSocketClient(this.primaryPage.socketPath);
-    const ephemeral = sock !== this.serviceWorkerClient;
+    const sock = this.serviceWorkerFeed.client ?? this.primaryPage.client;
     try {
       const resp = await sock.send(this.primaryPage.sessionId, 'list_service_workers');
       this.reconcileServiceWorkers(resp.data?.payload);
     } catch {
       // Best-effort service worker sync
-    } finally {
-      if (ephemeral) sock.close();
     }
   }
 
-  private async flushServiceWorkers(): Promise<void> {
-    const feed = this.serviceWorkerClient;
-    if (!feed || this.closed || this.primaryPage.isClosed() || this.serviceWorkerFlushing) return;
-    this.serviceWorkerFlushing = true;
-    try {
-      const resp = await feed.send(this.primaryPage.sessionId, 'list_service_workers');
-      this.reconcileServiceWorkers(resp.data?.payload);
-    } catch {
-      // Best-effort service worker sync
-    } finally {
-      this.serviceWorkerFlushing = false;
-    }
+  private flushServiceWorkers(): Promise<void> {
+    return this.serviceWorkerFeed.flush();
   }
 
   private reconcileServiceWorkers(raw: unknown): void {
@@ -5354,9 +5017,7 @@ export class BrowserContextImpl implements BrowserContext {
   on(event: 'requestfailed', listener: (request: Request) => void | Promise<void>): this;
   on(event: string, listener: (...args: unknown[]) => void): this;
   on(event: string, listener: (...args: any[]) => unknown): this {
-    const list = this.listeners.get(event) ?? [];
-    list.push(listener);
-    this.listeners.set(event, list);
+    this.emitter.addEventListener(event, listener, false);
     if (event === 'page') {
       for (const p of this.activePages()) {
         p.ensurePopupLoop();
@@ -5383,9 +5044,7 @@ export class BrowserContextImpl implements BrowserContext {
   once(event: 'requestfailed', listener: (request: Request) => void | Promise<void>): this;
   once(event: string, listener: (...args: unknown[]) => void): this;
   once(event: string, listener: (...args: any[]) => unknown): this {
-    const list = this.onceListeners.get(event) ?? [];
-    list.push(listener);
-    this.onceListeners.set(event, list);
+    this.emitter.addEventListener(event, listener, true);
     if (event === 'page') {
       for (const p of this.activePages()) {
         p.ensurePopupLoop();
@@ -5412,20 +5071,7 @@ export class BrowserContextImpl implements BrowserContext {
   off(event: 'requestfailed', listener: (request: Request) => void | Promise<void>): this;
   off(event: string, listener: (...args: unknown[]) => void): this;
   off(event: string, listener: (...args: any[]) => unknown): this {
-    const list = this.listeners.get(event);
-    if (list) {
-      this.listeners.set(
-        event,
-        list.filter((fn) => fn !== listener)
-      );
-    }
-    const onceList = this.onceListeners.get(event);
-    if (onceList) {
-      this.onceListeners.set(
-        event,
-        onceList.filter((fn) => fn !== listener)
-      );
-    }
+    this.emitter.removeEventListener(event, listener);
     if (event === 'serviceworker' && !this.hasListeners('serviceworker')) {
       this.stopServiceWorkerFeed();
     }
@@ -5467,15 +5113,13 @@ export class BrowserContextImpl implements BrowserContext {
 
   removeAllListeners(event?: string): this {
     if (event === undefined) {
-      this.listeners.clear();
-      this.onceListeners.clear();
+      this.emitter.clearAll();
       this.stopServiceWorkerFeed();
       for (const forwarded of FORWARDED_PAGE_EVENTS) {
         this.detachForwarderFromAllPages(forwarded);
       }
     } else {
-      this.listeners.delete(event);
-      this.onceListeners.delete(event);
+      this.emitter.removeAllEventListeners(event);
       if (event === 'serviceworker') {
         this.stopServiceWorkerFeed();
       }
@@ -5787,15 +5431,12 @@ export class BrowserContextImpl implements BrowserContext {
       await hook();
     }
     this.emit('close', this);
-    this.listeners.clear();
-    this.onceListeners.clear();
+    this.emitter.clearAll();
     if (harFlushError !== null) {
       throw harFlushError;
     }
   }
 }
-
-const REDIRECT_STATUSES = [301, 302, 303, 307, 308];
 
 function safeUrlPredicate(url: string, predicate: (url: URL) => boolean): boolean {
   try {
@@ -5805,421 +5446,7 @@ function safeUrlPredicate(url: string, predicate: (url: URL) => boolean): boolea
   }
 }
 
-function removeHeader(headers: Record<string, string>, name: string): void {
-  for (const k of Object.keys(headers)) if (k.toLowerCase() === name.toLowerCase()) delete headers[k];
-}
-
-/** Every `Set-Cookie` of a response (one per header line). */
-function setCookieValues(headers: Headers): string[] {
-  const h = headers as Headers & { getSetCookie?: () => string[] };
-  if (typeof h.getSetCookie === 'function') return h.getSetCookie();
-  const single = headers.get('set-cookie');
-  return single ? [single] : [];
-}
-
-/** Where an API request context reads and stores cookies. */
-export interface RequestCookieStore {
-  headerFor(url: string): Promise<string | undefined>;
-  store(url: string, setCookies: string[]): Promise<void>;
-  storageState(options?: { indexedDB?: boolean }): Promise<StorageState>;
-}
-
-/** A standalone jar (`request` fixture, `playwright.request.newContext`). */
-export function jarCookieStore(jar: CookieJar): RequestCookieStore {
-  return {
-    headerFor: async (url) => jar.headerFor(url),
-    store: async (url, setCookies) => jar.storeFromResponse(url, setCookies),
-    storageState: async () => ({ cookies: jar.all(), origins: [] }),
-  };
-}
-
-/** The browser context's own cookies (`context.request`, `page.request`), as in Playwright. */
-export function contextCookieStore(context: BrowserContextImpl): RequestCookieStore {
-  return {
-    headerFor: async (url) => {
-      const cookies = await context.cookies(url);
-      return cookies.length ? cookies.map((c) => `${c.name}=${c.value}`).join('; ') : undefined;
-    },
-    store: async (url, setCookies) => {
-      if (setCookies.length === 0) return;
-      // Expired cookies included: handed to the browser, they delete its copy (as Playwright).
-      const parsed = CookieJar.parseSetCookies(url, setCookies);
-      if (parsed.length) await context.addCookies(parsed as AddCookieInput[]);
-    },
-    storageState: (opts) => context.storageState(opts),
-  };
-}
-
-export interface APIRequestContextInit {
-  baseURL?: string;
-  extraHTTPHeaders?: Record<string, string>;
-  ignoreHTTPSErrors?: boolean;
-  cookies?: RequestCookieStore;
-  /** Default timeout of each request, in ms (0: none). */
-  timeout?: number;
-}
-
-export class APIRequestContextImpl implements APIRequestContext {
-  private baseURL?: string;
-  private extraHeaders: Record<string, string>;
-  private ignoreHTTPSErrors: boolean;
-  private cookieStore: RequestCookieStore;
-  private timeout: number;
-  private disposed: string | null = null;
-
-  constructor(baseURLOrInit?: string | APIRequestContextInit, extraHeaders?: Record<string, string>) {
-    const init: APIRequestContextInit =
-      typeof baseURLOrInit === 'object' && baseURLOrInit !== null
-        ? baseURLOrInit
-        : { baseURL: baseURLOrInit, extraHTTPHeaders: extraHeaders };
-    this.baseURL = init.baseURL;
-    this.extraHeaders = init.extraHTTPHeaders ?? {};
-    this.ignoreHTTPSErrors = !!init.ignoreHTTPSErrors;
-    this.cookieStore = init.cookies ?? jarCookieStore(new CookieJar());
-    // Playwright's default: 30 s per request (0 disables it).
-    this.timeout = init.timeout ?? 30_000;
-  }
-
-  async get(url: string, options?: APIRequestOptions): Promise<APIResponse> {
-    return this.fetch(url, { ...options, method: 'GET' });
-  }
-
-  async head(url: string, options?: APIRequestOptions): Promise<APIResponse> {
-    return this.fetch(url, { ...options, method: 'HEAD' });
-  }
-
-  async post(url: string, options?: APIRequestOptions): Promise<APIResponse> {
-    return this.fetch(url, { ...options, method: 'POST' });
-  }
-
-  async put(url: string, options?: APIRequestOptions): Promise<APIResponse> {
-    return this.fetch(url, { ...options, method: 'PUT' });
-  }
-
-  async patch(url: string, options?: APIRequestOptions): Promise<APIResponse> {
-    return this.fetch(url, { ...options, method: 'PATCH' });
-  }
-
-  async delete(url: string, options?: APIRequestOptions): Promise<APIResponse> {
-    return this.fetch(url, { ...options, method: 'DELETE' });
-  }
-
-  async storageState(options?: StorageStateOptions): Promise<StorageState> {
-    if (this.disposed !== null) {
-      throw new Error(`apiRequestContext.storageState: ${this.disposed}`);
-    }
-    const state = await this.cookieStore.storageState(
-      options?.indexedDB !== undefined ? { indexedDB: options.indexedDB } : undefined
-    );
-    if (options?.path) {
-      await fs.mkdir(path.dirname(options.path), { recursive: true });
-      await fs.writeFile(options.path, JSON.stringify(state, null, 2), { mode: 0o600 });
-      try {
-        await fs.chmod(options.path, 0o600);
-      } catch {
-        // Best-effort on platforms/filesystems without POSIX chmod.
-      }
-    }
-    return state;
-  }
-
-  async dispose(options?: { reason?: string }): Promise<void> {
-    this.disposed = options?.reason ?? 'Request context disposed.';
-  }
-
-  setExtraHTTPHeaders(headers: Record<string, string>): void {
-    this.extraHeaders = { ...headers };
-  }
-
-  async fetch(
-    urlOrRequest: string | { url(): string; method(): string; headers(): Record<string, string>; postData(): string | null },
-    options?: APIRequestOptions & { method?: string }
-  ): Promise<APIResponse> {
-    if (this.disposed !== null) {
-      throw new Error(`apiRequestContext.fetch: ${this.disposed}`);
-    }
-    let url: string;
-    let inherited: { method?: string; headers?: Record<string, string>; data?: string } = {};
-    if (typeof urlOrRequest === 'string') {
-      url = urlOrRequest;
-    } else {
-      url = urlOrRequest.url();
-      inherited = {
-        method: urlOrRequest.method(),
-        headers: urlOrRequest.headers(),
-        data: urlOrRequest.postData() ?? undefined,
-      };
-    }
-    const resolved = this.baseURL ? new URL(url, this.baseURL).toString() : url;
-    const u = new URL(resolved);
-    if (options?.params) {
-      const params =
-        options.params instanceof URLSearchParams
-          ? [...options.params.entries()]
-          : typeof options.params === 'string'
-            ? [...new URLSearchParams(options.params).entries()]
-            : Object.entries(options.params);
-      for (const [k, v] of params) u.searchParams.append(k, String(v));
-    }
-    // Header names are case-insensitive: a later source replaces an earlier one, as in Playwright.
-    const headers: Record<string, string> = {};
-    const setHeader = (name: string, value: string) => {
-      removeHeader(headers, name);
-      headers[name] = value;
-    };
-    for (const source of [this.extraHeaders, inherited.headers ?? {}, options?.headers ?? {}]) {
-      for (const [k, v] of Object.entries(source)) setHeader(k, String(v));
-    }
-    const hasHeader = (name: string) => Object.keys(headers).some((k) => k.toLowerCase() === name);
-    let body: string | Uint8Array | FormData | undefined = inherited.data;
-    if (options?.data !== undefined) {
-      if (typeof options.data === 'string') {
-        body = options.data;
-      } else if (options.data instanceof Uint8Array) {
-        body = options.data;
-      } else {
-        body = JSON.stringify(options.data);
-        if (!hasHeader('content-type')) headers['content-type'] = 'application/json';
-      }
-    } else if (options?.form !== undefined) {
-      const form = options.form instanceof FormData ? options.form : null;
-      if (form) {
-        body = new URLSearchParams(
-          [...form.entries()].map(([k, v]) => [k, String(v)] as [string, string])
-        ).toString();
-      } else {
-        body = new URLSearchParams(
-          Object.entries(options.form as Record<string, string | number | boolean>).map(
-            ([k, v]) => [k, String(v)] as [string, string]
-          )
-        ).toString();
-      }
-      if (!hasHeader('content-type')) headers['content-type'] = 'application/x-www-form-urlencoded';
-    } else if (options?.multipart instanceof FormData) {
-      body = options.multipart;
-    } else if (options?.multipart !== undefined) {
-      const fd = new FormData();
-      for (const [k, v] of Object.entries(options.multipart)) {
-        if (v && typeof v === 'object' && 'buffer' in v) {
-          const file = v as { name: string; mimeType?: string; buffer: Uint8Array };
-          fd.append(k, new Blob([file.buffer], { type: file.mimeType ?? 'application/octet-stream' }), file.name);
-        } else {
-          fd.append(k, String(v));
-        }
-      }
-      body = fd;
-    }
-    const method = (options?.method ?? inherited.method ?? 'GET').toUpperCase();
-    // Redirects are followed here, one hop at a time, so that cookies set on the way are kept
-    // and sent, as Playwright's request context does. `maxRedirects: 0` returns the 3xx
-    // response itself; `N` follows at most N redirects and throws beyond (default 20).
-    const limit = options?.maxRedirects ?? 20;
-    const timeout = options?.timeout ?? this.timeout;
-    const signal = timeout > 0 ? AbortSignal.timeout(timeout) : undefined;
-    let target = u.toString();
-    let currentMethod = method;
-    let payload = body;
-    let res: globalThis.Response;
-    for (let hops = 0; ; hops++) {
-      const hopHeaders = { ...headers };
-      const cookieHeader = await this.cookieStore.headerFor(target);
-      if (cookieHeader && !Object.keys(hopHeaders).some((k) => k.toLowerCase() === 'cookie')) {
-        hopHeaders.cookie = cookieHeader;
-      }
-      try {
-        if (this.ignoreHTTPSErrors && target.startsWith('https:')) {
-          res = await insecureHttpsFetch(
-            target,
-            currentMethod,
-            hopHeaders,
-            currentMethod === 'GET' || currentMethod === 'HEAD' ? undefined : payload,
-            signal
-          );
-        } else {
-          res = await globalThis.fetch(target, {
-            redirect: 'manual',
-            method: currentMethod,
-            headers: hopHeaders,
-            body: currentMethod === 'GET' || currentMethod === 'HEAD' ? undefined : payload,
-            signal,
-          });
-        }
-      } catch (err) {
-        if (signal?.aborted) throw new Error(`Request timed out after ${timeout}ms`);
-        throw err;
-      }
-      await this.cookieStore.store(target, setCookieValues(res.headers));
-      const location = res.headers.get('location');
-      if (limit === 0 || !REDIRECT_STATUSES.includes(res.status) || !location) break;
-      if (hops >= limit) {
-        await res.body?.cancel();
-        throw new Error(`Max redirect count of ${limit} exceeded`);
-      }
-      await res.body?.cancel();
-      const next = new URL(location, target);
-      // The cookies of the next hop come from the jar; credentials do not go to another origin.
-      removeHeader(headers, 'cookie');
-      if (next.origin !== new URL(target).origin) {
-        removeHeader(headers, 'authorization');
-        removeHeader(headers, 'proxy-authorization');
-      }
-      target = next.toString();
-      // As Playwright: 301/302 after a POST, and 303 after anything but GET/HEAD, continue as
-      // GET without a body or its content headers.
-      if (
-        ((res.status === 301 || res.status === 302) && currentMethod === 'POST') ||
-        (res.status === 303 && currentMethod !== 'GET' && currentMethod !== 'HEAD')
-      ) {
-        currentMethod = 'GET';
-        payload = undefined;
-        for (const h of ['content-encoding', 'content-language', 'content-length', 'content-location', 'content-type']) {
-          removeHeader(headers, h);
-        }
-      }
-    }
-    const bodyBytes = Buffer.from(await res.arrayBuffer());
-    const hdrObj: Record<string, string> = {};
-    const hdrArray: Array<{ name: string; value: string }> = [];
-    res.headers.forEach((val, key) => {
-      if (key.toLowerCase() === 'set-cookie') return;
-      hdrObj[key] = val;
-      hdrArray.push({ name: key, value: val });
-    });
-    const setCookies = setCookieValues(res.headers);
-    if (setCookies.length) {
-      hdrObj['set-cookie'] = setCookies.join('\n');
-      for (const v of setCookies) hdrArray.push({ name: 'Set-Cookie', value: v });
-    }
-    const finalUrl = target;
-    const status = res.status;
-    const statusText = res.statusText;
-    const response: APIResponse = {
-      // Playwright's channel-owner tag, which `expect(...).toBeOK()` checks.
-      ...({ _apiName: 'APIResponse' } as object),
-      status: () => status,
-      statusText: () => statusText,
-      ok: () => status >= 200 && status <= 299,
-      url: () => finalUrl,
-      headers: () => ({ ...hdrObj }),
-      headersArray: () => hdrArray.map((h) => ({ ...h })),
-      headerValue: async (name: string) => {
-        const lower = name.toLowerCase();
-        const values = hdrArray.filter((h) => h.name.toLowerCase() === lower).map((h) => h.value);
-        return values.length ? values.join(lower === 'set-cookie' ? '\n' : ', ') : null;
-      },
-      headerValues: async (name: string) => {
-        const lower = name.toLowerCase();
-        return hdrArray.filter((h) => h.name.toLowerCase() === lower).map((h) => h.value);
-      },
-      body: async () => Buffer.from(bodyBytes),
-      text: async () => bodyBytes.toString('utf8'),
-      json: async () => JSON.parse(bodyBytes.toString('utf8')),
-      dispose: async () => {},
-    };
-    if (options?.failOnStatusCode && (status < 200 || status >= 400)) {
-      let text = bodyBytes.toString('utf8');
-      if (text.length > 1000) text = text.substring(0, 997) + '...';
-      throw new Error(`${status} ${statusText}${text ? `\nResponse text:\n${text}` : ''}`);
-    }
-    return response;
-  }
-}
-
-async function insecureHttpsFetch(
-  url: string,
-  method: string,
-  headers: Record<string, string>,
-  body: string | Uint8Array | FormData | undefined,
-  signal?: AbortSignal
-): Promise<globalThis.Response> {
-  const reqHeaders: Record<string, string> = { ...headers };
-  let bodyBuf: Buffer | undefined;
-  if (body instanceof FormData) {
-    const tmp = new globalThis.Response(body);
-    const ct = tmp.headers.get('content-type');
-    if (ct && !Object.keys(reqHeaders).some((k) => k.toLowerCase() === 'content-type')) {
-      reqHeaders['content-type'] = ct;
-    }
-    bodyBuf = Buffer.from(await tmp.arrayBuffer());
-  } else if (typeof body === 'string') {
-    bodyBuf = Buffer.from(body, 'utf8');
-  } else if (body instanceof Uint8Array) {
-    bodyBuf = Buffer.from(body.buffer, body.byteOffset, body.byteLength);
-  }
-  return new Promise<globalThis.Response>((resolve, reject) => {
-    const req = https.request(
-      url,
-      { method, headers: reqHeaders, rejectUnauthorized: false, signal },
-      (res) => {
-        const chunks: Buffer[] = [];
-        res.on('data', (c: Buffer) => chunks.push(c));
-        res.on('end', () => {
-          const hdrs = new Headers();
-          for (const [k, v] of Object.entries(res.headers)) {
-            if (v === undefined) continue;
-            if (Array.isArray(v)) {
-              for (const item of v) hdrs.append(k, item);
-            } else {
-              hdrs.append(k, v);
-            }
-          }
-          const status = res.statusCode ?? 200;
-          let raw: Buffer = Buffer.concat(chunks);
-          // 204/205/304 responses cannot carry a body in the Fetch Response constructor.
-          if (status === 204 || status === 205 || status === 304) {
-            resolve(
-              new globalThis.Response(null, {
-                status,
-                statusText: res.statusMessage ?? '',
-                headers: hdrs,
-              })
-            );
-            return;
-          }
-          const encHeader = res.headers['content-encoding'];
-          if (encHeader && raw.length > 0) {
-            const encodings = (Array.isArray(encHeader) ? encHeader.join(',') : encHeader)
-              .split(',')
-              .map((s) => s.trim().toLowerCase())
-              .filter(Boolean)
-              .reverse();
-            try {
-              for (const enc of encodings) {
-                if (enc === 'gzip' || enc === 'x-gzip') {
-                  raw = zlib.gunzipSync(raw);
-                } else if (enc === 'deflate') {
-                  try {
-                    raw = zlib.inflateSync(raw);
-                  } catch {
-                    raw = zlib.inflateRawSync(raw);
-                  }
-                } else if (enc === 'br') {
-                  raw = zlib.brotliDecompressSync(raw);
-                } else if (enc === 'identity') {
-                  // no-op
-                }
-              }
-            } catch (err) {
-              reject(err);
-              return;
-            }
-          }
-          resolve(
-            new globalThis.Response(new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength), {
-              status,
-              statusText: res.statusMessage ?? '',
-              headers: hdrs,
-            })
-          );
-        });
-        res.on('error', reject);
-      }
-    );
-    req.on('error', reject);
-    if (bodyBuf) req.write(bodyBuf);
-    req.end();
-  });
-}
+installSelectorShorthands(PageImpl.prototype);
 
 // A test timeout names the call it interrupted (`page.goto`, `apiRequestContext.get`…). The
 // background loops a page runs for its listeners are never the step a test waits on.
@@ -6258,40 +5485,15 @@ instrumentApi(PageImpl.prototype, 'page', undefined, [
 instrumentApi(BrowserContextImpl.prototype, 'browserContext', undefined, [
   'attachChildSession',
   'syncPageRoutes',
+  'hasServiceWorkerInterest',
   'syncServiceWorkers',
   'flushServiceWorkers',
   'videos',
   'startHarRecording',
   'isTracingActive',
 ]);
-instrumentApi(APIRequestContextImpl.prototype, 'apiRequestContext');
 instrumentApi(VideoImpl.prototype, 'video', undefined, [
   'markFinalized',
   'markFailed',
   'isFinalized',
 ]);
-
-export async function createStandaloneRequestContext(
-  options: APIRequestNewContextOptions = {}
-): Promise<APIRequestContext> {
-  const jar = new CookieJar();
-  if (options.storageState) {
-    let state: StorageState | undefined;
-    if (typeof options.storageState === 'string') {
-      const raw = await fs.readFile(path.resolve(process.cwd(), options.storageState), 'utf8');
-      state = JSON.parse(raw) as StorageState;
-    } else {
-      state = options.storageState;
-    }
-    if (Array.isArray(state?.cookies)) {
-      jar.add(state.cookies);
-    }
-  }
-  return new APIRequestContextImpl({
-    baseURL: options.baseURL,
-    extraHTTPHeaders: options.extraHTTPHeaders,
-    ignoreHTTPSErrors: options.ignoreHTTPSErrors,
-    cookies: jarCookieStore(jar),
-    timeout: options.timeout,
-  });
-}

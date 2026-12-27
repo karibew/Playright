@@ -10,11 +10,14 @@ use playright_protocol::{
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 
-use crate::client::send_command;
+use crate::client::PersistentClient;
+use crate::local_http::{
+    open_in_os_browser, parse_query_params, read_http_request as read_local_http_request,
+    write_http_resp, write_json_resp, ReadReqOutcome,
+};
 
 const MAX_WATCH_BODY_BYTES: usize = 2 * 1024 * 1024;
 const WATCH_CONN_LIMIT: usize = 64;
@@ -837,18 +840,7 @@ pub(crate) fn validate_watch_press_key(raw: &str) -> Result<String, String> {
 }
 
 pub(crate) fn redact_json_strings(val: &Value) -> Value {
-    match val {
-        Value::String(s) => Value::String(crate::trace_viewer::redact_ai_prompt_secrets(s)),
-        Value::Array(arr) => Value::Array(arr.iter().map(redact_json_strings).collect()),
-        Value::Object(map) => {
-            let mut out = serde_json::Map::with_capacity(map.len());
-            for (k, v) in map {
-                out.insert(k.clone(), redact_json_strings(v));
-            }
-            Value::Object(out)
-        }
-        other => other.clone(),
-    }
+    playright_daemon::redact::redact_json_value(val, false, None, None, false)
 }
 
 fn validate_post_origin_and_ctype(
@@ -959,137 +951,8 @@ fn generate_access_token() -> String {
     format!("{:016x}{:016x}", nanos as u64, (nanos >> 64) as u64 ^ std::process::id() as u64)
 }
 
-fn open_in_os_browser(url: &str) {
-    #[cfg(target_os = "macos")]
-    {
-        let _ = std::process::Command::new("open").arg(url).spawn();
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
-    }
-}
-
-enum ReadReqOutcome {
-    Eof,
-    BadRequest(&'static str),
-    PayloadTooLarge,
-    Request {
-        method: String,
-        target: String,
-        headers: HashMap<String, String>,
-        body: Vec<u8>,
-    },
-}
-
 async fn read_http_request(stream: &mut TcpStream) -> anyhow::Result<ReadReqOutcome> {
-    let mut raw = Vec::with_capacity(4096);
-    let mut tmp = [0u8; 4096];
-    let header_end;
-    loop {
-        let n = stream.read(&mut tmp).await?;
-        if n == 0 {
-            if raw.is_empty() {
-                return Ok(ReadReqOutcome::Eof);
-            }
-            anyhow::bail!("unexpected EOF while reading HTTP headers");
-        }
-        raw.extend_from_slice(&tmp[..n]);
-        if let Some(pos) = find_double_crlf(&raw) {
-            header_end = pos;
-            break;
-        }
-        if raw.len() > 64 * 1024 {
-            return Ok(ReadReqOutcome::PayloadTooLarge);
-        }
-    }
-
-    let hdr_str = String::from_utf8_lossy(&raw[..header_end]).to_string();
-    let mut lines = hdr_str.lines();
-    let req_line = lines.next().unwrap_or("");
-    let mut parts = req_line.split_whitespace();
-    let method = parts.next().unwrap_or("GET").to_string();
-    let target = parts.next().unwrap_or("/").to_string();
-
-    let mut headers = HashMap::new();
-    for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
-        }
-    }
-
-    let content_len: usize = match headers.get("content-length") {
-        Some(raw_len) => match raw_len.parse::<usize>() {
-            Ok(n) if n > MAX_WATCH_BODY_BYTES => return Ok(ReadReqOutcome::PayloadTooLarge),
-            Ok(n) => n,
-            Err(_) => return Ok(ReadReqOutcome::BadRequest("invalid Content-Length")),
-        },
-        None => 0,
-    };
-
-    let mut body = raw[(header_end + 4)..].to_vec();
-    if body.len() > MAX_WATCH_BODY_BYTES {
-        return Ok(ReadReqOutcome::PayloadTooLarge);
-    }
-    while body.len() < content_len {
-        let n = stream.read(&mut tmp).await?;
-        if n == 0 {
-            break;
-        }
-        let need = (content_len - body.len()).min(n);
-        body.extend_from_slice(&tmp[..need]);
-    }
-    body.truncate(content_len);
-
-    Ok(ReadReqOutcome::Request {
-        method,
-        target,
-        headers,
-        body,
-    })
-}
-
-fn find_double_crlf(buf: &[u8]) -> Option<usize> {
-    buf.windows(4).position(|w| w == b"\r\n\r\n")
-}
-
-fn parse_query_params(raw_query: &str) -> HashMap<String, String> {
-    let mut out = HashMap::new();
-    for pair in raw_query.split('&') {
-        if pair.is_empty() {
-            continue;
-        }
-        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-        out.insert(percent_decode(k), percent_decode(v));
-    }
-    out
-}
-
-fn percent_decode(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'+' {
-            out.push(b' ');
-            i += 1;
-        } else if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let (Some(h), Some(l)) = (
-                (bytes[i + 1] as char).to_digit(16),
-                (bytes[i + 2] as char).to_digit(16),
-            ) {
-                out.push(((h << 4) | l) as u8);
-                i += 3;
-                continue;
-            }
-            out.push(bytes[i]);
-            i += 1;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8_lossy(&out).to_string()
+    read_local_http_request(stream, 64 * 1024, MAX_WATCH_BODY_BYTES, false).await
 }
 
 fn extract_cookie(headers: &HashMap<String, String>, name: &str) -> Option<String> {
@@ -1149,42 +1012,6 @@ fn is_valid_profile_name(name: &str) -> bool {
         && name
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-}
-
-async fn write_http_resp(
-    stream: &mut TcpStream,
-    status: &str,
-    content_type: &str,
-    extra_headers: &[(&str, &str)],
-    body: &[u8],
-) -> anyhow::Result<()> {
-    let mut hdr = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nConnection: close\r\n",
-        body.len()
-    );
-    for (k, v) in extra_headers {
-        hdr.push_str(&format!("{k}: {v}\r\n"));
-    }
-    hdr.push_str("\r\n");
-    stream.write_all(hdr.as_bytes()).await?;
-    stream.write_all(body).await?;
-    Ok(())
-}
-
-async fn write_json_resp(
-    stream: &mut TcpStream,
-    status: &str,
-    val: &Value,
-) -> anyhow::Result<()> {
-    let bytes = serde_json::to_vec(val)?;
-    write_http_resp(
-        stream,
-        status,
-        "application/json; charset=utf-8",
-        &[("Cache-Control", "no-store")],
-        &bytes,
-    )
-    .await
 }
 
 async fn handle_http(
@@ -1310,11 +1137,13 @@ async fn handle_http(
         return Ok(());
     }
 
+    let mut client = PersistentClient::new(paths.clone());
+
     match (method.as_str(), path) {
         ("GET", "/api/overview") => {
-            let st_resp = send_command(paths, "default", Command::Status, true).await?;
-            let list_resp = send_command(paths, "default", Command::ListSessions, true).await?;
-            let auth_resp = send_command(paths, "default", Command::AuthList, true).await?;
+            let st_resp = client.send("default", Command::Status, true).await?;
+            let list_resp = client.send("default", Command::ListSessions, true).await?;
+            let auth_resp = client.send("default", Command::AuthList, true).await?;
 
             let status_val = match st_resp.data {
                 Some(ResponsePayload::Status(s)) => serde_json::to_value(s)?,
@@ -1351,7 +1180,7 @@ async fn handle_http(
                 return Ok(());
             }
 
-            let list_resp = send_command(paths, "default", Command::ListSessions, true).await?;
+            let list_resp = client.send("default", Command::ListSessions, true).await?;
             let has_frame = match list_resp.data {
                 Some(ResponsePayload::Sessions(ref list)) => list
                     .iter()
@@ -1362,18 +1191,18 @@ async fn handle_http(
             };
 
             let capsule_val = if has_frame {
-                let snap_resp = send_command(
-                    paths,
-                    sid,
-                    Command::Snap(SnapOpts {
-                        full_page: false,
-                        raw_only: false,
-                        cached: true,
-                        out_path: None,
-                    }),
-                    true,
-                )
-                .await?;
+                let snap_resp = client
+                    .send(
+                        sid,
+                        Command::Snap(SnapOpts {
+                            full_page: false,
+                            raw_only: false,
+                            cached: true,
+                            out_path: None,
+                        }),
+                        true,
+                    )
+                    .await?;
                 match snap_resp.data {
                     Some(ResponsePayload::Capsule(cap)) => serde_json::to_value(cap)?,
                     _ => Value::Null,
@@ -1382,30 +1211,30 @@ async fn handle_http(
                 Value::Null
             };
 
-            let con_resp = send_command(
-                paths,
-                sid,
-                Command::GetConsole {
-                    errors_only: false,
-                    clear: false,
-                    limit: 40,
-                },
-                true,
-            )
-            .await?;
-            let net_resp = send_command(
-                paths,
-                sid,
-                Command::GetNetwork {
-                    errors_only: false,
-                    clear: false,
-                    limit: 40,
-                    since_seq: 0,
-                    include_started: false,
-                },
-                true,
-            )
-            .await?;
+            let con_resp = client
+                .send(
+                    sid,
+                    Command::GetConsole {
+                        errors_only: false,
+                        clear: false,
+                        limit: 40,
+                    },
+                    true,
+                )
+                .await?;
+            let net_resp = client
+                .send(
+                    sid,
+                    Command::GetNetwork {
+                        errors_only: false,
+                        clear: false,
+                        limit: 40,
+                        since_seq: 0,
+                        include_started: false,
+                    },
+                    true,
+                )
+                .await?;
 
             let console_val = match con_resp.data {
                 Some(ResponsePayload::TelemetryList(ev)) => {
@@ -1442,7 +1271,7 @@ async fn handle_http(
                 return Ok(());
             }
 
-            let list_resp = send_command(paths, "default", Command::ListSessions, true).await?;
+            let list_resp = client.send("default", Command::ListSessions, true).await?;
             let session_info = match list_resp.data {
                 Some(ResponsePayload::Sessions(ref list)) => {
                     list.iter().find(|s| s.session_id == *sid).cloned()
@@ -1460,18 +1289,18 @@ async fn handle_http(
             };
 
             let capsule_opt = if sess.last_frame_path.is_some() {
-                let snap_resp = send_command(
-                    paths,
-                    sid,
-                    Command::Snap(SnapOpts {
-                        full_page: false,
-                        raw_only: false,
-                        cached: true,
-                        out_path: None,
-                    }),
-                    true,
-                )
-                .await?;
+                let snap_resp = client
+                    .send(
+                        sid,
+                        Command::Snap(SnapOpts {
+                            full_page: false,
+                            raw_only: false,
+                            cached: true,
+                            out_path: None,
+                        }),
+                        true,
+                    )
+                    .await?;
                 match snap_resp.data {
                     Some(ResponsePayload::Capsule(cap)) => Some(cap),
                     _ => None,
@@ -1480,30 +1309,30 @@ async fn handle_http(
                 None
             };
 
-            let con_resp = send_command(
-                paths,
-                sid,
-                Command::GetConsole {
-                    errors_only: false,
-                    clear: false,
-                    limit: 20,
-                },
-                true,
-            )
-            .await?;
-            let net_resp = send_command(
-                paths,
-                sid,
-                Command::GetNetwork {
-                    errors_only: false,
-                    clear: false,
-                    limit: 20,
-                    since_seq: 0,
-                    include_started: false,
-                },
-                true,
-            )
-            .await?;
+            let con_resp = client
+                .send(
+                    sid,
+                    Command::GetConsole {
+                        errors_only: false,
+                        clear: false,
+                        limit: 20,
+                    },
+                    true,
+                )
+                .await?;
+            let net_resp = client
+                .send(
+                    sid,
+                    Command::GetNetwork {
+                        errors_only: false,
+                        clear: false,
+                        limit: 20,
+                        since_seq: 0,
+                        include_started: false,
+                    },
+                    true,
+                )
+                .await?;
 
             use std::fmt::Write as _;
             let mut md = String::with_capacity(1024);
@@ -1583,7 +1412,7 @@ async fn handle_http(
                 return Ok(());
             }
 
-            let list_resp = send_command(paths, "default", Command::ListSessions, true).await?;
+            let list_resp = client.send("default", Command::ListSessions, true).await?;
             let frame_opt = match list_resp.data {
                 Some(ResponsePayload::Sessions(list)) => list
                     .into_iter()
@@ -1630,17 +1459,17 @@ async fn handle_http(
                 write_json_resp(&mut stream, "400 Bad Request", &json!({ "error": msg })).await?;
                 return Ok(());
             }
-            let con_resp = send_command(
-                paths,
-                sid,
-                Command::GetConsole {
-                    errors_only: false,
-                    clear: false,
-                    limit: 50,
-                },
-                true,
-            )
-            .await?;
+            let con_resp = client
+                .send(
+                    sid,
+                    Command::GetConsole {
+                        errors_only: false,
+                        clear: false,
+                        limit: 50,
+                    },
+                    true,
+                )
+                .await?;
             let events_val = match con_resp.data {
                 Some(ResponsePayload::TelemetryList(ev)) => {
                     redact_json_strings(&serde_json::to_value(ev)?)
@@ -1668,19 +1497,19 @@ async fn handle_http(
                 write_json_resp(&mut stream, "400 Bad Request", &json!({ "error": msg })).await?;
                 return Ok(());
             }
-            let net_resp = send_command(
-                paths,
-                sid,
-                Command::GetNetwork {
-                    errors_only: false,
-                    clear: false,
-                    limit: 50,
-                    since_seq: 0,
-                    include_started: false,
-                },
-                true,
-            )
-            .await?;
+            let net_resp = client
+                .send(
+                    sid,
+                    Command::GetNetwork {
+                        errors_only: false,
+                        clear: false,
+                        limit: 50,
+                        since_seq: 0,
+                        include_started: false,
+                    },
+                    true,
+                )
+                .await?;
             let events_val = match net_resp.data {
                 Some(ResponsePayload::TelemetryList(ev)) => {
                     redact_json_strings(&serde_json::to_value(ev)?)
@@ -1727,22 +1556,22 @@ async fn handle_http(
                     return Ok(());
                 }
             };
-            let resp = send_command(
-                paths,
-                &req.id,
-                Command::Open(OpenOpts {
-                    wait_until: None,
-                    url: safe_url,
-                    engine: None,
-                    as_profile: None,
-                    viewport: None,
-                    snap: true,
-                    strict_settle: false,
-                    timeout_ms: Some(15_000),
-                }),
-                true,
-            )
-            .await?;
+            let resp = client
+                .send(
+                    &req.id,
+                    Command::Open(OpenOpts {
+                        wait_until: None,
+                        url: safe_url,
+                        engine: None,
+                        as_profile: None,
+                        viewport: None,
+                        snap: true,
+                        strict_settle: false,
+                        timeout_ms: Some(15_000),
+                    }),
+                    true,
+                )
+                .await?;
             let val = redact_json_strings(&serde_json::to_value(&resp)?);
             write_json_resp(&mut stream, "200 OK", &val).await?;
         }
@@ -1775,20 +1604,20 @@ async fn handle_http(
                     return Ok(());
                 }
             };
-            let resp = send_command(
-                paths,
-                &req.id,
-                Command::Press(PressOpts {
-                    key: safe_key,
-                    target: None,
-                    snap: true,
-                    strict_settle: false,
-                    timeout_ms: None,
-                    settle_mode: None,
-                }),
-                true,
-            )
-            .await?;
+            let resp = client
+                .send(
+                    &req.id,
+                    Command::Press(PressOpts {
+                        key: safe_key,
+                        target: None,
+                        snap: true,
+                        strict_settle: false,
+                        timeout_ms: None,
+                        settle_mode: None,
+                    }),
+                    true,
+                )
+                .await?;
             let val = redact_json_strings(&serde_json::to_value(&resp)?);
             write_json_resp(&mut stream, "200 OK", &val).await?;
         }
@@ -1814,7 +1643,7 @@ async fn handle_http(
                 return Ok(());
             }
             let pinned = path == "/api/pin";
-            let resp = send_command(paths, &req.id, Command::SetPinned { pinned }, true).await?;
+            let resp = client.send(&req.id, Command::SetPinned { pinned }, true).await?;
             let val = serde_json::to_value(&resp)?;
             write_json_resp(&mut stream, "200 OK", &val).await?;
         }
@@ -1839,17 +1668,17 @@ async fn handle_http(
                 write_json_resp(&mut stream, "400 Bad Request", &json!({ "error": msg })).await?;
                 return Ok(());
             }
-            let resp = send_command(
-                paths,
-                &req.id,
-                Command::ExportTest {
-                    output_path: None,
-                    test_name: req.name,
-                    include_assertions: true,
-                },
-                true,
-            )
-            .await?;
+            let resp = client
+                .send(
+                    &req.id,
+                    Command::ExportTest {
+                        output_path: None,
+                        test_name: req.name,
+                        include_assertions: true,
+                    },
+                    true,
+                )
+                .await?;
             if resp.status != ResponseStatus::Ok {
                 let err_msg = resp
                     .error
@@ -1900,7 +1729,7 @@ async fn handle_http(
                 return Ok(());
             }
 
-            let resp = dispatch_watch_action(paths, act).await?;
+            let resp = dispatch_watch_action(&mut client, act).await?;
             let val = serde_json::to_value(&resp)?;
             write_json_resp(&mut stream, "200 OK", &val).await?;
         }
@@ -1913,7 +1742,7 @@ async fn handle_http(
 }
 
 async fn dispatch_watch_action(
-    paths: &RuntimePaths,
+    client: &mut PersistentClient,
     act: ActionBody,
 ) -> anyhow::Result<playright_protocol::RpcResponse> {
     let sid = act.session_id;
@@ -1960,18 +1789,18 @@ async fn dispatch_watch_action(
         "click_at" => {
             let x = act.x.unwrap_or(0.0);
             let y = act.y.unwrap_or(0.0);
-            let click_resp = send_command(
-                paths,
-                &sid,
-                Command::MouseClickAt {
-                    x,
-                    y,
-                    click_count: 1,
-                    button: MouseButton::Left,
-                },
-                true,
-            )
-            .await?;
+            let click_resp = client
+                .send(
+                    &sid,
+                    Command::MouseClickAt {
+                        x,
+                        y,
+                        click_count: 1,
+                        button: MouseButton::Left,
+                    },
+                    true,
+                )
+                .await?;
             if click_resp.status == ResponseStatus::Error {
                 return Ok(click_resp);
             }
@@ -2041,7 +1870,7 @@ async fn dispatch_watch_action(
         other => anyhow::bail!("unsupported watch action '{other}'"),
     };
 
-    send_command(paths, &sid, cmd, true).await
+    client.send(&sid, cmd, true).await
 }
 
 #[cfg(test)]

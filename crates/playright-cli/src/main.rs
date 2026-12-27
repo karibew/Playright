@@ -13,16 +13,19 @@ mod html_reporter;
 mod impact;
 mod init_cmd;
 mod ios_cmd;
+mod local_http;
 mod mcp_server;
 mod migrate_report;
 mod mock_cmd;
 use playright_daemon::reaper;
+mod results_common;
 mod session_id;
 mod setup_cmd;
 mod test_runner;
 mod top;
 mod trace_viewer;
 mod ui_mode;
+mod util;
 mod visual_review;
 mod watch;
 mod watch_test;
@@ -1072,25 +1075,40 @@ pub(crate) async fn stop_daemon_cleanly(paths: &RuntimePaths) -> bool {
 }
 
 fn main() {
-    // Before the async runtime: a reaper is a single thread.
+    // Before parsing or async runtime: a reaper is a single thread.
     let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
     if args.get(1).is_some_and(|a| a == reaper::SUBCOMMAND) {
         reaper::main(&args[2..]);
     }
-    let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
-        Ok(rt) => rt,
-        Err(e) => {
-            eprintln!("could not start the async runtime: {e}");
-            std::process::exit(1);
-        }
-    };
-    if let Err(e) = runtime.block_on(real_main()) {
+    if let Err(e) = dispatch_cli() {
         eprintln!("{e}");
         std::process::exit(1);
     }
 }
 
-async fn real_main() -> anyhow::Result<()> {
+fn needs_multi_thread_runtime(cmd: &Subcommands) -> bool {
+    matches!(
+        cmd,
+        Subcommands::Daemon {
+            action: DaemonSubcommand::Run { .. }
+        } | Subcommands::Test(_)
+            | Subcommands::Mcp { action: None, .. }
+            | Subcommands::Watch { .. }
+            | Subcommands::ShowReport { .. }
+            | Subcommands::ShowTrace { .. }
+            | Subcommands::Review { .. }
+            | Subcommands::Explore { .. }
+            | Subcommands::Generate { .. }
+            | Subcommands::Top { .. }
+            | Subcommands::Record { .. }
+            | Subcommands::Codegen { .. }
+            | Subcommands::Auth {
+                action: AuthSubcommand::Login { .. }
+            }
+    )
+}
+
+fn dispatch_cli() -> anyhow::Result<()> {
     let cli = Cli::parse();
     if let Some(ref remote_url) = cli.remote {
         let trimmed = remote_url.trim();
@@ -1121,22 +1139,197 @@ async fn real_main() -> anyhow::Result<()> {
     }
     let paths = RuntimePaths::resolve()?;
 
+    // Pure synchronous commands execute with ZERO Tokio worker threads.
+    match cli.command {
+        Subcommands::Gc { dry_run } => {
+            let cfg = playright_daemon::config::PlayRightConfig::load(&paths);
+            let disk = playright_daemon::retention::collect(&paths, &cfg, dry_run)?;
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&disk)?);
+            } else if !cli.quiet {
+                disk.display(dry_run);
+            }
+            if disk.errors != 0 {
+                anyhow::bail!("could not process {} retention entries", disk.errors);
+            }
+            Ok(())
+        }
+        Subcommands::Init { yes, dir } => {
+            init_cmd::run_init(&paths, yes, dir.as_deref(), cli.json)
+        }
+        Subcommands::Codemod {
+            transform,
+            path,
+            dir,
+            dry_run,
+            keep_playwright,
+        } => init_cmd::run_codemod(
+            &paths,
+            transform.as_deref(),
+            path.as_deref(),
+            dir.as_deref(),
+            dry_run,
+            keep_playwright,
+            cli.json,
+        ),
+        Subcommands::Migrate {
+            path,
+            dir,
+            report,
+            dry_run,
+            keep_playwright,
+        } => {
+            let target = dir.as_deref().or(path.as_deref());
+            if report {
+                migrate_report::run_migrate_report(target, cli.json, cli.quiet)
+            } else {
+                init_cmd::run_migrate(&paths, target, dry_run, keep_playwright, cli.json)
+            }
+        }
+        Subcommands::Install {
+            browser,
+            force,
+            dry_run,
+            latest,
+        } => {
+            let channel = if latest {
+                setup_cmd::ChromiumChannel::LatestStable
+            } else {
+                setup_cmd::ChromiumChannel::Pinned
+            };
+            setup_cmd::run_install_browsers(
+                &paths,
+                &browser,
+                channel,
+                force,
+                dry_run,
+                cli.json,
+                cli.quiet,
+            )
+        }
+        Subcommands::Fix {
+            path,
+            apply,
+            dry_run,
+            verify: false,
+            timeout_ms,
+            min_confidence,
+        } => fix_cmd::run_fix_command(fix_cmd::FixCmdOpts {
+            path,
+            filter_spec: None,
+            apply,
+            dry_run,
+            verify: false,
+            timeout_ms: timeout_ms.or(cli.timeout),
+            min_confidence,
+            json: cli.json,
+        }),
+        Subcommands::Flakes { limit, all, action } => {
+            let code = flakes_cmd::run_flakes_command(action, limit, all, cli.json)?;
+            if code != 0 {
+                std::process::exit(code);
+            }
+            Ok(())
+        }
+        Subcommands::Compare(compare_args) => {
+            let CompareArgs {
+                base,
+                head,
+                markdown,
+                out,
+                fail_on_regression,
+                perf_threshold_pct,
+                duration_threshold_pct,
+                min_duration_delta_ms,
+                ignore_flaky,
+            } = *compare_args;
+            let code = compare_cmd::run_compare_command(compare_cmd::CompareOpts {
+                base,
+                head,
+                json: cli.json,
+                markdown,
+                out,
+                fail_on_regression,
+                perf_threshold_pct,
+                duration_threshold_pct,
+                min_duration_delta_ms,
+                ignore_flaky,
+            })?;
+            if code != 0 {
+                std::process::exit(code);
+            }
+            Ok(())
+        }
+        Subcommands::CiSummary(ci_args) => {
+            let CiSummaryArgs {
+                results_dir,
+                base,
+                title,
+                markdown,
+                out,
+                step_summary,
+                fail_on_regression,
+            } = *ci_args;
+            let code = ci_summary_cmd::run_ci_summary_command(ci_summary_cmd::CiSummaryOpts {
+                results_dir,
+                base,
+                title,
+                json: cli.json,
+                markdown,
+                out,
+                step_summary,
+                fail_on_regression,
+            })?;
+            if code != 0 {
+                std::process::exit(code);
+            }
+            Ok(())
+        }
+        Subcommands::Mock { action } => {
+            let code = mock_cmd::run_mock_command(action, cli.json)?;
+            if code != 0 {
+                std::process::exit(code);
+            }
+            Ok(())
+        }
+        Subcommands::Mcp {
+            stdio,
+            action:
+                Some(McpSubcommand::Install {
+                    target,
+                    config_path,
+                    print,
+                }),
+        } => {
+            if stdio {
+                anyhow::bail!("cannot combine --stdio with mcp subcommands");
+            }
+            setup_cmd::run_mcp_install(&target, config_path.as_deref(), print, cli.json, cli.quiet)
+        }
+        other_cmd => {
+            let multi_thread = needs_multi_thread_runtime(&other_cmd);
+            let runtime = if multi_thread {
+                tokio::runtime::Builder::new_multi_thread()
+                    .enable_all()
+                    .build()
+            } else {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+            }
+            .map_err(|e| anyhow::anyhow!("could not start the async runtime: {e}"))?;
+            let cli = Cli {
+                command: other_cmd,
+                ..cli
+            };
+            runtime.block_on(real_main(cli, paths, effective_headed))
+        }
+    }
+}
+
+async fn real_main(cli: Cli, paths: RuntimePaths, effective_headed: bool) -> anyhow::Result<()> {
     if let Subcommands::Top { once, watch } = cli.command {
         return top::run(&paths, cli.json, once, watch).await;
-    }
-
-    if let Subcommands::Gc { dry_run } = cli.command {
-        let cfg = playright_daemon::config::PlayRightConfig::load(&paths);
-        let disk = playright_daemon::retention::collect(&paths, &cfg, dry_run)?;
-        if cli.json {
-            println!("{}", serde_json::to_string_pretty(&disk)?);
-        } else if !cli.quiet {
-            disk.display(dry_run);
-        }
-        if disk.errors != 0 {
-            anyhow::bail!("could not process {} retention entries", disk.errors);
-        }
-        return Ok(());
     }
 
     let uses_daemon = !matches!(
@@ -1237,29 +1430,6 @@ async fn real_main() -> anyhow::Result<()> {
         };
     }
 
-    if let Subcommands::Install {
-        browser,
-        force,
-        dry_run,
-        latest,
-    } = cli.command
-    {
-        let channel = if latest {
-            setup_cmd::ChromiumChannel::LatestStable
-        } else {
-            setup_cmd::ChromiumChannel::Pinned
-        };
-        return setup_cmd::run_install_browsers(
-            &paths,
-            &browser,
-            channel,
-            force,
-            dry_run,
-            cli.json,
-            cli.quiet,
-        );
-    }
-
     if let Subcommands::Doctor = cli.command {
         let code = setup_cmd::run_doctor(&paths, cli.headed, cli.json, cli.quiet).await?;
         if code != 0 {
@@ -1281,10 +1451,6 @@ async fn real_main() -> anyhow::Result<()> {
         return watch::run_watch(paths, port, no_open).await;
     }
 
-    if let Subcommands::Init { yes, dir } = cli.command {
-        return init_cmd::run_init(&paths, yes, dir.as_deref(), cli.json);
-    }
-
     if let Subcommands::Fix {
         path,
         apply,
@@ -1304,40 +1470,6 @@ async fn real_main() -> anyhow::Result<()> {
             min_confidence,
             json: cli.json,
         });
-    }
-
-    if let Subcommands::Codemod {
-        transform,
-        path,
-        dir,
-        dry_run,
-        keep_playwright,
-    } = cli.command
-    {
-        return init_cmd::run_codemod(
-            &paths,
-            transform.as_deref(),
-            path.as_deref(),
-            dir.as_deref(),
-            dry_run,
-            keep_playwright,
-            cli.json,
-        );
-    }
-
-    if let Subcommands::Migrate {
-        path,
-        dir,
-        report,
-        dry_run,
-        keep_playwright,
-    } = cli.command
-    {
-        let target = dir.as_deref().or(path.as_deref());
-        if report {
-            return migrate_report::run_migrate_report(target, cli.json, cli.quiet);
-        }
-        return init_cmd::run_migrate(&paths, target, dry_run, keep_playwright, cli.json);
     }
 
     if let Subcommands::Auth {
@@ -1657,78 +1789,6 @@ async fn real_main() -> anyhow::Result<()> {
             json: cli.json,
         })
         .await;
-    }
-
-    if let Subcommands::Flakes { limit, all, action } = cli.command {
-        let code = flakes_cmd::run_flakes_command(action, limit, all, cli.json)?;
-        if code != 0 {
-            std::process::exit(code);
-        }
-        return Ok(());
-    }
-
-    if let Subcommands::Compare(compare_args) = cli.command {
-        let CompareArgs {
-            base,
-            head,
-            markdown,
-            out,
-            fail_on_regression,
-            perf_threshold_pct,
-            duration_threshold_pct,
-            min_duration_delta_ms,
-            ignore_flaky,
-        } = *compare_args;
-        let code = compare_cmd::run_compare_command(compare_cmd::CompareOpts {
-            base,
-            head,
-            json: cli.json,
-            markdown,
-            out,
-            fail_on_regression,
-            perf_threshold_pct,
-            duration_threshold_pct,
-            min_duration_delta_ms,
-            ignore_flaky,
-        })?;
-        if code != 0 {
-            std::process::exit(code);
-        }
-        return Ok(());
-    }
-
-    if let Subcommands::CiSummary(ci_args) = cli.command {
-        let CiSummaryArgs {
-            results_dir,
-            base,
-            title,
-            markdown,
-            out,
-            step_summary,
-            fail_on_regression,
-        } = *ci_args;
-        let code = ci_summary_cmd::run_ci_summary_command(ci_summary_cmd::CiSummaryOpts {
-            results_dir,
-            base,
-            title,
-            json: cli.json,
-            markdown,
-            out,
-            step_summary,
-            fail_on_regression,
-        })?;
-        if code != 0 {
-            std::process::exit(code);
-        }
-        return Ok(());
-    }
-
-    if let Subcommands::Mock { action } = cli.command {
-        let code = mock_cmd::run_mock_command(action, cli.json)?;
-        if code != 0 {
-            std::process::exit(code);
-        }
-        return Ok(());
     }
 
     if let Subcommands::Explore {

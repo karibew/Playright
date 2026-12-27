@@ -2,7 +2,6 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -1183,102 +1182,7 @@ fn collapse_unquoted_newlines(expr: &str) -> String {
     out
 }
 
-fn write_atomic(path: &Path, contents: &[u8]) -> anyhow::Result<()> {
-    if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
-        bail!("refusing to overwrite symlink `{}`", path.display());
-    }
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)?;
-    let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("file");
-    let tmp_path = parent.join(format!(
-        ".{file_name}.playright-{}-{seq}.tmp",
-        std::process::id()
-    ));
-    let orig_perms = fs::metadata(path).ok().map(|m| m.permissions());
-    let write_res = (|| -> anyhow::Result<()> {
-        let mut f = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)?;
-        f.write_all(contents)?;
-        f.sync_all()?;
-        Ok(())
-    })();
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err);
-    }
-    if let Some(perms) = orig_perms {
-        let _ = fs::set_permissions(&tmp_path, perms);
-    }
-    if let Err(err) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err.into());
-    }
-    Ok(())
-}
-
-/// Atomically writes an artifact file with owner-only `0600` permissions (`ADR-006`),
-/// rejecting symlinks on both the parent directory and target path.
-pub(crate) fn write_atomic_0600(path: &Path, contents: &[u8]) -> anyhow::Result<()> {
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    if fs::symlink_metadata(parent).is_ok_and(|m| m.file_type().is_symlink()) {
-        bail!(
-            "refusing to write artifact through symlink directory `{}`",
-            parent.display()
-        );
-    }
-    fs::create_dir_all(parent)?;
-    if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
-        bail!("refusing to write artifact to symlink `{}`", path.display());
-    }
-    let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("artifact.json");
-    let tmp_path = parent.join(format!(
-        ".{file_name}.playright-{}-{seq}.tmp",
-        std::process::id()
-    ));
-    let write_res = (|| -> anyhow::Result<()> {
-        let mut open_opts = fs::OpenOptions::new();
-        open_opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            open_opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-        }
-        let mut f = open_opts.open(&tmp_path)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            f.set_permissions(fs::Permissions::from_mode(0o600))?;
-        }
-        f.write_all(contents)?;
-        f.sync_all()?;
-        Ok(())
-    })();
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err);
-    }
-    if let Err(err) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err.into());
-    }
-    Ok(())
-}
+pub(crate) use crate::util::{write_atomic, write_atomic_0600};
 
 #[derive(Debug)]
 struct SpecSnapshotState {

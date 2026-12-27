@@ -21,7 +21,10 @@ const SOURCE_DIR = path.join(REPO_ROOT, 'docs', 'site');
 const DIST_DIR = path.join(SOURCE_DIR, 'dist');
 const ASSETS_DIR = path.join(DIST_DIR, 'assets');
 
-const SITE_VERSION = 'v0.3.17';
+const pkgJson = JSON.parse(
+  fs.readFileSync(path.join(REPO_ROOT, 'packages', 'test', 'package.json'), 'utf8')
+);
+const SITE_VERSION = `v${pkgJson.version}`;
 const REPO_URL = 'https://github.com/karibew/Playright';
 
 // ---------------------------------------------------------------------------

@@ -2,8 +2,14 @@ import { createHash, randomUUID } from 'node:crypto';
 import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import readline from 'node:readline';
 import { pathToFileURL } from 'node:url';
 import { API_CALL_SITE, pendingApiCall, runInApiCallScope } from './apiCall.ts';
+import {
+  APIRequestContextImpl,
+  contextCookieStore,
+  jarCookieStore,
+} from './apiRequest.ts';
 import { resolveAuditConfig, runConfiguredAudits } from './audits/index.ts';
 import { MockVaultSession, resolveMockConfig } from './mock-vault.ts';
 import { getActiveExpectContext, setActiveExpectContext } from './expect.ts';
@@ -22,14 +28,7 @@ import {
 import { CookieJar, type StorageStateLike } from './cookieJar.ts';
 import { BrowserCDPSessionImpl } from './cdpSession.ts';
 import { warmEngine } from './warmup.ts';
-import {
-  APIRequestContextImpl,
-  BrowserContextImpl,
-  contextCookieStore,
-  jarCookieStore,
-  PageImpl,
-  viewportOf,
-} from './page.ts';
+import { BrowserContextImpl, PageImpl, viewportOf } from './page.ts';
 import {
   fixtureParamNames,
   resetRegistry,
@@ -39,6 +38,7 @@ import {
   type RegisteredFixture,
 } from './runner.ts';
 import { getTestIdAttribute, selectors } from './selectors.ts';
+import { sanitizeForFilePath } from './utils.ts';
 import type {
   AddCookieInput,
   APIRequestNewContextOptions,
@@ -165,17 +165,14 @@ type WorkerProgressEvent =
   | { type: 'test_timeout'; timeoutMs: number; resetClock?: boolean; retry?: number }
   | { type: 'test_teardown'; timedOut?: boolean }
   | { type: 'file_loaded'; file: string }
-  | { type: 'file_done'; file: string };
+  | { type: 'file_done'; file: string }
+  | { type: 'job_done'; ok: boolean; error?: string };
 
 /** Lower bound of the engine warm-up: a cold Chromium or WebKit can take a while to start. */
 const WARMUP_MIN_BOUND_MS = 60_000;
 
 function emitEvent(ev: TestResultEvent | WorkerProgressEvent): void {
   process.stdout.write(`__PR_EVENT__:${JSON.stringify(ev)}\n`);
-}
-
-function sanitizeForFilePath(s: string): string {
-  return s.replace(/[\x00-\x2C\x2E-\x2F\x3A-\x40\x5B-\x60\x7B-\x7F]+/g, '-');
 }
 
 function matrixCellUseOverrides(cell: MatrixCellInfo | null | undefined): PlayRightUseOptions {
@@ -540,10 +537,13 @@ function makeBrowser(args: {
   };
   browserCdpSessions?: BrowserCDPSessionImpl[];
   browserTracingState?: { active: boolean };
+  ensureWarmed?: () => Promise<void>;
+  onVisitedRoutes?: (routes: string[]) => void;
 }): Browser {
   let tracingPath: string | null = null;
   const browser: Browser = {
     newContext: async (o: NewContextOptions = {}) => {
+      if (args.ensureWarmed) await args.ensureWarmed();
       const ctxOpts: PlayRightUseOptions = { ...args.baseUse() };
       if (!('recordHar' in o)) {
         delete ctxOpts.recordHar;
@@ -564,7 +564,10 @@ function makeBrowser(args: {
       extra.context.deferPrimaryPage();
       extra.context.onClose(async () => {
         try {
-          await args.client.send(extra.sessionId, 'release_test_context', {}, { privileged: true });
+          const rel = await args.client.send(extra.sessionId, 'release_test_context', {}, { privileged: true });
+          if (Array.isArray(rel.visited_routes) && rel.visited_routes.length > 0) {
+            args.onVisitedRoutes?.(rel.visited_routes);
+          }
         } catch {
           // Best-effort release
         }
@@ -591,6 +594,7 @@ function makeBrowser(args: {
     version: () => '',
     isConnected: () => true,
     newBrowserCDPSession: async (): Promise<CDPSession> => {
+      if (args.ensureWarmed) await args.ensureWarmed();
       const session = await BrowserCDPSessionImpl.attach({
         client: args.client,
         socketPath: args.socketPath,
@@ -600,6 +604,7 @@ function makeBrowser(args: {
       return session;
     },
     startTracing: async (page?: Page, options?: BrowserTracingOptions): Promise<void> => {
+      if (args.ensureWarmed) await args.ensureWarmed();
       // Support both standard `startTracing(page?, options?)` and `startTracing(options)` if someone omits `page`.
       let opts = options;
       if (
@@ -756,7 +761,159 @@ const CONTEXT_OPTION_KEYS = [
   'mock',
 ] as const;
 
-function selectFixtures(t: RegisteredTest): { ordered: string[]; optionPrefix: number } {
+interface CachedWorkerFixture {
+  key: string;
+  name: string;
+  value: unknown;
+  teardown: () => Promise<void>;
+}
+
+/**
+ * Caches `scope: 'worker'` fixtures across tests (and across jobs in a persistent worker
+ * while config/project/engine match) and tears them down in reverse setup (LIFO) order.
+ */
+class WorkerFixtureStore {
+  private scopeKey = '';
+  private entries = new Map<string, CachedWorkerFixture>();
+  private order: CachedWorkerFixture[] = [];
+
+  async ensureScope(nextScopeKey: string, onScopeReset?: () => Promise<void>): Promise<unknown[]> {
+    if (this.scopeKey === nextScopeKey) return [];
+    const errors = await this.teardownAll();
+    if (onScopeReset) await onScopeReset();
+    this.scopeKey = nextScopeKey;
+    return errors;
+  }
+
+  async resolveLayer(
+    key: string,
+    name: string,
+    fn: NonNullable<RegisteredFixture['fn']>,
+    deps: Record<string, unknown>,
+    workerInfo: WorkerInfo
+  ): Promise<unknown> {
+    const existing = this.entries.get(key);
+    if (existing) return existing.value;
+
+    let resolveValue!: (v: unknown) => void;
+    let rejectValue!: (err: unknown) => void;
+    const valueReady = new Promise<unknown>((res, rej) => {
+      resolveValue = res;
+      rejectValue = rej;
+    });
+    let releaseUse!: () => void;
+    const waitTeardown = new Promise<void>((res) => {
+      releaseUse = res;
+    });
+    let useCalled = false;
+    let teardownErr: unknown = null;
+    let hasTeardownErr = false;
+
+    const running = Promise.resolve()
+      .then(() =>
+        fn(
+          deps,
+          async (val: unknown) => {
+            useCalled = true;
+            resolveValue(val);
+            await waitTeardown;
+          },
+          workerInfo as unknown as TestInfo
+        )
+      )
+      .then(
+        () => {
+          if (!useCalled) {
+            rejectValue(new Error(`Fixture "${name}" finished without calling use().`));
+          }
+        },
+        (err) => {
+          if (!useCalled) {
+            rejectValue(err);
+          } else {
+            teardownErr = err;
+            hasTeardownErr = true;
+          }
+        }
+      );
+    running.catch(() => {});
+
+    const value = await valueReady;
+    const entry: CachedWorkerFixture = {
+      key,
+      name,
+      value,
+      teardown: async () => {
+        releaseUse();
+        await running;
+        if (hasTeardownErr) throw teardownErr;
+      },
+    };
+    this.entries.set(key, entry);
+    this.order.push(entry);
+    return value;
+  }
+
+  async teardownAll(): Promise<unknown[]> {
+    const errors: unknown[] = [];
+    const toTearDown = this.order.splice(0).reverse();
+    this.entries.clear();
+    for (const entry of toTearDown) {
+      try {
+        await entry.teardown();
+      } catch (err) {
+        errors.push(err);
+      }
+    }
+    return errors;
+  }
+}
+
+const TEST_ONLY_BUILTINS = new Set(['page', 'context', 'request']);
+
+function isWorkerScopedFixture(
+  name: string,
+  defs: Record<string, RegisteredFixture>,
+  visiting = new Set<string>()
+): boolean {
+  if (visiting.has(name)) return false;
+  const def = defs[name];
+  if (!def || def.isOption) return false;
+  visiting.add(name);
+  try {
+    const layers: RegisteredFixture[] = [];
+    for (let layer: RegisteredFixture | undefined = def; layer; layer = layer.parent) {
+      if (layer.isOption) break;
+      if (layer.fn) layers.push(layer);
+    }
+    if (layers.length === 0) return false;
+    for (const layer of layers) {
+      if (layer.scope !== 'worker') return false;
+      if (layer.deps === null) return false;
+      for (const dep of layer.deps) {
+        if (dep === name) continue;
+        if (TEST_ONLY_BUILTINS.has(dep)) return false;
+        const depDef = defs[dep];
+        if (depDef && !depDef.isOption && !isWorkerScopedFixture(dep, defs, visiting)) {
+          return false;
+        }
+      }
+    }
+    return true;
+  } finally {
+    visiting.delete(name);
+  }
+}
+
+interface SelectedFixtures {
+  ordered: string[];
+  optionPrefix: number;
+  needsBrowserContext: boolean;
+  needsBrowser: boolean;
+  needsRequest: boolean;
+}
+
+function selectFixtures(t: RegisteredTest): SelectedFixtures {
   const defs = t.customFixtures;
   const runnable = Object.keys(defs).filter((k) => !defs[k].isOption);
   const wanted = new Set<string>();
@@ -776,17 +933,53 @@ function selectFixtures(t: RegisteredTest): { ordered: string[]; optionPrefix: n
     if (defs[k].auto) wanted.add(k);
   }
   // Built-in fixtures build on each other: a test that only asks for `page` still gets an
-  // overridden `context` (cookies, routes, init scripts set up there) and `baseURL`.
-  const builtinDeps: Record<string, string[]> = {
+  // overridden `context` (cookies, routes, init scripts set up there) and context options.
+  const builtinDeps: Record<string, readonly string[]> = {
     page: ['context', ...CONTEXT_OPTION_KEYS],
-    context: [...CONTEXT_OPTION_KEYS],
-    request: [...CONTEXT_OPTION_KEYS],
+    context: CONTEXT_OPTION_KEYS,
+    browser: CONTEXT_OPTION_KEYS,
+    request: CONTEXT_OPTION_KEYS,
   };
-  for (const name of [...wanted]) {
-    for (const dep of builtinDeps[name] ?? []) wanted.add(dep);
+  // Compute transitive closure over both custom fixtures and built-in dependencies so
+  // lazy browser/engine leasing accurately detects any custom fixture needing page/context/browser.
+  const expanded = new Set<string>();
+  const queue: string[] = everything ? [...runnable, ...wanted] : [...wanted];
+  while (queue.length > 0) {
+    const name = queue.pop()!;
+    if (expanded.has(name)) continue;
+    expanded.add(name);
+    const bDeps = builtinDeps[name];
+    if (bDeps) {
+      for (const dep of bDeps) {
+        if (!wanted.has(dep)) {
+          wanted.add(dep);
+          queue.push(dep);
+        }
+      }
+    }
+    const def = defs[name];
+    if (def && !def.isOption) {
+      for (let layer: RegisteredFixture | undefined = def; layer; layer = layer.parent) {
+        if (layer.isOption) break;
+        if (layer.deps === null) {
+          everything = true;
+        } else {
+          for (const dep of layer.deps) {
+            if (dep !== name && !wanted.has(dep)) {
+              wanted.add(dep);
+              queue.push(dep);
+            }
+          }
+        }
+      }
+    }
   }
-  // Every test gets a browser context: its overridden options always apply.
-  for (const k of CONTEXT_OPTION_KEYS) wanted.add(k);
+  const needsBrowserContext = everything || wanted.has('page') || wanted.has('context');
+  const needsBrowser = everything || wanted.has('browser');
+  const needsRequest = everything || wanted.has('request');
+  if (needsBrowserContext || needsBrowser || needsRequest) {
+    for (const k of CONTEXT_OPTION_KEYS) wanted.add(k);
+  }
   const roots = everything ? runnable : runnable.filter((k) => wanted.has(k));
   const ordered: string[] = [];
   const seen = new Set<string>();
@@ -796,6 +989,7 @@ function selectFixtures(t: RegisteredTest): { ordered: string[]; optionPrefix: n
     // A fixture whose parameter list cannot be read gets every other fixture. Every layer
     // of an overridden fixture counts: an earlier override may need what the last one does not.
     for (let layer: RegisteredFixture | undefined = defs[name]; layer; layer = layer.parent) {
+      if (layer.isOption) break;
       for (const dep of layer.deps ?? runnable) {
         if (dep !== name) visit(dep);
       }
@@ -807,7 +1001,7 @@ function selectFixtures(t: RegisteredTest): { ordered: string[]; optionPrefix: n
   for (const k of CONTEXT_OPTION_KEYS) if (roots.includes(k)) visit(k);
   const optionPrefix = ordered.length;
   for (const k of roots) visit(k);
-  return { ordered, optionPrefix };
+  return { ordered, optionPrefix, needsBrowserContext, needsBrowser, needsRequest };
 }
 
 /**
@@ -831,13 +1025,17 @@ function testTimeoutError(ms: number): TestAbortedError {
 
 async function runWithFixtures(
   t: RegisteredTest,
+  selected: SelectedFixtures,
   builtin: Record<string, unknown>,
   testInfo: TestInfo,
+  workerInfo: WorkerInfo,
+  workerFixtures: WorkerFixtureStore,
+  workerBuiltin: Record<string, unknown>,
   timeoutMs: number,
   onTimeout: (err: TestAbortedError) => void,
   useOptions: Record<string, unknown>
 ): Promise<void> {
-  const { ordered: keys, optionPrefix } = selectFixtures(t);
+  const { ordered: keys, optionPrefix } = selected;
   const createBrowserFixtures = builtin.__createBrowserFixtures as
     | ((options: Record<string, unknown>) => Promise<Record<string, unknown>>)
     | undefined;
@@ -905,19 +1103,36 @@ async function runWithFixtures(
   armTimer(timeoutMs, true);
 
   // One step per layer of each fixture, oldest override first: each layer receives what the
-  // previous one handed to `use()` (or the built-in value for the first).
-  const steps: Array<{ name: string; def: RegisteredFixture }> = [];
+  // previous one handed to `use()` (or the built-in value for the first). Worker-scoped
+  // fixtures are cached in `workerFixtures` across tests and torn down at worker exit.
+  const steps: Array<{
+    name: string;
+    def: RegisteredFixture;
+    workerKey?: string;
+  }> = [];
   const pushLayers = (name: string) => {
     const layers: RegisteredFixture[] = [];
     for (let layer: RegisteredFixture | undefined = t.customFixtures[name]; layer; layer = layer.parent) {
       if (layer.isOption) break;
       if (layer.fn) layers.unshift(layer);
     }
-    for (const def of layers) steps.push({ name, def });
+    const cacheAsWorker = isWorkerScopedFixture(name, t.customFixtures);
+    let chainKey = name;
+    for (const def of layers) {
+      if (cacheAsWorker) {
+        chainKey = `${chainKey}:${(def.origin ?? def).id}`;
+        steps.push({ name, def, workerKey: chainKey });
+      } else {
+        steps.push({ name, def });
+      }
+    }
   };
   keys.slice(0, optionPrefix).forEach(pushLayers);
-  if (createBrowserFixtures) {
-    // `page`, `context` and `request`, made from the context options as resolved so far.
+  if (
+    createBrowserFixtures &&
+    (selected.needsBrowserContext || selected.needsRequest || selected.needsBrowser)
+  ) {
+    // Lazily materialize `effectiveUse`, `request`, and (only when requested) `page`/`context`.
     steps.push({
       name: '__browser',
       def: {
@@ -947,7 +1162,22 @@ async function runWithFixtures(
       return;
     }
     if (idx < steps.length) {
-      const { name: k, def } = steps[idx++];
+      const { name: k, def, workerKey } = steps[idx++];
+      if (workerKey) {
+        try {
+          // Worker-scoped fixture: use worker-level built-ins (`browser`, `playwright`, etc.)
+          // layered under any already-resolved worker/option fixtures so resources created here
+          // outlive individual tests.
+          const workerDeps: Record<string, unknown> = { ...resolved, ...workerBuiltin };
+          const val = await workerFixtures.resolveLayer(workerKey, k, def.fn!, workerDeps, workerInfo);
+          resolved[k] = val;
+        } catch (err) {
+          if (primaryError === null) primaryError = err;
+          return;
+        }
+        await invokeNext();
+        return;
+      }
       let used = false;
       try {
         await def.fn!(
@@ -1307,12 +1537,98 @@ function resolveBaseURL(baseURL: string | undefined, origin: string): string {
   return !suffix || /^[/?#]/.test(suffix) ? origin + suffix : baseURL;
 }
 
-async function main(): Promise<void> {
-  const rawJob = process.env.PLAYRIGHT_WORKER_JOB;
-  if (!rawJob) {
-    throw new Error('PLAYRIGHT_WORKER_JOB not set');
+interface WorkerRuntime {
+  persistent: boolean;
+  socketPath: string | null;
+  client: DaemonSocketClient | null;
+  warmedEngines: Set<string>;
+  warnedWebkitLocale: boolean;
+  configCache: Map<string, PlayRightConfig>;
+  suiteCache: Map<string, SuiteRegistry>;
+  workerFixtures: WorkerFixtureStore;
+  workerContexts: BrowserContextImpl[];
+  workerRequestContexts: APIRequestContextImpl[];
+  workerCdpSessions: BrowserCDPSessionImpl[];
+}
+
+function createWorkerRuntime(persistent: boolean): WorkerRuntime {
+  return {
+    persistent,
+    socketPath: null,
+    client: null,
+    warmedEngines: new Set<string>(),
+    warnedWebkitLocale: false,
+    configCache: new Map<string, PlayRightConfig>(),
+    suiteCache: new Map<string, SuiteRegistry>(),
+    workerFixtures: new WorkerFixtureStore(),
+    workerContexts: [],
+    workerRequestContexts: [],
+    workerCdpSessions: [],
+  };
+}
+
+async function ensureRuntimeClient(
+  runtime: WorkerRuntime,
+  socketPath: string
+): Promise<DaemonSocketClient> {
+  if (runtime.client && runtime.socketPath === socketPath) {
+    await runtime.client.connect();
+    return runtime.client;
   }
-  const job = JSON.parse(rawJob) as WorkerJob;
+  runtime.client?.close();
+  const client = new DaemonSocketClient(socketPath);
+  await client.connect();
+  runtime.client = client;
+  runtime.socketPath = socketPath;
+  return client;
+}
+
+async function teardownWorkerResources(runtime: WorkerRuntime): Promise<void> {
+  for (const cdp of runtime.workerCdpSessions.splice(0)) {
+    await cdp.detach().catch(() => undefined);
+  }
+  await closeContexts(runtime.workerContexts.splice(0));
+  for (const rc of runtime.workerRequestContexts.splice(0)) {
+    await rc.dispose().catch(() => undefined);
+  }
+}
+
+async function teardownWorkerScope(runtime: WorkerRuntime): Promise<unknown[]> {
+  const errors = await runtime.workerFixtures.teardownAll();
+  await teardownWorkerResources(runtime);
+  return errors;
+}
+
+async function ensureEngineWarmed(
+  runtime: WorkerRuntime,
+  socketPath: string,
+  engine: EngineName,
+  testTimeoutMs: number
+): Promise<void> {
+  if (runtime.warmedEngines.has(engine)) return;
+  // A cold engine can take long to start, so the warm-up has its own generous bound,
+  // not the test's. A daemon that stalls does not hang the worker: the test goes on,
+  // its own lease fails through the test timeout and its retries, and the next test
+  // tries the warm-up again.
+  const warmBoundMs = Math.max(testTimeoutMs, WARMUP_MIN_BOUND_MS);
+  emitEvent({ type: 'test_timeout', timeoutMs: warmBoundMs, resetClock: true });
+  const warmClient = new DaemonSocketClient(socketPath);
+  try {
+    const outcome = await warmEngine(warmClient, engine, warmBoundMs);
+    if (outcome === 'ready') {
+      runtime.warmedEngines.add(engine);
+    } else if (outcome === 'stalled') {
+      console.error(
+        `[playright] the daemon did not answer the ${engine} warm-up within ${warmBoundMs}ms`
+      );
+    }
+  } finally {
+    warmClient.close();
+  }
+  emitEvent({ type: 'test_timeout', timeoutMs: 0 });
+}
+
+async function executeJob(job: WorkerJob, runtime: WorkerRuntime): Promise<void> {
   // As Playwright sets them for the worker process.
   process.env.TEST_WORKER_INDEX = String(job.workerIndex ?? 0);
   process.env.TEST_PARALLEL_INDEX = String(job.parallelIndex ?? 0);
@@ -1321,13 +1637,25 @@ async function main(): Promise<void> {
     process.env.PLAYRIGHT_MATRIX_VIEWPORT = job.matrixCell.viewport;
     process.env.PLAYRIGHT_MATRIX_THEME = job.matrixCell.theme;
     process.env.PLAYRIGHT_MATRIX_ENGINE = job.matrixCell.engine;
+  } else if (runtime.persistent) {
+    delete process.env.PLAYRIGHT_MATRIX_CELL;
+    delete process.env.PLAYRIGHT_MATRIX_VIEWPORT;
+    delete process.env.PLAYRIGHT_MATRIX_THEME;
+    delete process.env.PLAYRIGHT_MATRIX_ENGINE;
   }
   const matrixUse = matrixCellUseOverrides(job.matrixCell);
 
   let config: PlayRightConfig = {};
   if (job.configPath) {
-    const mod = await import(pathToFileURL(job.configPath).href);
-    config = (mod.default ?? mod) as PlayRightConfig;
+    const cachedCfg = runtime.persistent ? runtime.configCache.get(job.configPath) : undefined;
+    if (cachedCfg) {
+      config = { ...cachedCfg };
+    } else {
+      const mod = await import(pathToFileURL(job.configPath).href);
+      const loadedCfg = (mod.default ?? mod) as PlayRightConfig;
+      if (runtime.persistent) runtime.configCache.set(job.configPath, loadedCfg);
+      config = { ...loadedCfg };
+    }
   }
   if (job.metadata) {
     config = {
@@ -1380,28 +1708,23 @@ async function main(): Promise<void> {
     return;
   }
 
-  // A timed-out test body cannot be cancelled; whatever it throws later must not take the
-  // rest of the file down with it.
-  process.on('unhandledRejection', (reason) => {
-    // A timed-out body that was not awaiting its calls: expected, and already reported.
-    if (isTestAbortedError(reason)) return;
-    console.error(reason);
-    process.exit(1);
-  });
+  const scopeKey = `${job.configPath ?? ''}::${job.projectName ?? ''}::${job.engineOverride ?? ''}::${job.matrixCell?.id ?? ''}`;
+  const scopeErrors = await runtime.workerFixtures.ensureScope(scopeKey, () =>
+    teardownWorkerResources(runtime)
+  );
+  const hookFailures: unknown[] = [...scopeErrors];
 
-  let warnedWebkitLocale = false;
-  const warmedEngines = new Set<string>();
+  const client = await ensureRuntimeClient(runtime, job.socketPath);
 
-  const client = new DaemonSocketClient(job.socketPath);
-  await client.connect();
-
-  const hookFailures: unknown[] = [];
-
-  try {
-    const loadedSuites: Array<{ absFile: string; rawFile: string; reg: SuiteRegistry }> = [];
-    for (const file of job.specFiles) {
-      const absFile = path.resolve(file);
-      const reg = resetRegistry(absFile);
+  const loadedSuites: Array<{ absFile: string; rawFile: string; reg: SuiteRegistry }> = [];
+  for (const file of job.specFiles) {
+    const absFile = path.resolve(file);
+    let reg: SuiteRegistry;
+    const cachedSuite = runtime.persistent ? runtime.suiteCache.get(absFile) : undefined;
+    if (cachedSuite) {
+      reg = cachedSuite;
+    } else {
+      reg = resetRegistry(absFile);
       try {
         await import(`${pathToFileURL(absFile).href}?t=${Date.now()}`);
       } catch (loadErr) {
@@ -1434,222 +1757,300 @@ async function main(): Promise<void> {
           `forbidOnly is enabled in configuration, but test.only / describe.only was found in ${absFile}`
         );
       }
-      loadedSuites.push({ absFile, rawFile: file, reg });
-      // Should the worker die before its first test, the coordinator blames the first file
-      // that had not loaded.
-      emitEvent({ type: 'file_loaded', file });
+      if (runtime.persistent) {
+        runtime.suiteCache.set(absFile, reg);
+      }
+    }
+    loadedSuites.push({ absFile, rawFile: file, reg });
+    // Should the worker die before its first test, the coordinator blames the first file
+    // that had not loaded.
+    emitEvent({ type: 'file_loaded', file });
+  }
+
+  for (const { absFile, rawFile: file, reg } of loadedSuites) {
+    const selected = selectTests(job, config, reg, absFile, file);
+
+    if (selected.length === 0) {
+      emitEvent({ type: 'file_done', file });
+      continue;
     }
 
-    for (const { absFile, rawFile: file, reg } of loadedSuites) {
-      const selected = selectTests(job, config, reg, absFile, file);
-
-      if (selected.length === 0) {
-        emitEvent({ type: 'file_done', file });
-        continue;
-      }
-
-      // Worker-scope fixtures handed to `beforeAll` / `afterAll`: `request`, `playwright`,
-      // `browserName`, `baseURL` (project `use` over config `use`, as for tests).
-      const fileUse: PlayRightUseOptions = {
-        ...(config.use ?? {}),
-        ...(job.projectUse ?? {}),
-        ...matrixUse,
-      };
-      const fileConfigDir = job.configPath ? path.dirname(job.configPath) : process.cwd();
-      const hookRequestContexts: APIRequestContextImpl[] = [];
-      const newHookRequestContext = async (o: APIRequestNewContextOptions = {}) => {
-        const jar = new CookieJar();
-        const state = await loadStorageState(
-          ('storageState' in o ? o.storageState : fileUse.storageState) as string | StorageStateLike | undefined,
-          fileConfigDir
-        );
-        jar.add(state?.cookies);
-        const rc = new APIRequestContextImpl({
-          baseURL: 'baseURL' in o ? o.baseURL : fileUse.baseURL,
-          extraHTTPHeaders: 'extraHTTPHeaders' in o ? o.extraHTTPHeaders : fileUse.extraHTTPHeaders,
-          ignoreHTTPSErrors: 'ignoreHTTPSErrors' in o ? o.ignoreHTTPSErrors : fileUse.ignoreHTTPSErrors,
-          cookies: jarCookieStore(jar),
-          timeout: o.timeout,
-        });
-        hookRequestContexts.push(rc);
-        return rc;
-      };
-      // Contexts made by `browser.newContext()` in `beforeAll` live until the file is done.
-      const hookContexts: BrowserContextImpl[] = [];
-      const hookBrowser = makeBrowser({
-        client,
-        socketPath: job.socketPath,
-        engine: job.engineOverride ?? fileUse.engine ?? 'chromium',
-        configDir: fileConfigDir,
-        baseUse: () => fileUse,
-        mainContext: () => null,
-        extraContexts: hookContexts,
+    // Worker-scope fixtures handed to `beforeAll` / `afterAll`: `request`, `playwright`,
+    // `browserName`, `baseURL` (project `use` over config `use`, as for tests).
+    const fileUse: PlayRightUseOptions = {
+      ...(config.use ?? {}),
+      ...(job.projectUse ?? {}),
+      ...matrixUse,
+    };
+    const fileConfigDir = job.configPath ? path.dirname(job.configPath) : process.cwd();
+    const fileEngine: EngineName = job.engineOverride ?? fileUse.engine ?? 'chromium';
+    const hookRequestContexts: APIRequestContextImpl[] = [];
+    const newHookRequestContext = async (o: APIRequestNewContextOptions = {}) => {
+      const jar = new CookieJar();
+      const state = await loadStorageState(
+        ('storageState' in o ? o.storageState : fileUse.storageState) as string | StorageStateLike | undefined,
+        fileConfigDir
+      );
+      jar.add(state?.cookies);
+      const rc = new APIRequestContextImpl({
+        baseURL: 'baseURL' in o ? o.baseURL : fileUse.baseURL,
+        extraHTTPHeaders: 'extraHTTPHeaders' in o ? o.extraHTTPHeaders : fileUse.extraHTTPHeaders,
+        ignoreHTTPSErrors: 'ignoreHTTPSErrors' in o ? o.ignoreHTTPSErrors : fileUse.ignoreHTTPSErrors,
+        cookies: jarCookieStore(jar),
+        timeout: o.timeout,
       });
-      // The hooks' `request`, made on first use so that a hook that does not ask for it cannot
-      // fail on it (e.g. a `storageState` file a setup has yet to write).
-      let hookRequest: APIRequestContextImpl | null = null;
-      const hookFixtures: Record<string, unknown> = {
-        browser: hookBrowser,
-        playwright: { request: { newContext: newHookRequestContext }, selectors },
-        browserName: job.engineOverride ?? fileUse.engine ?? 'chromium',
-        baseURL: fileUse.baseURL,
-        storageState: fileUse.storageState,
-        extraHTTPHeaders: fileUse.extraHTTPHeaders,
-        ignoreHTTPSErrors: fileUse.ignoreHTTPSErrors,
-        viewport: fileUse.viewport,
-        deviceScaleFactor: fileUse.deviceScaleFactor,
-        locale: fileUse.locale,
-        timezoneId: fileUse.timezoneId,
-        colorScheme: fileUse.colorScheme,
-        offline: fileUse.offline,
-        geolocation: fileUse.geolocation,
-        userAgent: fileUse.userAgent,
-        isMobile: fileUse.isMobile,
-        hasTouch: fileUse.hasTouch,
-        httpCredentials: fileUse.httpCredentials,
-        recordHar: fileUse.recordHar,
-      };
-      const workerInfo: WorkerInfo = {
-        project: { name: job.projectName ?? '', use: { ...fileUse } },
-        ...(job.matrixCell ? { matrixCell: { ...job.matrixCell } } : {}),
-        workerIndex: job.workerIndex ?? 0,
-        parallelIndex: job.parallelIndex ?? 0,
-        config,
-      };
-      const activeScopes: TestScopeHooks[] = [];
-      const scopeCustomFixtures = new Map<number, Record<string, RegisteredFixture>>();
-      const failedScopeErrors = new Map<number, unknown>();
+      hookRequestContexts.push(rc);
+      return rc;
+    };
+    const newWorkerRequestContext = async (o: APIRequestNewContextOptions = {}) => {
+      const jar = new CookieJar();
+      const state = await loadStorageState(
+        ('storageState' in o ? o.storageState : fileUse.storageState) as string | StorageStateLike | undefined,
+        fileConfigDir
+      );
+      jar.add(state?.cookies);
+      const rc = new APIRequestContextImpl({
+        baseURL: 'baseURL' in o ? o.baseURL : fileUse.baseURL,
+        extraHTTPHeaders: 'extraHTTPHeaders' in o ? o.extraHTTPHeaders : fileUse.extraHTTPHeaders,
+        ignoreHTTPSErrors: 'ignoreHTTPSErrors' in o ? o.ignoreHTTPSErrors : fileUse.ignoreHTTPSErrors,
+        cookies: jarCookieStore(jar),
+        timeout: o.timeout,
+      });
+      runtime.workerRequestContexts.push(rc);
+      return rc;
+    };
+    // Contexts made by `browser.newContext()` in `beforeAll` live until the file is done.
+    const hookContexts: BrowserContextImpl[] = [];
+    const hookBrowser = makeBrowser({
+      client,
+      socketPath: job.socketPath,
+      engine: fileEngine,
+      configDir: fileConfigDir,
+      baseUse: () => fileUse,
+      mainContext: () => null,
+      extraContexts: hookContexts,
+      ensureWarmed: () =>
+        ensureEngineWarmed(
+          runtime,
+          job.socketPath,
+          fileEngine,
+          job.timeoutMs ?? config.timeout ?? 30_000
+        ),
+    });
+    // Contexts made by `browser.newContext()` inside `scope: 'worker'` fixtures live until worker exit.
+    const workerScopedBrowser = makeBrowser({
+      client,
+      socketPath: job.socketPath,
+      engine: fileEngine,
+      configDir: fileConfigDir,
+      baseUse: () => fileUse,
+      mainContext: () => null,
+      extraContexts: runtime.workerContexts,
+      browserCdpSessions: runtime.workerCdpSessions,
+      ensureWarmed: () =>
+        ensureEngineWarmed(
+          runtime,
+          job.socketPath,
+          fileEngine,
+          job.timeoutMs ?? config.timeout ?? 30_000
+        ),
+    });
+    const workerBuiltin: Record<string, unknown> = {
+      browser: workerScopedBrowser,
+      playwright: { request: { newContext: newWorkerRequestContext }, selectors },
+    };
+    // The hooks' `request`, made on first use so that a hook that does not ask for it cannot
+    // fail on it (e.g. a `storageState` file a setup has yet to write).
+    let hookRequest: APIRequestContextImpl | null = null;
+    const hookFixtures: Record<string, unknown> = {
+      browser: hookBrowser,
+      playwright: { request: { newContext: newHookRequestContext }, selectors },
+      browserName: fileEngine,
+      baseURL: fileUse.baseURL,
+      storageState: fileUse.storageState,
+      extraHTTPHeaders: fileUse.extraHTTPHeaders,
+      ignoreHTTPSErrors: fileUse.ignoreHTTPSErrors,
+      viewport: fileUse.viewport,
+      deviceScaleFactor: fileUse.deviceScaleFactor,
+      locale: fileUse.locale,
+      timezoneId: fileUse.timezoneId,
+      colorScheme: fileUse.colorScheme,
+      offline: fileUse.offline,
+      geolocation: fileUse.geolocation,
+      userAgent: fileUse.userAgent,
+      isMobile: fileUse.isMobile,
+      hasTouch: fileUse.hasTouch,
+      httpCredentials: fileUse.httpCredentials,
+      recordHar: fileUse.recordHar,
+    };
+    const workerInfo: WorkerInfo = {
+      project: { name: job.projectName ?? '', use: { ...fileUse } },
+      ...(job.matrixCell ? { matrixCell: { ...job.matrixCell } } : {}),
+      workerIndex: job.workerIndex ?? 0,
+      parallelIndex: job.parallelIndex ?? 0,
+      config,
+    };
+    const activeScopes: TestScopeHooks[] = [];
+    const scopeCustomFixtures = new Map<number, Record<string, RegisteredFixture>>();
+    const failedScopeErrors = new Map<number, unknown>();
 
-      // `beforeAll` / `afterAll` run on their own budget, the test timeout, as in Playwright. A hook
-      // that outlasts it fails with a clear error; one that blocks the event loop is killed by the
-      // coordinator's watchdog, which is armed for the hook whether a test is in flight or not.
-      const runHook = async (
-        h: (fixtures: Record<string, unknown>, info: WorkerInfo) => Promise<void> | void,
-        kind: 'beforeAll' | 'afterAll',
-        hookTimeoutMs: number,
-        customDefs?: Record<string, RegisteredFixture>
-      ): Promise<void> => {
-        const bounded = hookTimeoutMs > 0 && Number.isFinite(hookTimeoutMs);
-        if (bounded) {
-          emitEvent({ type: 'test_timeout', timeoutMs: hookTimeoutMs, resetClock: true });
-        }
-        let timer: ReturnType<typeof setTimeout> | undefined;
-        try {
-          const running = (async () => {
-            const wanted = fixtureParamNames(h);
-            const baseHookFixtures: Record<string, unknown> = { ...hookFixtures };
-            // Resolve any custom fixtures & option fixtures requested by `beforeAll`/`afterAll` (#218).
-            const layers: Array<{ name: string; fn: NonNullable<RegisteredFixture['fn']> }> = [];
-            let needsRequest = wanted === null || wanted.includes('request');
-            if (customDefs && Object.keys(customDefs).length > 0) {
-              // Seed option fixtures (`isOption: true`) from `fileUse` or option defaults.
-              for (const [name, def] of Object.entries(customDefs)) {
-                if (def.isOption) {
+    // `beforeAll` / `afterAll` run on their own budget, the test timeout, as in Playwright. A hook
+    // that outlasts it fails with a clear error; one that blocks the event loop is killed by the
+    // coordinator's watchdog, which is armed for the hook whether a test is in flight or not.
+    const runHook = async (
+      h: (fixtures: Record<string, unknown>, info: WorkerInfo) => Promise<void> | void,
+      kind: 'beforeAll' | 'afterAll',
+      hookTimeoutMs: number,
+      customDefs?: Record<string, RegisteredFixture>
+    ): Promise<void> => {
+      const bounded = hookTimeoutMs > 0 && Number.isFinite(hookTimeoutMs);
+      if (bounded) {
+        emitEvent({ type: 'test_timeout', timeoutMs: hookTimeoutMs, resetClock: true });
+      }
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const running = (async () => {
+          const wanted = fixtureParamNames(h);
+          const baseHookFixtures: Record<string, unknown> = { ...hookFixtures };
+          // Resolve any custom fixtures & option fixtures requested by `beforeAll`/`afterAll` (#218).
+          const layers: Array<{
+            name: string;
+            fn: NonNullable<RegisteredFixture['fn']>;
+            workerKey?: string;
+          }> = [];
+          let needsRequest = wanted === null || wanted.includes('request');
+          if (customDefs && Object.keys(customDefs).length > 0) {
+            // Seed option fixtures (`isOption: true`) from `fileUse` or option defaults.
+            for (const [name, def] of Object.entries(customDefs)) {
+              if (def.isOption) {
+                baseHookFixtures[name] =
+                  name in fileUse
+                    ? (fileUse as Record<string, unknown>)[name]
+                    : def.optionDefault;
+              }
+            }
+            const runnable = Object.keys(customDefs).filter((k) => !customDefs[k].isOption);
+            const roots =
+              wanted === null ? runnable : runnable.filter((k) => wanted.includes(k));
+            const ordered: string[] = [];
+            const visited = new Set<string>();
+            const visit = (name: string) => {
+              if (visited.has(name) || !customDefs[name] || customDefs[name].isOption) return;
+              visited.add(name);
+              for (let layer: RegisteredFixture | undefined = customDefs[name]; layer; layer = layer.parent) {
+                if (layer.isOption) break;
+                const deps = layer.deps ?? runnable;
+                if (layer.deps === null || deps.includes('request')) needsRequest = true;
+                for (const dep of deps) {
+                  if (dep !== name) visit(dep);
+                }
+              }
+              ordered.push(name);
+            };
+            for (const r of roots) visit(r);
+            for (const name of ordered) {
+              const chain: RegisteredFixture[] = [];
+              for (let layer: RegisteredFixture | undefined = customDefs[name]; layer; layer = layer.parent) {
+                chain.push(layer);
+              }
+              chain.reverse();
+              const cacheAsWorker = isWorkerScopedFixture(name, customDefs);
+              let chainKey = name;
+              for (const layer of chain) {
+                if (layer.isOption) {
                   baseHookFixtures[name] =
                     name in fileUse
                       ? (fileUse as Record<string, unknown>)[name]
-                      : def.optionDefault;
-                }
-              }
-              const runnable = Object.keys(customDefs).filter((k) => !customDefs[k].isOption);
-              const roots =
-                wanted === null ? runnable : runnable.filter((k) => wanted.includes(k));
-              const ordered: string[] = [];
-              const visited = new Set<string>();
-              const visit = (name: string) => {
-                if (visited.has(name) || !customDefs[name] || customDefs[name].isOption) return;
-                visited.add(name);
-                for (let layer: RegisteredFixture | undefined = customDefs[name]; layer; layer = layer.parent) {
-                  const deps = layer.deps ?? runnable;
-                  if (layer.deps === null || deps.includes('request')) needsRequest = true;
-                  for (const dep of deps) {
-                    if (dep !== name) visit(dep);
-                  }
-                }
-                ordered.push(name);
-              };
-              for (const r of roots) visit(r);
-              for (const name of ordered) {
-                const chain: RegisteredFixture[] = [];
-                for (let layer: RegisteredFixture | undefined = customDefs[name]; layer; layer = layer.parent) {
-                  chain.push(layer);
-                }
-                chain.reverse();
-                for (const layer of chain) {
-                  if (layer.isOption) {
-                    baseHookFixtures[name] =
-                      name in fileUse
-                        ? (fileUse as Record<string, unknown>)[name]
-                        : layer.optionDefault;
-                  } else if (layer.fn) {
+                      : layer.optionDefault;
+                } else if (layer.fn) {
+                  if (cacheAsWorker) {
+                    chainKey = `${chainKey}:${(layer.origin ?? layer).id}`;
+                    layers.push({ name, fn: layer.fn, workerKey: chainKey });
+                  } else {
                     layers.push({ name, fn: layer.fn });
                   }
                 }
               }
             }
-            if (!hookRequest && needsRequest) {
-              hookRequest = await newHookRequestContext();
-            }
-            baseHookFixtures.request = hookRequest ?? undefined;
+          }
+          if (!hookRequest && needsRequest) {
+            hookRequest = await newHookRequestContext();
+          }
+          baseHookFixtures.request = hookRequest ?? undefined;
 
-            const prevAttr = getTestIdAttribute();
-            const appliedFileAttr = fileUse.testIdAttribute;
-            if (appliedFileAttr) {
-              selectors.setTestIdAttribute(appliedFileAttr);
+          const prevAttr = getTestIdAttribute();
+          const appliedFileAttr = fileUse.testIdAttribute;
+          if (appliedFileAttr) {
+            selectors.setTestIdAttribute(appliedFileAttr);
+          }
+          const invokeLayer = async (idx: number): Promise<void> => {
+            if (idx >= layers.length) {
+              await h(baseHookFixtures, workerInfo);
+              return;
             }
-            const invokeLayer = async (idx: number): Promise<void> => {
-              if (idx >= layers.length) {
-                await h(baseHookFixtures, workerInfo);
-                return;
-              }
-              const { name, fn } = layers[idx];
-              let useCalled = false;
-              let innerErr: unknown = null;
-              let hasInnerErr = false;
-              await fn(
-                baseHookFixtures,
-                async (val: unknown) => {
-                  useCalled = true;
-                  baseHookFixtures[name] = val;
-                  try {
-                    await invokeLayer(idx + 1);
-                  } catch (e) {
-                    innerErr = e;
-                    hasInnerErr = true;
-                  }
-                },
-                workerInfo as unknown as TestInfo
+            const { name, fn, workerKey } = layers[idx];
+            if (workerKey) {
+              const workerDeps: Record<string, unknown> = {
+                ...baseHookFixtures,
+                ...workerBuiltin,
+              };
+              baseHookFixtures[name] = await runtime.workerFixtures.resolveLayer(
+                workerKey,
+                name,
+                fn,
+                workerDeps,
+                workerInfo
               );
-              if (!useCalled) {
-                await invokeLayer(idx + 1);
-              }
-              if (hasInnerErr) throw innerErr;
-            };
-            try {
-              await invokeLayer(0);
-            } finally {
-              if (appliedFileAttr && getTestIdAttribute() === appliedFileAttr) {
-                selectors.setTestIdAttribute(prevAttr);
-              }
+              await invokeLayer(idx + 1);
+              return;
             }
-          })();
-          if (!bounded) return await running;
-          running.catch(() => {});
-          const expired = new Promise<never>((_, reject) => {
-            timer = setTimeout(
-              () =>
-                reject(
-                  new Error(`Test timeout of ${hookTimeoutMs}ms exceeded while running "${kind}" hook.`)
-                ),
-              hookTimeoutMs
+            let useCalled = false;
+            let innerErr: unknown = null;
+            let hasInnerErr = false;
+            await fn(
+              baseHookFixtures,
+              async (val: unknown) => {
+                useCalled = true;
+                baseHookFixtures[name] = val;
+                try {
+                  await invokeLayer(idx + 1);
+                } catch (e) {
+                  innerErr = e;
+                  hasInnerErr = true;
+                }
+              },
+              workerInfo as unknown as TestInfo
             );
-          });
-          await Promise.race([running, expired]);
-        } finally {
-          if (timer) clearTimeout(timer);
-          if (bounded) emitEvent({ type: 'test_timeout', timeoutMs: 0 });
-        }
-      };
+            if (!useCalled) {
+              await invokeLayer(idx + 1);
+            }
+            if (hasInnerErr) throw innerErr;
+          };
+          try {
+            await invokeLayer(0);
+          } finally {
+            if (appliedFileAttr && getTestIdAttribute() === appliedFileAttr) {
+              selectors.setTestIdAttribute(prevAttr);
+            }
+          }
+        })();
+        if (!bounded) return await running;
+        running.catch(() => {});
+        const expired = new Promise<never>((_, reject) => {
+          timer = setTimeout(
+            () =>
+              reject(
+                new Error(`Test timeout of ${hookTimeoutMs}ms exceeded while running "${kind}" hook.`)
+              ),
+            hookTimeoutMs
+          );
+        });
+        await Promise.race([running, expired]);
+      } finally {
+        if (timer) clearTimeout(timer);
+        if (bounded) emitEvent({ type: 'test_timeout', timeoutMs: 0 });
+      }
+    };
 
       const closeScopesDownTo = async (targetLen: number, hookTimeoutMs: number): Promise<void> => {
         while (activeScopes.length > targetLen) {
@@ -1830,27 +2231,11 @@ async function main(): Promise<void> {
             continue;
           }
 
-          if (!warmedEngines.has(engine)) {
-            // A cold engine can take long to start, so the warm-up has its own generous bound,
-            // not the test's. A daemon that stalls does not hang the worker: the test goes on,
-            // its own lease fails through the test timeout and its retries, and the next test
-            // tries the warm-up again.
-            const warmBoundMs = Math.max(testTimeoutMs, WARMUP_MIN_BOUND_MS);
-            emitEvent({ type: 'test_timeout', timeoutMs: warmBoundMs, resetClock: true });
-            const warmClient = new DaemonSocketClient(job.socketPath);
-            try {
-              const outcome = await warmEngine(warmClient, engine, warmBoundMs);
-              if (outcome === 'ready') {
-                warmedEngines.add(engine);
-              } else if (outcome === 'stalled') {
-                console.error(
-                  `[playright] the daemon did not answer the ${engine} warm-up within ${warmBoundMs}ms`
-                );
-              }
-            } finally {
-              warmClient.close();
-            }
-            emitEvent({ type: 'test_timeout', timeoutMs: 0 });
+          const selectedFixtures = selectFixtures(t);
+          // Strictly lazy engine warm-up: only warm when the test (or its fixtures/hooks)
+          // actually requests `page`, `context`, or `browser`.
+          if (selectedFixtures.needsBrowserContext || selectedFixtures.needsBrowser) {
+            await ensureEngineWarmed(runtime, job.socketPath, engine, testTimeoutMs);
           }
 
           let finalEvent: TestResultEvent | null = null;
@@ -1976,8 +2361,8 @@ async function main(): Promise<void> {
             if (useOpts.testIdAttribute) {
               selectors.setTestIdAttribute(useOpts.testIdAttribute);
             }
-            if ((engine === 'webkit' || engine === 'ios-safari') && useOpts.locale && !warnedWebkitLocale) {
-              warnedWebkitLocale = true;
+            if ((engine === 'webkit' || engine === 'ios-safari') && useOpts.locale && !runtime.warnedWebkitLocale) {
+              runtime.warnedWebkitLocale = true;
               console.error(
                 '[playright] note: on WebKit, `locale` is emulated for page JavaScript (navigator.language, ' +
                   'Intl, Date); the Accept-Language request header keeps the system value.'
@@ -2022,13 +2407,24 @@ async function main(): Promise<void> {
             let autoTracingStarted = false;
             let mockVaultSession: MockVaultSession | null = null;
             const visitedRoutes = new Set<string>();
-            const recordVisitedRoute = (rawUrl: string, priority = false) => {
-              if (!rawUrl) return;
+            const recordVisitedRoute = (rawUrlOrPath: string, priority = false) => {
+              if (!rawUrlOrPath) return;
               if (!priority && visitedRoutes.size >= 64) return;
               if (priority && visitedRoutes.size >= 128) return;
-              if (rawUrl.startsWith('about:') || rawUrl.startsWith('data:') || rawUrl.startsWith('blob:')) return;
+              if (rawUrlOrPath.startsWith('/')) {
+                const p = rawUrlOrPath.length > 1 ? rawUrlOrPath.replace(/\/+$/, '') : rawUrlOrPath;
+                if (p) visitedRoutes.add(p.toLowerCase());
+                return;
+              }
+              if (
+                rawUrlOrPath.startsWith('about:') ||
+                rawUrlOrPath.startsWith('data:') ||
+                rawUrlOrPath.startsWith('blob:')
+              ) {
+                return;
+              }
               try {
-                const u = new URL(rawUrl);
+                const u = new URL(rawUrlOrPath);
                 const p = u.pathname.length > 1 ? u.pathname.replace(/\/+$/, '') : u.pathname;
                 if (p) visitedRoutes.add(p.toLowerCase());
               } catch {
@@ -2089,6 +2485,10 @@ async function main(): Promise<void> {
                 }),
                 browserCdpSessions,
                 browserTracingState,
+                ensureWarmed: () => ensureEngineWarmed(runtime, job.socketPath, engine, testTimeoutMs),
+                onVisitedRoutes: (routes) => {
+                  for (const r of routes) recordVisitedRoute(r, true);
+                },
               });
               cleanupExtras = async () => {
                 const attemptFailedForExtra =
@@ -2140,64 +2540,64 @@ async function main(): Promise<void> {
                 }
                 effectiveUse = ctxUse;
                 effectiveVideoCfg = resolveVideoConfig(ctxUse.video);
-                const recordMainVideo = shouldRecordVideo(effectiveVideoCfg.mode, attempt);
-                const mainRecordVideo: RecordVideoOptions | undefined = recordMainVideo
-                  ? {
-                      dir: outputDir,
-                      ...(effectiveVideoCfg.size ? { size: effectiveVideoCfg.size } : {}),
-                    }
-                  : undefined;
-                const leased = await leaseBrowserContext(
-                  client,
-                  job.socketPath,
-                  engine,
-                  ctxUse,
-                  configDir,
-                  mainRecordVideo
-                );
-                sessionId = leased.sessionId;
-                context = leased.context;
-                page = leased.page;
-                mainContext = leased.context;
-                leased.context.on('response', (res) => {
-                  const rt = res.request().resourceType();
-                  if (rt === 'document') {
-                    recordVisitedRoute(res.url(), true);
-                  } else if (rt === 'fetch' || rt === 'xhr') {
-                    recordVisitedRoute(res.url(), false);
-                  }
-                });
-                const mockCfg = resolveMockConfig(
-                  ctxUse.mock,
-                  process.env.PLAYRIGHT_MOCK,
-                  process.env.PLAYRIGHT_MOCK_DIR
-                );
-                if (mockCfg) {
-                  const relSpec = path.relative(process.cwd(), absFile).replace(/\\/g, '/');
-                  const vaultTestId = `${relSpec}::${t.titlePath.join(' › ')}`;
-                  mockVaultSession = await MockVaultSession.attach(
-                    leased.context,
-                    vaultTestId,
-                    process.cwd(),
-                    mockCfg
-                  );
-                }
                 effectiveTraceCfg = resolveTraceConfig(ctxUse.trace);
-                if (shouldRecordTrace(effectiveTraceCfg.mode, attempt)) {
-                  await leased.context.tracing.start({
-                    title: t.titlePath.join(' › '),
-                    screenshots: effectiveTraceCfg.screenshots,
-                    snapshots: effectiveTraceCfg.snapshots,
-                    sources: effectiveTraceCfg.sources,
-                  });
-                  autoTracingStarted = true;
+                const made: Record<string, unknown> = {};
+                if (selectedFixtures.needsBrowserContext) {
+                  const recordMainVideo = shouldRecordVideo(effectiveVideoCfg.mode, attempt);
+                  const mainRecordVideo: RecordVideoOptions | undefined = recordMainVideo
+                    ? {
+                        dir: outputDir,
+                        ...(effectiveVideoCfg.size ? { size: effectiveVideoCfg.size } : {}),
+                      }
+                    : undefined;
+                  const leased = await leaseBrowserContext(
+                    client,
+                    job.socketPath,
+                    engine,
+                    ctxUse,
+                    configDir,
+                    mainRecordVideo
+                  );
+                  sessionId = leased.sessionId;
+                  context = leased.context;
+                  page = leased.page;
+                  mainContext = leased.context;
+                  const mockCfg = resolveMockConfig(
+                    ctxUse.mock,
+                    process.env.PLAYRIGHT_MOCK,
+                    process.env.PLAYRIGHT_MOCK_DIR
+                  );
+                  if (mockCfg) {
+                    const relSpec = path.relative(process.cwd(), absFile).replace(/\\/g, '/');
+                    const vaultTestId = `${relSpec}::${t.titlePath.join(' › ')}`;
+                    mockVaultSession = await MockVaultSession.attach(
+                      leased.context,
+                      vaultTestId,
+                      process.cwd(),
+                      mockCfg
+                    );
+                  }
+                  if (shouldRecordTrace(effectiveTraceCfg.mode, attempt)) {
+                    await leased.context.tracing.start({
+                      title: t.titlePath.join(' › '),
+                      screenshots: effectiveTraceCfg.screenshots,
+                      snapshots: effectiveTraceCfg.snapshots,
+                      sources: effectiveTraceCfg.sources,
+                    });
+                    autoTracingStarted = true;
+                  }
+                  made.page = leased.page;
+                  made.context = leased.context;
                 }
-                // The `request` fixture: its own cookie jar, seeded from `storageState`.
-                const request = await newRequestContext();
-                return { page: leased.page, context: leased.context, request };
+                if (selectedFixtures.needsRequest) {
+                  // The `request` fixture: its own cookie jar, seeded from `storageState`.
+                  made.request = await newRequestContext();
+                }
+                return made;
               };
               await runWithFixtures(
                 t,
+                selectedFixtures,
                 {
                   __createBrowserFixtures: createBrowserFixtures,
                   baseURL: useOpts.baseURL,
@@ -2225,6 +2625,9 @@ async function main(): Promise<void> {
                   mock: useOpts.mock,
                 },
                 testInfo,
+                workerInfo,
+                runtime.workerFixtures,
+                workerBuiltin,
                 effectiveTimeout,
                 (err) => {
                   const ids = new Set<string>();
@@ -2414,6 +2817,13 @@ async function main(): Promise<void> {
                 );
                 telemetryEvents =
                   ((relResp.data?.payload as Array<Record<string, unknown>>) ?? []);
+                if (Array.isArray(relResp.visited_routes)) {
+                  for (const route of relResp.visited_routes) {
+                    if (typeof route === 'string' && route) {
+                      recordVisitedRoute(route, true);
+                    }
+                  }
+                }
               } catch {
                 // Best-effort release if daemon closed session
               }
@@ -2550,8 +2960,88 @@ async function main(): Promise<void> {
     if (hookFailures.length > 0) {
       throw hookFailures[0];
     }
+}
+
+async function runPersistentLoop(runtime: WorkerRuntime): Promise<void> {
+  const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+  try {
+    for await (const rawLine of rl) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      let msg: { type?: string; job?: WorkerJob };
+      try {
+        msg = JSON.parse(line) as { type?: string; job?: WorkerJob };
+      } catch (parseErr) {
+        emitEvent({
+          type: 'job_done',
+          ok: false,
+          error: `Invalid persistent worker command: ${parseErr instanceof Error ? parseErr.message : String(parseErr)}`,
+        });
+        continue;
+      }
+      if (msg.type === 'shutdown') {
+        break;
+      }
+      if (msg.type === 'run' && msg.job) {
+        try {
+          await executeJob(msg.job, runtime);
+          emitEvent({ type: 'job_done', ok: true });
+        } catch (err) {
+          emitEvent({
+            type: 'job_done',
+            ok: false,
+            error: err instanceof Error ? (err.stack ?? err.message) : String(err),
+          });
+        }
+      }
+    }
   } finally {
-    client.close();
+    rl.close();
+  }
+}
+
+async function main(): Promise<void> {
+  // A timed-out test body cannot be cancelled; whatever it throws later must not take the
+  // rest of the file down with it.
+  process.on('unhandledRejection', (reason) => {
+    // A timed-out body that was not awaiting its calls: expected, and already reported.
+    if (isTestAbortedError(reason)) return;
+    console.error(reason);
+    process.exit(1);
+  });
+
+  const rawJob = process.env.PLAYRIGHT_WORKER_JOB;
+  const persistent = process.env.PLAYRIGHT_WORKER_PERSISTENT === '1' && !rawJob;
+  const runtime = createWorkerRuntime(persistent);
+
+  try {
+    if (persistent) {
+      await runPersistentLoop(runtime);
+      const teardownErrors = await teardownWorkerScope(runtime);
+      if (teardownErrors.length > 0) {
+        for (const err of teardownErrors) console.error(err);
+      }
+      return;
+    }
+
+    if (!rawJob) {
+      throw new Error('PLAYRIGHT_WORKER_JOB not set');
+    }
+    const job = JSON.parse(rawJob) as WorkerJob;
+    let jobErr: unknown = null;
+    let hasJobErr = false;
+    try {
+      await executeJob(job, runtime);
+    } catch (err) {
+      jobErr = err;
+      hasJobErr = true;
+    }
+    const teardownErrors = await teardownWorkerScope(runtime);
+    if (hasJobErr) throw jobErr;
+    if (teardownErrors.length > 0) throw teardownErrors[0];
+  } finally {
+    runtime.client?.close();
+    runtime.client = null;
   }
 }
 

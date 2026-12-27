@@ -214,112 +214,6 @@ pub fn rebound_role_for_lost_node(
     }
 }
 
-/// Injected via `Page.addScriptToEvaluateOnNewDocument` on every context/page.
-pub const INIT_BOOTSTRAP_JS: &str = r#"(() => {
-  if (window.__pr_bootstrapped) return;
-  window.__pr_bootstrapped = true;
-  // Native timers, kept before any page or init script (e.g. a fake clock) replaces them:
-  // the daemon's own scripts must keep real time.
-  const nativeNow = performance.now.bind(performance);
-  Object.defineProperty(window, '__pr_native', {
-    value: Object.freeze({
-      setTimeout: window.setTimeout.bind(window),
-      clearTimeout: window.clearTimeout.bind(window),
-      requestAnimationFrame: typeof window.requestAnimationFrame === 'function'
-        ? window.requestAnimationFrame.bind(window) : undefined,
-      now: nativeNow,
-    }),
-    enumerable: false,
-  });
-  window.__pr_last_mutation = nativeNow();
-
-  // Track every password input from document start (including open shadow roots and synchronous
-  // `type = 'text'` toggles before any MutationObserver microtask runs).
-  const seen = (window.__prSecretSeen = window.__prSecretSeen || new WeakSet());
-  const roots = (window.__prSecretRoots = window.__prSecretRoots || new WeakSet());
-  const closedHosts = (window.__prClosedShadowHosts = window.__prClosedShadowHosts || new WeakSet());
-  const isPwInput = (n) => n && n.nodeType === 1 && n.tagName === 'INPUT' && (n.getAttribute('type') || '').toLowerCase() === 'password';
-  const watchSecretRoot = (root) => {
-    if (!root) return;
-    if (!roots.has(root)) {
-      roots.add(root);
-      try {
-        new MutationObserver((records) => {
-          for (const r of records) {
-            if (r.type === 'attributes') {
-              if ((r.oldValue || '').toLowerCase() === 'password' || isPwInput(r.target)) seen.add(r.target);
-            } else {
-              r.addedNodes.forEach((n) => { if (n.nodeType === 1) sweepSecretNode(n); });
-            }
-          }
-        }).observe(root, {
-          subtree: true, childList: true, attributes: true, attributeFilter: ['type'], attributeOldValue: true,
-        });
-      } catch (_) {}
-    }
-    sweepSecretNode(root);
-  };
-  const sweepSecretNode = (node) => {
-    try {
-      if (isPwInput(node)) seen.add(node);
-      if (node.shadowRoot) watchSecretRoot(node.shadowRoot);
-      if (node.querySelectorAll) {
-        node.querySelectorAll('*').forEach((n) => {
-          if (isPwInput(n)) seen.add(n);
-          if (n.shadowRoot) watchSecretRoot(n.shadowRoot);
-        });
-      }
-    } catch (_) {}
-  };
-  try {
-    const origAttach = Element.prototype.attachShadow;
-    if (typeof origAttach === 'function') {
-      Element.prototype.attachShadow = function attachShadow(init) {
-        const sr = origAttach.apply(this, arguments);
-        if (init && init.mode === 'open') watchSecretRoot(sr);
-        else if (init && init.mode === 'closed' && this) closedHosts.add(this);
-        return sr;
-      };
-    }
-    const origSetAttr = Element.prototype.setAttribute;
-    if (typeof origSetAttr === 'function') {
-      Element.prototype.setAttribute = function setAttribute(name, val) {
-        if (this && this.tagName === 'INPUT' && String(name || '').toLowerCase() === 'type') {
-          if (isPwInput(this) || String(val || '').toLowerCase() === 'password') seen.add(this);
-        }
-        return origSetAttr.apply(this, arguments);
-      };
-    }
-    const typeDesc = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'type');
-    if (typeDesc && typeDesc.set) {
-      Object.defineProperty(HTMLInputElement.prototype, 'type', {
-        configurable: true,
-        enumerable: typeDesc.enumerable,
-        get: typeDesc.get,
-        set(v) {
-          if (isPwInput(this) || String(v || '').toLowerCase() === 'password') seen.add(this);
-          return typeDesc.set.call(this, v);
-        },
-      });
-    }
-  } catch (_) {}
-
-  const touch = () => { window.__pr_last_mutation = nativeNow(); };
-  const startObserver = () => {
-    watchSecretRoot(document);
-    const target = document.documentElement || document;
-    if (!target || window.__pr_observer) return;
-    const obs = new MutationObserver(touch);
-    obs.observe(target, { childList: true, subtree: true, attributes: true, characterData: true });
-    window.__pr_observer = obs;
-  };
-  if (document.documentElement) {
-    startObserver();
-  } else {
-    document.addEventListener('DOMContentLoaded', startObserver, { once: true });
-  }
-})();"#;
-
 /// Zero-global main-world password-toggle and closed-shadow-host tracker.
 ///
 /// Holds all state inside a private IIFE closure with uncurried built-ins (leaving zero
@@ -335,6 +229,7 @@ pub const MAIN_WORLD_SECRET_TRACK_JS: &str = r#"(() => {
     const composedPath = uncurry(EventC.prototype.composedPath);
     const elGetAttr = uncurry(Element.prototype.getAttribute);
     const origSetAttr = Element.prototype.setAttribute;
+    const origRemoveAttr = Element.prototype.removeAttribute;
     const origAttach = Element.prototype.attachShadow;
     const sLower = uncurry(String.prototype.toLowerCase);
     const nodeConnDesc = Object.getOwnPropertyDescriptor(Node.prototype, 'isConnected');
@@ -343,6 +238,7 @@ pub const MAIN_WORLD_SECRET_TRACK_JS: &str = r#"(() => {
     const getTag = tagDesc && tagDesc.get ? uncurry(tagDesc.get) : () => '';
     const qsa = uncurry(DocumentFragment.prototype.querySelectorAll);
     const pwSeen = new WeakSetC();
+    const openSeen = new WeakSetC();
     const closedSeen = new WeakSetC();
     const isPw = (el) => {
       try { return !!el && getTag(el) === 'INPUT' && sLower(Str(elGetAttr(el, 'type') || '')) === 'password'; }
@@ -352,6 +248,12 @@ pub const MAIN_WORLD_SECRET_TRACK_JS: &str = r#"(() => {
       try {
         wsAdd(pwSeen, el);
         if (isConn(el)) etDispatch(el, new EventC('__pr_pw_mark', { bubbles: true, composed: true }));
+      } catch (_) {}
+    };
+    const notifyOpen = (el) => {
+      try {
+        wsAdd(openSeen, el);
+        if (isConn(el)) etDispatch(el, new EventC('__pr_open_host', { bubbles: true, composed: true }));
       } catch (_) {}
     };
     const notifyClosed = (el) => {
@@ -365,6 +267,14 @@ pub const MAIN_WORLD_SECRET_TRACK_JS: &str = r#"(() => {
         const hit = this && getTag(this) === 'INPUT' && sLower(Str(name || '')) === 'type'
           && (isPw(this) || sLower(Str(val || '')) === 'password');
         const r = origSetAttr.apply(this, arguments);
+        if (hit) notify(this);
+        return r;
+      };
+    }
+    if (typeof origRemoveAttr === 'function') {
+      Element.prototype.removeAttribute = function removeAttribute(name) {
+        const hit = this && getTag(this) === 'INPUT' && sLower(Str(name || '')) === 'type' && isPw(this);
+        const r = origRemoveAttr.apply(this, arguments);
         if (hit) notify(this);
         return r;
       };
@@ -387,9 +297,10 @@ pub const MAIN_WORLD_SECRET_TRACK_JS: &str = r#"(() => {
       Element.prototype.attachShadow = function attachShadow(init) {
         const sr = origAttach.apply(this, arguments);
         if (init && init.mode === 'open') {
+          if (this) notifyOpen(this);
           try {
-            const list = qsa(sr, 'input');
-            for (let i = 0; i < list.length; i++) if (isPw(list[i])) notify(list[i]);
+            const list = qsa(sr, 'input[type="password" i]');
+            for (let i = 0; i < list.length; i++) notify(list[i]);
           } catch (_) {}
         } else if (init && init.mode === 'closed' && this) {
           notifyClosed(this);
@@ -404,6 +315,7 @@ pub const MAIN_WORLD_SECRET_TRACK_JS: &str = r#"(() => {
         if (t && (wsHas(pwSeen, t) || isPw(t))) notify(t);
         if (path) {
           for (let i = 0; i < path.length; i++) {
+            if (wsHas(openSeen, path[i])) notifyOpen(path[i]);
             if (wsHas(closedSeen, path[i])) notifyClosed(path[i]);
           }
         }
@@ -441,25 +353,38 @@ pub const PLAYRIGHT_WORLD_BOOTSTRAP_JS: &str = r#"(() => {
       if (n && n.nodeType === 1) seen.add(n);
     } catch (_) {}
   }, true);
+  window.addEventListener('__pr_open_host', (e) => {
+    try {
+      const n = e.composedPath ? e.composedPath()[0] : e.target;
+      if (n && n.nodeType === 1 && n.shadowRoot) watchSecretRoot(n.shadowRoot, true);
+    } catch (_) {}
+  }, true);
   window.addEventListener('__pr_closed_host', (e) => {
     try {
       const n = e.composedPath ? e.composedPath()[0] : e.target;
       if (n && n.nodeType === 1) closedHosts.add(n);
     } catch (_) {}
   }, true);
-  const sweepSecretNode = (node) => {
+  const scanDeclarativeShadows = (root) => {
     try {
-      if (isPwInput(node)) seen.add(node);
-      if (node.shadowRoot) watchSecretRoot(node.shadowRoot);
-      if (node.querySelectorAll) {
-        node.querySelectorAll('*').forEach((n) => {
-          if (isPwInput(n)) seen.add(n);
-          if (n.shadowRoot) watchSecretRoot(n.shadowRoot);
-        });
+      const walker = document.createTreeWalker(root, 1);
+      for (let el = walker.nextNode(); el; el = walker.nextNode()) {
+        if (el.shadowRoot) watchSecretRoot(el.shadowRoot, true);
       }
     } catch (_) {}
   };
-  const watchSecretRoot = (root) => {
+  const sweepSecretNode = (node, scanShadows) => {
+    try {
+      if (isPwInput(node)) seen.add(node);
+      if (node.shadowRoot) watchSecretRoot(node.shadowRoot, true);
+      if (node.querySelectorAll) {
+        const pws = node.querySelectorAll('input[type="password" i]');
+        for (let i = 0; i < pws.length; i++) seen.add(pws[i]);
+      }
+      if (scanShadows) scanDeclarativeShadows(node);
+    } catch (_) {}
+  };
+  const watchSecretRoot = (root, scanShadows) => {
     if (!root) return;
     if (!roots.has(root)) {
       roots.add(root);
@@ -469,7 +394,10 @@ pub const PLAYRIGHT_WORLD_BOOTSTRAP_JS: &str = r#"(() => {
             if (r.type === 'attributes') {
               if ((r.oldValue || '').toLowerCase() === 'password' || isPwInput(r.target)) seen.add(r.target);
             } else {
-              r.addedNodes.forEach((n) => { if (n.nodeType === 1) sweepSecretNode(n); });
+              for (let i = 0; i < r.addedNodes.length; i++) {
+                const n = r.addedNodes[i];
+                if (n && n.nodeType === 1) sweepSecretNode(n, false);
+              }
             }
           }
         }).observe(root, {
@@ -477,11 +405,11 @@ pub const PLAYRIGHT_WORLD_BOOTSTRAP_JS: &str = r#"(() => {
         });
       } catch (_) {}
     }
-    sweepSecretNode(root);
+    sweepSecretNode(root, !!scanShadows);
   };
   const touch = () => { window.__pr_last_mutation = nativeNow(); };
   const bindObserver = () => {
-    watchSecretRoot(document);
+    watchSecretRoot(document, true);
     const target = document.documentElement || document;
     if (!target) return;
     if (window.__pr_observer && window.__pr_observer_root === target) return;
@@ -2016,7 +1944,10 @@ macro_rules! secret_field_fn_js {
             if (r.type === 'attributes') {
               if ((r.oldValue || '').toLowerCase() === 'password') seen.add(r.target);
             } else {
-              r.addedNodes.forEach((n) => { if (n.nodeType === 1) sweepNode(n); });
+              for (let i = 0; i < r.addedNodes.length; i++) {
+                const n = r.addedNodes[i];
+                if (n && n.nodeType === 1) sweepNode(n);
+              }
             }
           }
         }).observe(root, {
@@ -2031,12 +1962,8 @@ macro_rules! secret_field_fn_js {
       if (node.tagName === 'INPUT' && (node.getAttribute('type') || '').toLowerCase() === 'password') seen.add(node);
       if (node.shadowRoot) watchRoot(node.shadowRoot);
       if (node.querySelectorAll) {
-        node.querySelectorAll('*').forEach((n) => {
-          if (n.tagName === 'INPUT' && (n.getAttribute('type') || '').toLowerCase() === 'password') {
-            seen.add(n);
-          }
-          if (n.shadowRoot) watchRoot(n.shadowRoot);
-        });
+        const pws = node.querySelectorAll('input[type="password" i]');
+        for (let i = 0; i < pws.length; i++) seen.add(pws[i]);
       }
     } catch (_) {}
   };

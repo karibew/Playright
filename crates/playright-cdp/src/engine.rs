@@ -8,11 +8,13 @@ use async_trait::async_trait;
 use base64::Engine as _;
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use playright_engine::{
-    ActionPointResult, AssertionOutcome, BrowserEngine, CaptureOptions, CapturedFrame,
-    ContextOptions, CookieRecord, ElementBoundingBox, EngineCapabilities, EngineContext,
-    EngineError, EngineHealth, EnginePage, EngineRawEvent, FormFieldDraft, HitGuard, HitTarget,
-    InteractiveElementRaw, LifecycleState, LocatorMode, NavigationOutcome, NavigationSignal, NavigationSignals,
-    OriginStorageSnapshot, ScreencastFrame, ScrollSnapshot, SettleStateSnapshot,
+    parse_png_dimensions, parse_webp_dimensions, shared as engine_shared, ActionPointResult,
+    AssertionOutcome, BrowserEngine, CachedPatternMatcher, CaptureOptions, CapturedFrame,
+    ContextOptions, CookieRecord, EngineCapabilities, EngineContext, EngineError, EngineHealth,
+    EnginePage, EngineRawEvent, FormFieldDraft, HitGuard, HitTarget, InteractiveElementRaw,
+    LifecycleState, LocatorMode, MediaEmulationState as MediaEmulation, NavigationOutcome,
+    NavigationSignal, NavigationSignals, OriginStorageSnapshot, ScreencastFrame,
+    SettleStateSnapshot,
 };
 use playright_protocol::{
     ConsoleLocation, EngineKind, ErrorCode, ExposedBindingCallPayload,
@@ -28,15 +30,13 @@ use tracing::warn;
 
 use crate::launcher::{process_tree_rss_bytes_async, ChromiumLaunchConfig};
 use crate::locator_js::{
-    build_assert_locator_js, build_assert_page_once_js, build_bounding_boxes_js,
-    build_query_chain_all_js, build_query_chain_first_js, build_query_locator_js,
-    build_query_selector_js, build_query_selector_on_this_fn, build_resolve_strict_locator_js,
-    build_resolve_strict_locator_sync_js, extract_resilient_selector_fn_js,
+    build_assert_locator_js, build_query_chain_all_js, build_query_chain_first_js,
+    build_query_locator_js, build_query_selector_js, build_query_selector_on_this_fn,
+    build_resolve_strict_locator_js, extract_resilient_selector_fn_js,
 };
 use crate::scripts::{
     build_extract_interactive_js, build_resolve_selector_js, build_restore_drafts_js,
-    build_storage_init_script, CAPTURE_PAGE_STATE_JS, CHECK_ACTIONABILITY_FN_JS,
-    EXTRACT_OVERLAY_JS, SELECT_OPTIONS_FN_JS,
+    build_storage_init_script, CHECK_ACTIONABILITY_FN_JS, SELECT_OPTIONS_FN_JS,
 };
 use crate::transport::{CdpConnection, CdpEvent};
 
@@ -806,8 +806,20 @@ const DEFAULT_TRACING_CATEGORIES: &[&str] = &[
     "disabled-by-default-v8.cpu_profiler",
 ];
 
+static SETTLE_GLOB_CACHE: CachedPatternMatcher<Arc<GlobSet>> = CachedPatternMatcher::new();
+
+fn build_ignore_globset(patterns: &[String]) -> Arc<GlobSet> {
+    let mut builder = GlobSetBuilder::new();
+    for pat in patterns {
+        if let Ok(g) = Glob::new(pat) {
+            builder.add(g);
+        }
+    }
+    Arc::new(builder.build().unwrap_or_else(|_| GlobSet::empty()))
+}
+
 struct ActiveBrowserTrace {
-    collector: tokio::task::JoinHandle<Result<Vec<Value>, EngineError>>,
+    collector: tokio::task::JoinHandle<Result<Vec<u8>, EngineError>>,
     cancel_tx: oneshot::Sender<()>,
 }
 
@@ -975,7 +987,7 @@ impl BrowserEngine for ChromiumEngine {
     }
 
     async fn health_check(&self) -> Result<EngineHealth, EngineError> {
-        let alive = self.conn.is_alive();
+        let alive = self.conn.health_check();
         let pid = Some(self.conn.pid());
         let tree_rss_bytes = if alive {
             process_tree_rss_bytes_async(self.conn.pid()).await
@@ -1105,60 +1117,103 @@ impl BrowserEngine for ChromiumEngine {
             javascript_enabled: opts.javascript_enabled,
         };
 
-        ctx.apply_viewport(&opts.viewport).await?;
-        // Advertise touch support without converting mouse input to touch.
-        // tap() dispatches touch events explicitly and click() needs mouse events.
-        if ctx.has_touch {
-            ctx.conn
-                .call(
-                    Some(&ctx.cdp_session_id),
-                    "Emulation.setTouchEmulationEnabled",
-                    Some(json!({ "enabled": true, "maxTouchPoints": 1 })),
-                )
-                .await?;
-        }
-        if let Some(ref ua) = ctx.user_agent {
-            ctx.conn
-                .call(
-                    Some(&ctx.cdp_session_id),
-                    "Emulation.setUserAgentOverride",
-                    Some(json!({ "userAgent": ua })),
-                )
-                .await?;
-        }
         let effective_headers =
             merge_always_auth_headers(&opts.extra_headers, opts.http_credentials.as_ref());
-        if !effective_headers.is_empty() {
-            ctx.set_extra_headers(opts.extra_headers).await?;
-        }
-        if let Some(ref creds) = ctx.http_credentials {
-            ctx.conn
-                .call(
-                    Some(&ctx.cdp_session_id),
-                    "Fetch.enable",
-                    Some(fetch_enable_params_for_auth(creds)),
-                )
-                .await?;
-        }
-        if opts.ignore_https_errors {
-            ctx.conn
-                .call(
-                    Some(&ctx.cdp_session_id),
-                    "Security.setIgnoreCertificateErrors",
-                    Some(json!({ "ignore": true })),
-                )
-                .await?;
-        }
-        if !opts.javascript_enabled {
+        let need_extra_headers = !effective_headers.is_empty();
+        let extra_headers_arg = opts.extra_headers;
+        let ignore_https_errors = opts.ignore_https_errors;
+        let disable_js = !opts.javascript_enabled;
+        if disable_js {
             ctx.telemetry.lock().await.javascript_enabled = false;
-            ctx.conn
-                .call(
-                    Some(&ctx.cdp_session_id),
-                    "Emulation.setScriptExecutionDisabled",
-                    Some(json!({ "value": true })),
-                )
-                .await?;
         }
+
+        // Pipeline independent context setup CDP calls in one coalesced burst.
+        let sid = Some(ctx.cdp_session_id.as_str());
+        let (vp_res, touch_res, ua_res, headers_res, fetch_res, tls_res, js_res) = tokio::join!(
+            ctx.apply_viewport(&opts.viewport),
+            async {
+                if ctx.has_touch {
+                    // Advertise touch support without converting mouse input to touch.
+                    // tap() dispatches touch events explicitly and click() needs mouse events.
+                    ctx.conn
+                        .call(
+                            sid,
+                            "Emulation.setTouchEmulationEnabled",
+                            Some(json!({ "enabled": true, "maxTouchPoints": 1 })),
+                        )
+                        .await
+                        .map(|_| ())
+                } else {
+                    Ok(())
+                }
+            },
+            async {
+                if let Some(ref ua) = ctx.user_agent {
+                    ctx.conn
+                        .call(
+                            sid,
+                            "Emulation.setUserAgentOverride",
+                            Some(json!({ "userAgent": ua })),
+                        )
+                        .await
+                        .map(|_| ())
+                } else {
+                    Ok(())
+                }
+            },
+            async {
+                if need_extra_headers {
+                    ctx.set_extra_headers(extra_headers_arg).await
+                } else {
+                    Ok(())
+                }
+            },
+            async {
+                if let Some(ref creds) = ctx.http_credentials {
+                    ctx.conn
+                        .call(sid, "Fetch.enable", Some(fetch_enable_params_for_auth(creds)))
+                        .await
+                        .map(|_| ())
+                } else {
+                    Ok(())
+                }
+            },
+            async {
+                if ignore_https_errors {
+                    ctx.conn
+                        .call(
+                            sid,
+                            "Security.setIgnoreCertificateErrors",
+                            Some(json!({ "ignore": true })),
+                        )
+                        .await
+                        .map(|_| ())
+                } else {
+                    Ok(())
+                }
+            },
+            async {
+                if disable_js {
+                    ctx.conn
+                        .call(
+                            sid,
+                            "Emulation.setScriptExecutionDisabled",
+                            Some(json!({ "value": true })),
+                        )
+                        .await
+                        .map(|_| ())
+                } else {
+                    Ok(())
+                }
+            },
+        );
+        vp_res?;
+        touch_res?;
+        ua_res?;
+        headers_res?;
+        fetch_res?;
+        tls_res?;
+        js_res?;
 
         Ok(Box::new(ctx))
     }
@@ -1286,8 +1341,11 @@ impl BrowserEngine for ChromiumEngine {
         let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
         let collector = tokio::spawn(async move {
             const MAX_BROWSER_TRACE_BYTES: usize = 32 * 1024 * 1024;
-            let mut events: Vec<Value> = Vec::new();
-            let mut approx_bytes: usize = 0;
+            // Serialize each trace event once directly into the final JSON buffer instead of
+            // measuring with `to_string` and re-serializing all events on `stopTracing()`.
+            let mut out = Vec::with_capacity(64 * 1024);
+            out.extend_from_slice(br#"{"traceEvents":["#);
+            let mut first = true;
             let mut truncated = false;
             loop {
                 tokio::select! {
@@ -1301,21 +1359,29 @@ impl BrowserEngine for ChromiumEngine {
                                     if !truncated {
                                         if let Some(arr) = ev.params["value"].as_array() {
                                             for item in arr {
-                                                let sz = serde_json::to_string(item).map(|s| s.len()).unwrap_or(64);
-                                                if approx_bytes.saturating_add(sz) > MAX_BROWSER_TRACE_BYTES {
+                                                let prev_len = out.len();
+                                                if !first {
+                                                    out.push(b',');
+                                                }
+                                                if serde_json::to_writer(&mut out, item).is_err() {
+                                                    out.truncate(prev_len);
+                                                    continue;
+                                                }
+                                                if out.len() > MAX_BROWSER_TRACE_BYTES {
+                                                    out.truncate(prev_len);
                                                     warn!(
                                                         "browser tracing exceeded {MAX_BROWSER_TRACE_BYTES} byte cap; dropping further trace chunks"
                                                     );
                                                     truncated = true;
                                                     break;
                                                 }
-                                                approx_bytes += sz;
-                                                events.push(item.clone());
+                                                first = false;
                                             }
                                         }
                                     }
                                 } else if ev.method == "Tracing.tracingComplete" {
-                                    return Ok(events);
+                                    out.extend_from_slice(b"]}");
+                                    return Ok(out);
                                 }
                             }
                             Some(_) => {}
@@ -1366,8 +1432,8 @@ impl BrowserEngine for ChromiumEngine {
             return Err(err);
         }
 
-        let events = match tokio::time::timeout(Duration::from_secs(30), collector).await {
-            Ok(Ok(Ok(events))) => events,
+        let trace_bytes = match tokio::time::timeout(Duration::from_secs(30), collector).await {
+            Ok(Ok(Ok(bytes))) => bytes,
             Ok(Ok(Err(err))) => return Err(err),
             Ok(Err(join_err)) => {
                 return Err(EngineError::Internal(format!(
@@ -1383,8 +1449,7 @@ impl BrowserEngine for ChromiumEngine {
         };
         drop(cancel_tx);
 
-        serde_json::to_vec(&json!({ "traceEvents": events }))
-            .map_err(|e| EngineError::Internal(format!("failed to serialize trace JSON: {e}")))
+        Ok(trace_bytes)
     }
 }
 
@@ -2929,64 +2994,6 @@ fn held_button_name(buttons: u8) -> &'static str {
     }
 }
 
-#[derive(Default, Clone, Debug, PartialEq, Eq)]
-struct MediaEmulation {
-    media: Option<String>,
-    color_scheme: Option<String>,
-    reduced_motion: Option<String>,
-    forced_colors: Option<String>,
-    contrast: Option<String>,
-}
-
-impl MediaEmulation {
-    fn apply(
-        &mut self,
-        media: Option<&str>,
-        color_scheme: Option<&str>,
-        reduced_motion: Option<&str>,
-        forced_colors: Option<&str>,
-        contrast: Option<&str>,
-    ) {
-        let slots = [
-            (&mut self.media, media),
-            (&mut self.color_scheme, color_scheme),
-            (&mut self.reduced_motion, reduced_motion),
-            (&mut self.forced_colors, forced_colors),
-            (&mut self.contrast, contrast),
-        ];
-        for (slot, incoming) in slots {
-            match incoming {
-                Some("null") => *slot = None,
-                Some(v) => *slot = Some(v.to_string()),
-                None => {}
-            }
-        }
-    }
-
-    fn is_active(&self) -> bool {
-        self.media.is_some()
-            || self.color_scheme.is_some()
-            || self.reduced_motion.is_some()
-            || self.forced_colors.is_some()
-            || self.contrast.is_some()
-    }
-
-    fn cdp_params(&self) -> Value {
-        let mut features = Vec::new();
-        for (name, value) in [
-            ("prefers-color-scheme", &self.color_scheme),
-            ("prefers-reduced-motion", &self.reduced_motion),
-            ("forced-colors", &self.forced_colors),
-            ("prefers-contrast", &self.contrast),
-        ] {
-            if let Some(v) = value {
-                features.push(json!({ "name": name, "value": v }));
-            }
-        }
-        json!({ "media": self.media.clone().unwrap_or_default(), "features": features })
-    }
-}
-
 /// Best-effort focus emulation + active lifecycle for a freshly attached page session, so
 /// `requestAnimationFrame` keeps ticking when several targets share one headless browser.
 /// Also enables `Target.setAutoAttach` for dedicated WebWorkers so `page.workers()` sees them.
@@ -3336,14 +3343,11 @@ impl ChromiumPage {
     }
 
     async fn release_object(&self, obj_id: &str) {
-        let _ = self
-            .conn
-            .call(
-                Some(&self.cdp_session_id),
-                "Runtime.releaseObject",
-                Some(json!({ "objectId": obj_id })),
-            )
-            .await;
+        self.conn.send_fire_and_forget(
+            Some(&self.cdp_session_id),
+            "Runtime.releaseObject",
+            Some(json!({ "objectId": obj_id })),
+        );
     }
 
     /// After a history move or a reload: waits for the new document (then for it to be
@@ -3609,8 +3613,9 @@ impl EnginePage for ChromiumPage {
         }
 
         self.wait_load_event(timeout_ms).await?;
-        let final_url = self.current_url().await.unwrap_or_else(|_| url.to_string());
-        let title = self.current_title().await.unwrap_or_default();
+        let (final_url_res, title_res) = tokio::join!(self.current_url(), self.current_title());
+        let final_url = final_url_res.unwrap_or_else(|_| url.to_string());
+        let title = title_res.unwrap_or_default();
         Ok(NavigationOutcome { final_url, title })
     }
 
@@ -3620,67 +3625,17 @@ impl EnginePage for ChromiumPage {
         wait_until: &str,
         timeout_ms: u64,
     ) -> Result<(), EngineError> {
-        if !self.javascript_enabled {
-            let script = playright_engine::dom_js::build_set_content_js(html, "commit", 0);
-            let effective_timeout = if timeout_ms == 0 { 300_000 } else { timeout_ms };
-            let deadline = tokio::time::Instant::now() + Duration::from_millis(effective_timeout);
-            self.eval_json_with_timeout(&script, true, effective_timeout)
-                .await?;
-            if wait_until != "commit" {
-                loop {
-                    if let Ok(rs) = self.eval_json("document.readyState", false).await {
-                        let state = rs.as_str().unwrap_or("");
-                        let ready = if wait_until == "domcontentloaded" {
-                            state == "interactive" || state == "complete"
-                        } else {
-                            state == "complete"
-                        };
-                        if ready {
-                            break;
-                        }
-                    }
-                    if tokio::time::Instant::now() >= deadline {
-                        return Err(EngineError::coded(
-                            ErrorCode::NavigationTimeout,
-                            format!("page.setContent timed out after {timeout_ms}ms"),
-                            true,
-                        ));
-                    }
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-            }
-            return Ok(());
-        }
-        let script = playright_engine::dom_js::build_set_content_js(html, wait_until, timeout_ms);
-        let effective_timeout = if timeout_ms == 0 { 300_000 } else { timeout_ms };
-        let outer_timeout = Duration::from_millis(effective_timeout.saturating_add(500));
-        let res = tokio::time::timeout(
-            outer_timeout,
-            self.eval_json_with_timeout(&script, true, effective_timeout),
+        engine_shared::set_content_via_eval(
+            self.javascript_enabled,
+            html,
+            wait_until,
+            timeout_ms,
+            |script, limit_ms| async move {
+                self.eval_json_with_timeout(&script, true, limit_ms).await
+            },
+            || async { self.eval_json("document.readyState", false).await },
         )
-        .await;
-        match res {
-            Ok(Ok(_)) => Ok(()),
-            Ok(Err(err)) => {
-                if err
-                    .to_string()
-                    .contains(playright_engine::dom_js::SET_CONTENT_TIMEOUT_MARKER)
-                {
-                    Err(EngineError::coded(
-                        ErrorCode::NavigationTimeout,
-                        format!("page.setContent timed out after {timeout_ms}ms"),
-                        true,
-                    ))
-                } else {
-                    Err(err)
-                }
-            }
-            Err(_) => Err(EngineError::coded(
-                ErrorCode::NavigationTimeout,
-                format!("page.setContent timed out after {timeout_ms}ms"),
-                true,
-            )),
-        }
+        .await
     }
 
     async fn go_back(&self, timeout_ms: u64) -> Result<(), EngineError> {
@@ -4234,12 +4189,29 @@ impl EnginePage for ChromiumPage {
         value: &str,
         clear: bool,
     ) -> Result<(), EngineError> {
+        const VERIFY_SETTLED_FN: &str = r#"function(expected) {
+          const win = this.ownerDocument?.defaultView || window;
+          if ('value' in this && this.value !== expected && !this.isContentEditable) {
+            const proto = this.tagName === 'TEXTAREA'
+              ? win.HTMLTextAreaElement.prototype
+              : win.HTMLInputElement.prototype;
+            const desc = Object.getOwnPropertyDescriptor(proto, 'value');
+            if (desc && desc.set) desc.set.call(this, expected);
+            else this.value = expected;
+            this.dispatchEvent(new win.Event('input', { bubbles: true }));
+          }
+          this.dispatchEvent(new win.Event('change', { bubbles: true }));
+        }"#;
+
         self.mouse_click(x, y, MouseButton::Left, 1).await?;
 
-        if let Some((obj_id, _)) = self
+        // Resolve the DOM element once and reuse `obj_id` across `Input.insertText` to cut
+        // redundant `DOM.resolveNode` + `Runtime.releaseObject` round-trips.
+        let resolved = self
             .resolve_node_object_id(backend_node_id, fallback_css, None, None)
-            .await?
-        {
+            .await?;
+
+        if let Some((ref obj_id, _)) = resolved {
             if clear {
                 let _ = self
                     .conn
@@ -4270,49 +4242,63 @@ impl EnginePage for ChromiumPage {
                     self.key_press("Backspace").await?;
                 }
             }
-            self.release_object(&obj_id).await;
         }
 
         if !value.is_empty() {
-            self.conn
+            let insert_res = self
+                .conn
                 .call(
                     Some(&self.cdp_session_id),
                     "Input.insertText",
                     Some(json!({ "text": value })),
                 )
-                .await?;
+                .await;
+            if let Err(err) = insert_res {
+                if let Some((ref obj_id, _)) = resolved {
+                    self.release_object(obj_id).await;
+                }
+                return Err(err);
+            }
         }
 
-        // Verify value settled on input/textarea (fallback to native descriptor for special inputs)
-        if let Some((obj_id, _)) = self
-            .resolve_node_object_id(backend_node_id, fallback_css, None, None)
-            .await?
-        {
-            let _ = self
+        // Verify value settled on input/textarea (fallback to native descriptor for special inputs).
+        // Reuse the already-resolved `obj_id`; only re-resolve if `insertText` invalidated it.
+        let mut verified = false;
+        if let Some((ref obj_id, _)) = resolved {
+            verified = self
                 .conn
                 .call(
                     Some(&self.cdp_session_id),
                     "Runtime.callFunctionOn",
                     Some(json!({
                         "objectId": obj_id,
-                        "functionDeclaration": r#"function(expected) {
-                          const win = this.ownerDocument?.defaultView || window;
-                          if ('value' in this && this.value !== expected && !this.isContentEditable) {
-                            const proto = this.tagName === 'TEXTAREA'
-                              ? win.HTMLTextAreaElement.prototype
-                              : win.HTMLInputElement.prototype;
-                            const desc = Object.getOwnPropertyDescriptor(proto, 'value');
-                            if (desc && desc.set) desc.set.call(this, expected);
-                            else this.value = expected;
-                            this.dispatchEvent(new win.Event('input', { bubbles: true }));
-                          }
-                          this.dispatchEvent(new win.Event('change', { bubbles: true }));
-                        }"#,
+                        "functionDeclaration": VERIFY_SETTLED_FN,
                         "arguments": [{ "value": value }],
                     })),
                 )
-                .await;
-            self.release_object(&obj_id).await;
+                .await
+                .is_ok();
+            self.release_object(obj_id).await;
+        }
+        if !verified {
+            if let Some((obj_id, _)) = self
+                .resolve_node_object_id(backend_node_id, fallback_css, None, None)
+                .await?
+            {
+                let _ = self
+                    .conn
+                    .call(
+                        Some(&self.cdp_session_id),
+                        "Runtime.callFunctionOn",
+                        Some(json!({
+                            "objectId": obj_id,
+                            "functionDeclaration": VERIFY_SETTLED_FN,
+                            "arguments": [{ "value": value }],
+                        })),
+                    )
+                    .await;
+                self.release_object(&obj_id).await;
+            }
         }
         Ok(())
     }
@@ -4646,6 +4632,55 @@ impl EnginePage for ChromiumPage {
         Ok(())
     }
 
+    async fn capture_frame_webp(
+        &self,
+        opts: CaptureOptions,
+        quality: u8,
+    ) -> Result<Option<(Vec<u8>, u32, u32)>, EngineError> {
+        let vp = self.viewport.lock().await.clone();
+        let mut params = json!({
+            "format": "webp",
+            "quality": quality.clamp(1, 100),
+            "fromSurface": true,
+        });
+        if opts.full_page {
+            params["captureBeyondViewport"] = json!(true);
+        }
+        if opts.omit_background {
+            let _ = self
+                .conn
+                .call(
+                    Some(&self.cdp_session_id),
+                    "Emulation.setDefaultBackgroundColorOverride",
+                    Some(json!({ "color": { "r": 0, "g": 0, "b": 0, "a": 0 } })),
+                )
+                .await;
+        }
+        let capture_res = self
+            .conn
+            .call(Some(&self.cdp_session_id), "Page.captureScreenshot", Some(params))
+            .await;
+        if opts.omit_background {
+            let _ = self
+                .conn
+                .call(
+                    Some(&self.cdp_session_id),
+                    "Emulation.setDefaultBackgroundColorOverride",
+                    Some(json!({})),
+                )
+                .await;
+        }
+        let res = capture_res?;
+        let b64 = res["data"]
+            .as_str()
+            .ok_or_else(|| EngineError::Internal("missing screenshot base64 payload".into()))?;
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(b64)
+            .map_err(|e| EngineError::Internal(format!("screenshot base64 decode error: {e}")))?;
+        let (width, height) = parse_webp_dimensions(&bytes).unwrap_or((vp.width, vp.height));
+        Ok(Some((bytes, width, height)))
+    }
+
     async fn capture_trace_jpeg(&self, quality: u8) -> Result<Option<String>, EngineError> {
         let result = self
             .conn
@@ -4713,7 +4748,7 @@ impl EnginePage for ChromiumPage {
         let bytes = base64::engine::general_purpose::STANDARD
             .decode(b64)
             .map_err(|e| EngineError::Internal(format!("screenshot base64 decode error: {e}")))?;
-        let (width, height) = png_ihdr_dimensions(&bytes).unwrap_or((css_width, css_height));
+        let (width, height) = parse_png_dimensions(&bytes).unwrap_or((css_width, css_height));
         if opts.full_page && css_height == vp.height && height > width {
             let dpr = if vp.device_scale_factor > 0.0 {
                 vp.device_scale_factor
@@ -4842,71 +4877,15 @@ impl EnginePage for ChromiumPage {
         Ok(())
     }
 
-    async fn capture_page_state(
-        &self,
-    ) -> Result<(Vec<OriginStorageSnapshot>, ScrollSnapshot, Vec<FormFieldDraft>, bool), EngineError>
-    {
-        let val = self.eval_internal_json(CAPTURE_PAGE_STATE_JS, false).await?;
-        let origin = val["origin"].as_str().unwrap_or_default().to_string();
-        let local_storage: BTreeMap<String, String> =
-            serde_json::from_value(val["local_storage"].clone()).unwrap_or_default();
-        let session_storage: BTreeMap<String, String> =
-            serde_json::from_value(val["session_storage"].clone()).unwrap_or_default();
-
-        let mut origins = Vec::new();
-        if !origin.is_empty() && origin != "null" && (!local_storage.is_empty() || !session_storage.is_empty()) {
-            origins.push(OriginStorageSnapshot {
-                origin,
-                local_storage,
-                session_storage,
-            });
-        }
-
-        let scroll = ScrollSnapshot {
-            window_x: val["window_x"].as_f64().unwrap_or(0.0),
-            window_y: val["window_y"].as_f64().unwrap_or(0.0),
-        };
-        let drafts: Vec<FormFieldDraft> =
-            serde_json::from_value(val["form_drafts"].clone()).unwrap_or_default();
-        let dirty_warn = val["dirty_live_state_warning"].as_bool().unwrap_or(false);
-        Ok((origins, scroll, drafts, dirty_warn))
-    }
-
-    async fn extract_framework_overlay(&self) -> Result<Option<(String, String)>, EngineError> {
-        let val = self.eval_internal_json(EXTRACT_OVERLAY_JS, false).await?;
-        if val.is_null() {
-            return Ok(None);
-        }
-        let framework = val["framework"].as_str().unwrap_or("unknown").to_string();
-        let message = val["message"].as_str().unwrap_or_default().to_string();
-        if message.is_empty() {
-            Ok(None)
-        } else {
-            Ok(Some((framework, message)))
-        }
-    }
-
     async fn wait_for_raf(&self, count: u8) -> Result<(), EngineError> {
-        if !self.javascript_enabled {
-            tokio::time::sleep(Duration::from_millis((count as u64 * 16).max(16))).await;
-            return Ok(());
-        }
-        let js = playright_engine::dom_js::build_wait_for_raf_js(count);
-        let _ = self.eval_internal_json(&js, true).await?;
-        Ok(())
+        engine_shared::wait_for_raf_via_page(self, self.javascript_enabled, count).await
     }
 
     async fn settle_probe(
         &self,
         ignore_patterns: &[String],
     ) -> Result<SettleStateSnapshot, EngineError> {
-        let mut builder = GlobSetBuilder::new();
-        for pat in ignore_patterns {
-            if let Ok(g) = Glob::new(pat) {
-                builder.add(g);
-            }
-        }
-        let globset: GlobSet = builder.build().unwrap_or_else(|_| GlobSet::empty());
+        let globset = SETTLE_GLOB_CACHE.get_or_build(ignore_patterns, build_ignore_globset);
 
         let pending_descriptions = {
             let guard = self.telemetry.lock().await;
@@ -5259,29 +5238,20 @@ impl EnginePage for ChromiumPage {
         timeout_ms: u64,
     ) -> Result<ActionPointResult, EngineError> {
         let val = if !self.javascript_enabled {
-            let script = build_resolve_strict_locator_sync_js(chain, mode);
-            let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
-            let mut last_val = json!({ "status": "not_found" });
-            loop {
-                match self.eval_internal_json_with_timeout(&script, true, 5_000).await {
-                    Ok(v) => {
-                        let st = v["status"].as_str().unwrap_or("not_found");
-                        if st == "ready" || st == "strict_violation" || timeout_ms == 0 {
-                            break v;
-                        }
-                        last_val = v;
-                    }
-                    Err(err) if Self::is_nav_interrupted(&err) => {
-                        if tokio::time::Instant::now() >= deadline {
-                            return Ok(ActionPointResult::NotFound);
-                        }
-                    }
-                    Err(err) => return Err(err),
-                }
-                if tokio::time::Instant::now() >= deadline {
-                    break last_val;
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
+            match engine_shared::poll_strict_locator_js_disabled(
+                chain,
+                mode,
+                timeout_ms,
+                Self::is_nav_interrupted,
+                |script| async move {
+                    self.eval_internal_json_with_timeout(&script, true, 5_000)
+                        .await
+                },
+            )
+            .await?
+            {
+                Some(v) => v,
+                None => return Ok(ActionPointResult::NotFound),
             }
         } else {
             match self
@@ -5297,48 +5267,15 @@ impl EnginePage for ChromiumPage {
                 Err(err) => return Err(err),
             }
         };
-        let status = val["status"].as_str().unwrap_or("not_found");
-        match status {
-            "ready" => {
-                let x = val["x"].as_f64().unwrap_or(0.0);
-                let y = val["y"].as_f64().unwrap_or(0.0);
-                let bnid = crate::isolated_world::describe_loc_target_backend_node_id(
-                    &self.conn,
-                    &self.telemetry,
-                    &self.cdp_session_id,
-                    &self.target_id,
-                )
-                .await;
-                Ok(ActionPointResult::Ready {
-                    x,
-                    y,
-                    backend_node_id: bnid,
-                })
-            }
-            "strict_violation" => {
-                let count = val["count"].as_u64().unwrap_or(2);
-                let previews = val["previews"]
-                    .as_array()
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(|v| v.as_str())
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    })
-                    .unwrap_or_default();
-                Err(EngineError::coded(
-                    ErrorCode::StrictModeViolation,
-                    format!("strict mode violation: locator matched {count} elements ({previews})"),
-                    false,
-                ))
-            }
-            "not_visible" => Ok(ActionPointResult::NotVisible),
-            "disabled" => Ok(ActionPointResult::Disabled),
-            "obscured" => Ok(ActionPointResult::Obscured {
-                blocker: val["blocker"].as_str().unwrap_or("unknown").to_string(),
-            }),
-            _ => Ok(ActionPointResult::NotFound),
-        }
+        engine_shared::parse_strict_locator_action_value(&val, || {
+            crate::isolated_world::describe_loc_target_backend_node_id(
+                &self.conn,
+                &self.telemetry,
+                &self.cdp_session_id,
+                &self.target_id,
+            )
+        })
+        .await
     }
 
     async fn query_locator(
@@ -5351,124 +5288,39 @@ impl EnginePage for ChromiumPage {
             query,
             LocatorQueryKind::Evaluate { .. } | LocatorQueryKind::EvaluateAll { .. }
         );
-        let val = if !self.javascript_enabled {
-            let script = build_query_locator_js(chain, query, 0);
-            let immediate_only = matches!(
+        let eval_res = if !self.javascript_enabled {
+            engine_shared::poll_query_locator_js_disabled(
+                chain,
                 query,
-                LocatorQueryKind::PageUrl
-                    | LocatorQueryKind::PageTitle
-                    | LocatorQueryKind::PageContent
-                    | LocatorQueryKind::Count
-                    | LocatorQueryKind::EvaluateAll { .. }
-            );
-            let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
-            let mut last_val = json!({ "not_found": true });
-            loop {
-                let eval_res = if user_main_world {
-                    self.eval_json_with_timeout(&script, true, 5_000).await
-                } else {
-                    self.eval_internal_json_with_timeout(&script, true, 5_000)
-                        .await
-                };
-                match eval_res {
-                    Ok(v) => {
-                        if immediate_only
-                            || v["ok"].as_bool().unwrap_or(false)
-                            || v["strict_violation"].as_bool().unwrap_or(false)
-                            || timeout_ms == 0
-                        {
-                            break v;
-                        }
-                        last_val = v;
-                    }
-                    Err(err) if Self::is_nav_interrupted(&err) => {
-                        if tokio::time::Instant::now() >= deadline {
-                            match query {
-                                LocatorQueryKind::Count => return Ok(json!(0)),
-                                LocatorQueryKind::IsVisible
-                                | LocatorQueryKind::IsEnabled
-                                | LocatorQueryKind::IsChecked => return Ok(Value::Bool(false)),
-                                _ => {
-                                    return Err(EngineError::coded(
-                                        ErrorCode::ElementNotFound,
-                                        format!(
-                                            "locator query interrupted across navigation: {err}"
-                                        ),
-                                        true,
-                                    ));
-                                }
-                            }
-                        }
-                    }
-                    Err(err) => return Err(err),
-                }
-                if tokio::time::Instant::now() >= deadline {
-                    break last_val;
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
-        } else {
-            let eval_res = if user_main_world {
-                self.eval_with_nav_retry(timeout_ms, |rem| build_query_locator_js(chain, query, rem))
-                    .await
-            } else {
-                self.eval_internal_with_nav_retry(timeout_ms, |rem| {
-                    build_query_locator_js(chain, query, rem)
-                })
-                .await
-            };
-            match eval_res {
-                Ok(v) => v,
-                Err(err) if Self::is_nav_interrupted(&err) => match query {
-                    LocatorQueryKind::Count => return Ok(json!(0)),
-                    LocatorQueryKind::IsVisible
-                    | LocatorQueryKind::IsEnabled
-                    | LocatorQueryKind::IsChecked => return Ok(Value::Bool(false)),
-                    _ => {
-                        return Err(EngineError::coded(
-                            ErrorCode::ElementNotFound,
-                            format!("locator query interrupted across navigation: {err}"),
-                            true,
-                        ));
+                timeout_ms,
+                Self::is_nav_interrupted,
+                |script| async move {
+                    if user_main_world {
+                        self.eval_json_with_timeout(&script, true, 5_000).await
+                    } else {
+                        self.eval_internal_json_with_timeout(&script, true, 5_000)
+                            .await
                     }
                 },
-                Err(err) => return Err(err),
-            }
+            )
+            .await
+        } else if user_main_world {
+            self.eval_with_nav_retry(timeout_ms, |rem| build_query_locator_js(chain, query, rem))
+                .await
+        } else {
+            self.eval_internal_with_nav_retry(timeout_ms, |rem| {
+                build_query_locator_js(chain, query, rem)
+            })
+            .await
         };
-        if matches!(
-            query,
-            LocatorQueryKind::PageUrl
-                | LocatorQueryKind::PageTitle
-                | LocatorQueryKind::PageContent
-                | LocatorQueryKind::Count
-        ) {
-            return Ok(val);
-        }
-        if val["strict_violation"].as_bool().unwrap_or(false) {
-            let count = val["count"].as_u64().unwrap_or(2);
-            let previews = val["previews"]
-                .as_array()
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|v| v.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                })
-                .unwrap_or_default();
-            return Err(EngineError::coded(
-                ErrorCode::StrictModeViolation,
-                format!("strict mode violation: locator matched {count} elements ({previews})"),
-                false,
-            ));
-        }
-        if val["not_found"].as_bool().unwrap_or(false) {
-            return Err(EngineError::coded(
-                ErrorCode::ElementNotFound,
-                "locator matched 0 elements".to_string(),
-                true,
-            ));
-        }
-        Ok(val["value"].clone())
+        let val = match eval_res {
+            Ok(v) => v,
+            Err(err) if Self::is_nav_interrupted(&err) => {
+                return engine_shared::locator_query_nav_interrupted(query, err);
+            }
+            Err(err) => return Err(err),
+        };
+        engine_shared::parse_locator_query_value(query, val)
     }
 
     async fn eval_locator_assertion(
@@ -5478,68 +5330,39 @@ impl EnginePage for ChromiumPage {
         negate: bool,
         timeout_ms: u64,
     ) -> Result<AssertionOutcome, EngineError> {
-        let val = if !self.javascript_enabled {
-            let script = build_assert_locator_js(chain, assertion, negate, 0);
-            let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
-            let mut last_val = json!({ "passed": false, "message": "assertion failed" });
-            loop {
-                match self.eval_internal_json_with_timeout(&script, true, 5_000).await {
-                    Ok(v) => {
-                        if v["passed"].as_bool().unwrap_or(false)
-                            || v["fatal"].as_bool().unwrap_or(false)
-                            || timeout_ms == 0
-                        {
-                            break v;
-                        }
-                        last_val = v;
-                    }
-                    Err(err) if Self::is_nav_interrupted(&err) => {
-                        if tokio::time::Instant::now() >= deadline {
-                            return Ok(AssertionOutcome {
-                                passed: false,
-                                strict_violation: false,
-                                message: format!(
-                                    "locator assertion timed out across navigation: {err}"
-                                ),
-                                expected: None,
-                                actual: None,
-                            });
-                        }
-                    }
-                    Err(err) => return Err(err),
-                }
-                if tokio::time::Instant::now() >= deadline {
-                    break last_val;
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
+        if !self.javascript_enabled {
+            return engine_shared::poll_locator_assertion_js_disabled(
+                chain,
+                assertion,
+                negate,
+                timeout_ms,
+                Self::is_nav_interrupted,
+                |script| async move {
+                    self.eval_internal_json_with_timeout(&script, true, 5_000)
+                        .await
+                },
+            )
+            .await;
+        }
+        let val = match self
+            .eval_internal_with_nav_retry(timeout_ms, |rem| {
+                build_assert_locator_js(chain, assertion, negate, rem)
+            })
+            .await
+        {
+            Ok(v) => v,
+            Err(err) if Self::is_nav_interrupted(&err) => {
+                return Ok(AssertionOutcome {
+                    passed: false,
+                    strict_violation: false,
+                    message: format!("locator assertion timed out across navigation: {err}"),
+                    expected: None,
+                    actual: None,
+                });
             }
-        } else {
-            match self
-                .eval_internal_with_nav_retry(timeout_ms, |rem| {
-                    build_assert_locator_js(chain, assertion, negate, rem)
-                })
-                .await
-            {
-                Ok(v) => v,
-                Err(err) if Self::is_nav_interrupted(&err) => {
-                    return Ok(AssertionOutcome {
-                        passed: false,
-                        strict_violation: false,
-                        message: format!("locator assertion timed out across navigation: {err}"),
-                        expected: None,
-                        actual: None,
-                    });
-                }
-                Err(err) => return Err(err),
-            }
+            Err(err) => return Err(err),
         };
-        Ok(AssertionOutcome {
-            passed: val["passed"].as_bool().unwrap_or(false),
-            strict_violation: val["strict_violation"].as_bool().unwrap_or(false),
-            message: val["message"].as_str().unwrap_or("assertion failed").to_string(),
-            expected: val["expected"].as_str().map(ToString::to_string),
-            actual: val["actual"].as_str().map(ToString::to_string),
-        })
+        Ok(engine_shared::parse_assertion_outcome(&val))
     }
 
     async fn eval_page_assertion(
@@ -5548,94 +5371,20 @@ impl EnginePage for ChromiumPage {
         negate: bool,
         timeout_ms: u64,
     ) -> Result<AssertionOutcome, EngineError> {
-        let script = build_assert_page_once_js(assertion, negate);
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
-        let mut last_outcome: Option<AssertionOutcome> = None;
-
-        loop {
-            match self.eval_internal_json(&script, false).await {
-                Ok(val) => {
-                    let outcome = AssertionOutcome {
-                        passed: val["passed"].as_bool().unwrap_or(false),
-                        strict_violation: false,
-                        message: val["message"]
-                            .as_str()
-                            .unwrap_or("assertion failed")
-                            .to_string(),
-                        expected: val["expected"].as_str().map(ToString::to_string),
-                        actual: val["actual"].as_str().map(ToString::to_string),
-                    };
-
-                    if negate {
-                        let rs = val["rs"].as_str().unwrap_or("complete");
-                        let url_now = val["url"].as_str().unwrap_or("");
-                        let title_now = val["title"].as_str().unwrap_or("");
-                        let has_body = val["hasBody"].as_bool().unwrap_or(true);
-                        let has_title_el = val["hasTitleEl"].as_bool().unwrap_or(false);
-                        let blank_loading = rs == "loading"
-                            && (url_now.is_empty() || url_now == "about:blank");
-                        let title_loading = matches!(assertion, PageAssertionKind::ToHaveTitle { .. })
-                            && rs == "loading"
-                            && title_now.is_empty()
-                            && !has_title_el
-                            && !has_body;
-                        if blank_loading || title_loading {
-                            if tokio::time::Instant::now() < deadline {
-                                tokio::time::sleep(Duration::from_millis(25)).await;
-                                continue;
-                            }
-                            return Ok(AssertionOutcome {
-                                passed: false,
-                                strict_violation: false,
-                                message: "page still loading initial document before negated assertion settled"
-                                    .to_string(),
-                                expected: outcome.expected,
-                                actual: outcome.actual,
-                            });
-                        }
-                    }
-
-                    if outcome.passed || tokio::time::Instant::now() >= deadline {
-                        return Ok(outcome);
-                    }
-                    last_outcome = Some(outcome);
+        engine_shared::eval_page_assertion_loop(
+            assertion,
+            negate,
+            timeout_ms,
+            |script| async move { self.eval_internal_json(&script, false).await },
+            |rs_is_loading| async move { Ok(rs_is_loading) },
+            || async {
+                match assertion {
+                    PageAssertionKind::ToHaveUrl { .. } => self.current_url().await.ok(),
+                    PageAssertionKind::ToHaveTitle { .. } => self.current_title().await.ok(),
                 }
-                Err(err) if matches!(err, EngineError::Disconnected(_)) => return Err(err),
-                Err(err) => {
-                    if tokio::time::Instant::now() >= deadline {
-                        if let Some(outcome) = last_outcome {
-                            return Ok(outcome);
-                        }
-                        let actual = match assertion {
-                            PageAssertionKind::ToHaveUrl { .. } => self.current_url().await.ok(),
-                            PageAssertionKind::ToHaveTitle { .. } => self.current_title().await.ok(),
-                        };
-                        return Ok(AssertionOutcome {
-                            passed: false,
-                            strict_violation: false,
-                            message: format!("page assertion failed: {err}"),
-                            expected: None,
-                            actual,
-                        });
-                    }
-                }
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-    }
-
-    async fn locator_bounding_boxes(
-        &self,
-        chains: &[LocatorChain],
-    ) -> Result<Vec<Option<ElementBoundingBox>>, EngineError> {
-        if chains.is_empty() {
-            return Ok(Vec::new());
-        }
-        let script = build_bounding_boxes_js(chains);
-        let val = self.eval_internal_json(&script, false).await?;
-        let boxes: Vec<Option<ElementBoundingBox>> =
-            serde_json::from_value(val).unwrap_or_else(|_| vec![None; chains.len()]);
-        Ok(boxes)
+            },
+        )
+        .await
     }
 
     async fn target_is_secret(
@@ -9321,15 +9070,6 @@ fn function_key_vk(token: &str) -> Option<u32> {
         Ok(n @ 1..=24) => Some(111 + n),
         _ => None,
     }
-}
-
-fn png_ihdr_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
-    if bytes.len() < 24 || &bytes[0..8] != b"\x89PNG\r\n\x1a\n" || &bytes[12..16] != b"IHDR" {
-        return None;
-    }
-    let w = u32::from_be_bytes(bytes[16..20].try_into().ok()?);
-    let h = u32::from_be_bytes(bytes[20..24].try_into().ok()?);
-    Some((w.max(1), h.max(1)))
 }
 
 /// Reads the page's current client hints in the shape `Emulation.setUserAgentOverride` takes.

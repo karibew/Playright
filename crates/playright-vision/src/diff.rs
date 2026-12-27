@@ -69,6 +69,10 @@ pub fn encode_rgba_slice_lossless_webp(
 /// Uses row-level SIMD `memcmp` and per-pixel 4-byte `u32` equality fast-paths
 /// combined with Q16 fixed-point integer YIQ math matching the reference `f64`
 /// perceptual threshold semantics.
+///
+/// Always encodes `diff_webp_bytes` (including when `diff_pixels == 0`). For callers
+/// that only need a diff image on mismatch, use [`diff_rgba_slices_ex`] with
+/// `encode_zero_diff = false`.
 pub fn diff_rgba_slices(
     width: u32,
     height: u32,
@@ -76,6 +80,29 @@ pub fn diff_rgba_slices(
     actual_rgba: &[u8],
     threshold: f64,
     ignore_antialiasing: bool,
+) -> Result<VisualDiffReport, VisionError> {
+    diff_rgba_slices_ex(
+        width,
+        height,
+        expected_rgba,
+        actual_rgba,
+        threshold,
+        ignore_antialiasing,
+        true,
+    )
+}
+
+/// Extended variant of [`diff_rgba_slices`] that can skip allocating the diff buffer,
+/// dimming unchanged rows, and encoding a lossless WebP diff image when `diff_pixels == 0`
+/// (`encode_zero_diff == false`).
+pub fn diff_rgba_slices_ex(
+    width: u32,
+    height: u32,
+    expected_rgba: &[u8],
+    actual_rgba: &[u8],
+    threshold: f64,
+    ignore_antialiasing: bool,
+    encode_zero_diff: bool,
 ) -> Result<VisualDiffReport, VisionError> {
     if width == 0 || height == 0 {
         return Err(VisionError::InvalidRawBuffer {
@@ -111,8 +138,7 @@ pub fn diff_rgba_slices(
         });
     }
 
-    let mut diff_buf = vec![0u8; expected_len];
-    let mut diff_pixels = 0u64;
+    let total_pixels = (width as u64) * (height as u64);
     let clamped_t = if threshold.is_nan() {
         0.0
     } else {
@@ -120,6 +146,60 @@ pub fn diff_rgba_slices(
     };
     let max_delta_fp = (35_215.0 * clamped_t * clamped_t * YIQ_FP_SCALE).round() as u64;
     let row_bytes = w * 4;
+
+    if !encode_zero_diff {
+        // Fast-path 1: byte-identical frames skip all allocation, dimming, and WebP encoding.
+        if expected_rgba == actual_rgba {
+            return Ok(VisualDiffReport {
+                total_pixels,
+                diff_pixels: 0,
+                diff_ratio: 0.0,
+                diff_webp_bytes: Vec::new(),
+            });
+        }
+        // Fast-path 2: count-only pass avoids allocating/dimming/encoding when only AA or
+        // sub-threshold differences exist (`diff_pixels == 0`).
+        let mut any_diff = false;
+        'scan: for y in 0..h {
+            let row_start = y * row_bytes;
+            let row_end = row_start + row_bytes;
+            let exp_row = &expected_rgba[row_start..row_end];
+            let act_row = &actual_rgba[row_start..row_end];
+            if exp_row == act_row {
+                continue;
+            }
+            for (x, (&e_px, &a_px)) in exp_row
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(act_row.as_chunks::<4>().0.iter())
+                .enumerate()
+            {
+                if u32::from_ne_bytes(e_px) == u32::from_ne_bytes(a_px) {
+                    continue;
+                }
+                if yiq_delta_sq_fp(e_px, a_px) > max_delta_fp
+                    && !(ignore_antialiasing
+                        && (is_antialiased_slice(expected_rgba, actual_rgba, w, h, x, y)
+                            || is_antialiased_slice(actual_rgba, expected_rgba, w, h, x, y)))
+                {
+                    any_diff = true;
+                    break 'scan;
+                }
+            }
+        }
+        if !any_diff {
+            return Ok(VisualDiffReport {
+                total_pixels,
+                diff_pixels: 0,
+                diff_ratio: 0.0,
+                diff_webp_bytes: Vec::new(),
+            });
+        }
+    }
+
+    let mut diff_buf = vec![0u8; expected_len];
+    let mut diff_pixels = 0u64;
 
     for y in 0..h {
         let row_start = y * row_bytes;
@@ -169,7 +249,6 @@ pub fn diff_rgba_slices(
         }
     }
 
-    let total_pixels = (width as u64) * (height as u64);
     let diff_ratio = if total_pixels == 0 {
         0.0
     } else {
@@ -185,11 +264,12 @@ pub fn diff_rgba_slices(
     })
 }
 
-pub(crate) fn diff_rgba_images(
+pub(crate) fn diff_rgba_images_ex(
     expected: &RgbaImage,
     actual: &RgbaImage,
     threshold: f64,
     ignore_antialiasing: bool,
+    encode_zero_diff: bool,
 ) -> Result<VisualDiffReport, VisionError> {
     if expected.dimensions() != actual.dimensions() {
         return Err(VisionError::DimensionMismatch {
@@ -199,14 +279,24 @@ pub(crate) fn diff_rgba_images(
             actual_h: actual.height(),
         });
     }
-    diff_rgba_slices(
+    diff_rgba_slices_ex(
         expected.width(),
         expected.height(),
         expected.as_raw(),
         actual.as_raw(),
         threshold,
         ignore_antialiasing,
+        encode_zero_diff,
     )
+}
+
+pub(crate) fn diff_rgba_images(
+    expected: &RgbaImage,
+    actual: &RgbaImage,
+    threshold: f64,
+    ignore_antialiasing: bool,
+) -> Result<VisualDiffReport, VisionError> {
+    diff_rgba_images_ex(expected, actual, threshold, ignore_antialiasing, true)
 }
 
 #[inline]
@@ -633,5 +723,32 @@ mod tests {
             .to_rgba8();
         assert_eq!(decoded.dimensions(), (16, 12));
         assert_eq!(decoded.as_raw().as_slice(), rgba.as_slice());
+    }
+
+    #[test]
+    fn diff_rgba_slices_ex_skips_webp_on_zero_diff_and_encodes_on_mismatch() {
+        let identical = vec![42u8; 32 * 24 * 4];
+        let zero = diff_rgba_slices_ex(32, 24, &identical, &identical, 0.1, true, false).unwrap();
+        assert_eq!(zero.total_pixels, 32 * 24);
+        assert_eq!(zero.diff_pixels, 0);
+        assert_eq!(zero.diff_ratio, 0.0);
+        assert!(zero.diff_webp_bytes.is_empty());
+
+        // Sub-threshold change (1 channel off by 1) also yields 0 diff_pixels & empty diff_webp_bytes.
+        let mut slight = identical.clone();
+        slight[0] = 43;
+        let sub = diff_rgba_slices_ex(32, 24, &identical, &slight, 0.1, true, false).unwrap();
+        assert_eq!(sub.diff_pixels, 0);
+        assert!(sub.diff_webp_bytes.is_empty());
+
+        // Real mismatch encodes diff_webp_bytes.
+        let mut changed = identical.clone();
+        changed[0] = 255;
+        changed[1] = 255;
+        changed[2] = 255;
+        changed[3] = 255;
+        let mismatch = diff_rgba_slices_ex(32, 24, &identical, &changed, 0.1, true, false).unwrap();
+        assert_eq!(mismatch.diff_pixels, 1);
+        assert!(!mismatch.diff_webp_bytes.is_empty());
     }
 }

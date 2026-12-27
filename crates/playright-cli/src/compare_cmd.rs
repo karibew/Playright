@@ -190,17 +190,10 @@ pub struct CompareReport {
     pub visual_diff: VisualDiff,
 }
 
-#[derive(Debug, Clone)]
-struct AggregatedTest {
-    test_id: String,
-    file: String,
-    title: String,
-    project: String,
-    status: String,
-    duration_ms: u64,
-    flaky: bool,
-    error_message: Option<String>,
-}
+use crate::results_common::{
+    is_failing_status, parse_results_json, round2, round4, AggregatedTest, RawTestRecord,
+    RawVisualManifest,
+};
 
 #[derive(Debug, Default)]
 struct LoadedRun {
@@ -211,91 +204,8 @@ struct LoadedRun {
     visuals: BTreeMap<String, VisualDiffSummaryEntry>,
 }
 
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RawAttachment {
-    #[serde(default)]
-    name: String,
-    #[serde(default)]
-    path: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct RawTestRecord {
-    #[serde(default)]
-    file: String,
-    #[serde(default)]
-    title: String,
-    #[serde(default)]
-    title_path: Vec<String>,
-    #[serde(default)]
-    project_name: String,
-    #[serde(default)]
-    engine: String,
-    #[serde(default)]
-    status: String,
-    #[serde(default)]
-    retry: usize,
-    #[serde(default)]
-    duration_ms: u64,
-    #[serde(default)]
-    error_message: Option<String>,
-    #[serde(default)]
-    attachments: Vec<RawAttachment>,
-}
-
-#[derive(Debug, Deserialize)]
-struct RawVisualManifest {
-    #[serde(default)]
-    items: Vec<RawVisualItem>,
-}
-
-#[derive(Debug, Deserialize)]
-struct RawVisualItem {
-    #[serde(default)]
-    id: String,
-    #[serde(default)]
-    test_title: String,
-    #[serde(default)]
-    file: String,
-    #[serde(default)]
-    project: String,
-    #[serde(default)]
-    expected_path: String,
-    #[serde(default)]
-    diff_ratio: Option<f64>,
-    #[serde(default)]
-    diff_pixels: Option<u64>,
-    #[serde(default)]
-    status: Option<String>,
-}
-
-fn round2(v: f64) -> f64 {
-    if !v.is_finite() {
-        0.0
-    } else {
-        (v * 100.0).round() / 100.0
-    }
-}
-
-fn round4(v: f64) -> f64 {
-    if !v.is_finite() {
-        0.0
-    } else {
-        (v * 10_000.0).round() / 10_000.0
-    }
-}
-
 fn is_passing_status(s: &str) -> bool {
     matches!(s.to_ascii_lowercase().as_str(), "passed" | "skipped")
-}
-
-fn is_failing_status(s: &str) -> bool {
-    matches!(
-        s.to_ascii_lowercase().as_str(),
-        "failed" | "timedout" | "timed_out" | "interrupted"
-    )
 }
 
 fn canonical_test_parts(r: &RawTestRecord) -> (String, String, String, String) {
@@ -314,25 +224,6 @@ fn canonical_test_parts(r: &RawTestRecord) -> (String, String, String, String) {
     };
     let test_id = format!("{file} :: {title} [{project}]");
     (test_id, file, title, project)
-}
-
-fn parse_results_json(raw_bytes: &[u8]) -> Result<Vec<RawTestRecord>> {
-    let val: Value = serde_json::from_slice(raw_bytes).context("invalid JSON in results file")?;
-    if let Some(arr) = val.get("tests").and_then(Value::as_array) {
-        let mut out = Vec::with_capacity(arr.len());
-        for item in arr {
-            let rec: RawTestRecord =
-                serde_json::from_value(item.clone()).context("invalid test entry in results.json")?;
-            out.push(rec);
-        }
-        return Ok(out);
-    }
-    if val.is_array() {
-        let records: Vec<RawTestRecord> =
-            serde_json::from_value(val).context("invalid test array in results file")?;
-        return Ok(records);
-    }
-    anyhow::bail!("results file must contain a `tests` array or be a JSON array of test records");
 }
 
 fn ingest_audit_json(run: &mut LoadedRun, raw_bytes: &[u8], source: Option<String>) {

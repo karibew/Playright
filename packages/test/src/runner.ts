@@ -20,7 +20,7 @@ export interface FixtureOptions {
   auto?: boolean;
   /** Declares a plain value that `test.use({ name: value })` can override. */
   option?: boolean;
-  /** Accepted for compatibility; worker-scoped fixtures are set up per test. */
+  /** Fixture lifetime: `'test'` (default, per test) or `'worker'` (cached per worker). */
   scope?: 'test' | 'worker';
   timeout?: number;
 }
@@ -46,10 +46,12 @@ export interface TestScopeHooks {
 
 /** A registered fixture: either a setup function or an overridable option value. */
 export interface RegisteredFixture {
+  id: number;
   fn?: FixtureDef<Record<string, unknown>, unknown>;
   optionDefault?: unknown;
   isOption: boolean;
   auto: boolean;
+  scope: 'test' | 'worker';
   /** Fixture names the setup function destructures; `null` = unknown, give it everything. */
   deps: string[] | null;
   /** The definition this one overrides (an earlier `extend` of the same name), if any. */
@@ -57,6 +59,8 @@ export interface RegisteredFixture {
   /** Original fixture object when cloned during `mergeTests`, for diamond deduplication. */
   origin?: RegisteredFixture;
 }
+
+let nextFixtureId = 1;
 
 /**
  * Names destructured by the first parameter of a test / hook / fixture function:
@@ -669,19 +673,24 @@ function buildTestFn<Fixtures>(
       const [value, opts] = Array.isArray(raw)
         ? (raw as [unknown, FixtureOptions | undefined])
         : [raw, undefined];
+      const scope: 'test' | 'worker' = opts?.scope === 'worker' ? 'worker' : 'test';
       if (opts?.option || typeof value !== 'function') {
         added[name] = {
+          id: nextFixtureId++,
           optionDefault: value,
           isOption: true,
           auto: false,
+          scope,
           deps: [],
           parent: customFixtures[name],
         };
       } else {
         added[name] = {
+          id: nextFixtureId++,
           fn: value as FixtureDef<Record<string, unknown>, unknown>,
           isOption: false,
           auto: !!opts?.auto,
+          scope,
           deps: fixtureParamNames(value),
           // Overriding an earlier override chains to it: `{ page }` is what that one provides.
           parent: customFixtures[name],
@@ -700,18 +709,21 @@ function buildTestFn<Fixtures>(
     writable: false,
   });
 
-  if (!mode.skip) {
-    fnObj.skip = buildTestFn<Fixtures>(customFixtures, { ...mode, skip: true }) as TestType<Fixtures>['skip'];
-  }
-  if (!mode.only) {
-    fnObj.only = buildTestFn<Fixtures>(customFixtures, { ...mode, only: true });
-  }
-  if (!mode.fixme) {
-    fnObj.fixme = buildTestFn<Fixtures>(customFixtures, { ...mode, fixme: true }) as TestType<Fixtures>['fixme'];
-  }
-  if (!mode.fail) {
-    fnObj.fail = buildTestFn<Fixtures>(customFixtures, { ...mode, fail: true }) as TestType<Fixtures>['fail'];
-  }
+  const defineLazyMode = (key: 'skip' | 'only' | 'fixme' | 'fail') => {
+    if (mode[key]) return;
+    let cached: TestType<Fixtures> | undefined;
+    Object.defineProperty(fnObj, key, {
+      enumerable: true,
+      configurable: true,
+      get() {
+        return (cached ??= buildTestFn<Fixtures>(customFixtures, { ...mode, [key]: true }));
+      },
+    });
+  };
+  defineLazyMode('skip');
+  defineLazyMode('only');
+  defineLazyMode('fixme');
+  defineLazyMode('fail');
 
   return fnObj;
 }

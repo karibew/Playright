@@ -2,19 +2,20 @@
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::io::Write;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, Context};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Semaphore;
 
+use crate::local_http::{
+    browser_open_url, format_host_url, open_in_os_browser, percent_decode,
+    read_http_request_head, write_static_http_resp as write_http_resp, ParsedRequestHead,
+};
 use crate::test_runner::TestResultEvent;
 
 pub(crate) const DEFAULT_REPORT_DIR: &str = "playwright-report";
@@ -24,8 +25,6 @@ pub(crate) const DEFAULT_SHOW_REPORT_PORT: u16 = 9323;
 const REPORT_CONN_LIMIT: usize = 64;
 const MAX_REQUEST_HEADER_BYTES: usize = 32 * 1024;
 const REPORT_DATA_PLACEHOLDER: &str = "__PLAYRIGHT_REPORT_JSON__";
-
-static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// When to automatically open the generated HTML report in a browser.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -584,45 +583,7 @@ fn rel_posix_path(file: &str, base: &Path) -> String {
         .replace('\\', "/")
 }
 
-fn strip_ansi(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\x1b' {
-            if chars.peek() == Some(&'[') {
-                chars.next();
-                for next in chars.by_ref() {
-                    if ('@'..='~').contains(&next) {
-                        break;
-                    }
-                }
-            }
-            continue;
-        }
-        out.push(c);
-    }
-    out
-}
-
-fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("index.html");
-    let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = parent.join(format!(
-        ".playright-{}-{seq}-{file_name}.tmp",
-        std::process::id()
-    ));
-    let mut f = fs::File::create(&tmp)?;
-    f.write_all(data)?;
-    f.sync_all()?;
-    drop(f);
-    fs::rename(&tmp, path).inspect_err(|_| {
-        let _ = fs::remove_file(&tmp);
-    })
-}
+use crate::util::{strip_ansi, write_atomic};
 
 // ---------------------------------------------------------------------------
 // `playright show-report` local HTTP server
@@ -718,45 +679,11 @@ pub async fn run_show_report(opts: ShowReportOpts) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn format_host_url(host: &str, port: u16) -> String {
-    let stripped = host.trim_start_matches('[').trim_end_matches(']');
-    if stripped.contains(':') {
-        format!("http://[{stripped}]:{port}")
-    } else {
-        format!("http://{stripped}:{port}")
-    }
-}
-
-fn browser_open_url(host: &str, port: u16) -> String {
-    let stripped = host.trim_start_matches('[').trim_end_matches(']');
-    if stripped == "0.0.0.0" || stripped == "::" {
-        format!("http://localhost:{port}")
-    } else {
-        format_host_url(host, port)
-    }
-}
-
-fn open_in_os_browser(url: &str) {
-    #[cfg(target_os = "macos")]
-    {
-        let _ = std::process::Command::new("open").arg(url).spawn();
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
-    }
-    #[cfg(target_os = "windows")]
-    {
-        let _ = std::process::Command::new("cmd")
-            .args(["/C", "start", "", url])
-            .spawn();
-    }
-}
-
 async fn handle_report_http(mut stream: TcpStream, canon_root: &Path) -> anyhow::Result<()> {
-    let (method, target) = match read_http_request_line(&mut stream).await? {
-        ParsedRequestLine::Eof => return Ok(()),
-        ParsedRequestLine::BadRequest => {
+    let (method, target) = match read_http_request_head(&mut stream, MAX_REQUEST_HEADER_BYTES).await?
+    {
+        ParsedRequestHead::Eof => return Ok(()),
+        ParsedRequestHead::BadRequest => {
             write_http_resp(
                 &mut stream,
                 "400 Bad Request",
@@ -768,7 +695,7 @@ async fn handle_report_http(mut stream: TcpStream, canon_root: &Path) -> anyhow:
             .await?;
             return Ok(());
         }
-        ParsedRequestLine::Valid { method, target } => (method, target),
+        ParsedRequestHead::Valid { method, target, .. } => (method, target),
     };
 
     let is_head = match method.as_str() {
@@ -805,9 +732,10 @@ async fn handle_report_http(mut stream: TcpStream, canon_root: &Path) -> anyhow:
         return Ok(());
     };
 
-    let bytes = match tokio::fs::read(&file_path).await {
-        Ok(b) => b,
-        Err(_) => {
+    let read_path = file_path.clone();
+    let bytes = match tokio::task::spawn_blocking(move || std::fs::read(&read_path)).await {
+        Ok(Ok(b)) => b,
+        _ => {
             write_http_resp(
                 &mut stream,
                 "404 Not Found",
@@ -903,101 +831,6 @@ fn mime_type_for_ext(ext: &str) -> &'static str {
         "woff2" => "font/woff2",
         _ => "application/octet-stream",
     }
-}
-
-enum ParsedRequestLine {
-    Eof,
-    BadRequest,
-    Valid { method: String, target: String },
-}
-
-async fn read_http_request_line(stream: &mut TcpStream) -> anyhow::Result<ParsedRequestLine> {
-    let mut raw = Vec::with_capacity(1024);
-    let mut tmp = [0u8; 2048];
-    loop {
-        let n = stream.read(&mut tmp).await?;
-        if n == 0 {
-            return Ok(if raw.is_empty() {
-                ParsedRequestLine::Eof
-            } else {
-                ParsedRequestLine::BadRequest
-            });
-        }
-        raw.extend_from_slice(&tmp[..n]);
-        if raw.windows(4).any(|w| w == b"\r\n\r\n") {
-            break;
-        }
-        if raw.len() > MAX_REQUEST_HEADER_BYTES {
-            return Ok(ParsedRequestLine::BadRequest);
-        }
-    }
-    let text = String::from_utf8_lossy(&raw);
-    let Some(first_line) = text.lines().next().filter(|l| !l.trim().is_empty()) else {
-        return Ok(ParsedRequestLine::BadRequest);
-    };
-    let mut parts = first_line.split_whitespace();
-    let (Some(method), Some(target), Some(version)) = (parts.next(), parts.next(), parts.next())
-    else {
-        return Ok(ParsedRequestLine::BadRequest);
-    };
-    if !version.starts_with("HTTP/") || parts.next().is_some() {
-        return Ok(ParsedRequestLine::BadRequest);
-    }
-    Ok(ParsedRequestLine::Valid {
-        method: method.to_string(),
-        target: target.to_string(),
-    })
-}
-
-async fn write_http_resp(
-    stream: &mut TcpStream,
-    status: &str,
-    content_type: &str,
-    extra_headers: &[(&str, &str)],
-    body: &[u8],
-    head_only: bool,
-) -> anyhow::Result<()> {
-    let mut hdr = format!(
-        "HTTP/1.1 {status}\r\n\
-         Content-Type: {content_type}\r\n\
-         Content-Length: {}\r\n\
-         X-Content-Type-Options: nosniff\r\n\
-         Referrer-Policy: no-referrer\r\n\
-         Cache-Control: no-cache\r\n\
-         Connection: close\r\n",
-        body.len()
-    );
-    for (k, v) in extra_headers {
-        use std::fmt::Write as _;
-        let _ = write!(&mut hdr, "{k}: {v}\r\n");
-    }
-    hdr.push_str("\r\n");
-    stream.write_all(hdr.as_bytes()).await?;
-    if !head_only {
-        stream.write_all(body).await?;
-    }
-    Ok(())
-}
-
-fn percent_decode(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%' && i + 2 < bytes.len() {
-            if let (Some(h), Some(l)) = (
-                (bytes[i + 1] as char).to_digit(16),
-                (bytes[i + 2] as char).to_digit(16),
-            ) {
-                out.push(((h << 4) | l) as u8);
-                i += 3;
-                continue;
-            }
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8_lossy(&out).to_string()
 }
 
 // ---------------------------------------------------------------------------

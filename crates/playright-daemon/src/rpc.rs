@@ -8,7 +8,7 @@ use playright_engine::{
     LocatorMode,
 };
 use playright_protocol::framing::{
-    decode_frame_slice, read_handshake, read_raw_frame_bytes, write_frame, WireFormat,
+    decode_frame_slice, read_handshake, write_frame_with_buf, FrameReader, WireFormat,
 };
 use playright_protocol::{
     Command, ContextCapsule, CookieInputSpec, ElementRefSummary, EngineKind, ErrorCode,
@@ -17,7 +17,7 @@ use playright_protocol::{
     PROTOCOL_VERSION,
 };
 use playright_vision::{
-    diff_webp_images, parse_css_color, prepare_screenshot_frame, prepare_screenshot_webp_frame,
+    diff_webp_images_ex, parse_css_color, prepare_screenshot_frame, prepare_screenshot_webp_frame,
     CropRect, ScreenshotEncoding, DEFAULT_MASK_COLOR,
 };
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -44,6 +44,7 @@ struct RpcRequestHeader {
 async fn send_rpc_decode_error<W: AsyncWrite + Unpin>(
     writer: &mut W,
     fmt: WireFormat,
+    write_buf: &mut Vec<u8>,
     request_id: u64,
     session_id: String,
     code: ErrorCode,
@@ -60,8 +61,9 @@ async fn send_rpc_decode_error<W: AsyncWrite + Unpin>(
         error: Some(CodedAppError::simple(code, message, false).into_rpc()),
         telemetry_total_recorded: None,
         page_url: None,
+        visited_routes: Vec::new(),
     };
-    let _ = write_frame(writer, fmt, &resp).await;
+    let _ = write_frame_with_buf(writer, fmt, &resp, write_buf).await;
 }
 
 pub async fn handle_connection(stream: UnixStream, state: Arc<DaemonState>) {
@@ -117,73 +119,79 @@ async fn handle_rpc_loop<R, W>(
     W: AsyncWrite + Unpin,
 {
     let mut leased_test_sessions: HashSet<String> = HashSet::new();
+    let mut frame_reader = FrameReader::new();
+    let mut write_buf = Vec::with_capacity(1024);
 
     loop {
-        let raw = match read_raw_frame_bytes(&mut reader).await {
-            Ok(Some(b)) => b,
-            Ok(None) => break,
-            Err(e) => {
-                debug!("frame read error ({fmt:?}): {e}");
-                break;
-            }
-        };
-
-        state.touch_activity().await;
-        let started = Instant::now();
-
-        let hdr_opt = decode_frame_slice::<RpcRequestHeader>(fmt, &raw).ok();
-        if let Some(ref hdr) = hdr_opt {
-            if hdr.protocol_version != PROTOCOL_VERSION {
-                send_rpc_decode_error(
-                    &mut writer,
-                    fmt,
-                    hdr.request_id,
-                    hdr.session_id.clone(),
-                    ErrorCode::ProtocolVersionMismatch,
-                    format!(
-                        "client protocol v{} != daemon protocol v{PROTOCOL_VERSION}",
-                        hdr.protocol_version
-                    ),
-                )
-                .await;
-                continue;
-            }
-        }
-
-        let req: RpcRequest = match decode_frame_slice(fmt, &raw) {
-            Ok(r) => r,
-            Err(e) => {
-                debug!("request decode error ({fmt:?}): {e}");
-                if let Some(hdr) = hdr_opt {
-                    let err_msg = e.to_string();
-                    let code = if err_msg.contains("unknown variant") {
-                        ErrorCode::ProtocolVersionMismatch
-                    } else {
-                        ErrorCode::InvalidRequest
-                    };
-                    let detail = if code == ErrorCode::ProtocolVersionMismatch {
-                        format!(
-                            "incompatible client request schema for daemon v{}: {e}",
-                            env!("CARGO_PKG_VERSION")
-                        )
-                    } else {
-                        format!("invalid request arguments: {e}")
-                    };
-                    send_rpc_decode_error(
-                        &mut writer,
-                        fmt,
-                        hdr.request_id,
-                        hdr.session_id,
-                        code,
-                        detail,
-                    )
-                    .await;
-                    continue;
+        let req: RpcRequest = {
+            let raw = match frame_reader.read_raw_frame(&mut reader).await {
+                Ok(Some(b)) => b,
+                Ok(None) => break,
+                Err(e) => {
+                    debug!("frame read error ({fmt:?}): {e}");
+                    break;
                 }
-                break;
+            };
+
+            state.touch_activity();
+
+            // Single-pass decode on the happy path; fall back to header-only decode only on Err.
+            match decode_frame_slice::<RpcRequest>(fmt, raw) {
+                Ok(r) => r,
+                Err(e) => {
+                    debug!("request decode error ({fmt:?}): {e}");
+                    let hdr_opt = decode_frame_slice::<RpcRequestHeader>(fmt, raw).ok();
+                    frame_reader.shrink_if_oversized();
+                    if let Some(hdr) = hdr_opt {
+                        if hdr.protocol_version != PROTOCOL_VERSION {
+                            send_rpc_decode_error(
+                                &mut writer,
+                                fmt,
+                                &mut write_buf,
+                                hdr.request_id,
+                                hdr.session_id,
+                                ErrorCode::ProtocolVersionMismatch,
+                                format!(
+                                    "client protocol v{} != daemon protocol v{PROTOCOL_VERSION}",
+                                    hdr.protocol_version
+                                ),
+                            )
+                            .await;
+                            continue;
+                        }
+                        let err_msg = e.to_string();
+                        let code = if err_msg.contains("unknown variant") {
+                            ErrorCode::ProtocolVersionMismatch
+                        } else {
+                            ErrorCode::InvalidRequest
+                        };
+                        let detail = if code == ErrorCode::ProtocolVersionMismatch {
+                            format!(
+                                "incompatible client request schema for daemon v{}: {e}",
+                                env!("CARGO_PKG_VERSION")
+                            )
+                        } else {
+                            format!("invalid request arguments: {e}")
+                        };
+                        send_rpc_decode_error(
+                            &mut writer,
+                            fmt,
+                            &mut write_buf,
+                            hdr.request_id,
+                            hdr.session_id,
+                            code,
+                            detail,
+                        )
+                        .await;
+                        continue;
+                    }
+                    break;
+                }
             }
         };
+        frame_reader.shrink_if_oversized();
 
+        let started = Instant::now();
         let req_id = req.request_id;
         let session_id = req.session_id.clone();
 
@@ -191,6 +199,7 @@ async fn handle_rpc_loop<R, W>(
             send_rpc_decode_error(
                 &mut writer,
                 fmt,
+                &mut write_buf,
                 req_id,
                 session_id,
                 ErrorCode::ProtocolVersionMismatch,
@@ -233,8 +242,9 @@ async fn handle_rpc_loop<R, W>(
                     error: Some(err.into_rpc()),
                     telemetry_total_recorded: None,
                     page_url: None,
+                    visited_routes: Vec::new(),
                 };
-                if let Err(e) = write_frame(&mut writer, fmt, &resp).await {
+                if let Err(e) = write_frame_with_buf(&mut writer, fmt, &resp, &mut write_buf).await {
                     warn!("failed to write response frame: {e}");
                     break;
                 }
@@ -265,8 +275,15 @@ async fn handle_rpc_loop<R, W>(
         };
         let is_ping = matches!(req.command, Command::Ping);
         let has_session_target = target_for_access.is_some();
-        let (result, telemetry_delta) =
-            Box::pin(dispatch_command_with_flight(&state, req, started, peer_pid)).await;
+        let mut visited_routes = Vec::new();
+        let (result, telemetry_delta) = Box::pin(dispatch_command_with_flight(
+            &state,
+            req,
+            started,
+            peer_pid,
+            &mut visited_routes,
+        ))
+        .await;
         // A released, closed, or session-less command has no page left to report.
         // `Ping` is used by `expect.poll(() => page.url())` to refresh a session's URL stamp;
         // report it only when `peer_pid` is authorized for `session_id` (no cross-PID leak).
@@ -302,6 +319,7 @@ async fn handle_rpc_loop<R, W>(
                 error: None,
                 telemetry_total_recorded,
                 page_url,
+                visited_routes,
             },
             Err(err) => RpcResponse {
                 protocol_version: PROTOCOL_VERSION,
@@ -314,10 +332,11 @@ async fn handle_rpc_loop<R, W>(
                 error: Some(err.into_rpc()),
                 telemetry_total_recorded: None,
                 page_url,
+                visited_routes: Vec::new(),
             },
         };
 
-        if let Err(e) = write_frame(&mut writer, fmt, &resp).await {
+        if let Err(e) = write_frame_with_buf(&mut writer, fmt, &resp, &mut write_buf).await {
             warn!("failed to write response frame: {e}");
             break;
         }
@@ -585,24 +604,43 @@ async fn dispatch_command_with_flight(
     req: RpcRequest,
     started: Instant,
     peer_pid: Option<u32>,
+    visited_routes_out: &mut Vec<String>,
 ) -> (Result<ResponsePayload, CodedAppError>, Option<TelemetryDelta>) {
-    let flight_draft = crate::flight_recorder::classify_command_for_flight(&req.command);
     let target_sid = req.session_id.clone();
+    // Check `flight_recorder.is_active()` BEFORE classifying & allocating a redacted draft.
+    // Commands targeting a non-Hot / new session may activate the recorder during dispatch.
+    let pre_fast = state.get_fast_session(&target_sid).await;
+    let should_classify = match &pre_fast {
+        Some(fast) => {
+            fast.flight_recorder.is_active()
+                || fast
+                    .meta
+                    .read()
+                    .ok()
+                    .is_none_or(|m| m.state != TabLifecycleState::Hot)
+        }
+        None => true,
+    };
+    let flight_draft = if should_classify {
+        crate::flight_recorder::classify_command_for_flight(&req.command)
+    } else {
+        None
+    };
     let start_mono_ms = if flight_draft.is_some() {
         crate::flight_recorder::flight_monotonic_ms()
     } else {
         0.0
     };
     let url_before = if flight_draft.is_some() {
-        state
-            .get_fast_session(&target_sid)
-            .await
+        pre_fast
+            .as_ref()
             .and_then(|f| f.meta.read().ok().map(|m| m.url.clone()))
     } else {
         None
     };
 
-    let (result, telemetry_delta) = dispatch_command(state, req, started, peer_pid).await;
+    let (result, telemetry_delta) =
+        dispatch_command(state, req, started, peer_pid, visited_routes_out).await;
 
     if let Some(draft) = flight_draft {
         if let Some(fast) = state.get_fast_session(&target_sid).await {
@@ -636,6 +674,7 @@ async fn dispatch_command(
     req: RpcRequest,
     started: Instant,
     peer_pid: Option<u32>,
+    visited_routes_out: &mut Vec<String>,
 ) -> (Result<ResponsePayload, CodedAppError>, Option<TelemetryDelta>) {
     let session_id = req.session_id.clone();
     let requires_valid_sid = !matches!(
@@ -1143,7 +1182,7 @@ async fn dispatch_command(
         }
         Command::StopVideo => {
             let rec_opt = {
-                let arc_opt = { state.sessions.lock().await.get(&session_id).cloned() };
+                let arc_opt = { state.sessions.read().await.get(&session_id).cloned() };
                 if let Some(arc) = arc_opt {
                     let mut entry = arc.lock().await;
                     entry.video_recorder.take()
@@ -2225,7 +2264,6 @@ async fn dispatch_command(
                     )
                     .await?;
                 let live = entry.live.as_ref().unwrap();
-                let _ = live.page.set_allow_popups(true).await;
                 if !opts.extra_headers.is_empty() {
                     live.context
                         .set_extra_headers(opts.extra_headers)
@@ -2295,7 +2333,7 @@ async fn dispatch_command(
             dump_flight_record,
         } => {
             if let Some(ref snap_path) = capture_failure_snap {
-                let arc_opt = { state.sessions.lock().await.get(&session_id).cloned() };
+                let arc_opt = { state.sessions.read().await.get(&session_id).cloned() };
                 if let Some(arc) = arc_opt {
                     let mut entry = arc.lock().await;
                     let _ = state
@@ -2325,7 +2363,7 @@ async fn dispatch_command(
                 None => inferred_failed && attempt_idx == 0,
             };
             if should_dump_flight {
-                let arc_opt = { state.sessions.lock().await.get(&session_id).cloned() };
+                let arc_opt = { state.sessions.read().await.get(&session_id).cloned() };
                 if let Some(arc) = arc_opt {
                     let snapshot_ctx = {
                         let mut entry = arc.lock().await;
@@ -2364,28 +2402,48 @@ async fn dispatch_command(
                             failure_message: None,
                             capture_final_state: false,
                         };
-                        if let Err(e) = crate::flight_recorder::materialize_flight_record(
-                            &state.paths,
-                            &handle,
-                            &page_url,
-                            &page_title,
-                            screenshot_path.as_deref(),
-                            &export_opts,
-                            "flight-trace.zip",
-                        ) {
-                            warn!(
-                                "failed to materialize Attempt-{attempt_idx} flight record for {session_id}: {}",
-                                e.message
-                            );
+                        let paths_clone = state.paths.clone();
+                        let mat_res = tokio::task::spawn_blocking(move || {
+                            crate::flight_recorder::materialize_flight_record(
+                                &paths_clone,
+                                &handle,
+                                &page_url,
+                                &page_title,
+                                screenshot_path.as_deref(),
+                                &export_opts,
+                                "flight-trace.zip",
+                            )
+                        })
+                        .await;
+                        match mat_res {
+                            Ok(Err(e)) => {
+                                warn!(
+                                    "failed to materialize Attempt-{attempt_idx} flight record for {session_id}: {}",
+                                    e.message
+                                );
+                            }
+                            Err(e) => {
+                                warn!(
+                                    "flight record materialization task panicked for {session_id}: {e}"
+                                );
+                            }
+                            Ok(Ok(_)) => {}
                         }
                     }
                 }
             }
             let recent_events = {
-                let arc_opt = { state.sessions.lock().await.get(&session_id).cloned() };
+                let arc_opt = { state.sessions.read().await.get(&session_id).cloned() };
                 if let Some(arc) = arc_opt {
-                    let tel_arc = { arc.lock().await.telemetry.clone() };
-                    let tel = tel_arc.lock().await;
+                    let (tel_arc, final_url) = {
+                        let entry = arc.lock().await;
+                        (entry.telemetry.clone(), entry.url.clone())
+                    };
+                    let mut tel = tel_arc.lock().await;
+                    if !final_url.is_empty() {
+                        tel.record_visited_route(&final_url, true);
+                    }
+                    *visited_routes_out = std::mem::take(&mut tel.visited_routes);
                     let mut all: Vec<_> = tel
                         .events
                         .iter()
@@ -3269,23 +3327,38 @@ async fn dispatch_command(
                         }
                     };
                     let css_scale = scale == playright_protocol::ScreenshotScale::Css;
-                    let shot = prepare_screenshot_frame(
-                        &raw_frame,
-                        crop,
-                        &masks,
-                        parsed_mask_color,
-                        css_scale,
-                        encoding,
-                    )
+                    let (b64, width, height) = tokio::task::spawn_blocking(move || {
+                        let shot = prepare_screenshot_frame(
+                            &raw_frame,
+                            crop,
+                            &masks,
+                            parsed_mask_color,
+                            css_scale,
+                            encoding,
+                        )
+                        .map_err(|e| {
+                            CodedAppError::simple(
+                                ErrorCode::EngineUnavailable,
+                                e.to_string(),
+                                false,
+                            )
+                        })?;
+                        use base64::Engine as _;
+                        let b64 = base64::engine::general_purpose::STANDARD.encode(&shot.bytes);
+                        Ok::<(String, u32, u32), CodedAppError>((b64, shot.width, shot.height))
+                    })
+                    .await
                     .map_err(|e| {
-                        CodedAppError::simple(ErrorCode::EngineUnavailable, e.to_string(), false)
-                    })?;
-                    use base64::Engine as _;
-                    let b64 = base64::engine::general_purpose::STANDARD.encode(&shot.bytes);
+                        CodedAppError::simple(
+                            ErrorCode::EngineUnavailable,
+                            format!("screenshot task failed: {e}"),
+                            false,
+                        )
+                    })??;
                     return Ok(ResponsePayload::QueryResult(serde_json::json!({
                         "base64": b64,
-                        "width": shot.width,
-                        "height": shot.height
+                        "width": width,
+                        "height": height
                     })));
                 }
                 let val = live
@@ -3483,162 +3556,205 @@ async fn dispatch_command(
                         .await;
                 }
 
-                let actual = prepare_screenshot_webp_frame(&raw_frame, crop, &masks).map_err(|e| {
-                    CodedAppError::simple(ErrorCode::EngineUnavailable, e.to_string(), false)
-                })?;
-
-                let mut baseline_path = baseline_path;
-                // A migrated suite keeps its Playwright baselines: compare against one until
-                // PlayRight has its own (it is never written; --update-snapshots writes ours).
-                let mut playwright_baseline: Option<Vec<u8>> = None;
-                if !update_snapshots && !Path::new(&baseline_path).exists() {
-                    if let Some(pw) = playwright_baseline_path.as_deref().filter(|p| Path::new(p).exists()) {
-                        let png = std::fs::read(pw).map_err(|e| {
+                let paths_clone = state.paths.clone();
+                let (match_res, written_bytes) = tokio::task::spawn_blocking(move || {
+                    let mut written: u64 = 0;
+                    let actual =
+                        prepare_screenshot_webp_frame(&raw_frame, crop, &masks).map_err(|e| {
                             CodedAppError::simple(
-                                ErrorCode::InvalidRequest,
-                                format!("failed to read baseline {pw}: {e}"),
+                                ErrorCode::EngineUnavailable,
+                                e.to_string(),
                                 false,
                             )
                         })?;
-                        let webp = playright_vision::png_to_webp(&png).map_err(|e| {
+
+                    let mut baseline_path = baseline_path;
+                    // A migrated suite keeps its Playwright baselines: compare against one until
+                    // PlayRight has its own (it is never written; --update-snapshots writes ours).
+                    let mut playwright_baseline: Option<Vec<u8>> = None;
+                    if !update_snapshots && !Path::new(&baseline_path).exists() {
+                        if let Some(pw) = playwright_baseline_path
+                            .as_deref()
+                            .filter(|p| Path::new(p).exists())
+                        {
+                            let png = std::fs::read(pw).map_err(|e| {
+                                CodedAppError::simple(
+                                    ErrorCode::InvalidRequest,
+                                    format!("failed to read baseline {pw}: {e}"),
+                                    false,
+                                )
+                            })?;
+                            let webp = playright_vision::png_to_webp(&png).map_err(|e| {
+                                CodedAppError::simple(
+                                    ErrorCode::InvalidRequest,
+                                    format!("failed to decode baseline {pw}: {e}"),
+                                    false,
+                                )
+                            })?;
+                            playwright_baseline = Some(webp);
+                            baseline_path = pw.to_string();
+                        }
+                    }
+                    let baseline = Path::new(&baseline_path);
+                    let missing = playwright_baseline.is_none() && !baseline.exists();
+                    if negate && missing {
+                        return Ok((
+                            Err(CodedAppError::simple(
+                                ErrorCode::VisualDiffFailed,
+                                format!(
+                                    "no snapshot exists at {baseline_path}: a negated screenshot assertion \
+                                     needs a baseline to differ from (create it with --update-snapshots)"
+                                ),
+                                false,
+                            )),
+                            written,
+                        ));
+                    }
+                    if !negate && (update_snapshots || missing) {
+                        if let Some(p) = baseline.parent() {
+                            let _ = std::fs::create_dir_all(p);
+                        }
+                        std::fs::write(baseline, &actual.webp_bytes).map_err(|e| {
                             CodedAppError::simple(
                                 ErrorCode::InvalidRequest,
-                                format!("failed to decode baseline {pw}: {e}"),
+                                format!("failed to write baseline {baseline_path}: {e}"),
                                 false,
                             )
                         })?;
-                        playwright_baseline = Some(webp);
-                        baseline_path = pw.to_string();
+                        written = written.saturating_add(actual.webp_bytes.len() as u64);
+                        if update_snapshots {
+                            return Ok((
+                                Ok(ResponsePayload::Ack {
+                                    message: format!("saved snapshot baseline {baseline_path}"),
+                                }),
+                                written,
+                            ));
+                        }
+                        return Ok((
+                            Err(CodedAppError::with_details(
+                                ErrorCode::VisualDiffFailed,
+                                format!(
+                                    "A snapshot doesn't exist at {baseline_path}, writing actual. \
+                                     Review it, then re-run (or pass --update-snapshots to accept new baselines)."
+                                ),
+                                false,
+                                CodedAppErrorDetails {
+                                    snapshot_path: Some(baseline_path.clone()),
+                                    ..Default::default()
+                                },
+                            )),
+                            written,
+                        ));
                     }
-                }
-                let baseline = Path::new(&baseline_path);
-                let missing = playwright_baseline.is_none() && !baseline.exists();
-                if negate && missing {
-                    return Err(CodedAppError::simple(
-                        ErrorCode::VisualDiffFailed,
-                        format!(
-                            "no snapshot exists at {baseline_path}: a negated screenshot assertion \
-                             needs a baseline to differ from (create it with --update-snapshots)"
-                        ),
+
+                    let expected_bytes = match playwright_baseline {
+                        Some(bytes) => bytes,
+                        None => std::fs::read(baseline).map_err(|e| {
+                            CodedAppError::simple(
+                                ErrorCode::InvalidRequest,
+                                format!("failed to read baseline {baseline_path}: {e}"),
+                                false,
+                            )
+                        })?,
+                    };
+
+                    let art_dir = Path::new(&artifact_dir);
+                    let mut save = |name: &str, bytes: &[u8]| {
+                        written = written.saturating_add(bytes.len() as u64);
+                        retention::artifact(&paths_clone, Kind::Results, &art_dir.join(name), bytes)
+                            .ok()
+                            .map(|p| p.to_string_lossy().into_owned())
+                    };
+
+                    let res = match diff_webp_images_ex(
+                        &expected_bytes,
+                        &actual.webp_bytes,
+                        threshold,
                         false,
-                    ));
-                }
-                if !negate && (update_snapshots || missing) {
-                    if let Some(p) = baseline.parent() {
-                        let _ = std::fs::create_dir_all(p);
-                    }
-                    std::fs::write(baseline, &actual.webp_bytes).map_err(|e| {
-                        CodedAppError::simple(
-                            ErrorCode::InvalidRequest,
-                            format!("failed to write baseline {baseline_path}: {e}"),
-                            false,
-                        )
-                    })?;
-                    if update_snapshots {
-                        return Ok(ResponsePayload::Ack {
-                            message: format!("saved snapshot baseline {baseline_path}"),
-                        });
-                    }
-                    // A first run proves nothing: the baseline is written for review, and the
-                    // test fails until a later run compares against it.
-                    return Err(CodedAppError::with_details(
-                        ErrorCode::VisualDiffFailed,
-                        format!(
-                            "A snapshot doesn't exist at {baseline_path}, writing actual. \
-                             Review it, then re-run (or pass --update-snapshots to accept new baselines)."
-                        ),
-                        false,
-                        CodedAppErrorDetails {
-                            snapshot_path: Some(baseline_path.clone()),
-                            ..Default::default()
-                        },
-                    ));
-                }
-
-                let expected_bytes = match playwright_baseline {
-                    Some(bytes) => bytes,
-                    None => std::fs::read(baseline).map_err(|e| {
-                        CodedAppError::simple(
-                            ErrorCode::InvalidRequest,
-                            format!("failed to read baseline {baseline_path}: {e}"),
-                            false,
-                        )
-                    })?,
-                };
-
-                let art_dir = Path::new(&artifact_dir);
-                let save = |name: &str, bytes: &[u8]| {
-                    retention::artifact(&state.paths, Kind::Results, &art_dir.join(name), bytes)
-                        .ok().map(|p| p.to_string_lossy().into_owned())
-                };
-
-                match diff_webp_images(&expected_bytes, &actual.webp_bytes, threshold) {
-                    Ok(report) => {
-                        let raw_failed = if let Some(max_px) = max_diff_pixels {
-                            report.diff_pixels > max_px
-                        } else if let Some(max_ratio) = max_diff_pixel_ratio {
-                            report.diff_ratio > max_ratio
-                        } else {
-                            report.diff_pixels > 0
-                        };
-                        if negate {
-                            if !raw_failed {
+                        negate,
+                    ) {
+                        Ok(report) => {
+                            let raw_failed = if let Some(max_px) = max_diff_pixels {
+                                report.diff_pixels > max_px
+                            } else if let Some(max_ratio) = max_diff_pixel_ratio {
+                                report.diff_ratio > max_ratio
+                            } else {
+                                report.diff_pixels > 0
+                            };
+                            if negate {
+                                if !raw_failed {
+                                    Err(CodedAppError::with_details(
+                                        ErrorCode::VisualDiffFailed,
+                                        "Screenshot unexpectedly matched baseline when negated",
+                                        false,
+                                        CodedAppErrorDetails {
+                                            expected: Some(baseline_path),
+                                            ..Default::default()
+                                        },
+                                    ))
+                                } else {
+                                    Ok(ResponsePayload::Ack {
+                                        message: "screenshot differed from baseline as expected (negated)".to_string(),
+                                    })
+                                }
+                            } else if raw_failed {
+                                let _ = std::fs::create_dir_all(art_dir);
+                                let expected_out = save("expected.webp", &expected_bytes);
+                                let actual_out = save("actual.webp", &actual.webp_bytes);
+                                let diff_out = save("diff.webp", &report.diff_webp_bytes);
                                 Err(CodedAppError::with_details(
                                     ErrorCode::VisualDiffFailed,
-                                    "Screenshot unexpectedly matched baseline when negated",
+                                    format!(
+                                        "Screenshot mismatch: {} pixels ({:.3}%) differ from baseline",
+                                        report.diff_pixels,
+                                        report.diff_ratio * 100.0
+                                    ),
                                     false,
                                     CodedAppErrorDetails {
-                                        expected: Some(baseline_path),
+                                        snapshot_path: diff_out,
+                                        expected: expected_out,
+                                        actual: actual_out,
                                         ..Default::default()
                                     },
                                 ))
                             } else {
                                 Ok(ResponsePayload::Ack {
-                                    message: "screenshot differed from baseline as expected (negated)".to_string(),
+                                    message: "screenshot matched baseline".to_string(),
                                 })
                             }
-                        } else if raw_failed {
+                        }
+                        Err(e) => {
                             let _ = std::fs::create_dir_all(art_dir);
                             let expected_out = save("expected.webp", &expected_bytes);
                             let actual_out = save("actual.webp", &actual.webp_bytes);
-                            let diff_out = save("diff.webp", &report.diff_webp_bytes);
                             Err(CodedAppError::with_details(
                                 ErrorCode::VisualDiffFailed,
-                                format!(
-                                    "Screenshot mismatch: {} pixels ({:.3}%) differ from baseline",
-                                    report.diff_pixels,
-                                    report.diff_ratio * 100.0
-                                ),
+                                e.to_string(),
                                 false,
                                 CodedAppErrorDetails {
-                                    snapshot_path: diff_out,
                                     expected: expected_out,
                                     actual: actual_out,
                                     ..Default::default()
                                 },
                             ))
-                        } else {
-                            Ok(ResponsePayload::Ack {
-                                message: "screenshot matched baseline".to_string(),
-                            })
                         }
-                    }
-                    Err(e) => {
-                        let _ = std::fs::create_dir_all(art_dir);
-                        let expected_out = save("expected.webp", &expected_bytes);
-                        let actual_out = save("actual.webp", &actual.webp_bytes);
-                        Err(CodedAppError::with_details(
-                            ErrorCode::VisualDiffFailed,
-                            e.to_string(),
-                            false,
-                            CodedAppErrorDetails {
-                                expected: expected_out,
-                                actual: actual_out,
-                                ..Default::default()
-                            },
-                        ))
-                    }
+                    };
+                    Ok::<(Result<ResponsePayload, CodedAppError>, u64), CodedAppError>((
+                        res, written,
+                    ))
+                })
+                .await
+                .map_err(|e| {
+                    CodedAppError::simple(
+                        ErrorCode::EngineUnavailable,
+                        format!("screenshot diff task failed: {e}"),
+                        false,
+                    )
+                })??;
+                if written_bytes > 0 {
+                    state.note_retention_bytes(written_bytes);
                 }
+                match_res
             }
             .await;
             (res, None)
@@ -4324,7 +4440,7 @@ async fn dispatch_command(
                     .install_child_context(&session_id, engine, vp.clone(), prof, child_ctx)
                     .await?;
                 let video_path = {
-                    let opt = { state.sessions.lock().await.get(&child_sid).cloned() };
+                    let opt = { state.sessions.read().await.get(&child_sid).cloned() };
                     if let Some(child_arc) = opt {
                         let child_entry = child_arc.lock().await;
                         child_entry
@@ -4374,7 +4490,7 @@ async fn dispatch_command(
                             match child_sid {
                                 Ok(sid) => {
                                     let video_path = {
-                                        let opt = { state.sessions.lock().await.get(&sid).cloned() };
+                                        let opt = { state.sessions.read().await.get(&sid).cloned() };
                                         if let Some(child_arc) = opt {
                                             let child_entry = child_arc.lock().await;
                                             child_entry
@@ -4607,7 +4723,7 @@ async fn dispatch_command(
                         .map_err(CodedAppError::from_engine)?;
                 } else {
                     let target_ctx = if root_sid != session_id {
-                        let root_arc_opt = state.sessions.lock().await.get(&root_sid).cloned();
+                        let root_arc_opt = state.sessions.read().await.get(&root_sid).cloned();
                         if let Some(root_arc) = root_arc_opt {
                             let root_entry = root_arc.lock().await;
                             root_entry
@@ -4652,7 +4768,7 @@ async fn dispatch_command(
             };
             let res = async {
                 let target_ctx = if root_sid != session_id {
-                    let root_arc_opt = state.sessions.lock().await.get(&root_sid).cloned();
+                    let root_arc_opt = state.sessions.read().await.get(&root_sid).cloned();
                     if let Some(root_arc) = root_arc_opt {
                         let root_entry = root_arc.lock().await;
                         root_entry
@@ -4722,7 +4838,7 @@ async fn dispatch_command(
                     .await
                     .map_err(CodedAppError::from_engine)?;
                 let mut context_sids = vec![root_sid.clone()];
-                let root_arc_opt = state.sessions.lock().await.get(&root_sid).cloned();
+                let root_arc_opt = state.sessions.read().await.get(&root_sid).cloned();
                 if let Some(root_arc) = root_arc_opt {
                     let root_entry = root_arc.lock().await;
                     for child_sid in &root_entry.child_sessions {
@@ -5454,7 +5570,7 @@ async fn dispatch_command(
             (res, None)
         }
         Command::ExportFlightRecord(opts) => {
-            let arc_opt = { state.sessions.lock().await.get(&session_id).cloned() };
+            let arc_opt = { state.sessions.read().await.get(&session_id).cloned() };
             let Some(arc) = arc_opt else {
                 return (
                     Err(CodedAppError::simple(
@@ -5477,15 +5593,27 @@ async fn dispatch_command(
                     entry.last_frame_path.clone(),
                 )
             };
-            let res = crate::flight_recorder::materialize_flight_record(
-                &state.paths,
-                &handle,
-                &page_url,
-                &page_title,
-                screenshot_path.as_deref(),
-                &opts,
-                "trace.zip",
-            )
+            let paths_clone = state.paths.clone();
+            let res = tokio::task::spawn_blocking(move || {
+                crate::flight_recorder::materialize_flight_record(
+                    &paths_clone,
+                    &handle,
+                    &page_url,
+                    &page_title,
+                    screenshot_path.as_deref(),
+                    &opts,
+                    "trace.zip",
+                )
+            })
+            .await
+            .map_err(|e| {
+                CodedAppError::simple(
+                    ErrorCode::EngineUnavailable,
+                    format!("flight record export task failed: {e}"),
+                    false,
+                )
+            })
+            .and_then(|r| r)
             .and_then(|exported| {
                 serde_json::to_value(exported)
                     .map(ResponsePayload::QueryResult)

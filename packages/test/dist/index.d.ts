@@ -2520,7 +2520,7 @@ export interface FixtureOptions {
   auto?: boolean;
   /** Declares a plain value that `test.use({ name: value })` can override. */
   option?: boolean;
-  /** Accepted for compatibility; worker-scoped fixtures are set up per test. */
+  /** Fixture lifetime: `'test'` (default, per test) or `'worker'` (cached per worker). */
   scope?: 'test' | 'worker';
   timeout?: number;
 }

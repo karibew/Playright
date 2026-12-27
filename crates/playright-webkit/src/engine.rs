@@ -7,23 +7,21 @@ use async_trait::async_trait;
 use globset::{Glob, GlobSet, GlobSetBuilder};
 use playright_engine::dom_js::{
     build_extract_interactive_with_node_ids_js, build_resolve_selector_js,
-    rebound_role_for_lost_node, CAPTURE_PAGE_STATE_JS, CHECK_ACTIONABILITY_FN_JS,
-    EXTRACT_OVERLAY_JS, SELECT_OPTIONS_FN_JS,
+    rebound_role_for_lost_node, CHECK_ACTIONABILITY_FN_JS, SELECT_OPTIONS_FN_JS,
 };
 use playright_engine::locator_js::{
-    build_assert_locator_js, build_assert_page_once_js, build_bounding_boxes_js,
-    build_query_chain_all_js, build_query_chain_first_js, build_query_locator_js,
-    build_query_selector_js, build_query_selector_on_this_fn, build_resolve_strict_locator_js,
-    build_resolve_strict_locator_sync_js, extract_resilient_selector_fn_js,
-    LOCATOR_RUNTIME_INSTALL_JS, LOCATOR_RUNTIME_SENTINEL,
+    build_assert_locator_js, build_query_chain_all_js, build_query_chain_first_js,
+    build_query_locator_js, build_query_selector_js, build_query_selector_on_this_fn,
+    build_resolve_strict_locator_js, extract_resilient_selector_fn_js, LOCATOR_RUNTIME_INSTALL_JS,
+    LOCATOR_RUNTIME_SENTINEL,
 };
 use playright_engine::process_mem::{snapshot_webkit_xpc_pids, webkit_footprint_bytes_async};
 use playright_engine::{
-    ActionPointResult, AssertionOutcome, BrowserEngine, CaptureOptions, CapturedFrame,
-    ContextOptions, CookieRecord, ElementBoundingBox, EngineCapabilities, EngineContext,
-    EngineError, EngineHealth, EnginePage, EngineRawEvent, FormFieldDraft, InteractiveElementRaw,
-    HitGuard, HitTarget, LifecycleState, LocatorMode, NavigationOutcome, NavigationSignal, NavigationSignals, OriginStorageSnapshot, ScrollSnapshot,
-    SettleStateSnapshot,
+    shared as engine_shared, ActionPointResult, AssertionOutcome, BrowserEngine,
+    CachedPatternMatcher, CaptureOptions, CapturedFrame, ContextOptions, CookieRecord,
+    EngineCapabilities, EngineContext, EngineError, EngineHealth, EnginePage, EngineRawEvent,
+    HitGuard, HitTarget, InteractiveElementRaw, LifecycleState, LocatorMode, MediaEmulationState,
+    NavigationOutcome, NavigationSignal, NavigationSignals, SettleStateSnapshot,
 };
 use playright_protocol::{
     EngineKind, ErrorCode, ExposedBindingCallPayload, FrameInfo, HandleArg, HandlePropertyEntry,
@@ -38,6 +36,18 @@ use crate::proxy::ContextProxy;
 use crate::resolve_webkit_helper_binary;
 use crate::shm::ShmRingReader;
 use crate::transport::{PageEventDispatch, PageRouteSink, WebKitTransport};
+
+static WK_SETTLE_GLOB_CACHE: CachedPatternMatcher<Arc<GlobSet>> = CachedPatternMatcher::new();
+
+fn build_ignore_globset(patterns: &[String]) -> Arc<GlobSet> {
+    let mut builder = GlobSetBuilder::new();
+    for pat in patterns {
+        if let Ok(g) = Glob::new(pat) {
+            builder.add(g);
+        }
+    }
+    Arc::new(builder.build().unwrap_or_else(|_| GlobSet::empty()))
+}
 
 pub struct WebKitEngine {
     transport: Arc<WebKitTransport>,
@@ -78,7 +88,7 @@ impl BrowserEngine for WebKitEngine {
     }
 
     async fn health_check(&self) -> Result<EngineHealth, EngineError> {
-        let alive = self.transport.is_alive();
+        let alive = self.transport.health_check();
         let pid = Some(self.transport.pid());
         let tree_rss_bytes = if alive {
             webkit_footprint_bytes_async(self.transport.pid(), self.baseline_xpc_pids.clone()).await
@@ -217,42 +227,6 @@ impl BrowserEngine for WebKitEngine {
     async fn shutdown(&self) -> Result<(), EngineError> {
         self.transport.shutdown().await;
         Ok(())
-    }
-}
-
-#[derive(Default, Clone, Debug, PartialEq, Eq)]
-struct MediaEmulationState {
-    media: Option<String>,
-    reduced_motion: Option<String>,
-    forced_colors: Option<String>,
-    contrast: Option<String>,
-}
-
-impl MediaEmulationState {
-    fn apply(
-        &mut self,
-        media: Option<&str>,
-        reduced_motion: Option<&str>,
-        forced_colors: Option<&str>,
-        contrast: Option<&str>,
-    ) {
-        let slots = [
-            (&mut self.media, media),
-            (&mut self.reduced_motion, reduced_motion),
-            (&mut self.forced_colors, forced_colors),
-            (&mut self.contrast, contrast),
-        ];
-        for (slot, incoming) in slots {
-            match incoming {
-                Some("null") => *slot = None,
-                Some(v) => *slot = Some(v.to_string()),
-                None => {}
-            }
-        }
-    }
-
-    fn has_css_feature_overrides(&self) -> bool {
-        self.reduced_motion.is_some() || self.forced_colors.is_some() || self.contrast.is_some()
     }
 }
 
@@ -1161,72 +1135,21 @@ impl EnginePage for WebKitPage {
         wait_until: &str,
         timeout_ms: u64,
     ) -> Result<(), EngineError> {
-        if !self.javascript_enabled {
-            let script = playright_engine::dom_js::build_set_content_js(html, "commit", 0);
-            let effective_timeout = if timeout_ms == 0 { 300_000 } else { timeout_ms };
-            let eval_timeout = effective_timeout.saturating_add(500);
-            let deadline = tokio::time::Instant::now() + Duration::from_millis(effective_timeout);
-            self.eval_in_world_with_timeout("page", &script, true, eval_timeout)
-                .await?;
-            if wait_until != "commit" {
-                loop {
-                    if let Ok(rs) = self
-                        .eval_in_world("playright", "document.readyState", false)
-                        .await
-                    {
-                        let state = rs.as_str().unwrap_or("");
-                        let ready = if wait_until == "domcontentloaded" {
-                            state == "interactive" || state == "complete"
-                        } else {
-                            state == "complete"
-                        };
-                        if ready {
-                            break;
-                        }
-                    }
-                    if tokio::time::Instant::now() >= deadline {
-                        return Err(EngineError::coded(
-                            ErrorCode::NavigationTimeout,
-                            format!("page.setContent timed out after {timeout_ms}ms"),
-                            true,
-                        ));
-                    }
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-            }
-            return Ok(());
-        }
-        let script = playright_engine::dom_js::build_set_content_js(html, wait_until, timeout_ms);
-        let effective_timeout = if timeout_ms == 0 { 300_000 } else { timeout_ms };
-        let eval_timeout = effective_timeout.saturating_add(500);
-        let outer_timeout = Duration::from_millis(eval_timeout);
-        let res = tokio::time::timeout(
-            outer_timeout,
-            self.eval_in_world_with_timeout("page", &script, true, eval_timeout),
+        engine_shared::set_content_via_eval(
+            self.javascript_enabled,
+            html,
+            wait_until,
+            timeout_ms,
+            |script, limit_ms| async move {
+                self.eval_in_world_with_timeout("page", &script, true, limit_ms)
+                    .await
+            },
+            || async {
+                self.eval_in_world("playright", "document.readyState", false)
+                    .await
+            },
         )
-        .await;
-        match res {
-            Ok(Ok(_)) => Ok(()),
-            Ok(Err(err)) => {
-                let msg = err.to_string();
-                if msg.contains(playright_engine::dom_js::SET_CONTENT_TIMEOUT_MARKER)
-                    || msg.contains("JavaScript evaluation timed out")
-                {
-                    Err(EngineError::coded(
-                        ErrorCode::NavigationTimeout,
-                        format!("page.setContent timed out after {timeout_ms}ms"),
-                        true,
-                    ))
-                } else {
-                    Err(err)
-                }
-            }
-            Err(_) => Err(EngineError::coded(
-                ErrorCode::NavigationTimeout,
-                format!("page.setContent timed out after {timeout_ms}ms"),
-                true,
-            )),
-        }
+        .await
     }
 
     async fn document_http_status(&self) -> Option<u16> {
@@ -1568,16 +1491,20 @@ impl EnginePage for WebKitPage {
     }
 
     /// WebKit has no input-injection call for wheel events at a page point (unlike CDP's
-    /// `mouseWheel`), so a page script dispatches the event and makes the scroll it would cause.
+    /// `mouseWheel`), so the Swift helper folds `mouse_position` + `held_modifiers` + wheel
+    /// dispatch into a single RPC round-trip (3 RTTs -> 1).
     async fn mouse_wheel(&self, delta_x: f64, delta_y: f64) -> Result<(), EngineError> {
-        let pos = self
-            .transport
-            .call("mouse_position", json!({ "page_id": self.page_id }))
+        self.transport
+            .call(
+                "mouse_wheel",
+                json!({
+                    "page_id": self.page_id,
+                    "delta_x": delta_x,
+                    "delta_y": delta_y,
+                    "wheel_shim_js": WHEEL_SHIM_JS,
+                }),
+            )
             .await?;
-        let modifiers = self.held_modifiers().await;
-        let args = json!([pos["x"], pos["y"], delta_x, delta_y, modifiers]);
-        let js = format!("({WHEEL_SHIM_JS})(...{args})");
-        self.eval_in_world("playright", &js, false).await?;
         Ok(())
     }
 
@@ -2052,81 +1979,19 @@ impl EnginePage for WebKitPage {
         })
     }
 
-    async fn capture_page_state(
-        &self,
-    ) -> Result<(Vec<OriginStorageSnapshot>, ScrollSnapshot, Vec<FormFieldDraft>, bool), EngineError>
-    {
-        // Same world as every other secret-field check, so fields remembered as credentials
-        // there are skipped here too.
-        let val = self.eval_in_world("playright", CAPTURE_PAGE_STATE_JS, false).await?;
-        let origin = val["origin"].as_str().unwrap_or_default().to_string();
-        let local_storage: BTreeMap<String, String> =
-            serde_json::from_value(val["local_storage"].clone()).unwrap_or_default();
-        let session_storage: BTreeMap<String, String> =
-            serde_json::from_value(val["session_storage"].clone()).unwrap_or_default();
-
-        let mut origins = Vec::new();
-        if !origin.is_empty()
-            && origin != "null"
-            && (!local_storage.is_empty() || !session_storage.is_empty())
-        {
-            origins.push(OriginStorageSnapshot {
-                origin,
-                local_storage,
-                session_storage,
-            });
-        }
-
-        let scroll = ScrollSnapshot {
-            window_x: val["window_x"].as_f64().unwrap_or(0.0),
-            window_y: val["window_y"].as_f64().unwrap_or(0.0),
-        };
-        let drafts: Vec<FormFieldDraft> =
-            serde_json::from_value(val["form_drafts"].clone()).unwrap_or_default();
-        let dirty_warn = val["dirty_live_state_warning"].as_bool().unwrap_or(false);
-        Ok((origins, scroll, drafts, dirty_warn))
-    }
-
-    async fn extract_framework_overlay(&self) -> Result<Option<(String, String)>, EngineError> {
-        let val = self
-            .eval_in_world("playright", EXTRACT_OVERLAY_JS, false)
-            .await?;
-        if val.is_null() {
-            return Ok(None);
-        }
-        let framework = val["framework"].as_str().unwrap_or("unknown").to_string();
-        let message = val["message"].as_str().unwrap_or_default().to_string();
-        if message.is_empty() {
-            Ok(None)
-        } else {
-            Ok(Some((framework, message)))
-        }
-    }
-
     async fn wait_for_raf(&self, count: u8) -> Result<(), EngineError> {
-        if !self.javascript_enabled {
-            tokio::time::sleep(Duration::from_millis((count as u64 * 16).max(16))).await;
-            return Ok(());
-        }
-        let js = playright_engine::dom_js::build_wait_for_raf_js(count);
-        let _ = self.eval_in_world("playright", &js, true).await?;
-        Ok(())
+        engine_shared::wait_for_raf_via_page(self, self.javascript_enabled, count).await
     }
 
     async fn settle_probe(
         &self,
         ignore_patterns: &[String],
     ) -> Result<SettleStateSnapshot, EngineError> {
-        let mut builder = GlobSetBuilder::new();
-        for pat in ignore_patterns {
-            if let Ok(g) = Glob::new(pat) {
-                builder.add(g);
-            }
-        }
-        let globset: GlobSet = builder.build().unwrap_or_else(|_| GlobSet::empty());
+        let globset = WK_SETTLE_GLOB_CACHE.get_or_build(ignore_patterns, build_ignore_globset);
 
         // The helper's answer is bounded and retried within `PROBE_BUDGET`: a loaded machine can
         // miss one deadline. Only a timeout counts as "did not answer"; a closed page is done.
+        // Swift evaluates canonical `SETTLE_PROBE_JS` (including finite animation count) in 1 RTT.
         let outcome = probe_with_retry(PROBE_BUDGET, |limit| {
             self.transport.call_with_timeout(
                 "settle_probe",
@@ -2141,23 +2006,7 @@ impl EnginePage for WebKitPage {
             let proxy_pending = self.proxy.in_flight_descriptions(&globset).await;
             pending_descriptions.extend(proxy_pending);
         }
-
-        // The host's `settle_probe` RPC predates animation tracking; ask the page directly,
-        // unless the page is already gone or unresponsive.
-        let finite_animations_running = if matches!(outcome, ProbeOutcome::Answer(_)) {
-            self.eval_in_world_with_timeout(
-                "playright",
-                playright_engine::dom_js::FINITE_ANIMATIONS_JS,
-                false,
-                300,
-            )
-            .await
-            .ok()
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0) as usize
-        } else {
-            0
-        };
+        let finite_animations_running = probe_finite_animations(&outcome);
 
         Ok(SettleStateSnapshot {
             tracked_in_flight: pending_descriptions.len(),
@@ -2295,7 +2144,7 @@ impl EnginePage for WebKitPage {
         let (state, had_css_overrides) = {
             let mut guard = self.media_emulation.lock().await;
             let had = guard.has_css_feature_overrides();
-            guard.apply(media, reduced_motion, forced_colors, contrast);
+            guard.apply(media, None, reduced_motion, forced_colors, contrast);
             (guard.clone(), had)
         };
 
@@ -2339,32 +2188,20 @@ impl EnginePage for WebKitPage {
         timeout_ms: u64,
     ) -> Result<ActionPointResult, EngineError> {
         let val = if !self.javascript_enabled {
-            let script = build_resolve_strict_locator_sync_js(chain, mode);
-            let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
-            let mut last_val = json!({ "status": "not_found" });
-            loop {
-                match self
-                    .eval_in_world_with_timeout("playright", &script, true, 5_000)
-                    .await
-                {
-                    Ok(v) => {
-                        let st = v["status"].as_str().unwrap_or("not_found");
-                        if st == "ready" || st == "strict_violation" || timeout_ms == 0 {
-                            break v;
-                        }
-                        last_val = v;
-                    }
-                    Err(err) if Self::is_eval_interrupted_by_nav(&err) => {
-                        if tokio::time::Instant::now() >= deadline {
-                            return Ok(ActionPointResult::NotFound);
-                        }
-                    }
-                    Err(err) => return Err(err),
-                }
-                if tokio::time::Instant::now() >= deadline {
-                    break last_val;
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
+            match engine_shared::poll_strict_locator_js_disabled(
+                chain,
+                mode,
+                timeout_ms,
+                Self::is_eval_interrupted_by_nav,
+                |script| async move {
+                    self.eval_in_world_with_timeout("playright", &script, true, 5_000)
+                        .await
+                },
+            )
+            .await?
+            {
+                Some(v) => v,
+                None => return Ok(ActionPointResult::NotFound),
             }
         } else {
             match self
@@ -2380,37 +2217,7 @@ impl EnginePage for WebKitPage {
                 Err(err) => return Err(err),
             }
         };
-        let status = val["status"].as_str().unwrap_or("not_found");
-        match status {
-            "ready" => Ok(ActionPointResult::Ready {
-                x: val["x"].as_f64().unwrap_or(0.0),
-                y: val["y"].as_f64().unwrap_or(0.0),
-                backend_node_id: None,
-            }),
-            "strict_violation" => {
-                let count = val["count"].as_u64().unwrap_or(2);
-                let previews = val["previews"]
-                    .as_array()
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(|v| v.as_str())
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    })
-                    .unwrap_or_default();
-                Err(EngineError::coded(
-                    ErrorCode::StrictModeViolation,
-                    format!("strict mode violation: locator matched {count} elements ({previews})"),
-                    false,
-                ))
-            }
-            "not_visible" => Ok(ActionPointResult::NotVisible),
-            "disabled" => Ok(ActionPointResult::Disabled),
-            "obscured" => Ok(ActionPointResult::Obscured {
-                blocker: val["blocker"].as_str().unwrap_or("unknown").to_string(),
-            }),
-            _ => Ok(ActionPointResult::NotFound),
-        }
+        engine_shared::parse_strict_locator_action_value(&val, || async { None }).await
     }
 
     async fn query_locator(
@@ -2434,42 +2241,17 @@ impl EnginePage for WebKitPage {
         );
         let evaluated = if !self.javascript_enabled {
             let world = if user_fn { "page" } else { "playright" };
-            let script = build_query_locator_js(chain, query, 0);
-            let immediate_only = matches!(
+            engine_shared::poll_query_locator_js_disabled(
+                chain,
                 query,
-                LocatorQueryKind::PageContent
-                    | LocatorQueryKind::Count
-                    | LocatorQueryKind::EvaluateAll { .. }
-            );
-            let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
-            let mut last_val = json!({ "not_found": true });
-            loop {
-                match self
-                    .eval_in_world_with_timeout(world, &script, true, 5_000)
-                    .await
-                {
-                    Ok(v) => {
-                        if immediate_only
-                            || v["ok"].as_bool().unwrap_or(false)
-                            || v["strict_violation"].as_bool().unwrap_or(false)
-                            || timeout_ms == 0
-                        {
-                            break Ok(v);
-                        }
-                        last_val = v;
-                    }
-                    Err(err) if Self::is_eval_interrupted_by_nav(&err) => {
-                        if tokio::time::Instant::now() >= deadline {
-                            break Err(err);
-                        }
-                    }
-                    Err(err) => break Err(err),
-                }
-                if tokio::time::Instant::now() >= deadline {
-                    break Ok(last_val);
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
+                timeout_ms,
+                Self::is_eval_interrupted_by_nav,
+                |script| async move {
+                    self.eval_in_world_with_timeout(world, &script, true, 5_000)
+                        .await
+                },
+            )
+            .await
         } else if user_fn {
             let script = build_query_locator_js(chain, query, timeout_ms);
             self.eval_in_world_with_timeout("page", &script, true, timeout_ms.saturating_add(5_000))
@@ -2482,52 +2264,12 @@ impl EnginePage for WebKitPage {
         };
         let val = match evaluated {
             Ok(v) => v,
-            Err(err) if Self::is_eval_interrupted_by_nav(&err) => match query {
-                LocatorQueryKind::Count => return Ok(json!(0)),
-                LocatorQueryKind::IsVisible
-                | LocatorQueryKind::IsEnabled
-                | LocatorQueryKind::IsChecked => return Ok(Value::Bool(false)),
-                _ => {
-                    return Err(EngineError::coded(
-                        ErrorCode::ElementNotFound,
-                        format!("locator query interrupted across navigation: {err}"),
-                        true,
-                    ));
-                }
-            },
+            Err(err) if Self::is_eval_interrupted_by_nav(&err) => {
+                return engine_shared::locator_query_nav_interrupted(query, err);
+            }
             Err(err) => return Err(err),
         };
-        if matches!(
-            query,
-            LocatorQueryKind::PageContent | LocatorQueryKind::Count
-        ) {
-            return Ok(val);
-        }
-        if val["strict_violation"].as_bool().unwrap_or(false) {
-            let count = val["count"].as_u64().unwrap_or(2);
-            let previews = val["previews"]
-                .as_array()
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|v| v.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                })
-                .unwrap_or_default();
-            return Err(EngineError::coded(
-                ErrorCode::StrictModeViolation,
-                format!("strict mode violation: locator matched {count} elements ({previews})"),
-                false,
-            ));
-        }
-        if val["not_found"].as_bool().unwrap_or(false) {
-            return Err(EngineError::coded(
-                ErrorCode::ElementNotFound,
-                "locator matched 0 elements".to_string(),
-                true,
-            ));
-        }
-        Ok(val["value"].clone())
+        engine_shared::parse_locator_query_value(query, val)
     }
 
     async fn eval_locator_assertion(
@@ -2537,74 +2279,39 @@ impl EnginePage for WebKitPage {
         negate: bool,
         timeout_ms: u64,
     ) -> Result<AssertionOutcome, EngineError> {
-        let val = if !self.javascript_enabled {
-            let script = build_assert_locator_js(chain, assertion, negate, 0);
-            let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
-            let mut last_val = json!({ "passed": false, "message": "assertion failed" });
-            loop {
-                match self
-                    .eval_in_world_with_timeout("playright", &script, true, 5_000)
-                    .await
-                {
-                    Ok(v) => {
-                        if v["passed"].as_bool().unwrap_or(false)
-                            || v["fatal"].as_bool().unwrap_or(false)
-                            || timeout_ms == 0
-                        {
-                            break v;
-                        }
-                        last_val = v;
-                    }
-                    Err(err) if Self::is_eval_interrupted_by_nav(&err) => {
-                        if tokio::time::Instant::now() >= deadline {
-                            return Ok(AssertionOutcome {
-                                passed: false,
-                                strict_violation: false,
-                                message: format!(
-                                    "locator assertion timed out across navigation: {err}"
-                                ),
-                                expected: None,
-                                actual: None,
-                            });
-                        }
-                    }
-                    Err(err) => return Err(err),
-                }
-                if tokio::time::Instant::now() >= deadline {
-                    break last_val;
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
+        if !self.javascript_enabled {
+            return engine_shared::poll_locator_assertion_js_disabled(
+                chain,
+                assertion,
+                negate,
+                timeout_ms,
+                Self::is_eval_interrupted_by_nav,
+                |script| async move {
+                    self.eval_in_world_with_timeout("playright", &script, true, 5_000)
+                        .await
+                },
+            )
+            .await;
+        }
+        let val = match self
+            .eval_with_nav_retry("playright", timeout_ms, true, |rem| {
+                build_assert_locator_js(chain, assertion, negate, rem)
+            })
+            .await
+        {
+            Ok(v) => v,
+            Err(err) if Self::is_eval_interrupted_by_nav(&err) => {
+                return Ok(AssertionOutcome {
+                    passed: false,
+                    strict_violation: false,
+                    message: format!("locator assertion timed out across navigation: {err}"),
+                    expected: None,
+                    actual: None,
+                });
             }
-        } else {
-            match self
-                .eval_with_nav_retry("playright", timeout_ms, true, |rem| {
-                    build_assert_locator_js(chain, assertion, negate, rem)
-                })
-                .await
-            {
-                Ok(v) => v,
-                Err(err) if Self::is_eval_interrupted_by_nav(&err) => {
-                    return Ok(AssertionOutcome {
-                        passed: false,
-                        strict_violation: false,
-                        message: format!("locator assertion timed out across navigation: {err}"),
-                        expected: None,
-                        actual: None,
-                    });
-                }
-                Err(err) => return Err(err),
-            }
+            Err(err) => return Err(err),
         };
-        Ok(AssertionOutcome {
-            passed: val["passed"].as_bool().unwrap_or(false),
-            strict_violation: val["strict_violation"].as_bool().unwrap_or(false),
-            message: val["message"]
-                .as_str()
-                .unwrap_or("assertion failed")
-                .to_string(),
-            expected: val["expected"].as_str().map(ToString::to_string),
-            actual: val["actual"].as_str().map(ToString::to_string),
-        })
+        Ok(engine_shared::parse_assertion_outcome(&val))
     }
 
     async fn eval_page_assertion(
@@ -2613,117 +2320,24 @@ impl EnginePage for WebKitPage {
         negate: bool,
         timeout_ms: u64,
     ) -> Result<AssertionOutcome, EngineError> {
-        let script = build_assert_page_once_js(assertion, negate);
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
-        let mut last_outcome: Option<AssertionOutcome> = None;
-        let mut last_actual: Option<String> = None;
-        let is_url_assert = matches!(assertion, PageAssertionKind::ToHaveUrl { .. });
-
-        loop {
-            match self
-                .eval_in_world_with_timeout("playright", &script, false, 1_000)
-                .await
-            {
-                Ok(val) => {
-                    let outcome = AssertionOutcome {
-                        passed: val["passed"].as_bool().unwrap_or(false),
-                        strict_violation: false,
-                        message: val["message"]
-                            .as_str()
-                            .unwrap_or("assertion failed")
-                            .to_string(),
-                        expected: val["expected"].as_str().map(ToString::to_string),
-                        actual: val["actual"].as_str().map(ToString::to_string),
-                    };
-                    if let Some(ref act) = outcome.actual {
-                        last_actual = Some(act.clone());
-                    }
-
-                    if negate {
-                        let rs = val["rs"].as_str().unwrap_or("complete");
-                        let url_now = val["url"].as_str().unwrap_or("");
-                        let title_now = val["title"].as_str().unwrap_or("");
-                        let has_body = val["hasBody"].as_bool().unwrap_or(true);
-                        let has_title_el = val["hasTitleEl"].as_bool().unwrap_or(false);
-                        let blank_loading = if url_now.is_empty() || url_now == "about:blank" {
-                            match self.current_url_title_loading().await {
-                                Ok((_, _, wk_loading)) => wk_loading || rs == "loading",
-                                Err(err) if matches!(err, EngineError::Disconnected(_)) => {
-                                    return Err(err);
-                                }
-                                Err(_) => rs == "loading",
-                            }
-                        } else {
-                            false
-                        };
-                        let title_loading = !is_url_assert
-                            && title_now.is_empty()
-                            && rs == "loading"
-                            && !has_title_el
-                            && !has_body;
-                        if blank_loading || title_loading {
-                            if tokio::time::Instant::now() < deadline {
-                                tokio::time::sleep(Duration::from_millis(25)).await;
-                                continue;
-                            }
-                            return Ok(AssertionOutcome {
-                                passed: false,
-                                strict_violation: false,
-                                message: "page still loading initial document before negated assertion settled"
-                                    .to_string(),
-                                expected: outcome.expected,
-                                actual: outcome.actual,
-                            });
-                        }
-                    }
-
-                    if outcome.passed || tokio::time::Instant::now() >= deadline {
-                        return Ok(outcome);
-                    }
-                    last_outcome = Some(outcome);
+        engine_shared::eval_page_assertion_loop(
+            assertion,
+            negate,
+            timeout_ms,
+            |script| async move {
+                self.eval_in_world_with_timeout("playright", &script, false, 1_000)
+                    .await
+            },
+            |rs_is_loading| async move {
+                match self.current_url_title_loading().await {
+                    Ok((_, _, wk_loading)) => Ok(wk_loading || rs_is_loading),
+                    Err(err) if matches!(err, EngineError::Disconnected(_)) => Err(err),
+                    Err(_) => Ok(rs_is_loading),
                 }
-                Err(err) if matches!(err, EngineError::Disconnected(_)) => return Err(err),
-                Err(err) => {
-                    if tokio::time::Instant::now() >= deadline {
-                        if let Some(outcome) = last_outcome {
-                            return Ok(outcome);
-                        }
-                        return Ok(AssertionOutcome {
-                            passed: false,
-                            strict_violation: false,
-                            message: format!("page assertion failed: {err}"),
-                            expected: None,
-                            actual: last_actual,
-                        });
-                    }
-                }
-            }
-
-            if tokio::time::Instant::now() >= deadline {
-                return Ok(last_outcome.unwrap_or_else(|| AssertionOutcome {
-                    passed: false,
-                    strict_violation: false,
-                    message: "page assertion timed out".to_string(),
-                    expected: None,
-                    actual: last_actual,
-                }));
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-    }
-
-    async fn locator_bounding_boxes(
-        &self,
-        chains: &[LocatorChain],
-    ) -> Result<Vec<Option<ElementBoundingBox>>, EngineError> {
-        if chains.is_empty() {
-            return Ok(Vec::new());
-        }
-        let script = build_bounding_boxes_js(chains);
-        let val = self.eval_in_world("playright", &script, false).await?;
-        let boxes: Vec<Option<ElementBoundingBox>> =
-            serde_json::from_value(val).unwrap_or_else(|_| vec![None; chains.len()]);
-        Ok(boxes)
+            },
+            || async { None },
+        )
+        .await
     }
 
     async fn target_is_secret(
@@ -3663,6 +3277,17 @@ fn probe_state(outcome: &ProbeOutcome, globset: &GlobSet) -> (Vec<String>, f64, 
     }
 }
 
+fn probe_finite_animations(outcome: &ProbeOutcome) -> usize {
+    match outcome {
+        ProbeOutcome::Answer(res) => res["timing_json"]
+            .as_str()
+            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+            .and_then(|v| v["anims"].as_u64())
+            .unwrap_or(0) as usize,
+        _ => 0,
+    }
+}
+
 /// A same-path re-selection fires the panel without a `change` event. It is done only when the
 /// file state was sampled at least 80 ms after the panel was seen to fire, never before.
 fn reselect_done(
@@ -3800,7 +3425,7 @@ mod settle_probe_tests {
     fn media_emulation_state_merges_and_clears_dimensions() {
         let mut st = MediaEmulationState::default();
         assert!(!st.has_css_feature_overrides());
-        st.apply(Some("print"), Some("reduce"), None, Some("more"));
+        st.apply(Some("print"), None, Some("reduce"), None, Some("more"));
         assert_eq!(st.media.as_deref(), Some("print"));
         assert_eq!(st.reduced_motion.as_deref(), Some("reduce"));
         assert_eq!(st.forced_colors, None);
@@ -3808,14 +3433,14 @@ mod settle_probe_tests {
         assert!(st.has_css_feature_overrides());
 
         // Absent options keep previous values; `"null"` clears only the named dimension.
-        st.apply(None, Some("null"), Some("active"), Some("null"));
+        st.apply(None, None, Some("null"), Some("active"), Some("null"));
         assert_eq!(st.media.as_deref(), Some("print"));
         assert_eq!(st.reduced_motion, None);
         assert_eq!(st.forced_colors.as_deref(), Some("active"));
         assert_eq!(st.contrast, None);
         assert!(st.has_css_feature_overrides());
 
-        st.apply(Some("null"), None, Some("null"), None);
+        st.apply(Some("null"), None, None, Some("null"), None);
         assert_eq!(st, MediaEmulationState::default());
         assert!(!st.has_css_feature_overrides());
     }

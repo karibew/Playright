@@ -1091,25 +1091,7 @@ fn round_confidence(c: f32) -> f32 {
     (c.clamp(0.0, 1.0) * 100.0).round() / 100.0
 }
 
-fn strip_ansi(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\x1b' {
-            if chars.peek() == Some(&'[') {
-                chars.next();
-                for next in chars.by_ref() {
-                    if ('@'..='~').contains(&next) {
-                        break;
-                    }
-                }
-            }
-            continue;
-        }
-        out.push(c);
-    }
-    out
-}
+use crate::util::strip_ansi;
 
 /// Extracts a human-readable label fragment from a locator string for near-match similarity.
 fn extract_locator_label(locator: &str) -> String {

@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import zlib from 'node:zlib';
+import { isTextMimeType, matchesStringOrRegexUrl } from './utils.ts';
 import type {
   RecordHarOptions,
   Request,
@@ -344,50 +345,8 @@ export function readZipArchive(buf: Buffer): Map<string, Buffer> {
 // URL matching & helpers
 // ---------------------------------------------------------------------------
 
-function globToRegex(glob: string): RegExp {
-  let out = '';
-  for (let i = 0; i < glob.length; i++) {
-    const ch = glob[i];
-    if (ch === '*' && glob[i + 1] === '*') {
-      if (glob[i + 2] === '/') {
-        out += '(?:.*/)?';
-        i += 2;
-      } else {
-        out += '.*';
-        i++;
-      }
-    } else if (ch === '*') {
-      out += '[^/]*';
-    } else if (ch === '?') {
-      out += '.';
-    } else if ('/.+^$()[]{}|\\'.includes(ch)) {
-      out += '\\' + ch;
-    } else {
-      out += ch;
-    }
-  }
-  return new RegExp(`^${out}$`);
-}
-
 export function matchesHarUrl(url: string, pattern: string | RegExp): boolean {
-  if (pattern instanceof RegExp) {
-    pattern.lastIndex = 0;
-    return pattern.test(url);
-  }
-  if (!pattern.includes('*') && !pattern.includes('?')) {
-    return url.includes(pattern);
-  }
-  const rx = globToRegex(pattern);
-  if (rx.test(url)) return true;
-  if (pattern.startsWith('/')) {
-    try {
-      const parsed = new URL(url);
-      return rx.test(`${parsed.pathname}${parsed.search}`);
-    } catch {
-      return false;
-    }
-  }
-  return false;
+  return matchesStringOrRegexUrl(url, pattern);
 }
 
 function isHttpUrl(url: string): boolean {
@@ -407,25 +366,6 @@ const HOP_BY_HOP_HEADERS = new Set([
 ]);
 
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
-
-function isTextMimeType(mimeType: string): boolean {
-  const lower = mimeType.toLowerCase().split(';')[0].trim();
-  if (!lower) return true;
-  if (lower.startsWith('text/')) return true;
-  if (
-    lower === 'application/json' ||
-    lower === 'application/javascript' ||
-    lower === 'application/ecmascript' ||
-    lower === 'application/xml' ||
-    lower === 'application/xhtml+xml' ||
-    lower === 'application/x-www-form-urlencoded' ||
-    lower === 'image/svg+xml'
-  ) {
-    return true;
-  }
-  if (lower.endsWith('+json') || lower.endsWith('+xml')) return true;
-  return false;
-}
 
 function mimeToExt(mimeType: string): string {
   const lower = mimeType.toLowerCase().split(';')[0].trim();

@@ -7,6 +7,13 @@ import {
   type ApiCallEvent,
   type ApiCallObserver,
 } from './apiCall.ts';
+import {
+  isSensitiveParamKey,
+  redactSecrets,
+  redactUrl as redactUrlCanonical,
+  SENSITIVE_HEADER_NAMES,
+  SENSITIVE_INPUT_RE,
+} from './audits/redact.ts';
 import { createZipArchive } from './har.ts';
 import type {
   ConsoleMessage,
@@ -172,143 +179,8 @@ function normalizeBoundingBox(raw: unknown): TraceBoundingBox | undefined {
   };
 }
 
-const SENSITIVE_HEADER_NAMES = new Set([
-  'authorization',
-  'cookie',
-  'set-cookie',
-  'proxy-authorization',
-  'x-api-key',
-  'x-auth-token',
-  'x-csrf-token',
-]);
-
-const SENSITIVE_QUERY_KEYS = new Set([
-  'token',
-  'code',
-  'secret',
-  'password',
-  'passwd',
-  'pwd',
-  'key',
-  'api_key',
-  'apikey',
-  'access_token',
-  'id_token',
-  'refresh_token',
-  'auth',
-  'jwt',
-  'session',
-  'session_id',
-  'client_secret',
-  'private_key',
-  'signature',
-  'sig',
-  'x-api-key',
-]);
-
-const SENSITIVE_INPUT_RE = /password|passwd|secret|token|otp|pin|passcode|api[_-]?key|cvv|ssn/i;
-
-function isSensitiveParamKey(key: string): boolean {
-  const lower = key.toLowerCase();
-  return SENSITIVE_QUERY_KEYS.has(lower) || SENSITIVE_INPUT_RE.test(lower);
-}
-
-function redactFragmentParams(hash: string): string {
-  if (!hash || hash.length <= 1) return hash;
-  const body = hash.slice(1);
-  if (!body.includes('=')) {
-    return redactSecrets(hash);
-  }
-  const parts = body.split('&');
-  let changed = false;
-  const redacted = parts.map((part) => {
-    const eq = part.indexOf('=');
-    if (eq <= 0) return part;
-    const key = part.slice(0, eq);
-    if (isSensitiveParamKey(key)) {
-      changed = true;
-      return `${key}=REDACTED`;
-    }
-    return part;
-  });
-  return changed ? `#${redacted.join('&')}` : hash;
-}
-
 function redactUrl(rawUrl: string): string {
-  if (!rawUrl) return rawUrl;
-  try {
-    const u = new URL(rawUrl);
-    let changed = false;
-    if (u.username || u.password) {
-      u.username = 'REDACTED';
-      u.password = '';
-      changed = true;
-    }
-    for (const key of [...u.searchParams.keys()]) {
-      if (isSensitiveParamKey(key)) {
-        u.searchParams.set(key, 'REDACTED');
-        changed = true;
-      }
-    }
-    if (u.hash) {
-      const nextHash = redactFragmentParams(u.hash);
-      if (nextHash !== u.hash) {
-        u.hash = nextHash;
-        changed = true;
-      }
-    }
-    return changed ? u.toString() : rawUrl;
-  } catch {
-    return redactSecrets(rawUrl);
-  }
-}
-
-function redactSecrets(input: string): string {
-  if (!input) return input;
-  let out = input;
-  // URL userinfo credentials
-  out = out.replace(/(\bhttps?:\/\/)([^/\s:@]+):([^/\s@]+)@/gi, '$1REDACTED@');
-  // JWT tokens (header.payload.signature)
-  out = out.replace(/\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, '[REDACTED_JWT]');
-  // Bearer / Basic authorization tokens
-  out = out.replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/gi, '$1 [REDACTED]');
-  // PEM private key blocks
-  out = out.replace(
-    /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
-    '[REDACTED_PRIVATE_KEY]'
-  );
-  // Known API key formats (Stripe, GitHub, AWS, Google, Slack, OpenAI/Anthropic)
-  out = out.replace(/\b(?:[spr]k_(?:live|test)_[0-9A-Za-z]{12,}|whsec_[0-9A-Za-z]{12,})\b/g, '[REDACTED_KEY]');
-  out = out.replace(/\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/g, '[REDACTED_KEY]');
-  out = out.replace(/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, '[REDACTED_KEY]');
-  out = out.replace(/\bAIza[0-9A-Za-z_-]{35}\b/g, '[REDACTED_KEY]');
-  out = out.replace(/\bxox[baprs]-[0-9A-Za-z-]{10,}\b/g, '[REDACTED_KEY]');
-  out = out.replace(/\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}\b/g, '[REDACTED_KEY]');
-  // Sensitive HTTP header lines
-  out = out.replace(
-    /\b(Authorization|Cookie|Set-Cookie|Proxy-Authorization|X-API-Key|X-Auth-Token)\s*:\s*([^\r\n]+)/gi,
-    '$1: [REDACTED]'
-  );
-  // Sensitive query/fragment parameters in embedded URLs
-  out = out.replace(
-    /([?&#])(token|access_token|id_token|refresh_token|api_key|apikey|secret|password|passwd|pwd|auth|jwt|client_secret|private_key|session_id|key)=([^&#\s"'<>]+)/gi,
-    '$1$2=REDACTED'
-  );
-  // JSON / key-value password or token literals
-  out = out.replace(
-    /("(?:password|passwd|pwd|secret|token|apiKey|api_key|accessToken|access_token|clientSecret|privateKey|authorization|cookie)"\s*:\s*")([^"]*)(")/gi,
-    '$1[REDACTED]$3'
-  );
-  // Password input HTML value attributes (both attribute orders)
-  out = out.replace(
-    /(<input\b[^>]*\btype\s*=\s*["']?password["']?[^>]*\bvalue\s*=\s*)(["'])[^"']*\2/gi,
-    '$1$2[REDACTED]$2'
-  );
-  out = out.replace(
-    /(<input\b[^>]*\bvalue\s*=\s*)(["'])[^"']*\2([^>]*\btype\s*=\s*["']?password["']?)/gi,
-    '$1$2[REDACTED]$2$3'
-  );
-  return out;
+  return redactUrlCanonical(rawUrl, 'REDACTED');
 }
 
 function truncateRedacted(input: string, maxChars: number): string {

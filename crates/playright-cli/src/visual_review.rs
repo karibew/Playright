@@ -5,7 +5,6 @@ use std::fmt::Write as _;
 use std::fs;
 use std::io::Write as _;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -13,10 +12,14 @@ use anyhow::{bail, Context};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, Semaphore};
 
+pub(crate) use crate::local_http::{is_allowed_host_header, is_allowed_post_origin};
+use crate::local_http::{
+    browser_open_url, format_host_url, open_in_os_browser,
+    read_http_request as read_local_http_request, write_http_resp, write_json_resp, ReadReqOutcome,
+};
 use crate::test_runner::{MatrixCellMeta, TestResultEvent};
 
 pub(crate) const VISUAL_MANIFEST_FILENAME: &str = ".playright-visual.json";
@@ -31,8 +34,6 @@ const MAX_REVIEW_HEADER_BYTES: usize = 32 * 1024;
 const MAX_REVIEW_BODY_BYTES: usize = 64 * 1024;
 const REVIEW_REQUEST_TIMEOUT_SECS: u64 = 15;
 const REVIEW_CSP: &str = "default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self'; frame-ancestors 'none'";
-
-static ATOMIC_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone)]
 pub struct ReviewCmdOpts {
@@ -176,18 +177,6 @@ struct ReviewServerCtx {
     state: Mutex<ReviewState>,
 }
 
-enum ReadReqOutcome {
-    Eof,
-    BadRequest(&'static str),
-    PayloadTooLarge,
-    Request {
-        method: String,
-        target: String,
-        headers: HashMap<String, String>,
-        body: Vec<u8>,
-    },
-}
-
 fn now_unix_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -240,30 +229,23 @@ pub(crate) struct ImageMetrics {
     pub(crate) diff_ratio: Option<f64>,
 }
 
-/// Computes image dimensions and pixel diff metrics using the `image` crate.
+/// Computes image dimensions and pixel diff metrics via `playright-vision`.
 pub(crate) fn compute_image_metrics(expected_path: &Path, actual_path: &Path) -> ImageMetrics {
-    let exp_img = if expected_path.is_file() {
-        image::open(expected_path)
-            .ok()
-            .map(image::DynamicImage::into_rgba8)
-    } else {
-        None
+    let decode_path = |p: &Path| -> Option<(u32, u32, Vec<u8>)> {
+        if !p.is_file() {
+            return None;
+        }
+        let bytes = fs::read(p).ok()?;
+        playright_vision::decode_image_to_rgba(&bytes).ok()
     };
-    let act_img = if actual_path.is_file() {
-        image::open(actual_path)
-            .ok()
-            .map(image::DynamicImage::into_rgba8)
-    } else {
-        None
-    };
+    let exp_img = decode_path(expected_path);
+    let act_img = decode_path(actual_path);
 
-    let expected_size = exp_img.as_ref().map(image::RgbaImage::dimensions);
-    let actual_size = act_img.as_ref().map(image::RgbaImage::dimensions);
+    let expected_size = exp_img.as_ref().map(|(w, h, _)| (*w, *h));
+    let actual_size = act_img.as_ref().map(|(w, h, _)| (*w, *h));
 
     let (diff_pixels, diff_ratio) = match (exp_img, act_img) {
-        (Some(exp), Some(act)) => {
-            let (ew, eh) = exp.dimensions();
-            let (aw, ah) = act.dimensions();
+        (Some((ew, eh, exp)), Some((aw, ah, act))) => {
             let max_w = ew.max(aw);
             let max_h = eh.max(ah);
             let total = u64::from(max_w) * u64::from(max_h);
@@ -274,7 +256,9 @@ pub(crate) fn compute_image_metrics(expected_path: &Path, actual_path: &Path) ->
                 for y in 0..max_h {
                     for x in 0..max_w {
                         if x < ew && y < eh && x < aw && y < ah {
-                            if exp.get_pixel(x, y).0 != act.get_pixel(x, y).0 {
+                            let ei = ((y as usize) * (ew as usize) + (x as usize)) * 4;
+                            let ai = ((y as usize) * (aw as usize) + (x as usize)) * 4;
+                            if exp[ei..ei + 4] != act[ai..ai + 4] {
                                 diff += 1;
                             }
                         } else {
@@ -1007,44 +991,7 @@ fn is_valid_item_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-fn write_atomic(path: &Path, contents: &[u8]) -> anyhow::Result<()> {
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)?;
-    let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("file");
-    let tmp_path = parent.join(format!(
-        ".{file_name}.playright-{}-{seq}.tmp",
-        std::process::id()
-    ));
-    let orig_perms = fs::metadata(path).ok().map(|m| m.permissions());
-    let write_res = (|| -> anyhow::Result<()> {
-        let mut f = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)?;
-        f.write_all(contents)?;
-        f.sync_all()?;
-        Ok(())
-    })();
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err);
-    }
-    if let Some(perms) = orig_perms {
-        let _ = fs::set_permissions(&tmp_path, perms);
-    }
-    if let Err(err) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err.into());
-    }
-    Ok(())
-}
+use crate::util::write_atomic;
 
 fn persist_manifest(manifest_path: &Path, manifest: &VisualReviewManifest) -> anyhow::Result<()> {
     let bytes = serde_json::to_vec_pretty(manifest)?;
@@ -1831,9 +1778,10 @@ async fn handle_get_image(
         return Ok(());
     };
 
-    let bytes = match tokio::fs::read(&validated).await {
-        Ok(b) => b,
-        Err(_) => {
+    let read_path = validated.clone();
+    let bytes = match tokio::task::spawn_blocking(move || std::fs::read(&read_path)).await {
+        Ok(Ok(b)) => b,
+        _ => {
             write_json_resp(
                 stream,
                 "404 Not Found",
@@ -1858,197 +1806,7 @@ async fn handle_get_image(
 }
 
 async fn read_http_request(stream: &mut TcpStream) -> anyhow::Result<ReadReqOutcome> {
-    let mut buf = Vec::with_capacity(4096);
-    let mut tmp = [0u8; 4096];
-    let header_end = loop {
-        if let Some(pos) = find_double_crlf(&buf) {
-            break pos;
-        }
-        if buf.len() >= MAX_REVIEW_HEADER_BYTES {
-            return Ok(ReadReqOutcome::BadRequest("headers too large"));
-        }
-        let n = stream.read(&mut tmp).await?;
-        if n == 0 {
-            return Ok(ReadReqOutcome::Eof);
-        }
-        buf.extend_from_slice(&tmp[..n]);
-    };
-
-    let head_str = String::from_utf8_lossy(&buf[..header_end]);
-    let mut lines = head_str.split("\r\n");
-    let first = lines.next().unwrap_or("");
-    let mut parts = first.split_whitespace();
-    let Some(method) = parts.next().map(ToString::to_string) else {
-        return Ok(ReadReqOutcome::BadRequest("missing HTTP method"));
-    };
-    let Some(target) = parts.next().map(ToString::to_string) else {
-        return Ok(ReadReqOutcome::BadRequest("missing HTTP target"));
-    };
-
-    let mut headers: HashMap<String, String> = HashMap::new();
-    for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
-        }
-    }
-
-    let content_len: usize = match headers.get("content-length") {
-        Some(raw) => match raw.parse::<usize>() {
-            Ok(n) => n,
-            Err(_) => return Ok(ReadReqOutcome::BadRequest("invalid content-length")),
-        },
-        None => 0,
-    };
-    if content_len > MAX_REVIEW_BODY_BYTES {
-        return Ok(ReadReqOutcome::PayloadTooLarge);
-    }
-
-    let mut body = buf[header_end + 4..].to_vec();
-    if body.len() > content_len {
-        body.truncate(content_len);
-    }
-    while body.len() < content_len {
-        let remaining = content_len - body.len();
-        let to_read = remaining.min(tmp.len());
-        let n = stream.read(&mut tmp[..to_read]).await?;
-        if n == 0 {
-            return Ok(ReadReqOutcome::BadRequest(
-                "unexpected EOF before Content-Length",
-            ));
-        }
-        body.extend_from_slice(&tmp[..n]);
-    }
-
-    Ok(ReadReqOutcome::Request {
-        method,
-        target,
-        headers,
-        body,
-    })
-}
-
-fn find_double_crlf(buf: &[u8]) -> Option<usize> {
-    buf.windows(4).position(|w| w == b"\r\n\r\n")
-}
-
-pub(crate) fn is_allowed_host_header(
-    headers: &HashMap<String, String>,
-    bound_host: &str,
-    bound_port: u16,
-) -> bool {
-    let Some(raw_host) = headers.get("host") else {
-        return true;
-    };
-    let host = raw_host.trim().to_ascii_lowercase();
-    let stripped_bound = bound_host
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .to_ascii_lowercase();
-    let bound_with_port = if stripped_bound.contains(':') {
-        format!("[{stripped_bound}]:{bound_port}")
-    } else {
-        format!("{stripped_bound}:{bound_port}")
-    };
-    host == bound_with_port
-        || host == stripped_bound
-        || host == format!("127.0.0.1:{bound_port}")
-        || host == "127.0.0.1"
-        || host == format!("localhost:{bound_port}")
-        || host == "localhost"
-        || host == format!("[::1]:{bound_port}")
-        || host == "[::1]"
-}
-
-pub(crate) fn is_allowed_post_origin(
-    headers: &HashMap<String, String>,
-    bound_host: &str,
-    bound_port: u16,
-) -> bool {
-    if let Some(sfs) = headers.get("sec-fetch-site") {
-        let sfs_l = sfs.trim().to_ascii_lowercase();
-        if sfs_l != "same-origin" && sfs_l != "none" {
-            return false;
-        }
-    }
-    if let Some(origin) = headers.get("origin") {
-        let origin = origin.trim();
-        let bound_origin = format_host_url(bound_host, bound_port);
-        let allowed = origin == bound_origin
-            || origin == format!("http://127.0.0.1:{bound_port}")
-            || origin == format!("http://localhost:{bound_port}")
-            || origin == format!("http://[::1]:{bound_port}");
-        if !allowed {
-            return false;
-        }
-    }
-    true
-}
-
-async fn write_http_resp(
-    stream: &mut TcpStream,
-    status: &str,
-    content_type: &str,
-    extra_headers: &[(&str, &str)],
-    body: &[u8],
-) -> anyhow::Result<()> {
-    let mut hdr = format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nReferrer-Policy: no-referrer\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\nConnection: close\r\n",
-        body.len()
-    );
-    for (k, v) in extra_headers {
-        let _ = write!(hdr, "{k}: {v}\r\n");
-    }
-    hdr.push_str("\r\n");
-    stream.write_all(hdr.as_bytes()).await?;
-    stream.write_all(body).await?;
-    Ok(())
-}
-
-async fn write_json_resp(stream: &mut TcpStream, status: &str, val: &Value) -> anyhow::Result<()> {
-    let bytes = serde_json::to_vec(val)?;
-    write_http_resp(
-        stream,
-        status,
-        "application/json; charset=utf-8",
-        &[("Cache-Control", "no-store")],
-        &bytes,
-    )
-    .await
-}
-
-fn format_host_url(host: &str, port: u16) -> String {
-    let stripped = host.trim_start_matches('[').trim_end_matches(']');
-    if stripped.contains(':') {
-        format!("http://[{stripped}]:{port}")
-    } else {
-        format!("http://{stripped}:{port}")
-    }
-}
-
-fn browser_open_url(host: &str, port: u16) -> String {
-    let stripped = host.trim_start_matches('[').trim_end_matches(']');
-    if stripped == "0.0.0.0" || stripped == "::" {
-        format!("http://localhost:{port}")
-    } else {
-        format_host_url(host, port)
-    }
-}
-
-fn open_in_os_browser(url: &str) {
-    #[cfg(target_os = "macos")]
-    {
-        let _ = std::process::Command::new("open").arg(url).spawn();
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        let _ = std::process::Command::new("xdg-open").arg(url).spawn();
-    }
-    #[cfg(target_os = "windows")]
-    {
-        let _ = std::process::Command::new("cmd")
-            .args(["/C", "start", "", url])
-            .spawn();
-    }
+    read_local_http_request(stream, MAX_REVIEW_HEADER_BYTES, MAX_REVIEW_BODY_BYTES, true).await
 }
 
 const REVIEW_HTML: &str = r##"<!doctype html>
@@ -3738,8 +3496,13 @@ mod tests {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).expect("create parent");
         }
-        let img = image::RgbaImage::from_pixel(w, h, image::Rgba(rgba));
-        img.save(path).expect("save png");
+        let pixels: Vec<u8> = rgba
+            .into_iter()
+            .cycle()
+            .take((w as usize) * (h as usize) * 4)
+            .collect();
+        let bytes = playright_vision::encode_rgba_to_png(w, h, &pixels).expect("encode png");
+        fs::write(path, bytes).expect("save png");
     }
 
     fn sample_event(
@@ -3786,12 +3549,13 @@ mod tests {
 
         // 4x4 = 16 pixels; change 4 pixels => diff_pixels = 4, diff_ratio = 0.25.
         write_solid_png(&exp, 4, 4, [10, 20, 30, 255]);
-        let mut act_img = image::RgbaImage::from_pixel(4, 4, image::Rgba([10, 20, 30, 255]));
-        for x in 0..4 {
-            act_img.put_pixel(x, 0, image::Rgba([255, 0, 0, 255]));
+        let mut act_pixels: Vec<u8> = [10u8, 20, 30, 255].into_iter().cycle().take(4 * 4 * 4).collect();
+        for x in 0..4usize {
+            act_pixels[x * 4..x * 4 + 4].copy_from_slice(&[255, 0, 0, 255]);
         }
         fs::create_dir_all(act.parent().unwrap()).unwrap();
-        act_img.save(&act).unwrap();
+        let act_png = playright_vision::encode_rgba_to_png(4, 4, &act_pixels).expect("encode png");
+        fs::write(&act, act_png).unwrap();
         write_solid_png(&diff, 4, 4, [255, 0, 255, 255]);
 
         let events = vec![sample_event(

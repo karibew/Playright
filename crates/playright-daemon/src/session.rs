@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock as StdRwLock};
@@ -76,11 +76,30 @@ pub struct TelemetryBuffer {
     pub dropped_network: u64,
     pub current_url: Option<String>,
     pub crashed: bool,
+    /// Lowercase route pathnames visited during the session (for §7.8 `--impacted` without
+    /// requiring an extra SDK network listener socket).
+    pub visited_routes: Vec<String>,
+    visited_routes_seen: HashSet<String>,
 }
 
 impl Default for TelemetryBuffer {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+fn extract_route_pathname(raw_url: &str) -> Option<String> {
+    let rest = raw_url
+        .strip_prefix("http://")
+        .or_else(|| raw_url.strip_prefix("https://"))?;
+    let path_start = rest.find('/')?;
+    let after_host = &rest[path_start..];
+    let path_end = after_host.find(['?', '#']).unwrap_or(after_host.len());
+    let path = &after_host[..path_end];
+    if path.is_empty() {
+        Some("/".to_string())
+    } else {
+        Some(path.to_ascii_lowercase())
     }
 }
 
@@ -95,10 +114,38 @@ impl TelemetryBuffer {
             dropped_network: 0,
             current_url: None,
             crashed: false,
+            visited_routes: Vec::new(),
+            visited_routes_seen: HashSet::new(),
+        }
+    }
+
+    pub fn record_visited_route(&mut self, url: &str, priority: bool) {
+        if !priority && self.visited_routes.len() >= 64 {
+            return;
+        }
+        if priority && self.visited_routes.len() >= 128 {
+            return;
+        }
+        if let Some(pathname) = extract_route_pathname(url) {
+            if self.visited_routes_seen.insert(pathname.clone()) {
+                self.visited_routes.push(pathname);
+            }
         }
     }
 
     pub fn push(&mut self, kind: TelemetryEventKind) {
+        match &kind {
+            TelemetryEventKind::FrameNavigated {
+                url,
+                parent_frame_id: None,
+                ..
+            } => self.record_visited_route(url, true),
+            TelemetryEventKind::HttpRequest { url, .. }
+            | TelemetryEventKind::HttpFailure { url, .. } => {
+                self.record_visited_route(url, false);
+            }
+            _ => {}
+        }
         if self.events.len() >= TELEMETRY_RING_CAPACITY {
             if let Some(evicted) = self.events.pop_front() {
                 if is_console_event(&evicted.kind) {
@@ -439,7 +486,7 @@ pub struct DaemonState {
     pub chromium_epoch: AtomicU64,
     pub webkit_epoch: AtomicU64,
     pub ios_safari_epoch: AtomicU64,
-    pub sessions: Arc<Mutex<HashMap<String, Arc<Mutex<SessionEntry>>>>>,
+    pub sessions: Arc<RwLock<HashMap<String, Arc<Mutex<SessionEntry>>>>>,
     pub fast_sessions: Arc<RwLock<HashMap<String, SessionFastHandle>>>,
     pub route_pages: Arc<RwLock<HashMap<String, Arc<dyn EnginePage>>>>,
     pub route_contexts: Arc<RwLock<HashMap<String, Arc<dyn EngineContext>>>>,
@@ -448,7 +495,10 @@ pub struct DaemonState {
     /// `capacity_lock`: counted as hot by the next checks.
     pub hot_reservations: Arc<AtomicUsize>,
     pub start_time: Instant,
-    pub last_activity: Arc<Mutex<Instant>>,
+    /// Milliseconds since `start_time` of the most recent daemon activity (lock-free).
+    pub last_activity_ms: AtomicU64,
+    /// Approximate artifact bytes written since the last active retention sweep (watermark).
+    pub retention_dirty_bytes: AtomicU64,
     pub shutdown_notify: Arc<Notify>,
 }
 
@@ -594,14 +644,15 @@ impl DaemonState {
             chromium_epoch: AtomicU64::new(1),
             webkit_epoch: AtomicU64::new(1),
             ios_safari_epoch: AtomicU64::new(1),
-            sessions: Arc::new(Mutex::new(initial_sessions)),
+            sessions: Arc::new(RwLock::new(initial_sessions)),
             fast_sessions: Arc::new(RwLock::new(initial_fast)),
             route_pages: Arc::new(RwLock::new(HashMap::new())),
             route_contexts: Arc::new(RwLock::new(HashMap::new())),
             capacity_lock: Mutex::new(()),
             hot_reservations: Arc::new(AtomicUsize::new(0)),
             start_time: Instant::now(),
-            last_activity: Arc::new(Mutex::new(Instant::now())),
+            last_activity_ms: AtomicU64::new(0),
+            retention_dirty_bytes: AtomicU64::new(0),
             shutdown_notify: Arc::new(Notify::new()),
         }
     }
@@ -690,10 +741,11 @@ impl DaemonState {
     }
 
     /// Allocates an unused cryptographically random lease session ID.
+    /// Reads `/dev/urandom` outside the `sessions` lock so concurrent RPCs are never blocked.
     pub async fn allocate_lease_session_id(&self) -> Result<String, CodedAppError> {
-        let sessions = self.sessions.lock().await;
         for _ in 0..8 {
             let candidate = Self::generate_lease_session_id()?;
+            let sessions = self.sessions.read().await;
             if !sessions.contains_key(&candidate) {
                 return Ok(candidate);
             }
@@ -729,8 +781,19 @@ impl DaemonState {
         Ok(())
     }
 
-    pub async fn touch_activity(&self) {
-        *self.last_activity.lock().await = Instant::now();
+    pub fn touch_activity(&self) {
+        let ms = self.start_time.elapsed().as_millis() as u64;
+        self.last_activity_ms.store(ms, Ordering::Relaxed);
+    }
+
+    pub fn idle_secs(&self) -> u64 {
+        let now_ms = self.start_time.elapsed().as_millis() as u64;
+        let last_ms = self.last_activity_ms.load(Ordering::Relaxed);
+        now_ms.saturating_sub(last_ms) / 1000
+    }
+
+    pub fn note_retention_bytes(&self, bytes: u64) {
+        self.retention_dirty_bytes.fetch_add(bytes, Ordering::Relaxed);
     }
 
     pub async fn ensure_engine_for(
@@ -979,7 +1042,7 @@ impl DaemonState {
     async fn demote_live_for_engine(&self, kind: EngineKind) {
         let items: Vec<(String, Arc<Mutex<SessionEntry>>)> = {
             self.sessions
-                .lock()
+                .read()
                 .await
                 .iter()
                 .map(|(k, v)| (k.clone(), Arc::clone(v)))
@@ -1024,37 +1087,51 @@ impl DaemonState {
     }
 
     pub async fn get_or_create_session(&self, session_id: &str) -> Arc<Mutex<SessionEntry>> {
-        let mut map = self.sessions.lock().await;
-        if let Some(existing) = map.get(session_id) {
-            return Arc::clone(existing);
+        if let Some(existing) = self.sessions.read().await.get(session_id).cloned() {
+            return existing;
         }
         let mut entry = SessionEntry::new(
             session_id.to_string(),
             &self.paths,
             self.config.engines.chromium.default_viewport.clone(),
         );
-        // Check if an orphaned cold state checkpoint exists on disk
-        if entry.hibernated_file.exists() {
-            if let Ok(bytes) = std::fs::read(&entry.hibernated_file) {
-                if let Ok(state) = rmp_serde::from_slice::<HibernatedTabState>(&bytes) {
-                    entry.url = state.url;
-                    entry.title = state.title;
-                    entry.engine_kind = state.engine;
-                    entry.viewport = state.viewport;
-                    entry.auth_profile = state.auth_profile;
-                    entry.last_frame_path = state.last_som_screenshot_path;
-                    entry.dirty_live_state_warning = state.dirty_live_state_warning;
-                    entry.state = TabLifecycleState::Cold;
-                    // Same as an in-memory hibernation: the refs the caller saw re-bind by
-                    // (role, name, css), and a ref that now names another control is refused.
-                    entry.restore_hibernated_refs(state.refs);
+        // Ephemeral `test-*` leases never have a pre-existing hibernated checkpoint on disk.
+        if !session_id.starts_with("test-") {
+            let hib_path = entry.hibernated_file.clone();
+            let loaded = tokio::task::spawn_blocking(move || {
+                if !hib_path.exists() {
+                    return None;
                 }
+                std::fs::read(&hib_path)
+                    .ok()
+                    .and_then(|bytes| rmp_serde::from_slice::<HibernatedTabState>(&bytes).ok())
+            })
+            .await
+            .ok()
+            .flatten();
+            if let Some(state) = loaded {
+                entry.url = state.url;
+                entry.title = state.title;
+                entry.engine_kind = state.engine;
+                entry.viewport = state.viewport;
+                entry.auth_profile = state.auth_profile;
+                entry.last_frame_path = state.last_som_screenshot_path;
+                entry.dirty_live_state_warning = state.dirty_live_state_warning;
+                entry.state = TabLifecycleState::Cold;
+                // Same as an in-memory hibernation: the refs the caller saw re-bind by
+                // (role, name, css), and a ref that now names another control is refused.
+                entry.restore_hibernated_refs(state.refs);
             }
         }
         entry.sync_meta();
         let fast = entry.fast_handle();
         let arc = Arc::new(Mutex::new(entry));
+        let mut map = self.sessions.write().await;
+        if let Some(existing) = map.get(session_id) {
+            return Arc::clone(existing);
+        }
         map.insert(session_id.to_string(), Arc::clone(&arc));
+        drop(map);
         self.fast_sessions
             .write()
             .await
@@ -1067,7 +1144,7 @@ impl DaemonState {
         session_id: &str,
     ) -> Result<Arc<Mutex<SessionEntry>>, CodedAppError> {
         {
-            let map = self.sessions.lock().await;
+            let map = self.sessions.read().await;
             if let Some(existing) = map.get(session_id) {
                 return Ok(Arc::clone(existing));
             }
@@ -1095,7 +1172,7 @@ impl DaemonState {
 
         loop {
             let candidates: Vec<(String, Arc<Mutex<SessionEntry>>)> = {
-                let map = self.sessions.lock().await;
+                let map = self.sessions.read().await;
                 map.iter()
                     .filter(|(sid, _)| sid.as_str() != exclude_session)
                     .map(|(sid, arc)| (sid.clone(), Arc::clone(arc)))
@@ -1242,12 +1319,24 @@ impl DaemonState {
                 },
             };
 
-            let saved = rmp_serde::to_vec_named(&state).map_err(std::io::Error::other)
-                .and_then(|bytes| retention::write(&self.paths, Kind::Hibernated, &entry.hibernated_file, &bytes));
-            if let Err(e) = saved {
-                warn!("could not persist hibernated session: {e}");
-                entry.live = Some(live);
-                return;
+            let paths_clone = self.paths.clone();
+            let hib_file = entry.hibernated_file.clone();
+            let saved = tokio::task::spawn_blocking(move || {
+                let bytes = rmp_serde::to_vec_named(&state).map_err(std::io::Error::other)?;
+                let len = bytes.len() as u64;
+                retention::write(&paths_clone, Kind::Hibernated, &hib_file, &bytes)?;
+                Ok::<u64, std::io::Error>(len)
+            })
+            .await
+            .map_err(std::io::Error::other)
+            .and_then(|r| r);
+            match saved {
+                Ok(written) => self.note_retention_bytes(written),
+                Err(e) => {
+                    warn!("could not persist hibernated session: {e}");
+                    entry.live = Some(live);
+                    return;
+                }
             }
 
             live._event_task.abort();
@@ -1282,7 +1371,9 @@ impl DaemonState {
                     }
                     Ok(EngineRawEvent::FrameNavigated { url }) => {
                         flight_recorder.record_frame_navigated(&url);
-                        tel.lock().await.current_url = Some(url);
+                        let mut guard = tel.lock().await;
+                        guard.record_visited_route(&url, true);
+                        guard.current_url = Some(url);
                     }
                     Ok(EngineRawEvent::TargetCrashed { reason }) => {
                         let crash_ev = TelemetryEventKind::UncaughtError {
@@ -1323,7 +1414,7 @@ impl DaemonState {
     ) -> Result<String, CodedAppError> {
         let mut root_parent_sid = parent_sid.to_string();
         for _ in 0..16 {
-            let p_arc_opt = { self.sessions.lock().await.get(&root_parent_sid).cloned() };
+            let p_arc_opt = { self.sessions.read().await.get(&root_parent_sid).cloned() };
             let Some(p_arc) = p_arc_opt else {
                 break;
             };
@@ -1337,7 +1428,7 @@ impl DaemonState {
         // The popup context was created by the parent's engine: it belongs to the epoch the
         // parent's context was claimed in, whatever the engine has been restarted into since.
         let parent_epoch = {
-            let parent = { self.sessions.lock().await.get(parent_sid).cloned() };
+            let parent = { self.sessions.read().await.get(parent_sid).cloned() };
             match parent {
                 Some(arc) => arc.lock().await.live.as_ref().map(|l| l.engine_epoch),
                 None => None,
@@ -1356,7 +1447,7 @@ impl DaemonState {
             javascript_enabled,
             record_video,
         ) = {
-            let root = { self.sessions.lock().await.get(&root_parent_sid).cloned() };
+            let root = { self.sessions.read().await.get(&root_parent_sid).cloned() };
             match root {
                 Some(arc) => {
                     let root = arc.lock().await;
@@ -1486,7 +1577,7 @@ impl DaemonState {
         drop(entry);
         drop(cap_guard);
 
-        let parent_arc = { self.sessions.lock().await.get(&root_parent_sid).cloned() };
+        let parent_arc = { self.sessions.read().await.get(&root_parent_sid).cloned() };
         if let Some(p_arc) = parent_arc {
             let mut p_entry = p_arc.lock().await;
             if !p_entry.child_sessions.contains(&child_sid) {
@@ -1604,12 +1695,21 @@ impl DaemonState {
             }
         };
 
-        let saved_state: Option<HibernatedTabState> = if entry.hibernated_file.exists() {
-            std::fs::read(&entry.hibernated_file)
-                .ok()
-                .and_then(|b| rmp_serde::from_slice(&b).ok())
-        } else {
+        let saved_state: Option<HibernatedTabState> = if entry.session_id.starts_with("test-") {
             None
+        } else {
+            let hib_path = entry.hibernated_file.clone();
+            tokio::task::spawn_blocking(move || {
+                if !hib_path.exists() {
+                    return None;
+                }
+                std::fs::read(&hib_path)
+                    .ok()
+                    .and_then(|b| rmp_serde::from_slice(&b).ok())
+            })
+            .await
+            .ok()
+            .flatten()
         };
 
         let is_rehydration = saved_state.is_some();
@@ -1847,77 +1947,168 @@ impl DaemonState {
 
         if capture_frame {
             let live = entry.live.as_ref().unwrap();
-            let raw_frame = live
-                .page
-                .capture_frame(CaptureOptions {
-                    full_page,
-                    ..Default::default()
-                })
-                .await
-                .map_err(CodedAppError::from_engine)?;
-            // Default frames get an unannotated `NNNN.raw.webp` companion from the same capture,
-            // so judging typography/contrast never needs a second `snap --raw` round-trip.
+            let out_is_png = matches!(
+                out_path,
+                Some(CaptureOutput::Export(p) | CaptureOutput::Failure(p))
+                    if p.to_ascii_lowercase().ends_with(".png")
+            );
             let want_companion = !raw_only && out_path.is_none();
-            let vision_err =
-                |e: playright_vision::VisionError| CodedAppError::simple(ErrorCode::EngineUnavailable, e.to_string(), false);
-            let (annotated, companion) = if want_companion {
-                let (raw, som) = playright_vision::annotate_and_encode_dual_webp_frame(
-                    raw_frame,
-                    &entry.last_elements,
-                )
-                .map_err(vision_err)?;
-                (som, Some(raw))
+
+            // Chromium WebP fast-path: when `--no-som` WebP is requested, let Chromium encode
+            // WebP directly in CDP instead of PNG -> base64 -> decode -> lossless WebP re-encode.
+            let direct_webp = if raw_only && !out_is_png {
+                live.page
+                    .capture_frame_webp(
+                        CaptureOptions {
+                            full_page,
+                            ..Default::default()
+                        },
+                        90,
+                    )
+                    .await
+                    .ok()
+                    .flatten()
             } else {
-                let single = playright_vision::annotate_and_encode_webp_frame(
-                    &raw_frame,
-                    &entry.last_elements,
-                    !raw_only,
+                None
+            };
+
+            let raw_frame = if direct_webp.is_none() {
+                Some(
+                    live.page
+                        .capture_frame(CaptureOptions {
+                            full_page,
+                            ..Default::default()
+                        })
+                        .await
+                        .map_err(CodedAppError::from_engine)?,
                 )
-                .map_err(vision_err)?;
-                (single, None)
+            } else {
+                None
             };
 
             entry.frame_counter += 1;
-            let dest = if let Some(CaptureOutput::Export(custom) | CaptureOutput::Failure(custom)) = out_path {
-                PathBuf::from(custom)
+            let frame_counter = entry.frame_counter;
+            let session_id_owned = entry.session_id.clone();
+            let paths_clone = self.paths.clone();
+            let elements_owned = if direct_webp.is_none() && (!raw_only || want_companion) {
+                entry.last_elements.clone()
             } else {
-                let dir = self.paths.frames_dir.join(&entry.session_id);
-                let _ = std::fs::create_dir_all(&dir);
-                dir.join(format!("{:04}.webp", entry.frame_counter))
+                Vec::new()
             };
-            if let Some(parent) = dest.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            let dest = match out_path {
-                None => retention::artifact(&self.paths, Kind::Frames, &dest, &annotated.webp_bytes),
-                Some(CaptureOutput::Failure(_)) => retention::write(&self.paths, Kind::Results, &dest, &annotated.webp_bytes)
-                    .map(|_| dest.clone()),
-                Some(CaptureOutput::Export(_)) => std::fs::write(&dest, &annotated.webp_bytes).map(|_| dest.clone()),
-            }.map_err(|e| {
-                CodedAppError::simple(
-                    ErrorCode::InvalidRequest,
-                    format!("failed to write screenshot {}: {e}", dest.display()),
-                    false,
-                )
-            })?;
+            let out_kind: Option<(bool, PathBuf)> = match out_path {
+                None => None,
+                Some(CaptureOutput::Failure(p)) => Some((true, PathBuf::from(p))),
+                Some(CaptureOutput::Export(p)) => Some((false, PathBuf::from(p))),
+            };
 
-            entry.last_raw_frame_path = None;
-            if let Some(raw) = companion {
-                let raw_dest = dest.with_extension("raw.webp");
-                if let Ok(actual_raw) = retention::artifact(&self.paths, Kind::Frames, &raw_dest, &raw.webp_bytes) {
-                    entry.last_raw_frame_path = Some(actual_raw.to_string_lossy().to_string());
-                }
-            }
+            let (dest, raw_dest_opt, width, height, frame_bytes, keyframe_webp_opt) =
+                tokio::task::spawn_blocking(move || -> Result<_, CodedAppError> {
+                    let vision_err = |e: playright_vision::VisionError| {
+                        CodedAppError::simple(ErrorCode::EngineUnavailable, e.to_string(), false)
+                    };
+                    let (primary_bytes, width, height, companion, is_webp) =
+                        if let Some((webp_bytes, w, h)) = direct_webp {
+                            (webp_bytes, w, h, None, true)
+                        } else {
+                            let raw_frame = raw_frame.expect("captured frame");
+                            if out_is_png {
+                                let encoded = playright_vision::annotate_and_encode_png_frame(
+                                    &raw_frame,
+                                    &elements_owned,
+                                    !raw_only,
+                                )
+                                .map_err(vision_err)?;
+                                (encoded.bytes, encoded.width, encoded.height, None, false)
+                            } else if want_companion {
+                                let (raw, som) =
+                                    playright_vision::annotate_and_encode_dual_webp_frame(
+                                        raw_frame,
+                                        &elements_owned,
+                                    )
+                                    .map_err(vision_err)?;
+                                (som.webp_bytes, som.width, som.height, Some(raw), true)
+                            } else {
+                                let single = playright_vision::annotate_and_encode_webp_frame(
+                                    &raw_frame,
+                                    &elements_owned,
+                                    !raw_only,
+                                )
+                                .map_err(vision_err)?;
+                                (single.webp_bytes, single.width, single.height, None, true)
+                            }
+                        };
+
+                    let dest = match &out_kind {
+                        Some((_, custom)) => custom.clone(),
+                        None => {
+                            let dir = paths_clone.frames_dir.join(&session_id_owned);
+                            let _ = std::fs::create_dir_all(&dir);
+                            dir.join(format!("{frame_counter:04}.webp"))
+                        }
+                    };
+                    if let Some(parent) = dest.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    let dest = match &out_kind {
+                        None => {
+                            retention::artifact(&paths_clone, Kind::Frames, &dest, &primary_bytes)
+                        }
+                        Some((true, _)) => {
+                            retention::write(&paths_clone, Kind::Results, &dest, &primary_bytes)
+                                .map(|_| dest.clone())
+                        }
+                        Some((false, _)) => {
+                            std::fs::write(&dest, &primary_bytes).map(|_| dest.clone())
+                        }
+                    }
+                    .map_err(|e| {
+                        CodedAppError::simple(
+                            ErrorCode::InvalidRequest,
+                            format!("failed to write screenshot {}: {e}", dest.display()),
+                            false,
+                        )
+                    })?;
+
+                    let mut raw_dest_str = None;
+                    if let Some(raw) = companion {
+                        let raw_dest = dest.with_extension("raw.webp");
+                        if let Ok(actual_raw) = retention::artifact(
+                            &paths_clone,
+                            Kind::Frames,
+                            &raw_dest,
+                            &raw.webp_bytes,
+                        ) {
+                            raw_dest_str = Some((
+                                actual_raw.to_string_lossy().to_string(),
+                                raw.webp_bytes.len() as u64,
+                            ));
+                        }
+                    }
+                    let frame_len = primary_bytes.len() as u64;
+                    let keyframe_webp = if is_webp { Some(primary_bytes) } else { None };
+                    Ok((dest, raw_dest_str, width, height, frame_len, keyframe_webp))
+                })
+                .await
+                .map_err(|e| {
+                    CodedAppError::simple(
+                        ErrorCode::EngineUnavailable,
+                        format!("vision task failed: {e}"),
+                        false,
+                    )
+                })??;
+
+            let extra_raw_bytes = raw_dest_opt.as_ref().map_or(0, |(_, b)| *b);
+            self.note_retention_bytes(frame_bytes.saturating_add(extra_raw_bytes));
+            entry.last_raw_frame_path = raw_dest_opt.map(|(p, _)| p);
             entry.last_frame_path = Some(dest.to_string_lossy().to_string());
-            entry.last_frame_w = Some(annotated.width);
-            entry.last_frame_h = Some(annotated.height);
-            entry.last_frame_bytes = Some(annotated.webp_bytes.len() as u64);
-            entry.flight_recorder.record_keyframe(
-                &annotated.webp_bytes,
-                annotated.width,
-                annotated.height,
-                None,
-            );
+            entry.last_frame_w = Some(width);
+            entry.last_frame_h = Some(height);
+            entry.last_frame_bytes = Some(frame_bytes);
+            if let Some(ref webp_bytes) = keyframe_webp_opt {
+                entry
+                    .flight_recorder
+                    .record_keyframe(webp_bytes, width, height, None);
+            }
         }
 
         entry.sync_meta();
@@ -2781,7 +2972,7 @@ impl DaemonState {
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
         Box::pin(async move {
             let children: Vec<String> = {
-                let opt = { self.sessions.lock().await.get(target_id).cloned() };
+                let opt = { self.sessions.read().await.get(target_id).cloned() };
                 if let Some(arc) = opt {
                     let mut entry = arc.lock().await;
                     std::mem::take(&mut entry.child_sessions)
@@ -2796,7 +2987,7 @@ impl DaemonState {
             self.route_pages.write().await.remove(target_id);
             self.route_contexts.write().await.remove(target_id);
             self.fast_sessions.write().await.remove(target_id);
-            let removed = self.sessions.lock().await.remove(target_id);
+            let removed = self.sessions.write().await.remove(target_id);
             if let Some(arc) = removed {
                 let mut entry = arc.lock().await;
                 let parent_opt = entry.parent_session_id.take();
@@ -2812,7 +3003,7 @@ impl DaemonState {
                 retention::close_frames(&self.paths, target_id);
                 drop(entry);
                 if let Some(parent_sid) = parent_opt {
-                    let p_opt = { self.sessions.lock().await.get(&parent_sid).cloned() };
+                    let p_opt = { self.sessions.read().await.get(&parent_sid).cloned() };
                     if let Some(p_arc) = p_opt {
                         let mut p_entry = p_arc.lock().await;
                         p_entry.child_sessions.retain(|c| c != target_id);
@@ -3000,49 +3191,56 @@ impl DaemonState {
         let (chrom_webp, chrom_elems, chromium_errors) = chrom_res;
         let (wk_webp, wk_elems, webkit_errors) = wk_res;
 
-        let write_diff = |path: &Path, data: &[u8]| {
-            if opts.out_dir.is_some() {
-                std::fs::write(path, data).map(|_| path.to_path_buf())
-            } else {
-                retention::artifact(&self.paths, Kind::Frames, path, data)
-            }
-        };
         let out_dir = opts
             .out_dir
             .as_deref()
             .map(PathBuf::from)
             .unwrap_or_else(|| self.paths.frames_dir.join(session_id).join("engine-diff"));
-        let _ = std::fs::create_dir_all(&out_dir);
-
-        let chromium_frame_path = out_dir.join("chromium.webp");
-        let webkit_frame_path = out_dir.join("webkit.webp");
-        let diff_frame_path = out_dir.join("engine-diff.webp");
-
-        let chromium_frame_path = write_diff(&chromium_frame_path, &chrom_webp).map_err(|e| {
-            CodedAppError::simple(
-                ErrorCode::InvalidRequest,
-                format!("failed to write {}: {e}", chromium_frame_path.display()),
-                false,
-            )
-        })?;
-        let webkit_frame_path = write_diff(&webkit_frame_path, &wk_webp).map_err(|e| {
-            CodedAppError::simple(
-                ErrorCode::InvalidRequest,
-                format!("failed to write {}: {e}", webkit_frame_path.display()),
-                false,
-            )
-        })?;
-
         let yiq_threshold = opts.threshold.clamp(0.01, 1.0);
-        let diff = playright_vision::diff_webp_images_normalized(&chrom_webp, &wk_webp, yiq_threshold)
-            .map_err(|e| CodedAppError::simple(ErrorCode::EngineUnavailable, e.to_string(), false))?;
-        let diff_frame_path = write_diff(&diff_frame_path, &diff.diff_webp_bytes).map_err(|e| {
-            CodedAppError::simple(
-                ErrorCode::InvalidRequest,
-                format!("failed to write {}: {e}", diff_frame_path.display()),
-                false,
-            )
-        })?;
+        let paths_clone = self.paths.clone();
+        let has_custom_out = opts.out_dir.is_some();
+        let (chromium_frame_path, webkit_frame_path, diff_frame_path, diff, written_bytes) =
+            tokio::task::spawn_blocking(move || -> Result<_, CodedAppError> {
+                let _ = std::fs::create_dir_all(&out_dir);
+                let write_diff = |p: &Path, data: &[u8]| -> Result<PathBuf, CodedAppError> {
+                    let res = if has_custom_out {
+                        std::fs::write(p, data).map(|_| p.to_path_buf())
+                    } else {
+                        retention::artifact(&paths_clone, Kind::Frames, p, data)
+                    };
+                    res.map_err(|e| {
+                        CodedAppError::simple(
+                            ErrorCode::InvalidRequest,
+                            format!("failed to write {}: {e}", p.display()),
+                            false,
+                        )
+                    })
+                };
+                let chromium_frame_path = write_diff(&out_dir.join("chromium.webp"), &chrom_webp)?;
+                let webkit_frame_path = write_diff(&out_dir.join("webkit.webp"), &wk_webp)?;
+                let diff = playright_vision::diff_webp_images_normalized(
+                    &chrom_webp,
+                    &wk_webp,
+                    yiq_threshold,
+                )
+                .map_err(|e| {
+                    CodedAppError::simple(ErrorCode::EngineUnavailable, e.to_string(), false)
+                })?;
+                let diff_frame_path =
+                    write_diff(&out_dir.join("engine-diff.webp"), &diff.diff_webp_bytes)?;
+                let written =
+                    (chrom_webp.len() + wk_webp.len() + diff.diff_webp_bytes.len()) as u64;
+                Ok((chromium_frame_path, webkit_frame_path, diff_frame_path, diff, written))
+            })
+            .await
+            .map_err(|e| {
+                CodedAppError::simple(
+                    ErrorCode::EngineUnavailable,
+                    format!("diff task failed: {e}"),
+                    false,
+                )
+            })??;
+        self.note_retention_bytes(written_bytes);
 
         let layout_shifts = compute_layout_shifts(&chrom_elems, &wk_elems);
         let divergence_pct = diff.diff_ratio * 100.0;
@@ -3077,7 +3275,7 @@ impl DaemonState {
         self.route_contexts.write().await.clear();
         self.fast_sessions.write().await.clear();
         let drained: Vec<Arc<Mutex<SessionEntry>>> = {
-            let mut map = self.sessions.lock().await;
+            let mut map = self.sessions.write().await;
             map.drain().map(|(_, v)| v).collect()
         };
         for arc in drained {
@@ -3118,8 +3316,16 @@ impl DaemonState {
 }
 
 pub async fn sweeper_loop(state: Arc<DaemonState>) {
-    let mut interval = tokio::time::interval(Duration::from_secs(2));
+    let sweep_ms = std::env::var("PLAYRIGHT_SWEEP_INTERVAL_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|v| v.clamp(20, 60_000))
+        .unwrap_or(2_000);
+    let mut interval = tokio::time::interval(Duration::from_millis(sweep_ms));
     let mut last_gc = None::<Instant>;
+    let mut last_active_gc = None::<Instant>;
+    const ACTIVE_RETENTION_COOLDOWN_SECS: u64 = 20;
+    const ACTIVE_RETENTION_DIRTY_WATERMARK_BYTES: u64 = 4 * 1024 * 1024;
     loop {
         tokio::select! {
             _ = interval.tick() => {}
@@ -3129,11 +3335,11 @@ pub async fn sweeper_loop(state: Arc<DaemonState>) {
         let _ = state.ensure_hot_capacity("").await;
 
         let arcs: Vec<Arc<Mutex<SessionEntry>>> =
-            { state.sessions.lock().await.values().cloned().collect() };
+            { state.sessions.read().await.values().cloned().collect() };
 
         let active_servers = state.web_servers.lock().await.sweep().await;
         let workers_idle = state.worker_budget.available_permits() == state.config.daemon.max_workers;
-        let idle = state.last_activity.lock().await.elapsed().as_secs();
+        let idle = state.idle_secs();
         let shutting_down = workers_idle
             && !active_servers
             && arcs.is_empty()
@@ -3177,13 +3383,22 @@ pub async fn sweeper_loop(state: Arc<DaemonState>) {
             }
         }
 
-        // Keep the frame and log budgets effective even under continuous traffic.
-        // The full pass (including browser directories) waits for a quiet period.
+        // Keep the frame and log budgets effective even under continuous traffic (§6.3),
+        // gated by a >=20s cooldown or 4 MiB written-bytes watermark so active runs do not
+        // re-walk disk every 2s. Full passes (including browser dirs) wait for quiet periods.
         let full = shutting_down || (idle >= 2 && last_gc.is_none_or(|t| t.elapsed().as_secs() >= 30));
-        if full || idle < 2 {
+        let active_due = idle < 2
+            && (state.retention_dirty_bytes.load(Ordering::Relaxed)
+                >= ACTIVE_RETENTION_DIRTY_WATERMARK_BYTES
+                || last_active_gc
+                    .is_none_or(|t| t.elapsed().as_secs() >= ACTIVE_RETENTION_COOLDOWN_SECS));
+        if full || active_due {
+            let now = Instant::now();
             if full {
-                last_gc = Some(Instant::now());
+                last_gc = Some(now);
             }
+            last_active_gc = Some(now);
+            state.retention_dirty_bytes.store(0, Ordering::Relaxed);
             let st = Arc::clone(&state);
             let _ = tokio::task::spawn_blocking(move || {
                 if let Err(e) = retention::maintain(&st, full) {
@@ -3194,8 +3409,8 @@ pub async fn sweeper_loop(state: Arc<DaemonState>) {
         if shutting_down
             && state.worker_budget.available_permits() == state.config.daemon.max_workers
             && !state.web_servers.lock().await.sweep().await
-            && state.sessions.lock().await.is_empty()
-            && state.last_activity.lock().await.elapsed().as_secs() >= state.config.daemon.idle_timeout_secs
+            && state.sessions.read().await.is_empty()
+            && state.idle_secs() >= state.config.daemon.idle_timeout_secs
         {
             info!("Daemon idle timeout ({idle}s) with 0 sessions; shutting down");
             state.shutdown().await;
@@ -3938,10 +4153,18 @@ async fn capture_engine_for_diff(
             .capture_frame(CaptureOptions::default())
             .await
             .map_err(CodedAppError::from_engine)?;
-        let encoded =
-            playright_vision::annotate_and_encode_webp_frame(&raw_frame, &[], false).map_err(|e| {
-                CodedAppError::simple(ErrorCode::EngineUnavailable, e.to_string(), false)
-            })?;
+        let encoded = tokio::task::spawn_blocking(move || {
+            playright_vision::annotate_and_encode_webp_frame(&raw_frame, &[], false)
+        })
+        .await
+        .map_err(|e| {
+            CodedAppError::simple(
+                ErrorCode::EngineUnavailable,
+                format!("vision task failed: {e}"),
+                false,
+            )
+        })?
+        .map_err(|e| CodedAppError::simple(ErrorCode::EngineUnavailable, e.to_string(), false))?;
 
         let mut errors = Vec::new();
         while let Ok(ev) = rx.try_recv() {
@@ -4547,6 +4770,16 @@ mod engine_recovery_tests {
 
     // R-PR-12b: (Detects the regression on macOS only, where health_check measures memory
     // through `ps`; on Linux it reads /proc, which this fake `ps` does not see.)
+    static ENV_PATH_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    struct PathGuard(std::ffi::OsString);
+    impl Drop for PathGuard {
+        fn drop(&mut self) {
+            // SAFETY: serialized via `ENV_PATH_LOCK`.
+            unsafe { std::env::set_var("PATH", &self.0) };
+        }
+    }
+
     // The per-command liveness check must not run `ps` (health_check measures
     // the process tree's memory through it, while holding the engine lock).
     #[tokio::test]
@@ -4565,17 +4798,20 @@ mod engine_recovery_tests {
         )
         .unwrap();
         std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let old_path = std::env::var_os("PATH").unwrap_or_default();
-        let mut path = std::ffi::OsString::from(&bin);
-        path.push(":");
-        path.push(&old_path);
-        // SAFETY: tests of this crate run with --test-threads=1.
-        unsafe { std::env::set_var("PATH", &path) };
-        for _ in 0..5 {
-            assert!(st.engine_is_alive(EngineKind::Chromium).await);
-        }
-        let calls = std::fs::read_to_string(&counter).map(|c| c.lines().count()).unwrap_or(0);
-        unsafe { std::env::set_var("PATH", old_path) };
+        let calls = {
+            let _env_guard = ENV_PATH_LOCK.lock().await;
+            let old_path = std::env::var_os("PATH").unwrap_or_default();
+            let _restore = PathGuard(old_path.clone());
+            let mut path = std::ffi::OsString::from(&bin);
+            path.push(":");
+            path.push(&old_path);
+            // SAFETY: serialized by `ENV_PATH_LOCK` and restored on drop.
+            unsafe { std::env::set_var("PATH", &path) };
+            for _ in 0..5 {
+                assert!(st.engine_is_alive(EngineKind::Chromium).await);
+            }
+            std::fs::read_to_string(&counter).map(|c| c.lines().count()).unwrap_or(0)
+        };
         cleanup(&st).await;
         assert_eq!(calls, 0, "the hot-path liveness check spawned `ps`");
     }

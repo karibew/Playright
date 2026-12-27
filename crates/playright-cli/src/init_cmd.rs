@@ -2,8 +2,7 @@ use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
 use playright_daemon::config::RuntimePaths;
-use serde::Serialize;
-use serde_json::{Map, Value};
+use serde::{Deserialize, Serialize};
 
 use crate::test_runner::{ensure_project_sdk_symlink, resolve_test_package_dir};
 
@@ -642,7 +641,159 @@ fn detect_json_indent(raw: &str) -> &'static [u8] {
     b"  "
 }
 
-fn format_json_preserving_indent(val: &Value, raw: &str) -> anyhow::Result<String> {
+/// Order-preserving JSON AST used exclusively for `package.json` rewrites so key ordering
+/// (e.g. `"exports": { "types", "import", "default" }`) stays intact without needing global
+/// `serde_json/preserve_order`.
+#[derive(Debug, Clone)]
+enum OrderedJson {
+    Null,
+    Bool(bool),
+    Int(i64),
+    UInt(u64),
+    Float(f64),
+    String(String),
+    Array(Vec<OrderedJson>),
+    Object(Vec<(String, OrderedJson)>),
+}
+
+impl OrderedJson {
+    fn as_object(&self) -> Option<&[(String, OrderedJson)]> {
+        match self {
+            Self::Object(entries) => Some(entries),
+            _ => None,
+        }
+    }
+
+    fn as_object_mut(&mut self) -> Option<&mut Vec<(String, OrderedJson)>> {
+        match self {
+            Self::Object(entries) => Some(entries),
+            _ => None,
+        }
+    }
+
+    fn as_str(&self) -> Option<&str> {
+        match self {
+            Self::String(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+}
+
+fn obj_get<'a>(entries: &'a [(String, OrderedJson)], key: &str) -> Option<&'a OrderedJson> {
+    entries.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+}
+
+fn obj_get_mut<'a>(
+    entries: &'a mut [(String, OrderedJson)],
+    key: &str,
+) -> Option<&'a mut OrderedJson> {
+    entries.iter_mut().find(|(k, _)| k == key).map(|(_, v)| v)
+}
+
+fn obj_contains_key(entries: &[(String, OrderedJson)], key: &str) -> bool {
+    entries.iter().any(|(k, _)| k == key)
+}
+
+fn obj_remove(entries: &mut Vec<(String, OrderedJson)>, key: &str) -> bool {
+    if let Some(pos) = entries.iter().position(|(k, _)| k == key) {
+        entries.remove(pos);
+        true
+    } else {
+        false
+    }
+}
+
+fn obj_insert_or_update(entries: &mut Vec<(String, OrderedJson)>, key: String, val: OrderedJson) {
+    if let Some((_, existing)) = entries.iter_mut().find(|(k, _)| k == &key) {
+        *existing = val;
+    } else {
+        entries.push((key, val));
+    }
+}
+
+impl Serialize for OrderedJson {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::{SerializeMap, SerializeSeq};
+        match self {
+            Self::Null => serializer.serialize_unit(),
+            Self::Bool(b) => serializer.serialize_bool(*b),
+            Self::Int(n) => serializer.serialize_i64(*n),
+            Self::UInt(n) => serializer.serialize_u64(*n),
+            Self::Float(f) => serializer.serialize_f64(*f),
+            Self::String(s) => serializer.serialize_str(s),
+            Self::Array(items) => {
+                let mut seq = serializer.serialize_seq(Some(items.len()))?;
+                for item in items {
+                    seq.serialize_element(item)?;
+                }
+                seq.end()
+            }
+            Self::Object(entries) => {
+                let mut map = serializer.serialize_map(Some(entries.len()))?;
+                for (k, v) in entries {
+                    map.serialize_entry(k, v)?;
+                }
+                map.end()
+            }
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for OrderedJson {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct OrderedJsonVisitor;
+        impl<'de> serde::de::Visitor<'de> for OrderedJsonVisitor {
+            type Value = OrderedJson;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any valid JSON value")
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(OrderedJson::Null)
+            }
+            fn visit_bool<E: serde::de::Error>(self, v: bool) -> Result<Self::Value, E> {
+                Ok(OrderedJson::Bool(v))
+            }
+            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(OrderedJson::Int(v))
+            }
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(OrderedJson::UInt(v))
+            }
+            fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Self::Value, E> {
+                Ok(OrderedJson::Float(v))
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                Ok(OrderedJson::String(v.to_string()))
+            }
+            fn visit_string<E: serde::de::Error>(self, v: String) -> Result<Self::Value, E> {
+                Ok(OrderedJson::String(v))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut items = Vec::new();
+                while let Some(el) = seq.next_element()? {
+                    items.push(el);
+                }
+                Ok(OrderedJson::Array(items))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut entries = Vec::new();
+                while let Some((k, v)) = map.next_entry::<String, OrderedJson>()? {
+                    obj_insert_or_update(&mut entries, k, v);
+                }
+                Ok(OrderedJson::Object(entries))
+            }
+        }
+        deserializer.deserialize_any(OrderedJsonVisitor)
+    }
+}
+
+fn format_json_preserving_indent(val: &OrderedJson, raw: &str) -> anyhow::Result<String> {
     let indent = detect_json_indent(raw);
     let mut buf = Vec::new();
     let fmt = serde_json::ser::PrettyFormatter::with_indent(indent);
@@ -665,7 +816,7 @@ fn rewrite_package_json(
         return Ok(None);
     }
     let raw = std::fs::read_to_string(&pkg_path)?;
-    let Ok(mut val) = serde_json::from_str::<Value>(&raw) else {
+    let Ok(mut val) = serde_json::from_str::<OrderedJson>(&raw) else {
         return Ok(None);
     };
     let Some(obj) = val.as_object_mut() else {
@@ -673,43 +824,37 @@ fn rewrite_package_json(
     };
 
     let mut changed = false;
-    let crew_in_deps = obj
-        .get("dependencies")
-        .and_then(|v| v.as_object())
-        .is_some_and(|m| m.contains_key("@crewkit/playright"));
-    let crew_in_dev = obj
-        .get("devDependencies")
-        .and_then(|v| v.as_object())
-        .is_some_and(|m| m.contains_key("@crewkit/playright"));
+    let crew_in_deps = obj_get(obj, "dependencies")
+        .and_then(OrderedJson::as_object)
+        .is_some_and(|m| obj_contains_key(m, "@crewkit/playright"));
+    let crew_in_dev = obj_get(obj, "devDependencies")
+        .and_then(OrderedJson::as_object)
+        .is_some_and(|m| obj_contains_key(m, "@crewkit/playright"));
 
-    let pw_test_in_deps = obj
-        .get("dependencies")
-        .and_then(|v| v.as_object())
-        .is_some_and(|m| m.contains_key("@playwright/test"));
-    let pw_test_in_dev = obj
-        .get("devDependencies")
-        .and_then(|v| v.as_object())
-        .is_some_and(|m| m.contains_key("@playwright/test"));
+    let pw_test_in_deps = obj_get(obj, "dependencies")
+        .and_then(OrderedJson::as_object)
+        .is_some_and(|m| obj_contains_key(m, "@playwright/test"));
+    let pw_test_in_dev = obj_get(obj, "devDependencies")
+        .and_then(OrderedJson::as_object)
+        .is_some_and(|m| obj_contains_key(m, "@playwright/test"));
     let has_pw_pkg = pw_test_in_deps
         || pw_test_in_dev
-        || obj
-            .get("dependencies")
-            .and_then(|v| v.as_object())
-            .is_some_and(|m| m.contains_key("playwright"))
-        || obj
-            .get("devDependencies")
-            .and_then(|v| v.as_object())
-            .is_some_and(|m| m.contains_key("playwright"));
+        || obj_get(obj, "dependencies")
+            .and_then(OrderedJson::as_object)
+            .is_some_and(|m| obj_contains_key(m, "playwright"))
+        || obj_get(obj, "devDependencies")
+            .and_then(OrderedJson::as_object)
+            .is_some_and(|m| obj_contains_key(m, "playwright"));
 
     let desired_ver = format!("^{}", env!("CARGO_PKG_VERSION"));
 
     if !keep_playwright {
         for dep_key in ["devDependencies", "dependencies"] {
-            if let Some(deps) = obj.get_mut(dep_key).and_then(|v| v.as_object_mut()) {
-                if deps.remove("@playwright/test").is_some() {
+            if let Some(deps) = obj_get_mut(obj, dep_key).and_then(OrderedJson::as_object_mut) {
+                if obj_remove(deps, "@playwright/test") {
                     changed = true;
                 }
-                if !has_bare_playwright_imports && deps.remove("playwright").is_some() {
+                if !has_bare_playwright_imports && obj_remove(deps, "playwright") {
                     changed = true;
                 }
             }
@@ -717,12 +862,12 @@ fn rewrite_package_json(
     }
 
     let mut script_changed = false;
-    if let Some(scripts) = obj.get_mut("scripts").and_then(|v| v.as_object_mut()) {
+    if let Some(scripts) = obj_get_mut(obj, "scripts").and_then(OrderedJson::as_object_mut) {
         for (_, script_val) in scripts.iter_mut() {
             if let Some(orig) = script_val.as_str() {
                 let next = rewrite_package_script(orig);
                 if next != orig {
-                    *script_val = Value::String(next);
+                    *script_val = OrderedJson::String(next);
                     changed = true;
                     script_changed = true;
                 }
@@ -739,11 +884,15 @@ fn rewrite_package_json(
         } else {
             "devDependencies"
         };
-        let deps = obj
-            .entry(target_key.to_string())
-            .or_insert_with(|| Value::Object(Map::new()));
-        if let Some(deps_obj) = deps.as_object_mut() {
-            deps_obj.insert("@crewkit/playright".to_string(), Value::String(desired_ver));
+        if !obj_contains_key(obj, target_key) {
+            obj.push((target_key.to_string(), OrderedJson::Object(Vec::new())));
+        }
+        if let Some(deps_obj) = obj_get_mut(obj, target_key).and_then(OrderedJson::as_object_mut) {
+            obj_insert_or_update(
+                deps_obj,
+                "@crewkit/playright".to_string(),
+                OrderedJson::String(desired_ver),
+            );
             changed = true;
         }
     }
@@ -1318,5 +1467,16 @@ mod tests {
         let mut warnings = Vec::new();
         collect_unsupported_warnings(Path::new("trace.spec.ts"), src, &mut warnings);
         assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    #[test]
+    fn ordered_json_preserves_exports_condition_order() {
+        let raw = "{\n  \"name\": \"demo\",\n  \"exports\": {\n    \".\": {\n      \"types\": \"./dist/index.d.ts\",\n      \"import\": \"./dist/index.js\",\n      \"default\": \"./dist/index.js\"\n    }\n  },\n  \"scripts\": {\n    \"test\": \"playwright test\"\n  }\n}\n";
+        let val: OrderedJson = serde_json::from_str(raw).expect("parse");
+        let out = format_json_preserving_indent(&val, raw).expect("format");
+        let i_types = out.find("\"types\"").unwrap();
+        let i_import = out.find("\"import\"").unwrap();
+        let i_default = out.find("\"default\"").unwrap();
+        assert!(i_types < i_import && i_import < i_default, "{out}");
     }
 }

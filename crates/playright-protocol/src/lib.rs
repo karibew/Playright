@@ -146,6 +146,10 @@ pub struct RpcResponse {
     /// `page.url()` current without asking, as Playwright does from its navigation events.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub page_url: Option<PageUrlStamp>,
+    /// URLs/routes visited by a leased test context before release (populated on
+    /// `ReleaseTestContext` so `worker.ts` does not need a second polling socket for `--impacted`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub visited_routes: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1870,5 +1874,38 @@ mod frame_origin_tests {
         let mp = rmp_serde::to_vec_named(&alias_cmd).unwrap();
         let decoded_mp: Command = rmp_serde::from_slice(&mp).unwrap();
         assert!(matches!(decoded_mp, Command::ExportFlightRecord(_)));
+    }
+
+    #[test]
+    fn rpc_response_visited_routes_omitted_when_empty_and_roundtrips() {
+        let empty = RpcResponse {
+            protocol_version: PROTOCOL_VERSION,
+            request_id: 1,
+            session_id: "test-1".to_string(),
+            status: ResponseStatus::Ok,
+            elapsed_ms: 5,
+            data: Some(ResponsePayload::TelemetryList(Vec::new())),
+            telemetry_delta: None,
+            error: None,
+            telemetry_total_recorded: None,
+            page_url: None,
+            visited_routes: Vec::new(),
+        };
+        let empty_val = serde_json::to_value(&empty).unwrap();
+        assert!(empty_val.get("visited_routes").is_none());
+        let decoded_empty: RpcResponse = serde_json::from_value(empty_val).unwrap();
+        assert!(decoded_empty.visited_routes.is_empty());
+
+        let populated = RpcResponse {
+            visited_routes: vec!["/login".to_string(), "/dashboard".to_string()],
+            ..empty
+        };
+        let json = serde_json::to_string(&populated).unwrap();
+        let from_json: RpcResponse = serde_json::from_str(&json).unwrap();
+        assert_eq!(from_json.visited_routes, vec!["/login", "/dashboard"]);
+
+        let mp = rmp_serde::to_vec_named(&populated).unwrap();
+        let from_mp: RpcResponse = rmp_serde::from_slice(&mp).unwrap();
+        assert_eq!(from_mp.visited_routes, vec!["/login", "/dashboard"]);
     }
 }

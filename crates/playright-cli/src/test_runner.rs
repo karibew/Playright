@@ -2,8 +2,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::Context;
 
@@ -1835,7 +1835,7 @@ async fn read_lease_reply(
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct TestResultEvent {
-    #[serde(rename = "type")]
+    #[serde(rename = "type", default = "default_test_result_type")]
     pub(crate) event_type: String,
     pub(crate) file: String,
     pub(crate) line: u32,
@@ -1882,6 +1882,10 @@ pub(crate) struct TestAttachmentMeta {
     pub(crate) content_type: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) path: Option<String>,
+}
+
+fn default_test_result_type() -> String {
+    "test_result".to_string()
 }
 
 fn is_zero(n: &usize) -> bool {
@@ -2008,6 +2012,40 @@ pub(crate) struct DiffPathsMeta {
     pub(crate) diff: Option<String>,
 }
 
+/// Fast-path cooldown + dirty-marker check for §6.3 startup retention collection.
+/// Skips a redundant full disk walk ONLY when a collection ran recently (< 15s) AND neither
+/// the retention index directory nor `playright.toml` changed since that sweep.
+fn should_run_startup_retention_collect(paths: &RuntimePaths) -> bool {
+    const STARTUP_COLLECT_COOLDOWN: Duration = Duration::from_secs(15);
+    let stamp = paths.runtime_dir.join(".retention-last-collect");
+    let Ok(stamp_mtime) = std::fs::metadata(&stamp).and_then(|m| m.modified()) else {
+        return true;
+    };
+    let Ok(age) = SystemTime::now().duration_since(stamp_mtime) else {
+        return true;
+    };
+    if age >= STARTUP_COLLECT_COOLDOWN {
+        return true;
+    }
+    let index_dir = paths.runtime_dir.join("retention-v1");
+    if let Ok(index_mtime) = std::fs::metadata(&index_dir).and_then(|m| m.modified()) {
+        if index_mtime > stamp_mtime {
+            return true;
+        }
+    }
+    if let Ok(cfg_mtime) = std::fs::metadata(&paths.config_path).and_then(|m| m.modified()) {
+        if cfg_mtime > stamp_mtime {
+            return true;
+        }
+    }
+    false
+}
+
+fn touch_startup_retention_stamp(paths: &RuntimePaths) {
+    let stamp = paths.runtime_dir.join(".retention-last-collect");
+    let _ = std::fs::write(&stamp, b"1");
+}
+
 pub async fn run_test_command(paths: &RuntimePaths, mut opts: TestCmdOpts) -> anyhow::Result<i32> {
     let cli_shard = opts.shard.as_deref().map(parse_shard_arg).transpose()?;
     let parsed_matrix = opts
@@ -2025,10 +2063,20 @@ pub async fn run_test_command(paths: &RuntimePaths, mut opts: TestCmdOpts) -> an
     crate::reaper::start();
     let suite_started = Instant::now();
     paths.ensure_dirs()?;
-    if let Err(e) = retention::collect(paths, &PlayRightConfig::load(paths), false) {
-        eprintln!("[playright] disk cleanup skipped: {e}");
-    }
-    let _run = retention::begin_run(paths)?;
+    // §6.3: startup retention collection runs BEFORE `begin_run`, skipped only for `--list`
+    // (which never creates artifacts) and fast-pathed when a recent sweep is still clean.
+    let _run = if !opts.list {
+        if should_run_startup_retention_collect(paths) {
+            if let Err(e) = retention::collect(paths, &PlayRightConfig::load(paths), false) {
+                eprintln!("[playright] disk cleanup skipped: {e}");
+            } else {
+                touch_startup_retention_stamp(paths);
+            }
+        }
+        Some(retention::begin_run(paths)?)
+    } else {
+        None
+    };
 
     let cwd = std::env::current_dir()?;
     let pkg_dir = resolve_test_package_dir(&cwd, paths)?;
@@ -2966,12 +3014,21 @@ pub async fn run_test_command(paths: &RuntimePaths, mut opts: TestCmdOpts) -> an
     shutdown_servers(managed_servers).await;
 
     let elapsed_ms = suite_started.elapsed().as_millis() as u64;
-    let total_rss_mb = match send_command(paths, "default", Command::Status, false).await {
-        Ok(resp) => match resp.data {
-            Some(ResponsePayload::Status(st)) => Some(st.total_rss_bytes as f64 / (1024.0 * 1024.0)),
-            _ => None,
-        },
-        Err(_) => None,
+    let needs_rss = reporters
+        .iter()
+        .any(|r| matches!(r.name.as_str(), "json" | "blob" | "html"));
+    let total_rss_mb = if needs_rss {
+        match send_command(paths, "default", Command::Status, false).await {
+            Ok(resp) => match resp.data {
+                Some(ResponsePayload::Status(st)) => {
+                    Some(st.total_rss_bytes as f64 / (1024.0 * 1024.0))
+                }
+                _ => None,
+            },
+            Err(_) => None,
+        }
+    } else {
+        None
     };
 
     for r in &mut all_results {
@@ -4026,9 +4083,66 @@ async fn collect_listed_tests(
     }
 }
 
+/// Best-effort lookup of prior spec-file durations from `.playright/flake-history.jsonl`
+/// so multi-unit / parallel queues schedule longest jobs first (LPT) to minimize tail latency.
+fn load_prior_file_durations(cwd: &Path) -> HashMap<String, u64> {
+    let history_path = cwd.join(".playright").join("flake-history.jsonl");
+    let Ok(raw) = std::fs::read_to_string(&history_path) else {
+        return HashMap::new();
+    };
+    let mut totals: HashMap<String, u64> = HashMap::new();
+    // Only scan the most recent 5 runs to keep startup instant.
+    for line in raw.lines().rev().take(5) {
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        let Some(tests) = val.get("tests").and_then(serde_json::Value::as_array) else {
+            continue;
+        };
+        let mut run_totals: HashMap<String, u64> = HashMap::new();
+        for t in tests {
+            let Some(file) = t.get("file").and_then(serde_json::Value::as_str) else {
+                continue;
+            };
+            let dur = t
+                .get("durationMs")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            *run_totals.entry(file.replace('\\', "/")).or_insert(0) += dur;
+        }
+        for (file, dur) in run_totals {
+            totals
+                .entry(file)
+                .and_modify(|cur| *cur = (*cur).max(dur))
+                .or_insert(dur);
+        }
+    }
+    totals
+}
+
+fn estimate_job_duration_ms(job: &WorkerJobPayload, cwd: &Path, prior: &HashMap<String, u64>) -> u64 {
+    if prior.is_empty() {
+        return 0;
+    }
+    let mut total = 0u64;
+    for f in &job.spec_files {
+        let p = Path::new(f);
+        let rel = p
+            .strip_prefix(cwd)
+            .unwrap_or(p)
+            .to_string_lossy()
+            .replace('\\', "/");
+        if let Some(&ms) = prior.get(&rel).or_else(|| prior.get(f.as_str())) {
+            total = total.saturating_add(ms);
+        }
+    }
+    total
+}
+
 /// Runs `jobs` on at most `slots` workers at a time: each slot (its `parallelIndex`) takes the
-/// next job when its worker is done. Returns every result, stamped with its job's repetition
-/// and in job order, and the message of each crash.
+/// next job from a dynamic work-stealing queue (LPT-ordered by prior duration when available),
+/// reusing a persistent JS worker process (`PLAYRIGHT_WORKER_PERSISTENT=1`) across jobs on the
+/// same slot while recycling cleanly on crash, timeout, or scope change.
 #[allow(clippy::too_many_arguments)]
 async fn run_jobs_on_worker_slots(
     launcher: &JsLauncher,
@@ -4043,30 +4157,55 @@ async fn run_jobs_on_worker_slots(
 ) -> (Vec<TestResultEvent>, Vec<String>) {
     type JobOutcome = (usize, Vec<TestResultEvent>, Vec<String>);
     type JobQueue = Mutex<VecDeque<(usize, WorkerJobPayload)>>;
-    /// The next job (and its rank in `jobs`), given to a new worker in slot `parallel_index`.
-    fn take(queue: &JobQueue, next_worker_index: &AtomicUsize, parallel_index: usize) -> Option<(usize, WorkerJobPayload)> {
+
+    let slot_count = slots.max(1);
+    let use_persistent_pool = jobs.len() > slot_count;
+
+    let mut indexed_jobs: Vec<(usize, WorkerJobPayload)> = jobs.into_iter().enumerate().collect();
+    if indexed_jobs.len() > 1 && slot_count > 1 {
+        let prior = load_prior_file_durations(cwd);
+        if !prior.is_empty() {
+            indexed_jobs.sort_by(|(seq_a, job_a), (seq_b, job_b)| {
+                let da = estimate_job_duration_ms(job_a, cwd, &prior);
+                let db = estimate_job_duration_ms(job_b, cwd, &prior);
+                db.cmp(&da).then_with(|| seq_a.cmp(seq_b))
+            });
+        }
+    }
+
+    fn take_raw(queue: &JobQueue, parallel_index: usize) -> Option<(usize, WorkerJobPayload)> {
         let (seq, mut job) = queue.lock().unwrap_or_else(|e| e.into_inner()).pop_front()?;
-        job.worker_index = next_worker_index.fetch_add(1, Ordering::Relaxed);
         job.parallel_index = parallel_index;
         Some((seq, job))
     }
-    let queue: Arc<JobQueue> = Arc::new(Mutex::new(jobs.into_iter().enumerate().collect()));
+
+    let queue: Arc<JobQueue> = Arc::new(Mutex::new(indexed_jobs.into_iter().collect()));
     let mut join_handles = Vec::new();
-    for parallel_index in 0..slots.max(1) {
+    for parallel_index in 0..slot_count {
         if stop.is_stopped() {
             break;
         }
         // Each slot's first job is taken here, in slot order: worker indexes follow the slots.
-        let Some(first) = take(&queue, next_worker_index, parallel_index) else { break };
-        let (launcher, worker_script, cwd) = (launcher.clone(), worker_script.to_path_buf(), cwd.to_path_buf());
-        let (queue, next_worker_index, stop) = (queue.clone(), next_worker_index.clone(), stop.clone());
+        let Some((first_seq, mut first_job)) = take_raw(&queue, parallel_index) else {
+            break;
+        };
+        first_job.worker_index = next_worker_index.fetch_add(1, Ordering::Relaxed);
+        let (launcher, worker_script, cwd) =
+            (launcher.clone(), worker_script.to_path_buf(), cwd.to_path_buf());
+        let (queue, next_worker_index, stop) =
+            (queue.clone(), next_worker_index.clone(), stop.clone());
         let live_list = live_list.cloned();
         join_handles.push(tokio::spawn(async move {
             let mut outcomes: Vec<JobOutcome> = Vec::new();
-            let mut next = Some(first);
-            while let Some((seq, job)) = next {
+            let mut pooled_worker: Option<PersistentWorker> = None;
+            let mut next = Some((first_seq, first_job));
+            while let Some((seq, mut job)) = next {
                 if stop.is_stopped() {
                     break;
+                }
+                if let Some(ref w) = pooled_worker {
+                    // Preserve Playwright workerIndex for the live worker process.
+                    job.worker_index = w.worker_index;
                 }
                 let repeat_each_index = job.repeat_each_index;
                 let (mut results, crashes) = run_worker_slot(
@@ -4078,6 +4217,8 @@ async fn run_jobs_on_worker_slots(
                     &next_worker_index,
                     &stop,
                     live_list.as_deref(),
+                    use_persistent_pool,
+                    &mut pooled_worker,
                 )
                 .await;
                 for r in &mut results {
@@ -4087,7 +4228,15 @@ async fn run_jobs_on_worker_slots(
                 if stop.is_stopped() {
                     break;
                 }
-                next = take(&queue, &next_worker_index, parallel_index);
+                next = take_raw(&queue, parallel_index).map(|(next_seq, mut next_job)| {
+                    if pooled_worker.is_none() {
+                        next_job.worker_index = next_worker_index.fetch_add(1, Ordering::Relaxed);
+                    }
+                    (next_seq, next_job)
+                });
+            }
+            if let Some(worker) = pooled_worker.take() {
+                worker.shutdown().await;
             }
             outcomes
         }));
@@ -4126,6 +4275,8 @@ async fn run_worker_slot(
     next_worker_index: &AtomicUsize,
     stop: &RunStopState,
     live_list: Option<&LiveListReporter>,
+    use_persistent_pool: bool,
+    pooled_worker: &mut Option<PersistentWorker>,
 ) -> (Vec<TestResultEvent>, Vec<String>) {
     let mut results: Vec<TestResultEvent> = Vec::new();
     let mut crash_msgs: Vec<String> = Vec::new();
@@ -4134,9 +4285,27 @@ async fn run_worker_slot(
         if stop.is_stopped() {
             break;
         }
-        let mut run = match run_single_worker(launcher, worker_script, &job, machine_stdout, stop, live_list).await {
-            Ok(run) => run,
-            Err(err) => WorkerRun { crash: Some(format!("worker failed: {err}")), ..WorkerRun::default() },
+        let mut run = if use_persistent_pool {
+            run_on_persistent_worker(
+                launcher,
+                worker_script,
+                &job,
+                machine_stdout,
+                stop,
+                live_list,
+                pooled_worker,
+            )
+            .await
+        } else {
+            match run_single_worker(launcher, worker_script, &job, machine_stdout, stop, live_list)
+                .await
+            {
+                Ok(run) => run,
+                Err(err) => WorkerRun {
+                    crash: Some(format!("worker failed: {err}")),
+                    ..WorkerRun::default()
+                },
+            }
         };
         let made_progress = !run.results.is_empty() || run.in_flight.is_some() || !run.done_files.is_empty();
         job.exclude_tests.extend(run.results.iter().map(TestKey::of));
@@ -4273,10 +4442,462 @@ struct WorkerRun {
 /// timeout time to fire in JS and emit `test_teardown`, while interrupting a synchronous loop.
 const SYNC_LOOP_WATCHDOG_GRACE_MS: u64 = 1_500;
 /// Upper bound for the teardown of a test whose timeout already struck in JS, in case teardown
-/// itself wedges.
+/// itself wedges. Overridable via `PLAYRIGHT_TEARDOWN_WATCHDOG_GRACE_MS` (clamped 200..=60_000).
 const TEARDOWN_WATCHDOG_GRACE_MS: u64 = 15_000;
 /// What the watchdog leaves, at least, for the harness's own work once a test body has ended.
+/// Overridable via `PLAYRIGHT_POST_BODY_ALLOWANCE_MS` (clamped 200..=60_000).
 const POST_BODY_ALLOWANCE_MS: u64 = 5_000;
+
+fn teardown_watchdog_grace_ms() -> u64 {
+    std::env::var("PLAYRIGHT_TEARDOWN_WATCHDOG_GRACE_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|v| v.clamp(200, 60_000))
+        .unwrap_or(TEARDOWN_WATCHDOG_GRACE_MS)
+}
+
+fn post_body_allowance_ms() -> u64 {
+    std::env::var("PLAYRIGHT_POST_BODY_ALLOWANCE_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|v| v.clamp(200, 60_000))
+        .unwrap_or(POST_BODY_ALLOWANCE_MS)
+}
+
+/// Single-pass typed worker stdout event replacing intermediate `serde_json::Value` decoding.
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum WorkerEvent {
+    TestBegin(TestBegin),
+    TestTimeout {
+        #[serde(rename = "timeoutMs", default)]
+        timeout_ms: u64,
+        #[serde(rename = "resetClock", default)]
+        reset_clock: bool,
+        #[serde(default)]
+        retry: Option<usize>,
+    },
+    TestTeardown {
+        #[serde(rename = "timedOut", default)]
+        timed_out: bool,
+    },
+    FileLoaded {
+        file: String,
+    },
+    FileDone {
+        file: String,
+    },
+    JobDone {
+        #[serde(default)]
+        ok: bool,
+        #[serde(default)]
+        error: Option<String>,
+    },
+    TestResult(Box<TestResultEvent>),
+}
+
+type WorkerScopeKey = (Option<String>, Option<String>, Option<String>);
+
+fn worker_scope_key(job: &WorkerJobPayload) -> WorkerScopeKey {
+    (
+        job.config_path.clone(),
+        job.project_name.clone(),
+        job.matrix_cell.as_ref().map(|m| m.id.clone()),
+    )
+}
+
+struct PersistentWorker {
+    child: tokio::process::Child,
+    stdin: Option<tokio::process::ChildStdin>,
+    lines: tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+    stderr_buf: Arc<Mutex<String>>,
+    stderr_task: Option<tokio::task::JoinHandle<()>>,
+    scope_key: WorkerScopeKey,
+    worker_index: usize,
+    // Dropped AFTER `child` is killed/reaped so the PID cannot be reused while still tracked.
+    untrack: Option<(UntrackOnDrop, playright_daemon::top::Worker)>,
+}
+
+impl PersistentWorker {
+    fn spawn(
+        launcher: &JsLauncher,
+        worker_script: &Path,
+        scope_key: WorkerScopeKey,
+        worker_index: usize,
+    ) -> anyhow::Result<Self> {
+        let mut cmd = launcher.command();
+        cmd.env("PLAYRIGHT_WORKER_PERSISTENT", "1");
+        cmd.arg(worker_script);
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        cmd.kill_on_drop(true);
+        let mut child = cmd.spawn()?;
+        let worker_pid = child.id().map(|p| p as i32);
+        let untrack = worker_pid.map(|pid| {
+            crate::reaper::track(crate::reaper::Target::Process(pid));
+            (
+                UntrackOnDrop(crate::reaper::Target::Process(pid)),
+                launcher.monitor.worker(pid as u32),
+            )
+        });
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take().unwrap();
+        let stderr = child.stderr.take().unwrap();
+        let stderr_buf = Arc::new(Mutex::new(String::new()));
+        let stderr_buf_clone = Arc::clone(&stderr_buf);
+        let stderr_task = tokio::spawn(async move {
+            let mut reader = BufReader::new(stderr).lines();
+            while let Ok(Some(line)) = reader.next_line().await {
+                if line.starts_with("[playright] ") {
+                    use std::io::Write;
+                    let mut err = std::io::stderr();
+                    let _ = writeln!(err, "{line}").and_then(|()| err.flush());
+                }
+                if let Ok(mut guard) = stderr_buf_clone.lock() {
+                    guard.push_str(&line);
+                    guard.push('\n');
+                }
+            }
+        });
+        Ok(Self {
+            child,
+            stdin,
+            lines: BufReader::new(stdout).lines(),
+            stderr_buf,
+            stderr_task: Some(stderr_task),
+            scope_key,
+            worker_index,
+            untrack,
+        })
+    }
+
+    async fn kill_and_reap(mut self) -> String {
+        drop(self.stdin.take());
+        let _ = self.child.kill().await;
+        let _ = self.child.wait().await;
+        drop(self.untrack.take());
+        if let Some(task) = self.stderr_task.take() {
+            let _ = tokio::time::timeout(Duration::from_millis(500), task).await;
+        }
+        self.stderr_buf
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    async fn shutdown(mut self) {
+        if let Some(mut stdin) = self.stdin.take() {
+            let _ = stdin.write_all(b"{\"type\":\"shutdown\"}\n").await;
+            let _ = stdin.flush().await;
+            drop(stdin);
+        }
+        let exited = tokio::time::timeout(Duration::from_secs(5), self.child.wait()).await;
+        if !matches!(exited, Ok(Ok(_))) {
+            let _ = self.child.kill().await;
+            let _ = self.child.wait().await;
+        }
+        drop(self.untrack.take());
+        if let Some(task) = self.stderr_task.take() {
+            let _ = tokio::time::timeout(Duration::from_millis(500), task).await;
+        }
+    }
+}
+
+enum EventStep {
+    Continue,
+    StopEarly,
+    JobDone { ok: bool, error: Option<String> },
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_worker_event(
+    event: WorkerEvent,
+    job: &WorkerJobPayload,
+    run: &mut WorkerRun,
+    test_started: &mut Option<tokio::time::Instant>,
+    active_timeout_ms: &mut u64,
+    current_retry: &mut usize,
+    watchdog_deadline: &mut Option<tokio::time::Instant>,
+    stop: &RunStopState,
+    live_list: Option<&LiveListReporter>,
+    teardown_grace_ms: u64,
+    post_body_ms: u64,
+) -> EventStep {
+    match event {
+        WorkerEvent::TestBegin(begin) => {
+            *active_timeout_ms = begin.timeout_ms.unwrap_or(0);
+            run.in_flight = Some(begin);
+            *test_started = Some(tokio::time::Instant::now());
+            *current_retry = 0;
+            // Not armed yet: the worker arms it (`test_timeout`) when a hook or an attempt starts.
+            *watchdog_deadline = None;
+            EventStep::Continue
+        }
+        WorkerEvent::TestTimeout {
+            timeout_ms,
+            reset_clock,
+            retry,
+        } => {
+            *active_timeout_ms = timeout_ms;
+            if reset_clock {
+                *test_started = Some(tokio::time::Instant::now());
+                if let Some(r) = retry {
+                    *current_retry = r;
+                }
+            }
+            let origin = test_started.unwrap_or_else(tokio::time::Instant::now);
+            *watchdog_deadline = if timeout_ms > 0 {
+                Some(
+                    origin
+                        + std::time::Duration::from_millis(
+                            timeout_ms.saturating_add(SYNC_LOOP_WATCHDOG_GRACE_MS),
+                        ),
+                )
+            } else {
+                None
+            };
+            EventStep::Continue
+        }
+        WorkerEvent::TestTeardown { timed_out } => {
+            let now = tokio::time::Instant::now();
+            if timed_out {
+                if *active_timeout_ms > 0 {
+                    *watchdog_deadline = Some(now + std::time::Duration::from_millis(teardown_grace_ms));
+                }
+            } else if let Some(deadline) = *watchdog_deadline {
+                let allowance = now + std::time::Duration::from_millis(post_body_ms);
+                *watchdog_deadline = Some(deadline.max(allowance));
+            }
+            EventStep::Continue
+        }
+        WorkerEvent::FileLoaded { file } => {
+            run.loaded_files.push(file);
+            EventStep::Continue
+        }
+        WorkerEvent::FileDone { file } => {
+            run.done_files.push(file);
+            EventStep::Continue
+        }
+        WorkerEvent::JobDone { ok, error } => EventStep::JobDone { ok, error },
+        WorkerEvent::TestResult(boxed_ev) => {
+            let mut ev = *boxed_ev;
+            run.in_flight = None;
+            *test_started = None;
+            *active_timeout_ms = 0;
+            *watchdog_deadline = None;
+            ev.repeat_each_index = job.repeat_each_index;
+            if ev.diagnosis.is_none() {
+                ev.diagnosis = crate::flake_diagnosis::diagnose(&ev);
+            }
+            if let Some(ll) = live_list {
+                ll.on_result(&ev);
+            }
+            let failed = ev.status == "failed" && !stop.is_quarantined(&ev);
+            run.results.push(ev);
+            if failed {
+                stop.record_failure();
+                if stop.is_stopped() {
+                    return EventStep::StopEarly;
+                }
+            }
+            EventStep::Continue
+        }
+    }
+}
+
+async fn run_on_persistent_worker(
+    launcher: &JsLauncher,
+    worker_script: &Path,
+    job: &WorkerJobPayload,
+    machine_stdout: bool,
+    stop: &RunStopState,
+    live_list: Option<&LiveListReporter>,
+    pooled_worker: &mut Option<PersistentWorker>,
+) -> WorkerRun {
+    let scope_key = worker_scope_key(job);
+    if let Some(existing) = pooled_worker.as_ref() {
+        if existing.scope_key != scope_key {
+            if let Some(old) = pooled_worker.take() {
+                old.shutdown().await;
+            }
+        }
+    }
+    let mut worker = match pooled_worker.take() {
+        Some(w) => w,
+        None => match PersistentWorker::spawn(launcher, worker_script, scope_key, job.worker_index) {
+            Ok(w) => w,
+            Err(err) => {
+                return WorkerRun {
+                    crash: Some(format!("worker failed: {err}")),
+                    ..WorkerRun::default()
+                };
+            }
+        },
+    };
+
+    if let Ok(mut guard) = worker.stderr_buf.lock() {
+        guard.clear();
+    }
+
+    let payload_line = match serde_json::to_string(&serde_json::json!({
+        "type": "run",
+        "job": job,
+    })) {
+        Ok(s) => s,
+        Err(err) => {
+            worker.kill_and_reap().await;
+            return WorkerRun {
+                crash: Some(format!("failed to serialize worker job: {err}")),
+                ..WorkerRun::default()
+            };
+        }
+    };
+
+    let write_res = async {
+        let stdin = worker
+            .stdin
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("worker stdin closed"))?;
+        stdin.write_all(payload_line.as_bytes()).await?;
+        stdin.write_all(b"\n").await?;
+        stdin.flush().await?;
+        Ok::<(), anyhow::Error>(())
+    }
+    .await;
+    if let Err(err) = write_res {
+        let err_out = worker.kill_and_reap().await;
+        return WorkerRun {
+            crash: Some(if err_out.trim().is_empty() {
+                format!("persistent worker write failed: {err}")
+            } else {
+                format!("persistent worker failed ({err}):\n{err_out}")
+            }),
+            ..WorkerRun::default()
+        };
+    }
+
+    let teardown_grace_ms = teardown_watchdog_grace_ms();
+    let post_body_ms = post_body_allowance_ms();
+    let mut run = WorkerRun::default();
+    let mut test_started: Option<tokio::time::Instant> = None;
+    let mut active_timeout_ms: u64 = 0;
+    let mut current_retry: usize = 0;
+    let mut watchdog_deadline: Option<tokio::time::Instant> = None;
+
+    loop {
+        let notified = stop.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if stop.is_stopped() {
+            worker.kill_and_reap().await;
+            return run;
+        }
+        let next_line = tokio::select! {
+            biased;
+            _ = notified => {
+                worker.kill_and_reap().await;
+                return run;
+            }
+            _ = async {
+                if let Some(deadline) = stop.global_deadline {
+                    tokio::time::sleep_until(deadline).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                stop.trigger_global_timeout();
+                worker.kill_and_reap().await;
+                return run;
+            }
+            _ = async {
+                if let Some(deadline) = watchdog_deadline {
+                    tokio::time::sleep_until(deadline).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                let elapsed_ms = test_started
+                    .map(|t| t.elapsed().as_millis() as u64)
+                    .unwrap_or(active_timeout_ms);
+                worker.kill_and_reap().await;
+                run.timed_out = Some((active_timeout_ms, elapsed_ms));
+                run.timed_out_retry = current_retry;
+                return run;
+            }
+            res = worker.lines.next_line() => res,
+        };
+        let Ok(Some(line)) = next_line else {
+            // Worker closed stdout unexpectedly before emitting `job_done`.
+            let status = worker.child.wait().await;
+            drop(worker.untrack.take());
+            if let Some(task) = worker.stderr_task.take() {
+                let _ = tokio::time::timeout(Duration::from_millis(500), task).await;
+            }
+            let err_out = worker
+                .stderr_buf
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default();
+            let status_desc = match status {
+                Ok(s) => s.to_string(),
+                Err(e) => e.to_string(),
+            };
+            run.crash = Some(if err_out.trim().is_empty() {
+                format!("test worker exited abnormally ({status_desc})")
+            } else {
+                format!("test worker failed ({status_desc}):\n{err_out}")
+            });
+            return run;
+        };
+        if let Some((prefix, json_str)) = line.split_once("__PR_EVENT__:") {
+            if !prefix.is_empty() {
+                forward_line(machine_stdout, prefix);
+            }
+            let Ok(event) = serde_json::from_str::<WorkerEvent>(json_str) else {
+                continue;
+            };
+            match apply_worker_event(
+                event,
+                job,
+                &mut run,
+                &mut test_started,
+                &mut active_timeout_ms,
+                &mut current_retry,
+                &mut watchdog_deadline,
+                stop,
+                live_list,
+                teardown_grace_ms,
+                post_body_ms,
+            ) {
+                EventStep::Continue => {}
+                EventStep::StopEarly => {
+                    worker.kill_and_reap().await;
+                    return run;
+                }
+                EventStep::JobDone { ok, error } => {
+                    if ok && !stop.is_stopped() {
+                        *pooled_worker = Some(worker);
+                    } else {
+                        let err_out = worker.kill_and_reap().await;
+                        if !ok {
+                            run.crash = Some(match error {
+                                Some(msg) if !msg.is_empty() => msg,
+                                _ if !err_out.trim().is_empty() => {
+                                    format!("test worker failed:\n{err_out}")
+                                }
+                                _ => "test worker reported job failure".to_string(),
+                            });
+                        }
+                    }
+                    return run;
+                }
+            }
+        } else {
+            forward_line(machine_stdout, &line);
+        }
+    }
+}
 
 async fn run_single_worker(
     launcher: &JsLauncher,
@@ -4319,6 +4940,8 @@ async fn run_single_worker(
         buf
     });
 
+    let teardown_grace_ms = teardown_watchdog_grace_ms();
+    let post_body_ms = post_body_allowance_ms();
     let mut run = WorkerRun::default();
     let mut lines = BufReader::new(stdout).lines();
     let mut test_started: Option<tokio::time::Instant> = None;
@@ -4378,94 +5001,26 @@ async fn run_single_worker(
             if !prefix.is_empty() {
                 forward_line(machine_stdout, prefix);
             }
-            let Ok(value) = serde_json::from_str::<serde_json::Value>(json_str) else { continue };
-            match value["type"].as_str() {
-                Some("test_begin") => {
-                    run.in_flight = serde_json::from_value::<TestBegin>(value).ok();
-                    test_started = Some(tokio::time::Instant::now());
-                    current_retry = 0;
-                    active_timeout_ms = run
-                        .in_flight
-                        .as_ref()
-                        .and_then(|b| b.timeout_ms)
-                        .unwrap_or(0);
-                    // Not armed yet: the worker arms it (`test_timeout`) when a hook or an
-                    // attempt of this test starts, so the previous group's afterAll, this one's
-                    // beforeAll and the engine warm-up do not count against the test.
-                    watchdog_deadline = None;
-                }
-                // Also without a test in flight: a beforeAll / afterAll hook arms it too (and
-                // `timeoutMs: 0` disarms it).
-                Some("test_timeout") => {
-                    let ms = value["timeoutMs"].as_u64().unwrap_or(0);
-                    active_timeout_ms = ms;
-                    if value["resetClock"].as_bool().unwrap_or(false) {
-                        test_started = Some(tokio::time::Instant::now());
-                        if let Some(retry) = value["retry"].as_u64() {
-                            current_retry = retry as usize;
-                        }
-                    }
-                    let origin = test_started.unwrap_or_else(tokio::time::Instant::now);
-                    watchdog_deadline = if ms > 0 {
-                        Some(origin + std::time::Duration::from_millis(
-                            ms.saturating_add(SYNC_LOOP_WATCHDOG_GRACE_MS),
-                        ))
-                    } else {
-                        None
-                    };
-                }
-                // The body ending is not a reason to cut the test short: its afterEach hooks and
-                // fixture teardowns still count against the test timeout, and the deadline set
-                // above stays. Only a timeout that struck in JS gets the fixed teardown window.
-                Some("test_teardown") => {
-                    let now = tokio::time::Instant::now();
-                    if value["timedOut"].as_bool().unwrap_or(false) {
-                        if active_timeout_ms > 0 {
-                            watchdog_deadline = Some(
-                                now + std::time::Duration::from_millis(TEARDOWN_WATCHDOG_GRACE_MS),
-                            );
-                        }
-                    } else if let Some(deadline) = watchdog_deadline {
-                        // The harness's own work after the body (failure snapshot, context
-                        // release) gets an allowance, so a test that fails just before its timeout
-                        // keeps its error instead of being replaced by the watchdog's.
-                        let allowance = now + std::time::Duration::from_millis(POST_BODY_ALLOWANCE_MS);
-                        watchdog_deadline = Some(deadline.max(allowance));
-                    }
-                }
-                Some("file_loaded") => {
-                    if let Some(file) = value["file"].as_str() {
-                        run.loaded_files.push(file.to_string());
-                    }
-                }
-                Some("file_done") => {
-                    if let Some(file) = value["file"].as_str() {
-                        run.done_files.push(file.to_string());
-                    }
-                }
-                _ => {
-                    if let Ok(mut ev) = serde_json::from_value::<TestResultEvent>(value) {
-                        run.in_flight = None;
-                        test_started = None;
-                        active_timeout_ms = 0;
-                        watchdog_deadline = None;
-                        ev.repeat_each_index = job.repeat_each_index;
-                        if ev.diagnosis.is_none() {
-                            ev.diagnosis = crate::flake_diagnosis::diagnose(&ev);
-                        }
-                        if let Some(ll) = live_list {
-                            ll.on_result(&ev);
-                        }
-                        let failed = ev.status == "failed" && !stop.is_quarantined(&ev);
-                        run.results.push(ev);
-                        if failed {
-                            stop.record_failure();
-                            if stop.is_stopped() {
-                                stopped_early = true;
-                                break;
-                            }
-                        }
-                    }
+            let Ok(event) = serde_json::from_str::<WorkerEvent>(json_str) else {
+                continue;
+            };
+            match apply_worker_event(
+                event,
+                job,
+                &mut run,
+                &mut test_started,
+                &mut active_timeout_ms,
+                &mut current_retry,
+                &mut watchdog_deadline,
+                stop,
+                live_list,
+                teardown_grace_ms,
+                post_body_ms,
+            ) {
+                EventStep::Continue | EventStep::JobDone { .. } => {}
+                EventStep::StopEarly => {
+                    stopped_early = true;
+                    break;
                 }
             }
         } else {
@@ -4784,25 +5339,38 @@ fn ensure_runtime_symlink(paths: &RuntimePaths, pkg_dir: &Path) -> anyhow::Resul
 }
 
 fn node_meets_min_version(node_bin: &str) -> Result<(), String> {
-    let out = std::process::Command::new(node_bin)
-        .args(["-p", "process.versions.node"])
-        .output()
-        .map_err(|e| format!("failed checking Node.js version: {e}"))?;
-    if !out.status.success() {
-        return Err("failed querying Node.js version".to_string());
+    static CACHE: OnceLock<Mutex<HashMap<String, Result<(), String>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(cached) = guard.get(node_bin) {
+            return cached.clone();
+        }
     }
-    let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    let mut parts = raw.split('.');
-    let maj = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
-    let min = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
-    let pat = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
-    if (maj, min, pat) >= (22, 18, 0) {
-        Ok(())
-    } else {
-        Err(format!(
-            "found Node v{raw}, which lacks unflagged TypeScript + registerHooks support (requires Node.js >= 22.18.0 or Bun)"
-        ))
+    let result = (|| -> Result<(), String> {
+        let out = std::process::Command::new(node_bin)
+            .args(["-p", "process.versions.node"])
+            .output()
+            .map_err(|e| format!("failed checking Node.js version: {e}"))?;
+        if !out.status.success() {
+            return Err("failed querying Node.js version".to_string());
+        }
+        let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let mut parts = raw.split('.');
+        let maj = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+        let min = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+        let pat = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+        if (maj, min, pat) >= (22, 18, 0) {
+            Ok(())
+        } else {
+            Err(format!(
+                "found Node v{raw}, which lacks unflagged TypeScript + registerHooks support (requires Node.js >= 22.18.0 or Bun)"
+            ))
+        }
+    })();
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(node_bin.to_string(), result.clone());
     }
+    result
 }
 
 fn detect_js_runtime() -> anyhow::Result<(String, bool)> {
@@ -6122,25 +6690,7 @@ impl TestResultEvent {
     }
 }
 
-fn strip_ansi(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\x1b' {
-            if chars.peek() == Some(&'[') {
-                chars.next();
-                for next in chars.by_ref() {
-                    if ('@'..='~').contains(&next) {
-                        break;
-                    }
-                }
-            }
-            continue;
-        }
-        out.push(c);
-    }
-    out
-}
+use crate::util::{encode_base64, strip_ansi};
 
 fn xml_escape(s: &str) -> String {
     strip_ansi(s)
@@ -6149,31 +6699,6 @@ fn xml_escape(s: &str) -> String {
         .replace('>', "&gt;")
         .replace('"', "&quot;")
         .replace('\'', "&apos;")
-}
-
-fn encode_base64(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] =
-        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
-        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
-        let n = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
-        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
-        out.push(if chunk.len() > 1 {
-            TABLE[((n >> 6) & 0x3f) as usize] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            TABLE[(n & 0x3f) as usize] as char
-        } else {
-            '='
-        });
-    }
-    out
 }
 
 #[cfg(test)]

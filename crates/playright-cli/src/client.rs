@@ -11,7 +11,8 @@ use std::time::Duration;
 use playright_daemon::config::RuntimePaths;
 use playright_daemon::remote::REMOTE_TOKEN_FILE;
 use playright_protocol::framing::{
-    read_frame, send_handshake, write_frame, AuthHandshake, AuthHandshakeResponse, WireFormat,
+    read_frame, send_handshake, write_frame, write_frame_with_buf, AuthHandshake,
+    AuthHandshakeResponse, FrameReader, WireFormat,
 };
 use playright_protocol::{
     Command, ErrorCode, ResponseStatus, RpcRequest, RpcResponse, PROTOCOL_VERSION,
@@ -317,6 +318,76 @@ fn resolve_env_or_runtime_token(paths: &RuntimePaths) -> anyhow::Result<String> 
     anyhow::bail!(
         "remote daemon requires a bearer token: set PLAYRIGHT_REMOTE_TOKEN or pass --remote-token-file <path>"
     )
+}
+
+/// Reusable RPC client that keeps a single `ClientStream` + `FrameReader` + write buffer
+/// open across sequential daemon commands, reconnecting transparently on disconnect.
+pub struct PersistentClient {
+    paths: RuntimePaths,
+    stream: Option<ClientStream>,
+    reader: FrameReader,
+    write_buf: Vec<u8>,
+    next_request_id: u64,
+}
+
+impl PersistentClient {
+    pub fn new(paths: RuntimePaths) -> Self {
+        Self {
+            paths,
+            stream: None,
+            reader: FrameReader::new(),
+            write_buf: Vec::with_capacity(512),
+            next_request_id: 1,
+        }
+    }
+
+    pub async fn send(
+        &mut self,
+        session_id: &str,
+        command: Command,
+        auto_spawn: bool,
+    ) -> anyhow::Result<RpcResponse> {
+        let can_retry = self.stream.is_some();
+        match self.send_once(session_id, &command, auto_spawn).await {
+            Ok(resp) => Ok(resp),
+            Err(_) if can_retry && is_idempotent_for_replay(&command) => {
+                self.stream = None;
+                self.send_once(session_id, &command, auto_spawn).await
+            }
+            Err(err) => {
+                self.stream = None;
+                if auto_spawn && !is_remote_configured() {
+                    return send_command(&self.paths, session_id, command, true).await;
+                }
+                Err(err)
+            }
+        }
+    }
+
+    async fn send_once(
+        &mut self,
+        session_id: &str,
+        command: &Command,
+        auto_spawn: bool,
+    ) -> anyhow::Result<RpcResponse> {
+        if self.stream.is_none() {
+            let remote = is_remote_configured();
+            self.stream = Some(connect(&self.paths, auto_spawn && !remote).await?);
+        }
+        let req_id = self.next_request_id;
+        self.next_request_id = self.next_request_id.wrapping_add(1).max(1);
+        let req = RpcRequest {
+            protocol_version: PROTOCOL_VERSION,
+            request_id: req_id,
+            session_id: session_id.to_string(),
+            client_pid: Some(std::process::id()),
+            command: command.clone(),
+        };
+        let stream = self.stream.as_mut().expect("connected client stream");
+        write_frame_with_buf(stream, WireFormat::MsgPack, &req, &mut self.write_buf).await?;
+        let resp: Option<RpcResponse> = self.reader.read_frame(stream, WireFormat::MsgPack).await?;
+        resp.ok_or_else(|| anyhow::anyhow!("playrightd closed connection without response"))
+    }
 }
 
 pub async fn send_command_no_retry(

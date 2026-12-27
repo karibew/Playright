@@ -24,7 +24,7 @@ use playright_protocol::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::client::send_command;
+use crate::client::PersistentClient;
 
 pub struct ExploreOpts {
     pub url: String,
@@ -436,98 +436,14 @@ pub fn is_destructive_url(url: &str) -> bool {
     TOKENS.iter().any(|t| decoded.contains(t))
 }
 
-fn is_sensitive_param_key(raw_key: &str) -> bool {
-    let k = percent_decode_lossy(raw_key).to_ascii_lowercase();
-    const SUBSTRINGS: &[&str] = &[
-        "token",
-        "secret",
-        "password",
-        "passwd",
-        "pwd",
-        "api_key",
-        "apikey",
-        "api-key",
-        "private_key",
-        "auth",
-        "jwt",
-        "bearer",
-        "session",
-        "sig",
-        "signature",
-        "code",
-    ];
-    SUBSTRINGS.iter().any(|s| k.contains(s))
-}
-
-fn redact_param_list(list: &str) -> String {
-    list.split('&')
-        .map(|pair| {
-            if let Some((k, _)) = pair.split_once('=') {
-                if is_sensitive_param_key(k) {
-                    return format!("{k}=<redacted>");
-                }
-            }
-            pair.to_string()
-        })
-        .collect::<Vec<_>>()
-        .join("&")
-}
-
 /// Redact userinfo (`user:pass@`), sensitive query params, and sensitive fragment params from a URL.
 pub fn redact_url_secrets(raw: &str) -> String {
-    let (scheme_prefix, rest) = if let Some(r) = raw.strip_prefix("http://") {
-        ("http://", r)
-    } else if let Some(r) = raw.strip_prefix("https://") {
-        ("https://", r)
-    } else {
-        return raw.to_string();
-    };
-
-    let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-    let authority = &rest[..auth_end];
-    let after_auth = &rest[auth_end..];
-    let clean_auth = match authority.rsplit_once('@') {
-        Some((_, host_port)) => format!("<redacted>@{host_port}"),
-        None => authority.to_string(),
-    };
-
-    let (before_hash, hash) = match after_auth.split_once('#') {
-        Some((bh, h)) => (bh, Some(h)),
-        None => (after_auth, None),
-    };
-    let (path, query) = match before_hash.split_once('?') {
-        Some((p, q)) => (p, Some(q)),
-        None => (before_hash, None),
-    };
-
-    let mut out = format!("{scheme_prefix}{clean_auth}{path}");
-    if let Some(q) = query {
-        out.push('?');
-        out.push_str(&redact_param_list(q));
-    }
-    if let Some(h) = hash {
-        out.push('#');
-        if h.contains('=') {
-            out.push_str(&redact_param_list(h));
-        } else {
-            out.push_str(h);
-        }
-    }
-    out
+    playright_daemon::redact::redact_url_secrets_with_placeholder(raw, "<redacted>", true)
 }
 
 /// Scan free-form log/telemetry text and redact any embedded `http://` or `https://` URLs.
 pub fn redact_embedded_urls(text: &str) -> String {
-    text.split_whitespace()
-        .map(|tok| {
-            if tok.starts_with("http://") || tok.starts_with("https://") {
-                redact_url_secrets(tok)
-            } else {
-                tok.to_string()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
+    playright_daemon::redact::redact_url_secrets_with_placeholder(text, "<redacted>", true)
 }
 
 fn build_globset(patterns: &[String]) -> Result<Option<GlobSet>> {
@@ -628,14 +544,10 @@ pub fn compute_yiq_visual_drift(
     compare_bytes: &[u8],
     threshold: f64,
 ) -> Result<YiqDriftMetrics> {
-    let img_a = image::load_from_memory(baseline_bytes)
-        .context("failed to decode baseline image")?
-        .into_rgba8();
-    let img_b = image::load_from_memory(compare_bytes)
-        .context("failed to decode comparison image")?
-        .into_rgba8();
-    let (aw, ah) = img_a.dimensions();
-    let (bw, bh) = img_b.dimensions();
+    let (aw, ah, rgba_a) = playright_vision::decode_image_to_rgba(baseline_bytes)
+        .context("failed to decode baseline image")?;
+    let (bw, bh, rgba_b) = playright_vision::decode_image_to_rgba(compare_bytes)
+        .context("failed to decode comparison image")?;
     let size_mismatch = aw != bw || ah != bh;
     let max_w = aw.max(bw);
     let max_h = ah.max(bh);
@@ -660,8 +572,10 @@ pub fn compute_yiq_visual_drift(
                 diff_pixels += 1;
                 continue;
             }
-            let pa = img_a.get_pixel(x, y).0;
-            let pb = img_b.get_pixel(x, y).0;
+            let idx_a = ((y as usize) * (aw as usize) + (x as usize)) * 4;
+            let idx_b = ((y as usize) * (bw as usize) + (x as usize)) * 4;
+            let pa = [rgba_a[idx_a], rgba_a[idx_a + 1], rgba_a[idx_a + 2], rgba_a[idx_a + 3]];
+            let pb = [rgba_b[idx_b], rgba_b[idx_b + 1], rgba_b[idx_b + 2], rgba_b[idx_b + 3]];
             if pa == pb {
                 continue;
             }
@@ -1035,21 +949,21 @@ const AUDIT_PROBE_EXPRESSION: &str = r#"(() => {
 })()"#;
 
 async fn run_audit_probe(
-    paths: &RuntimePaths,
+    client: &mut PersistentClient,
     session_id: &str,
     timeout_ms: Option<u64>,
 ) -> Option<AuditProbePayload> {
-    let resp = send_command(
-        paths,
-        session_id,
-        Command::Eval(EvalOpts {
-            expression: AUDIT_PROBE_EXPRESSION.to_string(),
-            timeout_ms: timeout_ms.or(Some(10_000)),
-        }),
-        true,
-    )
-    .await
-    .ok()?;
+    let resp = client
+        .send(
+            session_id,
+            Command::Eval(EvalOpts {
+                expression: AUDIT_PROBE_EXPRESSION.to_string(),
+                timeout_ms: timeout_ms.or(Some(10_000)),
+            }),
+            true,
+        )
+        .await
+        .ok()?;
     if resp.status != ResponseStatus::Ok {
         return None;
     }
@@ -1059,20 +973,20 @@ async fn run_audit_probe(
     serde_json::from_value::<AuditProbePayload>(val).ok()
 }
 
-async fn capture_page_webp(paths: &RuntimePaths, session_id: &str) -> Option<Vec<u8>> {
-    let resp = send_command(
-        paths,
-        session_id,
-        Command::Snap(SnapOpts {
-            full_page: false,
-            raw_only: true,
-            cached: false,
-            out_path: None,
-        }),
-        true,
-    )
-    .await
-    .ok()?;
+async fn capture_page_webp(client: &mut PersistentClient, session_id: &str) -> Option<Vec<u8>> {
+    let resp = client
+        .send(
+            session_id,
+            Command::Snap(SnapOpts {
+                full_page: false,
+                raw_only: true,
+                cached: false,
+                out_path: None,
+            }),
+            true,
+        )
+        .await
+        .ok()?;
     if resp.status != ResponseStatus::Ok {
         return None;
     }
@@ -1134,6 +1048,8 @@ pub async fn run_explore_command(paths: &RuntimePaths, opts: ExploreOpts) -> Res
         .map(|d| d.join("bugs"))
         .unwrap_or_else(|| PathBuf::from(".playright/explore-bugs"));
 
+    let mut client = PersistentClient::new(paths.clone());
+
     let crawl_res: Result<()> = async {
         while let Some((url, depth)) = queue.pop_front() {
             if explored_pages.len() >= max_pages {
@@ -1141,26 +1057,26 @@ pub async fn run_explore_command(paths: &RuntimePaths, opts: ExploreOpts) -> Res
             }
             let mut bugs: Vec<ExploreBug> = Vec::new();
 
-            let open_resp = send_command(
-                paths,
-                &session_id,
-                Command::Open(OpenOpts {
-                    url: url.clone(),
-                    engine: Some(primary_engine),
-                    as_profile: if !auth_attached {
-                        opts.as_profile.clone()
-                    } else {
-                        None
-                    },
-                    viewport: None,
-                    snap: false,
-                    strict_settle: false,
-                    timeout_ms: opts.timeout_ms,
-                    wait_until: None,
-                }),
-                true,
-            )
-            .await;
+            let open_resp = client
+                .send(
+                    &session_id,
+                    Command::Open(OpenOpts {
+                        url: url.clone(),
+                        engine: Some(primary_engine),
+                        as_profile: if !auth_attached {
+                            opts.as_profile.clone()
+                        } else {
+                            None
+                        },
+                        viewport: None,
+                        snap: false,
+                        strict_settle: false,
+                        timeout_ms: opts.timeout_ms,
+                        wait_until: None,
+                    }),
+                    true,
+                )
+                .await;
 
             match open_resp {
                 Ok(resp) if resp.status == ResponseStatus::Ok => {
@@ -1221,16 +1137,16 @@ pub async fn run_explore_command(paths: &RuntimePaths, opts: ExploreOpts) -> Res
             }
 
             // Collect DOM & link probe
-            let eval_resp = send_command(
-                paths,
-                &session_id,
-                Command::Eval(EvalOpts {
-                    expression: PROBE_EXPRESSION.to_string(),
-                    timeout_ms: opts.timeout_ms.or(Some(10_000)),
-                }),
-                true,
-            )
-            .await;
+            let eval_resp = client
+                .send(
+                    &session_id,
+                    Command::Eval(EvalOpts {
+                        expression: PROBE_EXPRESSION.to_string(),
+                        timeout_ms: opts.timeout_ms.or(Some(10_000)),
+                    }),
+                    true,
+                )
+                .await;
 
             let mut page_title = String::new();
             let mut final_url = url.clone();
@@ -1357,17 +1273,17 @@ pub async fn run_explore_command(paths: &RuntimePaths, opts: ExploreOpts) -> Res
             }
 
             // Collect console errors
-            match send_command(
-                paths,
-                &session_id,
-                Command::GetConsole {
-                    errors_only: true,
-                    clear: true,
-                    limit: 50,
-                },
-                true,
-            )
-            .await
+            match client
+                .send(
+                    &session_id,
+                    Command::GetConsole {
+                        errors_only: true,
+                        clear: true,
+                        limit: 50,
+                    },
+                    true,
+                )
+                .await
             {
                 Ok(resp) if resp.status == ResponseStatus::Ok => {
                     if let Some(ResponsePayload::TelemetryList(events)) = resp.data {
@@ -1393,19 +1309,19 @@ pub async fn run_explore_command(paths: &RuntimePaths, opts: ExploreOpts) -> Res
             }
 
             // Collect failed network requests (HTTP >= 400 or failed)
-            match send_command(
-                paths,
-                &session_id,
-                Command::GetNetwork {
-                    errors_only: true,
-                    clear: true,
-                    limit: 50,
-                    since_seq: 0,
-                    include_started: false,
-                },
-                true,
-            )
-            .await
+            match client
+                .send(
+                    &session_id,
+                    Command::GetNetwork {
+                        errors_only: true,
+                        clear: true,
+                        limit: 50,
+                        since_seq: 0,
+                        include_started: false,
+                    },
+                    true,
+                )
+                .await
             {
                 Ok(resp) if resp.status == ResponseStatus::Ok => {
                     if let Some(ResponsePayload::TelemetryList(events)) = resp.data {
@@ -1470,7 +1386,7 @@ pub async fn run_explore_command(paths: &RuntimePaths, opts: ExploreOpts) -> Res
 
             // Optional passive quality audit probe (--audit a11y,perf,security|all)
             let audit_payload = if audit_gates.any() {
-                run_audit_probe(paths, &session_id, opts.timeout_ms).await
+                run_audit_probe(&mut client, &session_id, opts.timeout_ms).await
             } else {
                 None
             };
@@ -1632,7 +1548,7 @@ pub async fn run_explore_command(paths: &RuntimePaths, opts: ExploreOpts) -> Res
 
             // Capture WebP screenshot when multi-engine drift comparison or --capture-bugs needs it.
             let captured_webp = if multi_engine || (opts.capture_bugs && !bugs.is_empty()) {
-                capture_page_webp(paths, &session_id).await
+                capture_page_webp(&mut client, &session_id).await
             } else {
                 None
             };
@@ -1672,16 +1588,16 @@ pub async fn run_explore_command(paths: &RuntimePaths, opts: ExploreOpts) -> Res
     .await;
 
     // Close the dedicated explore session cleanly (auto_spawn = false so dead daemon isn't respawned)
-    let _ = send_command(
-        paths,
-        &session_id,
-        Command::CloseSession {
-            target_session: Some(session_id.clone()),
-            all: false,
-        },
-        false,
-    )
-    .await;
+    let _ = client
+        .send(
+            &session_id,
+            Command::CloseSession {
+                target_session: Some(session_id.clone()),
+                all: false,
+            },
+            false,
+        )
+        .await;
 
     crawl_res?;
 
@@ -1699,32 +1615,32 @@ pub async fn run_explore_command(paths: &RuntimePaths, opts: ExploreOpts) -> Res
                 let Some(baseline_bytes) = primary_captures.get(route) else {
                     continue;
                 };
-                let open_ok = send_command(
-                    paths,
-                    &cmp_session,
-                    Command::Open(OpenOpts {
-                        url: route.clone(),
-                        engine: Some(compare_eng),
-                        as_profile: if !cmp_auth_attached {
-                            opts.as_profile.clone()
-                        } else {
-                            None
-                        },
-                        viewport: None,
-                        snap: false,
-                        strict_settle: false,
-                        timeout_ms: opts.timeout_ms,
-                        wait_until: None,
-                    }),
-                    true,
-                )
-                .await
-                .is_ok_and(|r| r.status == ResponseStatus::Ok);
+                let open_ok = client
+                    .send(
+                        &cmp_session,
+                        Command::Open(OpenOpts {
+                            url: route.clone(),
+                            engine: Some(compare_eng),
+                            as_profile: if !cmp_auth_attached {
+                                opts.as_profile.clone()
+                            } else {
+                                None
+                            },
+                            viewport: None,
+                            snap: false,
+                            strict_settle: false,
+                            timeout_ms: opts.timeout_ms,
+                            wait_until: None,
+                        }),
+                        true,
+                    )
+                    .await
+                    .is_ok_and(|r| r.status == ResponseStatus::Ok);
                 if !open_ok {
                     continue;
                 }
                 cmp_auth_attached = true;
-                let Some(cmp_bytes) = capture_page_webp(paths, &cmp_session).await else {
+                let Some(cmp_bytes) = capture_page_webp(&mut client, &cmp_session).await else {
                     continue;
                 };
                 if let Ok(metrics) = compute_yiq_visual_drift(baseline_bytes, &cmp_bytes, 0.1) {
@@ -1763,16 +1679,16 @@ pub async fn run_explore_command(paths: &RuntimePaths, opts: ExploreOpts) -> Res
                     visual_drifts.push(drift);
                 }
             }
-            let _ = send_command(
-                paths,
-                &cmp_session,
-                Command::CloseSession {
-                    target_session: Some(cmp_session.clone()),
-                    all: false,
-                },
-                false,
-            )
-            .await;
+            let _ = client
+                .send(
+                    &cmp_session,
+                    Command::CloseSession {
+                        target_session: Some(cmp_session.clone()),
+                        all: false,
+                    },
+                    false,
+                )
+                .await;
         }
     }
 
@@ -1927,10 +1843,8 @@ mod tests {
     #[test]
     fn yiq_visual_drift_detects_identical_and_divergent_images() {
         let make_png = |rgba: [u8; 4]| -> Vec<u8> {
-            let img = image::RgbaImage::from_pixel(4, 4, image::Rgba(rgba));
-            let mut buf = std::io::Cursor::new(Vec::new());
-            img.write_to(&mut buf, image::ImageFormat::Png).expect("encode png");
-            buf.into_inner()
+            let pixels: Vec<u8> = rgba.into_iter().cycle().take(4 * 4 * 4).collect();
+            playright_vision::encode_rgba_to_png(4, 4, &pixels).expect("encode png")
         };
         let white = make_png([255, 255, 255, 255]);
         let black = make_png([0, 0, 0, 255]);

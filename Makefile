@@ -1,4 +1,4 @@
-.PHONY: build build-sdk install test clippy bench-snapshot bench-release test-realistic uninstall
+.PHONY: build build-sdk install test test-sdk test-rust clippy bench-snapshot bench-release test-realistic uninstall
 
 PLAYRIGHT_BIN ?= $(CURDIR)/target/release/playright
 
@@ -11,8 +11,13 @@ build-sdk:
 install: build
 	./install.sh --from-source --skip-build
 
-test:
+test-sdk: build-sdk
+	node --test packages/test/tests/*.test.ts packages/test/tests/sdk_audit_regressions.test.mjs
+
+test-rust:
 	cargo test --workspace -- --test-threads=1
+
+test: test-sdk test-rust
 
 clippy:
 	cargo clippy --workspace --all-targets -- -D warnings
