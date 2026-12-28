@@ -515,12 +515,15 @@ test.describe('globex', () => {
       for (const r of results) {
         assert.equal(r.status, 'passed', `${r.title}: ${r.errorMessage ?? ''}`);
       }
+      // PR #230's multi-pool `WorkerFixtures` keeps each option-partitioned logical worker
+      // pool alive across suites (reusable if another suite matches) and disposes pools in
+      // reverse creation (LIFO) order at worker shutdown.
       const lifecycle = fs.readFileSync(logPath, 'utf8').trim().split('\n');
       assert.deepEqual(lifecycle, [
         'setup:db-for-acme',
-        'teardown:db-for-acme',
         'setup:db-for-globex',
         'teardown:db-for-globex',
+        'teardown:db-for-acme',
       ]);
     } finally {
       server.close();

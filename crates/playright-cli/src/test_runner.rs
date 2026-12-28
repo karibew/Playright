@@ -548,6 +548,8 @@ fn expand_project_runs_for_matrix(
             let eng_kind = engine_kind_from_str(&cell_meta.engine);
             cell_map.insert(synth_name.clone(), cell_meta.clone());
             expanded.push(ProjectRun {
+                project_index: run.project_index,
+                repeat_each: run.repeat_each,
                 name: Some(synth_name),
                 r#use: Some(merged_use),
                 dependencies: run.dependencies.clone(),
@@ -1053,6 +1055,7 @@ impl LoadedConfigMeta {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct LoadedProjectMeta {
+    #[serde(default)]
     name: String,
     #[serde(default)]
     r#use: serde_json::Value,
@@ -1065,6 +1068,8 @@ struct LoadedProjectMeta {
 }
 
 struct ProjectRun {
+    project_index: Option<usize>,
+    repeat_each: Option<usize>,
     name: Option<String>,
     r#use: Option<serde_json::Value>,
     dependencies: Vec<String>,
@@ -1213,47 +1218,51 @@ fn apply_shard(project_runs: &mut [ProjectRun], shard: ShardSpec) -> HashSet<Str
 fn order_projects(
     projects: &[LoadedProjectMeta],
     only: Option<&str>,
-) -> anyhow::Result<Vec<LoadedProjectMeta>> {
-    let mut by_name: HashMap<&str, &LoadedProjectMeta> = HashMap::new();
-    for p in projects {
-        if by_name.insert(p.name.as_str(), p).is_some() {
+) -> anyhow::Result<Vec<(usize, LoadedProjectMeta)>> {
+    // Names resolve dependencies. Configuration positions identify projects,
+    // including multiple unnamed entries that share the empty display name.
+    let mut by_name = HashMap::new();
+    for (i, p) in projects.iter().enumerate() {
+        if !p.name.is_empty() && by_name.insert(p.name.as_str(), i).is_some() {
             anyhow::bail!("two projects are named '{}': project names must be unique", p.name);
         }
     }
     if let Some(wanted) = only {
-        if !by_name.contains_key(wanted) {
+        if !projects.iter().any(|p| p.name == wanted) {
             let mut names: Vec<&str> = by_name.keys().copied().collect();
             names.sort_unstable();
             anyhow::bail!("project '{wanted}' not found. Available projects: {}", names.join(", "));
         }
     }
-    fn visit<'a>(
-        name: &'a str,
-        by_name: &HashMap<&'a str, &'a LoadedProjectMeta>,
-        state: &mut HashMap<&'a str, bool>,
-        out: &mut Vec<LoadedProjectMeta>,
+    fn visit(
+        index: usize,
+        projects: &[LoadedProjectMeta],
+        by_name: &HashMap<&str, usize>,
+        state: &mut [Option<bool>],
+        out: &mut Vec<(usize, LoadedProjectMeta)>,
     ) -> anyhow::Result<()> {
-        match state.get(name) {
+        let project = &projects[index];
+        match state[index] {
             Some(true) => return Ok(()),
-            Some(false) => anyhow::bail!("project dependency cycle involving '{name}'"),
+            Some(false) => anyhow::bail!("project dependency cycle involving '{}'", project.name),
             None => {}
         }
-        let Some(project) = by_name.get(name) else {
-            anyhow::bail!("unknown project '{name}' listed in `dependencies`");
-        };
-        state.insert(name, false);
+        state[index] = Some(false);
         for dep in &project.dependencies {
-            visit(dep.as_str(), by_name, state, out)?;
+            let Some(&target) = by_name.get(dep.as_str()) else {
+                anyhow::bail!("unknown project '{dep}' listed in `dependencies`");
+            };
+            visit(target, projects, by_name, state, out)?;
         }
-        state.insert(name, true);
-        out.push((*project).clone());
+        state[index] = Some(true);
+        out.push((index, project.clone()));
         Ok(())
     }
-    let mut state = HashMap::new();
+    let mut state = vec![None; projects.len()];
     let mut out = Vec::new();
-    for p in projects {
+    for (i, p) in projects.iter().enumerate() {
         if only.is_none_or(|f| f == p.name) {
-            visit(p.name.as_str(), &by_name, &mut state, &mut out)?;
+            visit(i, projects, &by_name, &mut state, &mut out)?;
         }
     }
     Ok(out)
@@ -1301,6 +1310,8 @@ struct WorkerJobPayload {
     line_filter: Option<u32>,
     line_filters: HashMap<String, u32>,
     project_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    project_index: Option<usize>,
     project_use: Option<serde_json::Value>,
     engine_override: Option<EngineKind>,
     update_snapshots: bool,
@@ -1313,6 +1324,10 @@ struct WorkerJobPayload {
     /// Playwright's `workerInfo.workerIndex`: unique for each worker process of the run.
     #[serde(default)]
     worker_index: usize,
+    #[serde(default)]
+    worker_index_stride: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    max_failures: Option<usize>,
     /// Playwright's `workerInfo.parallelIndex`: the worker's slot, `0..workers`.
     #[serde(default)]
     parallel_index: usize,
@@ -2472,7 +2487,7 @@ pub async fn run_test_command(paths: &RuntimePaths, mut opts: TestCmdOpts) -> an
         || opts.only_changed.is_some()
         || opts.impacted
         || shard.is_some();
-    let has_dependencies = ordered_projects.iter().any(|p| !p.dependencies.is_empty());
+    let has_dependencies = ordered_projects.iter().any(|(_, p)| !p.dependencies.is_empty());
     let (all_spec_files, all_project_files) = if narrowed
         && has_dependencies
         && (!opts.targets.is_empty() || opts.only_changed.is_some() || opts.impacted)
@@ -2530,6 +2545,8 @@ pub async fn run_test_command(paths: &RuntimePaths, mut opts: TestCmdOpts) -> an
     };
     let mut project_runs: Vec<ProjectRun> = if ordered_projects.is_empty() {
         vec![ProjectRun {
+            project_index: None,
+            repeat_each: None,
             name: opts.project.clone(),
             r#use: None,
             dependencies: Vec::new(),
@@ -2543,13 +2560,15 @@ pub async fn run_test_command(paths: &RuntimePaths, mut opts: TestCmdOpts) -> an
     } else {
         ordered_projects
             .into_iter()
-            .map(|p| ProjectRun {
+            .map(|(index, p)| ProjectRun {
+                project_index: Some(index),
+                repeat_each: p.repeat_each,
                 files: match project_files.as_ref() {
-                    Some(map) => map.get(&p.name).cloned().unwrap_or_default(),
+                    Some(map) => map.get(&index.to_string()).cloned().unwrap_or_default(),
                     None => default_files.clone(),
                 },
                 all_files: match all_project_files.as_ref() {
-                    Some(map) => map.get(&p.name).cloned().unwrap_or_default(),
+                    Some(map) => map.get(&index.to_string()).cloned().unwrap_or_default(),
                     None => all_default_files.clone(),
                 },
                 name: Some(p.name),
@@ -2695,6 +2714,7 @@ pub async fn run_test_command(paths: &RuntimePaths, mut opts: TestCmdOpts) -> an
         line_filter: None,
         line_filters: line_filters.clone(),
         project_name: None,
+        project_index: None,
         project_use: None,
         engine_override: opts.engine_override,
         update_snapshots: opts.update_snapshots,
@@ -2704,6 +2724,8 @@ pub async fn run_test_command(paths: &RuntimePaths, mut opts: TestCmdOpts) -> an
         retention_dir: paths.runtime_dir.canonicalize()?.join("retention-v1"),
         global_hooks: None,
         worker_index: 0,
+        worker_index_stride: 1,
+        max_failures: None,
         parallel_index: 0,
         exclude_tests: Vec::new(),
         include_tests: Vec::new(),
@@ -2746,6 +2768,7 @@ pub async fn run_test_command(paths: &RuntimePaths, mut opts: TestCmdOpts) -> an
             let mut job = WorkerJobPayload {
                 spec_files: run.files.clone(),
                 project_name: run.name.clone(),
+                project_index: run.project_index,
                 project_use: run.r#use.clone(),
                 engine_override: run.engine_override.or(job_template.engine_override),
                 matrix_cell: run.matrix_cell.clone(),
@@ -2868,14 +2891,7 @@ pub async fn run_test_command(paths: &RuntimePaths, mut opts: TestCmdOpts) -> an
         }))
     });
     let repeat_each_of = |run: &ProjectRun| -> usize {
-        let lookup_name = run
-            .matrix_cell
-            .as_ref()
-            .and_then(|m| m.base_project.as_deref())
-            .or(run.name.as_deref());
-        let configured = lookup_name
-            .and_then(|n| cfg_meta.projects.as_deref()?.iter().find(|p| p.name == n)?.repeat_each)
-            .or(cfg_meta.repeat_each);
+        let configured = run.repeat_each.or(cfg_meta.repeat_each);
         let cli = if run.name.as_deref().is_some_and(|n| depended_on.contains(n)) { None } else { opts.repeat_each };
         // 0 runs each test once, as in Playwright.
         cli.or(configured).unwrap_or(1).max(1)
@@ -2971,6 +2987,7 @@ pub async fn run_test_command(paths: &RuntimePaths, mut opts: TestCmdOpts) -> an
                 spec_files: parallel_candidates.clone(),
                 line_filter: single_line,
                 project_name: run.name.clone(),
+                project_index: run.project_index,
                 project_use: run.r#use.clone(),
                 engine_override: run.engine_override.or(job_template.engine_override),
                 matrix_cell: run.matrix_cell.clone(),
@@ -3010,6 +3027,7 @@ pub async fn run_test_command(paths: &RuntimePaths, mut opts: TestCmdOpts) -> an
                         spec_files: vec![unit.file.clone()],
                         line_filter: single_line,
                         project_name: run.name.clone(),
+                        project_index: run.project_index,
                         project_use: run.r#use.clone(),
                         engine_override: run.engine_override.or(job_template.engine_override),
                         matrix_cell: run.matrix_cell.clone(),
@@ -3050,6 +3068,7 @@ pub async fn run_test_command(paths: &RuntimePaths, mut opts: TestCmdOpts) -> an
                         spec_files: chunk.clone(),
                         line_filter: single_line,
                         project_name: run.name.clone(),
+                        project_index: run.project_index,
                         project_use: run.r#use.clone(),
                         engine_override: run.engine_override.or(job_template.engine_override),
                         matrix_cell: run.matrix_cell.clone(),
@@ -3747,15 +3766,15 @@ fn dependencies_to_run_whole<'a>(
 enum SelectedFiles {
     None,
     Shared(Option<HashSet<String>>),
-    PerProject(HashMap<String, Option<HashSet<String>>>),
+    PerProject(HashMap<usize, Option<HashSet<String>>>),
 }
 
 impl SelectedFiles {
-    fn for_project(&self, name: Option<&str>) -> Option<&HashSet<String>> {
+    fn for_project(&self, index: usize) -> Option<&HashSet<String>> {
         match self {
             Self::None => None,
             Self::Shared(set) => set.as_ref(),
-            Self::PerProject(map) => name.and_then(|n| map.get(n)).and_then(|s| s.as_ref()),
+            Self::PerProject(map) => map.get(&index).and_then(|s| s.as_ref()),
         }
     }
 }
@@ -3778,7 +3797,7 @@ async fn resolve_dependency_closure(
 ) -> HashSet<String> {
     let selected_files = if has_project_grep || (last_failed && has_text_or_line_filter) {
         let mut per_project = HashMap::new();
-        for p in project_runs.iter() {
+        for (index, p) in project_runs.iter().enumerate() {
             if p.dependencies.is_empty() {
                 continue;
             }
@@ -3789,6 +3808,7 @@ async fn resolve_dependency_closure(
                 let job = WorkerJobPayload {
                     spec_files: p.files.clone(),
                     project_name: Some(name.clone()),
+                    project_index: p.project_index,
                     project_use: p.r#use.clone(),
                     engine_override: p.engine_override.or(job_template.engine_override),
                     matrix_cell: p.matrix_cell.clone(),
@@ -3798,7 +3818,7 @@ async fn resolve_dependency_closure(
                 };
                 collect_selected_files(launcher, worker_script, &job).await
             };
-            per_project.insert(name.clone(), collected);
+            per_project.insert(index, collected);
         }
         SelectedFiles::PerProject(per_project)
     } else if has_text_or_line_filter {
@@ -3819,21 +3839,21 @@ async fn resolve_dependency_closure(
         SelectedFiles::None
     };
 
-    let needed = dependencies_to_run_whole(project_runs.iter().filter_map(|p| {
+    let needed = dependencies_to_run_whole(project_runs.iter().enumerate().filter_map(|(index, p)| {
         let name = p.name.as_deref()?;
-        let selects = match selected_files.for_project(Some(name)) {
+        let selects = match selected_files.for_project(index) {
             Some(selected) => p.files.iter().any(|f| selected.contains(f)),
             None => !p.files.is_empty(),
         };
         Some((name, p.dependencies.as_slice(), selects))
     }));
 
-    for run in project_runs.iter_mut() {
+    for (index, run) in project_runs.iter_mut().enumerate() {
         if run.name.as_ref().is_some_and(|n| needed.contains(n)) {
             run.files = std::mem::take(&mut run.all_files);
             run.unfiltered = true;
         } else if !run.dependencies.is_empty() {
-            if let Some(selected) = selected_files.for_project(run.name.as_deref()) {
+            if let Some(selected) = selected_files.for_project(index) {
                 // The collect pass loaded these files: a file the filters leave no test in
                 // would only start workers (once per repetition) that run nothing.
                 let before = run.files.len();
@@ -4285,12 +4305,13 @@ async fn run_jobs_on_worker_slots(
 ) -> (Vec<TestResultEvent>, Vec<String>) {
     type JobOutcome = (usize, Vec<TestResultEvent>, Vec<String>);
     type JobQueue = Mutex<VecDeque<(usize, WorkerJobPayload)>>;
-
-    let slot_count = slots.max(1);
-    let use_persistent_pool = jobs.len() > slot_count;
+    let stride = slots.max(1);
+    // Route `--max-failures` / `-x` runs through one-shot workers so PR #230's
+    // 1-byte stdin failure-decision handshake never collides with persistent NDJSON stdin.
+    let use_persistent_pool = jobs.len() > stride && stop.max_failures.is_none();
 
     let mut indexed_jobs: Vec<(usize, WorkerJobPayload)> = jobs.into_iter().enumerate().collect();
-    if indexed_jobs.len() > 1 && slot_count > 1 {
+    if indexed_jobs.len() > 1 && stride > 1 {
         let prior = load_prior_file_durations(cwd);
         if !prior.is_empty() {
             indexed_jobs.sort_by(|(seq_a, job_a), (seq_b, job_b)| {
@@ -4301,23 +4322,32 @@ async fn run_jobs_on_worker_slots(
         }
     }
 
-    fn take_raw(queue: &JobQueue, parallel_index: usize) -> Option<(usize, WorkerJobPayload)> {
+    fn take_raw(
+        queue: &JobQueue,
+        parallel_index: usize,
+        stride: usize,
+    ) -> Option<(usize, WorkerJobPayload)> {
         let (seq, mut job) = queue.lock().unwrap_or_else(|e| e.into_inner()).pop_front()?;
+        job.worker_index_stride = stride;
         job.parallel_index = parallel_index;
         Some((seq, job))
     }
 
     let queue: Arc<JobQueue> = Arc::new(Mutex::new(indexed_jobs.into_iter().collect()));
     let mut join_handles = Vec::new();
-    for parallel_index in 0..slot_count {
+    // Each slot owns one residue class for the duration of this project.
+    // Worker fixture pools and crash replacements both advance its sequence.
+    let base = next_worker_index.load(Ordering::Relaxed);
+    for parallel_index in 0..stride {
         if stop.is_stopped() {
             break;
         }
         // Each slot's first job is taken here, in slot order: worker indexes follow the slots.
-        let Some((first_seq, mut first_job)) = take_raw(&queue, parallel_index) else {
+        let slot_index = AtomicUsize::new(base + parallel_index);
+        let Some((first_seq, mut first_job)) = take_raw(&queue, parallel_index, stride) else {
             break;
         };
-        first_job.worker_index = next_worker_index.fetch_add(1, Ordering::Relaxed);
+        first_job.worker_index = slot_index.fetch_add(stride, Ordering::Relaxed);
         let (launcher, worker_script, cwd) =
             (launcher.clone(), worker_script.to_path_buf(), cwd.to_path_buf());
         let (queue, next_worker_index, stop) =
@@ -4326,14 +4356,27 @@ async fn run_jobs_on_worker_slots(
         join_handles.push(tokio::spawn(async move {
             let mut outcomes: Vec<JobOutcome> = Vec::new();
             let mut pooled_worker: Option<PersistentWorker> = None;
+            let mut slot_shutdown_errors: Vec<String> = Vec::new();
             let mut next = Some((first_seq, first_job));
             while let Some((seq, mut job)) = next {
                 if stop.is_stopped() {
                     break;
                 }
-                if let Some(ref w) = pooled_worker {
-                    // Preserve Playwright workerIndex for the live worker process.
-                    job.worker_index = w.worker_index;
+                if let Some(existing) = pooled_worker.as_ref() {
+                    if existing.scope_key != worker_scope_key(&job)
+                        || job.repeat_each_index > 0
+                        || !job.resume_attempts.is_empty()
+                    {
+                        if let Some(old) = pooled_worker.take() {
+                            if let Some(err) = old.shutdown(machine_stdout).await {
+                                slot_shutdown_errors.push(err);
+                            }
+                        }
+                        job.worker_index = slot_index.fetch_add(stride, Ordering::Relaxed);
+                    } else {
+                        // Preserve Playwright workerIndex for the live worker process.
+                        job.worker_index = existing.worker_index;
+                    }
                 }
                 let repeat_each_index = job.repeat_each_index;
                 let (mut results, crashes) = run_worker_slot(
@@ -4342,7 +4385,7 @@ async fn run_jobs_on_worker_slots(
                     &cwd,
                     job,
                     machine_stdout,
-                    &next_worker_index,
+                    &slot_index,
                     &stop,
                     live_list.as_deref(),
                     use_persistent_pool,
@@ -4356,19 +4399,22 @@ async fn run_jobs_on_worker_slots(
                 if stop.is_stopped() {
                     break;
                 }
-                next = take_raw(&queue, parallel_index).map(|(next_seq, mut next_job)| {
+                next = take_raw(&queue, parallel_index, stride).map(|(next_seq, mut next_job)| {
                     if pooled_worker.is_none() {
-                        next_job.worker_index = next_worker_index.fetch_add(1, Ordering::Relaxed);
+                        next_job.worker_index = slot_index.fetch_add(stride, Ordering::Relaxed);
                     }
                     (next_seq, next_job)
                 });
             }
-            let mut slot_shutdown_errors: Vec<String> = Vec::new();
             if let Some(worker) = pooled_worker.take() {
                 if let Some(err) = worker.shutdown(machine_stdout).await {
                     slot_shutdown_errors.push(err);
                 }
             }
+            next_worker_index.fetch_max(
+                slot_index.load(Ordering::Relaxed).saturating_sub(stride).saturating_add(1),
+                Ordering::Relaxed,
+            );
             (outcomes, slot_shutdown_errors)
         }));
     }
@@ -4419,6 +4465,7 @@ async fn run_worker_slot(
         if stop.is_stopped() {
             break;
         }
+        job.max_failures = stop.max_failures;
         let mut run = if use_persistent_pool {
             run_on_persistent_worker(
                 launcher,
@@ -4442,7 +4489,16 @@ async fn run_worker_slot(
                 },
             }
         };
+        run.flush_live_result(live_list);
+        crash_msgs.append(&mut run.collection_errors);
         crash_msgs.extend(std::mem::take(&mut run.teardown_errors));
+        if let Some(index) = run.last_worker_index {
+            next_worker_index
+                .fetch_max(index.saturating_add(job.worker_index_stride), Ordering::Relaxed);
+            if let Some(ref mut w) = pooled_worker {
+                w.worker_index = index;
+            }
+        }
         let made_progress = !run.results.is_empty() || run.in_flight.is_some() || !run.done_files.is_empty();
         job.exclude_tests.extend(run.results.iter().map(TestKey::of));
         results.extend(run.results);
@@ -4492,7 +4548,7 @@ async fn run_worker_slot(
                 if job.spec_files.is_empty() || stop.is_stopped() {
                     break;
                 }
-                job.worker_index = next_worker_index.fetch_add(1, Ordering::Relaxed);
+                job.worker_index = next_worker_index.fetch_add(job.worker_index_stride, Ordering::Relaxed);
                 continue;
             }
             // Killed with no test in flight: a hook (a file's last afterAll) blocked the event
@@ -4502,6 +4558,7 @@ async fn run_worker_slot(
             ));
         }
         if stop.is_stopped() {
+            crash_msgs.extend(run.crash);
             // The test the worker was running when the run stopped is not lost: it is reported
             // as interrupted.
             if let Some(begun) = run.in_flight {
@@ -4550,7 +4607,7 @@ async fn run_worker_slot(
         if job.spec_files.is_empty() || stop.is_stopped() {
             break;
         }
-        job.worker_index = next_worker_index.fetch_add(1, Ordering::Relaxed);
+        job.worker_index = next_worker_index.fetch_add(job.worker_index_stride, Ordering::Relaxed);
     }
     (results, crash_msgs)
 }
@@ -4558,6 +4615,9 @@ async fn run_worker_slot(
 /// What one worker process reported before it exited.
 #[derive(Default)]
 struct WorkerRun {
+    pending_live_result: bool,
+    collection_errors: Vec<String>,
+    last_worker_index: Option<usize>,
     results: Vec<TestResultEvent>,
     /// The test that had begun and not finished.
     in_flight: Option<TestBegin>,
@@ -4574,6 +4634,18 @@ struct WorkerRun {
     timed_out: Option<(u64, u64)>,
     /// The attempt (`testInfo.retry`) that was running when the watchdog struck.
     timed_out_retry: usize,
+}
+
+impl WorkerRun {
+    // The last result is provisional while its suite is tearing down.
+    fn flush_live_result(&mut self, reporter: Option<&LiveListReporter>) {
+        if self.pending_live_result {
+            if let (Some(list), Some(last)) = (reporter, self.results.last()) {
+                list.on_result(last);
+            }
+            self.pending_live_result = false;
+        }
+    }
 }
 
 /// Grace above a test's JS timeout before the runner kills a wedged worker: gives a normal async
@@ -4602,10 +4674,34 @@ fn post_body_allowance_ms() -> u64 {
         .unwrap_or(POST_BODY_ALLOWANCE_MS)
 }
 
+#[derive(Deserialize)]
+struct WorkerTestResultPayload {
+    #[serde(default, rename = "awaitFailureDecision")]
+    await_failure_decision: bool,
+    #[serde(flatten)]
+    result: TestResultEvent,
+}
+
 /// Single-pass typed worker stdout event replacing intermediate `serde_json::Value` decoding.
 #[derive(Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum WorkerEvent {
+    WorkerTeardown {
+        #[serde(rename = "timeoutMs", default)]
+        timeout_ms: u64,
+    },
+    WorkerIndex {
+        #[serde(default)]
+        index: usize,
+    },
+    CollectionError {
+        #[serde(default)]
+        message: String,
+    },
+    TestsNotRun {
+        #[serde(default)]
+        count: u64,
+    },
     TestBegin(TestBegin),
     TestTimeout {
         #[serde(rename = "timeoutMs", default)]
@@ -4637,14 +4733,15 @@ enum WorkerEvent {
         #[serde(default)]
         error: String,
     },
-    TestResult(Box<TestResultEvent>),
+    TestResult(Box<WorkerTestResultPayload>),
 }
 
-type WorkerScopeKey = (Option<String>, Option<String>, Option<String>);
+type WorkerScopeKey = (Option<String>, Option<usize>, Option<String>, Option<String>);
 
 fn worker_scope_key(job: &WorkerJobPayload) -> WorkerScopeKey {
     (
         job.config_path.clone(),
+        job.project_index,
         job.project_name.clone(),
         job.matrix_cell.as_ref().map(|m| m.id.clone()),
     )
@@ -4737,7 +4834,9 @@ impl PersistentWorker {
             drop(stdin);
         }
         let grace_ms = teardown_watchdog_grace_ms();
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(grace_ms);
+        let mut deadline = tokio::time::Instant::now() + Duration::from_millis(grace_ms);
+        let mut tearing_down_worker = false;
+        let mut active_timeout_ms: u64 = grace_ms;
         let mut teardown_errors: Vec<String> = Vec::new();
         loop {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -4750,15 +4849,29 @@ impl PersistentWorker {
                         if !prefix.is_empty() {
                             forward_line(machine_stdout, prefix);
                         }
-                        if let Ok(WorkerEvent::WorkerTeardownError { error }) =
-                            serde_json::from_str::<WorkerEvent>(json_str)
-                        {
-                            let msg = if error.trim().is_empty() {
-                                "worker fixture teardown failed".to_string()
-                            } else {
-                                error
-                            };
-                            teardown_errors.push(msg);
+                        match serde_json::from_str::<WorkerEvent>(json_str) {
+                            Ok(WorkerEvent::WorkerTeardown { timeout_ms }) => {
+                                tearing_down_worker = timeout_ms > 0;
+                                if timeout_ms > 0 {
+                                    active_timeout_ms = timeout_ms;
+                                    deadline = tokio::time::Instant::now()
+                                        + Duration::from_millis(
+                                            timeout_ms.saturating_add(SYNC_LOOP_WATCHDOG_GRACE_MS),
+                                        );
+                                }
+                            }
+                            Ok(WorkerEvent::WorkerTeardownError { error }) => {
+                                let msg = if error.trim().is_empty() {
+                                    "worker fixture teardown failed".to_string()
+                                } else {
+                                    error
+                                };
+                                teardown_errors.push(msg);
+                            }
+                            Ok(WorkerEvent::TestsNotRun { count }) if count > 0 => {
+                                eprintln!("{count} did not run");
+                            }
+                            _ => {}
                         }
                     } else {
                         forward_line(machine_stdout, &line);
@@ -4770,15 +4883,29 @@ impl PersistentWorker {
         let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
         let exited = tokio::time::timeout(remaining, self.child.wait()).await;
         let exit_err = match exited {
-            Ok(Ok(status)) if status.success() => None,
+            Ok(Ok(status)) if status.success() => {
+                if tearing_down_worker {
+                    Some(format!(
+                        "Error: worker process exited unexpectedly ({status}) during teardown"
+                    ))
+                } else {
+                    None
+                }
+            }
             Ok(Ok(status)) => Some(format!("worker exited abnormally during teardown ({status})")),
             Ok(Err(e)) => Some(format!("failed waiting for worker teardown: {e}")),
             Err(_) => {
                 let _ = self.child.kill().await;
                 let _ = self.child.wait().await;
-                Some(format!(
-                    "worker teardown timed out after {grace_ms}ms: worker killed"
-                ))
+                if tearing_down_worker {
+                    Some(format!(
+                        "Worker fixture teardown timeout of {active_timeout_ms}ms exceeded."
+                    ))
+                } else {
+                    Some(format!(
+                        "worker teardown timed out after {grace_ms}ms: worker killed"
+                    ))
+                }
             }
         };
         drop(self.untrack.take());
@@ -4814,7 +4941,14 @@ fn should_recycle_persistent_worker(
     had_failure: bool,
     stopped: bool,
 ) -> bool {
-    if stopped || !ok || had_failure || run.timed_out.is_some() || run.crash.is_some() {
+    if stopped
+        || !ok
+        || had_failure
+        || run.timed_out.is_some()
+        || run.crash.is_some()
+        || !run.collection_errors.is_empty()
+        || !run.teardown_errors.is_empty()
+    {
         return true;
     }
     if job.repeat_each_index > 0 || !job.resume_attempts.is_empty() {
@@ -4828,6 +4962,7 @@ fn should_recycle_persistent_worker(
 enum EventStep {
     Continue,
     StopEarly,
+    AwaitFailureDecision,
     JobDone {
         ok: bool,
         had_failure: bool,
@@ -4845,13 +4980,43 @@ fn apply_worker_event(
     active_timeout_ms: &mut u64,
     current_retry: &mut usize,
     watchdog_deadline: &mut Option<tokio::time::Instant>,
+    tearing_down_worker: &mut bool,
     stop: &RunStopState,
     live_list: Option<&LiveListReporter>,
     teardown_grace_ms: u64,
     post_body_ms: u64,
 ) -> EventStep {
     match event {
+        WorkerEvent::WorkerTeardown { timeout_ms } => {
+            *active_timeout_ms = timeout_ms;
+            *tearing_down_worker = timeout_ms > 0;
+            let now = tokio::time::Instant::now();
+            *test_started = Some(now);
+            *watchdog_deadline = (*tearing_down_worker).then(|| {
+                now + std::time::Duration::from_millis(
+                    timeout_ms.saturating_add(SYNC_LOOP_WATCHDOG_GRACE_MS),
+                )
+            });
+            EventStep::Continue
+        }
+        WorkerEvent::WorkerIndex { index } => {
+            run.last_worker_index = Some(run.last_worker_index.unwrap_or(0).max(index));
+            EventStep::Continue
+        }
+        WorkerEvent::CollectionError { message } => {
+            if !message.is_empty() {
+                run.collection_errors.push(message);
+            }
+            EventStep::Continue
+        }
+        WorkerEvent::TestsNotRun { count } => {
+            if count > 0 {
+                eprintln!("{count} did not run");
+            }
+            EventStep::Continue
+        }
         WorkerEvent::TestBegin(begin) => {
+            run.flush_live_result(live_list);
             *active_timeout_ms = begin.timeout_ms.unwrap_or(0);
             run.in_flight = Some(begin);
             *test_started = Some(tokio::time::Instant::now());
@@ -4902,6 +5067,7 @@ fn apply_worker_event(
             EventStep::Continue
         }
         WorkerEvent::FileDone { file } => {
+            run.flush_live_result(live_list);
             run.done_files.push(file);
             EventStep::Continue
         }
@@ -4909,11 +5075,14 @@ fn apply_worker_event(
             ok,
             had_failure,
             error,
-        } => EventStep::JobDone {
-            ok,
-            had_failure,
-            error,
-        },
+        } => {
+            run.flush_live_result(live_list);
+            EventStep::JobDone {
+                ok,
+                had_failure,
+                error,
+            }
+        }
         WorkerEvent::WorkerTeardownError { error } => {
             let msg = if error.trim().is_empty() {
                 "worker fixture teardown failed".to_string()
@@ -4922,8 +5091,12 @@ fn apply_worker_event(
             };
             EventStep::WorkerTeardownError(msg)
         }
-        WorkerEvent::TestResult(boxed_ev) => {
-            let mut ev = *boxed_ev;
+        WorkerEvent::TestResult(boxed_payload) => {
+            let WorkerTestResultPayload {
+                await_failure_decision,
+                result: mut ev,
+            } = *boxed_payload;
+            let needs_reply = job.max_failures.is_some() && await_failure_decision;
             run.in_flight = None;
             *test_started = None;
             *active_timeout_ms = 0;
@@ -4932,16 +5105,18 @@ fn apply_worker_event(
             if ev.diagnosis.is_none() {
                 ev.diagnosis = crate::flake_diagnosis::diagnose(&ev);
             }
-            if let Some(ll) = live_list {
-                ll.on_result(&ev);
-            }
+            run.flush_live_result(live_list);
+            run.pending_live_result = live_list.is_some();
             let failed = ev.status == "failed" && !stop.is_quarantined(&ev);
             run.results.push(ev);
             if failed {
                 stop.record_failure();
-                if stop.is_stopped() {
-                    return EventStep::StopEarly;
-                }
+            }
+            if needs_reply {
+                return EventStep::AwaitFailureDecision;
+            }
+            if failed && stop.is_stopped() {
+                return EventStep::StopEarly;
             }
             EventStep::Continue
         }
@@ -5033,6 +5208,7 @@ async fn run_on_persistent_worker(
     let mut active_timeout_ms: u64 = 0;
     let mut current_retry: usize = 0;
     let mut watchdog_deadline: Option<tokio::time::Instant> = None;
+    let mut tearing_down_worker = false;
 
     loop {
         let notified = stop.notify.notified();
@@ -5070,6 +5246,12 @@ async fn run_on_persistent_worker(
                     .map(|t| t.elapsed().as_millis() as u64)
                     .unwrap_or(active_timeout_ms);
                 worker.kill_and_reap().await;
+                if tearing_down_worker {
+                    run.crash = Some(format!(
+                        "Worker fixture teardown timeout of {active_timeout_ms}ms exceeded."
+                    ));
+                    return run;
+                }
                 run.timed_out = Some((active_timeout_ms, elapsed_ms));
                 run.timed_out_retry = current_retry;
                 return run;
@@ -5080,21 +5262,42 @@ async fn run_on_persistent_worker(
             // Worker closed stdout unexpectedly before emitting `job_done`.
             // Drop stdin immediately and bound `child.wait()` so a hung child cannot stall the runner.
             drop(worker.stdin.take());
-            let status_desc =
+            let (exit_status, status_desc) =
                 match tokio::time::timeout(Duration::from_secs(2), worker.child.wait()).await {
-                    Ok(Ok(s)) => s.to_string(),
-                    Ok(Err(e)) => e.to_string(),
+                    Ok(Ok(s)) => (Some(s), s.to_string()),
+                    Ok(Err(e)) => (None, e.to_string()),
                     Err(_) => {
                         let _ = worker.child.kill().await;
                         match worker.child.wait().await {
-                            Ok(s) => format!("{s} (killed after stdout EOF hang)"),
-                            Err(e) => format!("{e} (killed after stdout EOF hang)"),
+                            Ok(s) => (None, format!("{s} (killed after stdout EOF hang)")),
+                            Err(e) => (None, format!("{e} (killed after stdout EOF hang)")),
                         }
                     }
                 };
             drop(worker.untrack.take());
             if let Some(task) = worker.stderr_task.take() {
                 let _ = tokio::time::timeout(Duration::from_millis(500), task).await;
+            }
+            // process.exit(0) can bypass teardown. Missing `job_done` / `file_done`, not just
+            // the OS status, establishes that the worker did not finish its files cleanly.
+            if exit_status.is_some_and(|s| s.success()) {
+                let message = format!(
+                    "Error: worker process exited unexpectedly ({status_desc}) before completing its files"
+                );
+                if run.in_flight.is_none() {
+                    if let Some(last) = run.results.last_mut() {
+                        if !run.done_files.contains(&last.file) && last.status != "failed" {
+                            last.status = "failed".into();
+                            last.error_message = Some(message.clone());
+                            last.diagnosis = crate::flake_diagnosis::diagnose(last);
+                            if !stop.is_quarantined(last) {
+                                stop.record_failure();
+                            }
+                        }
+                    }
+                }
+                run.crash = Some(message);
+                return run;
             }
             let err_out = worker
                 .stderr_buf
@@ -5123,6 +5326,7 @@ async fn run_on_persistent_worker(
                 &mut active_timeout_ms,
                 &mut current_retry,
                 &mut watchdog_deadline,
+                &mut tearing_down_worker,
                 stop,
                 live_list,
                 teardown_grace_ms,
@@ -5132,7 +5336,7 @@ async fn run_on_persistent_worker(
                 EventStep::WorkerTeardownError(err) => {
                     shutdown_errors.push(err);
                 }
-                EventStep::StopEarly => {
+                EventStep::StopEarly | EventStep::AwaitFailureDecision => {
                     worker.kill_and_reap().await;
                     return run;
                 }
@@ -5187,6 +5391,9 @@ async fn run_single_worker(
     let mut cmd = launcher.command();
     cmd.env("PLAYRIGHT_WORKER_JOB", serde_json::to_string(job)?);
     cmd.arg(worker_script);
+    if job.max_failures.is_some() {
+        cmd.stdin(Stdio::piped());
+    }
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
     // A panic on the way (a closed stdout) must not leave the worker running.
@@ -5226,18 +5433,20 @@ async fn run_single_worker(
     let mut current_retry: usize = 0;
     let mut watchdog_deadline: Option<tokio::time::Instant> = None;
     let mut stopped_early = false;
+    let mut tearing_down_worker = false;
+    let mut finishing_at_limit = false;
 
     loop {
         let notified = stop.notify.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
-        if stop.is_stopped() {
+        if !finishing_at_limit && stop.is_stopped() {
             stopped_early = true;
             break;
         }
         let next_line = tokio::select! {
             biased;
-            _ = notified => {
+            _ = notified, if !finishing_at_limit => {
                 stopped_early = true;
                 break;
             }
@@ -5267,6 +5476,10 @@ async fn run_single_worker(
                 let _ = child.wait().await;
                 drop(untrack_worker.take());
                 let _ = stderr_task.await;
+                if tearing_down_worker || finishing_at_limit {
+                    run.crash = Some(format!("Worker fixture teardown timeout of {active_timeout_ms}ms exceeded."));
+                    return Ok(run);
+                }
                 run.timed_out = Some((active_timeout_ms, elapsed_ms));
                 run.timed_out_retry = current_retry;
                 return Ok(run);
@@ -5289,6 +5502,7 @@ async fn run_single_worker(
                 &mut active_timeout_ms,
                 &mut current_retry,
                 &mut watchdog_deadline,
+                &mut tearing_down_worker,
                 stop,
                 live_list,
                 teardown_grace_ms,
@@ -5301,6 +5515,28 @@ async fn run_single_worker(
                 EventStep::StopEarly => {
                     stopped_early = true;
                     break;
+                }
+                EventStep::AwaitFailureDecision => {
+                    // Let the worker that trips the limit run fixture teardown.
+                    // Other slots still stop immediately via the notification.
+                    finishing_at_limit = stop.is_stopped();
+                    if let Some(stdin) = child.stdin.as_mut() {
+                        if let Err(err) = stdin.write_all(&[u8::from(finishing_at_limit)]).await {
+                            // Keep results already received if the worker died during the handshake.
+                            run.crash = Some(format!(
+                                "worker failure decision could not be sent: {err}"
+                            ));
+                            stopped_early = true;
+                            break;
+                        }
+                    }
+                    if finishing_at_limit {
+                        active_timeout_ms = job.timeout_ms.filter(|&ms| ms > 0).unwrap_or(30_000);
+                        watchdog_deadline = Some(
+                            tokio::time::Instant::now()
+                                + std::time::Duration::from_millis(active_timeout_ms),
+                        );
+                    }
                 }
             }
         } else {
@@ -5321,7 +5557,26 @@ async fn run_single_worker(
     drop(untrack_worker.take());
     let status = status?;
     let err_out = stderr_task.await.unwrap_or_default();
-    if !status.success() {
+    // process.exit(0) can bypass teardown. The completion event, not just
+    // the OS status, establishes that the worker finished the whole file.
+    if status.success() && (tearing_down_worker || (!finishing_at_limit && run.done_files.len() < job.spec_files.len())) {
+        let message = format!("Error: worker process exited unexpectedly ({status}) before completing its files");
+        if run.in_flight.is_none() {
+            // A final afterAll runs after the test result but before file_done.
+            // Correct that result in place so recovery will not rerun the test.
+            if let Some(last) = run.results.last_mut() {
+                if !run.done_files.contains(&last.file) && last.status != "failed" {
+                    last.status = "failed".into();
+                    last.error_message = Some(message.clone());
+                    last.diagnosis = crate::flake_diagnosis::diagnose(last);
+                    if !stop.is_quarantined(last) {
+                        stop.record_failure();
+                    }
+                }
+            }
+        }
+        run.crash = Some(message);
+    } else if !status.success() {
         run.crash = Some(if err_out.trim().is_empty() {
             format!("test worker exited abnormally ({status})")
         } else {
@@ -5916,6 +6171,11 @@ import fs from 'node:fs';
 import path from 'node:path';
 const input = JSON.parse(fs.readFileSync(process.env.PLAYRIGHT_CONFIG_INPUT_FILE, 'utf8'));
 const m = await import(pathToFileURL(input.configPath).href);
+const root = globalThis.__playrightRegistry?.scopeStack?.[0];
+for (const hook of ['beforeAll', 'afterAll', 'beforeEach', 'afterEach']) {{
+  if (root?.[hook + 'Hooks']?.length)
+    throw new Error('Playwright Test did not expect test.' + hook + '() to be called here. Register hooks in a test file, outside configuration imports.');
+}}
 const cfg = {{ ...(m.default ?? m) }};
 const has = (o) => !!o && (o.testMatch !== undefined || o.testIgnore !== undefined);
 cfg.__hasMatchers = has(cfg) || (cfg.projects ?? []).some(has);
@@ -5972,7 +6232,7 @@ if (cfg.__hasMatchers) {{
   candidates.sort();
   try {{
     const matched = {{ '': selectFiles(candidates, null) }};
-    for (const p of cfg.projects ?? []) matched[p.name] = selectFiles(candidates, p);
+    for (const [i, p] of (cfg.projects ?? []).entries()) matched[i] = selectFiles(candidates, p);
     console.log('__PR_MATCH__:' + JSON.stringify({{ candidates, matched }}));
   }} catch (err) {{
     console.log('__PR_MATCH_ERR__:' + JSON.stringify(String(err?.message ?? err)));
@@ -6065,8 +6325,15 @@ async fn load_config_metadata(
         let pkg_index = resolve_index_entrypoint(pkg_dir, false);
         cmd.arg(build_node_register_hooks_import_arg(&pkg_index, None));
     }
+    // The config is imported in a separate process. Hooks registered here
+    // (including by imported helpers) would otherwise disappear silently.
     let script = format!(
         "import {{ pathToFileURL }} from 'node:url'; const m = await import(pathToFileURL({:?}).href); \
+         const root = globalThis.__playrightRegistry?.scopeStack?.[0]; \
+         for (const hook of ['beforeAll', 'afterAll', 'beforeEach', 'afterEach']) {{ \
+           if (root?.[hook + 'Hooks']?.length) \
+             throw new Error('Playwright Test did not expect test.' + hook + '() to be called here. Register hooks in a test file, outside configuration imports.'); \
+         }} \
          const cfg = {{ ...(m.default ?? m) }}; \
          const has = (o) => !!o && (o.testMatch !== undefined || o.testIgnore !== undefined); \
          cfg.__hasMatchers = has(cfg) || (cfg.projects ?? []).some(has); \
@@ -6225,7 +6492,7 @@ const cfg = m.default ?? m;
 const configDir = path.dirname(input.configPath);
 {PROJECT_MATCHER_JS}
 const result = {{ '': selectFiles(input.files, null) }};
-for (const p of cfg.projects ?? []) result[p.name] = selectFiles(input.files, p);
+for (const [i, p] of (cfg.projects ?? []).entries()) result[i] = selectFiles(input.files, p);
 console.log('__PR_MATCH__:' + JSON.stringify(result));
 "#
     );
@@ -6287,7 +6554,7 @@ fn is_spec_file(name: &str) -> bool {
 fn normalize_reporter_name(raw: &str) -> String {
     match raw.to_ascii_lowercase().as_str() {
         // Playwright reporters without an equivalent here fall back to the terminal reporter.
-        "line" | "dot" => "terminal".to_string(),
+        "dot" => "terminal".to_string(),
         other => other.to_string(),
     }
 }
@@ -6473,7 +6740,7 @@ fn choose_reporters(
     // `github` only adds the workflow-command annotations; the terminal list is kept next to
     // it so choosing `github` alone loses none of the human-readable output.
     if let Some(pos) = list.iter().position(|r| r.name == "github") {
-        if !list.iter().any(|r| r.name == "terminal" || r.name == "list") {
+        if !list.iter().any(|r| matches!(r.name.as_str(), "terminal" | "list" | "line")) {
             list.insert(pos, Reporter::simple("terminal"));
         }
     }
@@ -6561,6 +6828,43 @@ fn format_test_title(r: &TestResultEvent, base: &Path) -> String {
         }
     }
     parts.join(" › ") + &r.repeat_suffix()
+}
+
+/// The worker sends the registration line only. For a direct test call the
+/// opening parenthesis gives Playwright's one-based column. Omit ambiguous
+/// columns and avoid reading source files from imported blob reports.
+fn declaration_columns(file: &str, cwd: &Path) -> HashMap<u32, usize> {
+    let Ok(path) = Path::new(file).canonicalize() else { return HashMap::new() };
+    if !path.starts_with(cwd) || !path.is_file() {
+        return HashMap::new();
+    }
+    let Ok(source) = std::fs::read_to_string(path) else { return HashMap::new() };
+    source.lines().enumerate().filter_map(|(i, line)| {
+        let (callee, args) = line.split_once('(')?;
+        if !matches!(callee.trim(), "test" | "test.only" | "test.skip" | "test.fixme")
+            || args.contains("test(")
+        {
+            return None;
+        }
+        Some((i as u32 + 1, callee.encode_utf16().count() + 1))
+    }).collect()
+}
+
+fn format_progress_line(index: usize, total: usize, r: &TestResultEvent, base: &Path, column: Option<usize>) -> String {
+    let mut location = reporter_rel_path(&r.file, base);
+    if r.line > 0 {
+        location.push_str(&format!(":{}", r.line));
+        if let Some(col) = column {
+            location.push_str(&format!(":{col}"));
+        }
+    }
+    let project = if r.project_name.is_empty() || r.project_name == r.engine {
+        String::new()
+    } else {
+        format!("[{}] ", r.project_name)
+    };
+    let title = if r.title_path.is_empty() { r.title.clone() } else { r.title_path.join(" › ") };
+    format!("[{index}/{total}] {project}{location} › {title}{}", r.repeat_suffix())
 }
 
 /// Formats one streaming line for Playwright's `list` reporter as a test finishes.
@@ -6795,10 +7099,20 @@ fn render_report(
                 forward_line(machine_stdout, &line);
             }
         }
-        "list" => {
-            // During `playright test`, per-test lines were streamed live as each test finished.
-            // During `playright merge-reports` (`!streamed_list`), emit them now.
-            if !streamed_list {
+        "list" | "line" => {
+            if reporter.name == "line" {
+                let mut locations = HashMap::new();
+                for (i, r) in results.iter().enumerate() {
+                    let column = if streamed_list && r.line > 0 {
+                        let lines = locations.entry(&r.file).or_insert_with(|| declaration_columns(&r.file, cwd));
+                        lines.get(&r.line).copied()
+                    } else {
+                        None
+                    };
+                    let line = format_progress_line(i + 1, results.len(), r, list_base, column);
+                    forward_line(machine_stdout, &line);
+                }
+            } else if !streamed_list {
                 for (i, r) in results.iter().enumerate() {
                     forward_line(machine_stdout, &format_list_line(i + 1, r, list_base));
                 }
@@ -7223,8 +7537,8 @@ mod tests {
         }
     }
 
-    fn names(projects: &[LoadedProjectMeta]) -> Vec<&str> {
-        projects.iter().map(|p| p.name.as_str()).collect()
+    fn names(projects: &[(usize, LoadedProjectMeta)]) -> Vec<&str> {
+        projects.iter().map(|(_, p)| p.name.as_str()).collect()
     }
 
     #[test]
@@ -7727,6 +8041,8 @@ mod tests {
     #[test]
     fn apply_shard_balances_across_projects_and_defers_dependencies() {
         let mk = |name: &str, deps: &[&str], files: &[&str]| ProjectRun {
+            project_index: None,
+            repeat_each: None,
             name: Some(name.to_string()),
             r#use: None,
             dependencies: deps.iter().map(|s| s.to_string()).collect(),
@@ -7826,8 +8142,8 @@ mod tests {
     fn selected_files_per_project_scopes_dependency_closure() {
         let mut map = HashMap::new();
         // Project "smoke" has a matching file; project "full" has none (filtered out by project grep).
-        map.insert("smoke".to_string(), Some(HashSet::from(["a.spec.ts".to_string()])));
-        map.insert("full".to_string(), Some(HashSet::new()));
+        map.insert(2, Some(HashSet::from(["a.spec.ts".to_string()])));
+        map.insert(3, Some(HashSet::new()));
         let selected = SelectedFiles::PerProject(map);
 
         let projects: Vec<(&str, Vec<String>, Vec<&str>)> = vec![
@@ -7836,8 +8152,8 @@ mod tests {
             ("smoke", vec!["setup-a".to_string()], vec!["a.spec.ts"]),
             ("full", vec!["setup-b".to_string()], vec!["a.spec.ts"]),
         ];
-        let needed = dependencies_to_run_whole(projects.iter().map(|(name, deps, files)| {
-            let selects = match selected.for_project(Some(name)) {
+        let needed = dependencies_to_run_whole(projects.iter().enumerate().map(|(index, (name, deps, files))| {
+            let selects = match selected.for_project(index) {
                 Some(sel) => files.iter().any(|f| sel.contains(*f)),
                 None => !files.is_empty(),
             };
@@ -8057,6 +8373,8 @@ mod tests {
             .cells;
         let runs = vec![
             ProjectRun {
+                project_index: None,
+                repeat_each: None,
                 name: Some("setup".to_string()),
                 r#use: Some(serde_json::json!({ "baseURL": "http://localhost:3000" })),
                 dependencies: Vec::new(),
@@ -8068,6 +8386,8 @@ mod tests {
                 engine_override: None,
             },
             ProjectRun {
+                project_index: None,
+                repeat_each: None,
                 name: Some("app".to_string()),
                 r#use: Some(serde_json::json!({ "baseURL": "http://localhost:3000", "colorScheme": "light" })),
                 dependencies: vec!["setup".to_string()],
@@ -8298,6 +8618,31 @@ mod tests {
             td,
             WorkerEvent::WorkerTeardownError { ref error } if error == "BOOM_WORKER_TEARDOWN"
         ));
+        let wt: WorkerEvent =
+            serde_json::from_str(r#"{"type":"worker_teardown","timeoutMs":2500}"#).unwrap();
+        assert!(matches!(wt, WorkerEvent::WorkerTeardown { timeout_ms: 2500 }));
+        let wi: WorkerEvent =
+            serde_json::from_str(r#"{"type":"worker_index","index":7}"#).unwrap();
+        assert!(matches!(wi, WorkerEvent::WorkerIndex { index: 7 }));
+        let ce: WorkerEvent =
+            serde_json::from_str(r#"{"type":"collection_error","message":"bad fixture"}"#)
+                .unwrap();
+        assert!(matches!(
+            ce,
+            WorkerEvent::CollectionError { ref message } if message == "bad fixture"
+        ));
+        let tnr: WorkerEvent =
+            serde_json::from_str(r#"{"type":"tests_not_run","count":3}"#).unwrap();
+        assert!(matches!(tnr, WorkerEvent::TestsNotRun { count: 3 }));
+        let tr: WorkerEvent = serde_json::from_str(
+            r#"{"type":"test_result","awaitFailureDecision":true,"file":"a.spec.ts","line":1,"title":"t","titlePath":["t"],"projectName":"","engine":"chromium","status":"failed","durationMs":12}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            tr,
+            WorkerEvent::TestResult(ref payload)
+                if payload.await_failure_decision && payload.result.title == "t"
+        ));
 
         let base_job = WorkerJobPayload {
             socket_path: "/tmp/test.sock".to_string(),
@@ -8309,6 +8654,7 @@ mod tests {
             line_filter: None,
             line_filters: HashMap::new(),
             project_name: None,
+            project_index: None,
             project_use: None,
             engine_override: None,
             update_snapshots: false,
@@ -8318,6 +8664,8 @@ mod tests {
             retention_dir: PathBuf::from("/tmp"),
             global_hooks: None,
             worker_index: 0,
+            worker_index_stride: 1,
+            max_failures: None,
             parallel_index: 0,
             exclude_tests: Vec::new(),
             include_tests: Vec::new(),
