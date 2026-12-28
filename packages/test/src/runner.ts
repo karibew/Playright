@@ -155,6 +155,8 @@ export interface RegisteredTest {
   titlePath: string[];
   file: string;
   line: number;
+  column: number;
+  describeLines?: number[];
   skip: boolean;
   skipReason?: string;
   only: boolean;
@@ -618,12 +620,18 @@ function buildTestFn<Fixtures>(
     const modeScope = serialScope
       ? serialScope
       : [...reg.scopeStack].reverse().find((s) => s.mode !== undefined);
+    const loc = callerLocation();
+    const describeLines = reg.scopeStack
+      .map((s) => (s as { line?: number }).line)
+      .filter((n): n is number => typeof n === 'number' && n > 0);
     reg.tests.push({
       id: reg.nextId++,
       title: titleOrCond,
       titlePath: [...scope.titlePath, titleOrCond],
       file: reg.currentFile,
-      line: callerLocation().line,
+      line: loc.line,
+      column: loc.column,
+      ...(describeLines.length > 0 ? { describeLines } : {}),
       skip: !!mode.skip || !!mode.fixme || scopeSkip,
       only: !!mode.only || scopeOnly,
       fixme: !!mode.fixme || scopeFixme,
@@ -670,9 +678,11 @@ function buildTestFn<Fixtures>(
     if (mode.only || dMode.only) {
       reg.hasOnly = true;
     }
+    const descLoc = callerLocation();
     reg.scopeStack.push({
       scopeId: reg.nextScopeId++,
       titlePath: title ? [...parent.titlePath, title] : parent.titlePath,
+      ...({ line: descLoc.line } as Record<string, unknown>),
       useOptions: {},
       beforeEachHooks: [],
       afterEachHooks: [],

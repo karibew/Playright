@@ -1,6 +1,13 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { abortableDelay, isTestAbortedError, PlayRightRpcError, type DaemonSocketClient } from './ipc.ts';
+import {
+  abortableDelay,
+  isPlayRightRpcError,
+  isTestAbortedError,
+  PlayRightRpcError,
+  TimeoutError,
+  type DaemonSocketClient,
+} from './ipc.ts';
 import { instrumentApi } from './apiCall.ts';
 import { getTestIdAttribute } from './selectors.ts';
 import {
@@ -180,7 +187,7 @@ const RETRYABLE_ACTION_CODES = new Set([
 
 function isRetryableActionError(err: unknown): boolean {
   if (isTestAbortedError(err)) return false;
-  return err instanceof PlayRightRpcError && RETRYABLE_ACTION_CODES.has(err.code);
+  return isPlayRightRpcError(err) && RETRYABLE_ACTION_CODES.has(err.code);
 }
 
 /**
@@ -788,7 +795,7 @@ export class LocatorImpl implements Locator {
       | { lastFailedLocator?: string; lastNearMatches?: unknown }
       | null
       | undefined;
-    if (ctx && err instanceof PlayRightRpcError) {
+    if (ctx && isPlayRightRpcError(err)) {
       ctx.lastFailedLocator = this.describe();
       if (err.nearMatches) ctx.lastNearMatches = err.nearMatches;
     }
@@ -1422,7 +1429,10 @@ export class LocatorImpl implements Locator {
       })
       .catch((err) => {
         if (err instanceof PlayRightRpcError && err.code === 'ASSERTION_FAILED') {
-          err.message = `locator.waitFor: Timeout ${timeout}ms exceeded waiting for ${this.describe()} to be ${state}`;
+          const te = new TimeoutError(
+            `locator.waitFor: Timeout ${timeout}ms exceeded waiting for ${this.describe()} to be ${state}`
+          );
+          return this.noteFailure(te);
         }
         return this.noteFailure(err);
       });

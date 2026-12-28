@@ -81,7 +81,41 @@ pub fn impact_map_path_for(cwd: &Path, override_path: Option<&Path>) -> PathBuf 
             return if p.is_absolute() { p } else { cwd.join(p) };
         }
     }
-    cwd.join(".playright").join("impact-map.json")
+    let legacy = cwd.join(".playright").join("impact-map.json");
+    if legacy.exists() {
+        return legacy;
+    }
+    let in_results = cwd.join("test-results").join(".playright").join("impact-map.json");
+    if in_results.exists() {
+        return in_results;
+    }
+    legacy
+}
+
+pub fn impact_map_path_for_output(
+    cwd: &Path,
+    results_dir: &Path,
+    override_path: Option<&Path>,
+) -> PathBuf {
+    if let Some(p) = override_path {
+        return if p.is_absolute() {
+            p.to_path_buf()
+        } else {
+            cwd.join(p)
+        };
+    }
+    if let Ok(raw) = std::env::var("PLAYRIGHT_IMPACT_MAP") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            return if p.is_absolute() { p } else { cwd.join(p) };
+        }
+    }
+    let legacy_dir = cwd.join(".playright");
+    if legacy_dir.exists() {
+        return legacy_dir.join("impact-map.json");
+    }
+    results_dir.join(".playright").join("impact-map.json")
 }
 
 /// Validate `--base <ref>` to prevent git option injection (e.g. `--output=...`).
@@ -205,13 +239,18 @@ fn git_repo_root_best_effort(cwd: &Path) -> Option<PathBuf> {
     Some(fs::canonicalize(&raw).unwrap_or(raw))
 }
 
-/// Passively updates `.playright/impact-map.json` after a test run with observed routes
+/// Passively updates the impact map after a test run with observed routes
 /// and resolved static imports per spec. Errors are non-fatal (best-effort telemetry).
-pub fn record_impact_map(cwd: &Path, override_path: Option<&Path>, results: &[TestResultEvent]) {
+pub fn record_impact_map_in(
+    cwd: &Path,
+    results_dir: &Path,
+    override_path: Option<&Path>,
+    results: &[TestResultEvent],
+) {
     if results.is_empty() {
         return;
     }
-    let map_path = impact_map_path_for(cwd, override_path);
+    let map_path = impact_map_path_for_output(cwd, results_dir, override_path);
     #[cfg(unix)]
     let _lock = match acquire_sibling_lock(&map_path) {
         Ok(g) => g,

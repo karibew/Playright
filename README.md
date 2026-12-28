@@ -209,6 +209,10 @@ All test runs using one daemon share a worker limit. The default is the smaller 
 
 `--workers` still limits each run. A project asks for at most the number of jobs it can run and the daemon limit. If those slots are busy, the runner reports the wait on stderr. Projects queue in arrival order. Exiting or killing a runner frees its slots. Separate runtime directories use separate daemons and budgets. Browser hot tabs and web servers retain their own limits.
 
+### JavaScript worker runtime (`PLAYRIGHT_JS_RUNTIME`)
+
+Test workers automatically prefer **Bun** when available on `PATH` and fall back to **Node.js** (`>= 22.18.0`). Set `PLAYRIGHT_JS_RUNTIME=node` (or `PLAYRIGHT_JS_RUNTIME=bun`, or an explicit binary path) to force a specific runtime. When Bun is selected, `--conditions=...` flags from `NODE_OPTIONS` (such as `NODE_OPTIONS=--conditions=react-server`) are forwarded automatically; when Node.js is selected, full TypeScript syntax (including parameter properties and JSX) is transpiled on demand when native type-stripping is not enough.
+
 ### Sharing a local web server
 
 Use port `0` on a loopback URL for a command that listens on `PORT`. The daemon picks a port per worktree. Runs in the same directory can share the process when the command, effective environment and origin match.

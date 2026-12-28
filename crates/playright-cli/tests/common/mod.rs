@@ -584,7 +584,7 @@ impl RunnerEnv {
     }
 
     pub fn test_reporter_json(&self, args: &[&str]) -> Value {
-        let mut full = vec!["test", "--reporter=json"];
+        let mut full = vec!["test", "--reporter=playright-json"];
         full.extend_from_slice(args);
         let out = self.run(&full);
         Self::parse_json_report(args, &out)

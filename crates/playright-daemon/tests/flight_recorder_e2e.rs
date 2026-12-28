@@ -297,6 +297,9 @@ async fn attempt0_failure_materializes_show_trace_zip_and_capsule_while_passing_
             flight_trace_path: None,
             attempt: Some(0),
             dump_flight_record: None,
+            title: None,
+            failure_message: None,
+            failure_stack: None,
         },
     )
     .await;
@@ -510,6 +513,9 @@ async fn attempt0_failure_materializes_show_trace_zip_and_capsule_while_passing_
             flight_trace_path: None,
             attempt: None,
             dump_flight_record: None,
+            title: None,
+            failure_message: None,
+            failure_stack: None,
         },
     )
     .await;

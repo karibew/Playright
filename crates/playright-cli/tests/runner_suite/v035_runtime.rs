@@ -590,12 +590,12 @@ test('page.viewportSize', async ({ page }) => {
   expect(page.viewportSize()).toEqual({ width: 800, height: 600 });
 });
 
-// No `viewport` in the config: the daemon still emulates its 1280x800 default, so that is the
-// size there is to report (Playwright returns `null` only when emulation is off).
+// No `viewport` in the config: the daemon still emulates its 1280x720 default (matching Playwright),
+// so that is the size there is to report (Playwright returns `null` only when emulation is off).
 test('without a configured viewport, the emulated size', async ({ page }) => {
   await page.goto('/');
-  expect(page.viewportSize()).toEqual({ width: 1280, height: 800 });
-  expect(await page.evaluate(() => [innerWidth, innerHeight])).toEqual([1280, 800]);
+  expect(page.viewportSize()).toEqual({ width: 1280, height: 720 });
+  expect(await page.evaluate(() => [innerWidth, innerHeight])).toEqual([1280, 720]);
 });
 
 test("pages opened later take their opener's viewport", async ({ page, context }) => {

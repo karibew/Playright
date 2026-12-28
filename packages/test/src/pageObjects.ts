@@ -2,7 +2,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { instrumentApi } from './apiCall.ts';
 import { RemoteJSHandleImpl } from './handles.ts';
-import { DaemonSocketClient, raceTestAbort } from './ipc.ts';
+import { DaemonSocketClient, raceTestAbort, TimeoutError } from './ipc.ts';
 import { serializeEvaluateArg } from './serializeArg.ts';
 import { normalizeFnSource, SimpleEventEmitter } from './utils.ts';
 import type {
@@ -397,7 +397,7 @@ export class WorkerImpl implements Worker {
           timeout === 0
             ? null
             : setTimeout(() => {
-                fail(new Error(`worker.waitForEvent('${event}') timed out after ${timeout}ms`));
+                fail(new TimeoutError(`worker.waitForEvent('${event}') timed out after ${timeout}ms`));
               }, timeout);
         this.on(event, handler);
       })

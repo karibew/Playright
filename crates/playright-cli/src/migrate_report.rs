@@ -365,29 +365,110 @@ pub fn analyze_directory(root: &Path) -> anyhow::Result<MigrationReport> {
     })
 }
 
+fn is_playwright_config_filename(name: &str) -> bool {
+    if CONFIG_FILENAMES.contains(&name) {
+        return true;
+    }
+    let Some((stem, ext)) = name.rsplit_once('.') else {
+        return false;
+    };
+    if !matches!(ext, "ts" | "js" | "mjs" | "cjs") {
+        return false;
+    }
+    let Some(prefix) = stem.strip_suffix(".config") else {
+        return false;
+    };
+    prefix == "playwright"
+        || prefix.starts_with("playwright.")
+        || prefix.starts_with("playwright-")
+        || prefix.starts_with("playwright_")
+        || prefix == "playright"
+        || prefix.starts_with("playright.")
+        || prefix.starts_with("playright-")
+        || prefix.starts_with("playright_")
+}
+
+fn collect_config_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut paths: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .filter_map(|e| {
+            let ft = e.file_type().ok()?;
+            if ft.is_symlink() {
+                return None;
+            }
+            Some(e.path())
+        })
+        .collect();
+    paths.sort();
+    for path in paths {
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if path.is_dir() {
+            if SKIPPED_DIRS.contains(&name) {
+                continue;
+            }
+            collect_config_files(&path, out);
+        } else if is_playwright_config_filename(name) {
+            out.push(path);
+        }
+    }
+}
+
 fn discover_files(root: &Path) -> Vec<ScannedFile> {
-    let mut custom_test_dirs = extract_configured_test_dirs(root);
+    let mut config_paths = Vec::new();
+    collect_config_files(root, &mut config_paths);
+    let mut custom_test_dirs = extract_configured_test_dirs(root, &config_paths);
     custom_test_dirs.sort();
     custom_test_dirs.dedup();
+    let restrict_to_test_dirs = !custom_test_dirs.is_empty();
 
     let mut out = Vec::new();
-    walk_dir(root, root, &custom_test_dirs, false, &mut out);
+    walk_dir(
+        root,
+        root,
+        &custom_test_dirs,
+        restrict_to_test_dirs,
+        false,
+        &mut out,
+    );
     out.sort_by(|a, b| a.rel_path.cmp(&b.rel_path));
     out
 }
 
-fn extract_configured_test_dirs(root: &Path) -> Vec<PathBuf> {
+fn extract_configured_test_dirs(root: &Path, config_paths: &[PathBuf]) -> Vec<PathBuf> {
     let mut dirs = Vec::new();
-    for name in CONFIG_FILENAMES {
-        let cfg_path = root.join(name);
-        let Ok(content) = std::fs::read_to_string(&cfg_path) else {
+    for cfg_path in config_paths {
+        let Ok(content) = std::fs::read_to_string(cfg_path) else {
             continue;
         };
+        let cfg_dir = cfg_path.parent().unwrap_or(root);
+        let mut found_in_cfg = false;
         for line in strip_js_comments(&content) {
             if let Some(raw_dir) = extract_quoted_value_after_key(&line, "testDir") {
                 let trimmed = raw_dir.trim().trim_start_matches("./");
-                if !trimmed.is_empty() && trimmed != "." {
-                    dirs.push(root.join(trimmed));
+                let resolved = if trimmed.is_empty() || trimmed == "." {
+                    cfg_dir.to_path_buf()
+                } else {
+                    cfg_dir.join(trimmed)
+                };
+                if let Ok(canon) = std::fs::canonicalize(&resolved) {
+                    dirs.push(canon);
+                } else {
+                    dirs.push(resolved);
+                }
+                found_in_cfg = true;
+            }
+        }
+        if !found_in_cfg {
+            // Config without explicit testDir: only restrict when conventional Playwright dirs exist.
+            for sub in ["e2e", "tests"] {
+                let candidate = cfg_dir.join(sub);
+                if candidate.is_dir() {
+                    dirs.push(std::fs::canonicalize(&candidate).unwrap_or(candidate));
                 }
             }
         }
@@ -412,12 +493,17 @@ fn walk_dir(
     root: &Path,
     dir: &Path,
     custom_test_dirs: &[PathBuf],
+    restrict_to_test_dirs: bool,
     in_test_dir: bool,
     out: &mut Vec<ScannedFile>,
 ) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
+    let dir_is_configured = in_test_dir
+        || custom_test_dirs
+            .iter()
+            .any(|d| d == dir || dir.starts_with(d));
 
     let mut paths: Vec<PathBuf> = entries
         .filter_map(Result::ok)
@@ -439,16 +525,23 @@ fn walk_dir(
             if SKIPPED_DIRS.contains(&name) {
                 continue;
             }
-            let child_is_test_dir = in_test_dir
-                || DEFAULT_TEST_DIR_NAMES.contains(&name)
+            let child_is_test_dir = dir_is_configured
+                || (!restrict_to_test_dirs && DEFAULT_TEST_DIR_NAMES.contains(&name))
                 || custom_test_dirs.iter().any(|d| d == &path);
-            walk_dir(root, &path, custom_test_dirs, child_is_test_dir, out);
+            walk_dir(
+                root,
+                &path,
+                custom_test_dirs,
+                restrict_to_test_dirs,
+                child_is_test_dir,
+                out,
+            );
             continue;
         }
 
         let rel_path = relative_slash_path(root, &path);
 
-        if CONFIG_FILENAMES.contains(&name) {
+        if is_playwright_config_filename(name) {
             out.push(ScannedFile {
                 path,
                 rel_path,
@@ -475,13 +568,13 @@ fn walk_dir(
             continue;
         }
 
-        if is_spec_file(name) {
+        if is_spec_file(name) && (!restrict_to_test_dirs || dir_is_configured) {
             out.push(ScannedFile {
                 path,
                 rel_path,
                 kind: FileKind::Spec,
             });
-        } else if in_test_dir && is_js_ts_file(name) {
+        } else if dir_is_configured && is_js_ts_file(name) {
             out.push(ScannedFile {
                 path,
                 rel_path,

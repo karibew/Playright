@@ -1679,6 +1679,9 @@ async fn handle_http_request(
                 headers: headers_to_telemetry_map(&headers),
                 post_data: post_data_preview(&body),
                 frame_origin: None,
+                request_id: Some(request_id.clone()),
+                frame_id: None,
+                frame_url: None,
             };
             {
                 let mut sink = route_sink.lock().await;
@@ -1782,10 +1785,8 @@ async fn handle_http_request(
                             resource_type: Some(resource_type.clone()),
                             detail: NetworkDetail {
                                 request_headers: req_hdr_map.clone(),
-                                response_headers: BTreeMap::new(),
-                                status_text: None,
                                 post_data: post_preview.clone(),
-                                frame_origin: None,
+                                ..NetworkDetail::default()
                             },
                         },
                     )
@@ -1796,7 +1797,7 @@ async fn handle_http_request(
                         response_headers: resp_hdr_map,
                         status_text: Some(reason.clone()),
                         post_data: post_preview,
-                        frame_origin: None,
+                        ..NetworkDetail::default()
                     };
                     if status >= 400 {
                         let preview = if resp_body.is_empty() {
@@ -1814,6 +1815,23 @@ async fn handle_http_request(
                                 body_preview: preview,
                                 request_id: Some(request_id),
                                 detail: done_detail,
+                            },
+                        )
+                        .await;
+                        emit_telemetry_attributed(
+                            ctx.state,
+                            attr,
+                            TelemetryEventKind::ConsoleError {
+                                message: format!(
+                                    "Failed to load resource: the server responded with a status of {status}"
+                                ),
+                                frame_origin: None,
+                                args: Vec::new(),
+                                location: Some(playright_protocol::ConsoleLocation {
+                                    url: parsed.full_url.clone(),
+                                    line_number: 0,
+                                    column_number: 0,
+                                }),
                             },
                         )
                         .await;
@@ -1869,10 +1887,8 @@ async fn handle_http_request(
                             resource_type: Some(resource_type),
                             detail: NetworkDetail {
                                 request_headers: req_hdr_map.clone(),
-                                response_headers: BTreeMap::new(),
-                                status_text: None,
                                 post_data: post_preview.clone(),
-                                frame_origin: None,
+                                ..NetworkDetail::default()
                             },
                         },
                     )
@@ -1887,10 +1903,8 @@ async fn handle_http_request(
                             request_id: Some(request_id),
                             detail: NetworkDetail {
                                 request_headers: req_hdr_map,
-                                response_headers: BTreeMap::new(),
-                                status_text: None,
                                 post_data: post_preview,
-                                frame_origin: None,
+                                ..NetworkDetail::default()
                             },
                         },
                     )
@@ -1960,10 +1974,8 @@ async fn handle_http_request(
                 resource_type: Some(resource_type),
                 detail: NetworkDetail {
                     request_headers: req_hdr_map.clone(),
-                    response_headers: BTreeMap::new(),
-                    status_text: None,
                     post_data: post_preview.clone(),
-                    frame_origin: None,
+                    ..NetworkDetail::default()
                 },
             },
         )
@@ -1978,10 +1990,8 @@ async fn handle_http_request(
                 request_id: Some(request_id),
                 detail: NetworkDetail {
                     request_headers: req_hdr_map,
-                    response_headers: BTreeMap::new(),
-                    status_text: None,
                     post_data: post_preview,
-                    frame_origin: None,
+                    ..NetworkDetail::default()
                 },
             },
         )
@@ -2016,10 +2026,8 @@ async fn handle_http_request(
             resource_type: Some(resource_type.clone()),
             detail: NetworkDetail {
                 request_headers: req_hdr_map.clone(),
-                response_headers: BTreeMap::new(),
-                status_text: None,
                 post_data: post_preview.clone(),
-                frame_origin: None,
+                ..NetworkDetail::default()
             },
         },
     )
@@ -2065,7 +2073,7 @@ async fn handle_http_request(
                             response_headers: resp_hdr_map,
                             status_text: Some(resp_head.reason.clone()),
                             post_data: post_preview,
-                            frame_origin: None,
+                            ..NetworkDetail::default()
                         },
                     },
                 )
@@ -2104,7 +2112,7 @@ async fn handle_http_request(
                             response_headers: resp_hdr_map,
                             status_text: Some(resp_head.reason.clone()),
                             post_data: post_preview,
-                            frame_origin: None,
+                            ..NetworkDetail::default()
                         },
                     },
                 )
@@ -2180,7 +2188,7 @@ async fn handle_http_request(
                 response_headers: resp_hdr_map,
                 status_text: Some(resp_head.reason.clone()),
                 post_data: post_preview,
-                frame_origin: None,
+                ..NetworkDetail::default()
             };
             if resp_head.status >= 400 {
                 let preview = if resp_body.is_empty() {
@@ -2198,6 +2206,24 @@ async fn handle_http_request(
                         body_preview: preview,
                         request_id: Some(request_id),
                         detail: done_detail,
+                    },
+                )
+                .await;
+                emit_telemetry_attributed(
+                    ctx.state,
+                    attr,
+                    TelemetryEventKind::ConsoleError {
+                        message: format!(
+                            "Failed to load resource: the server responded with a status of {}",
+                            resp_head.status
+                        ),
+                        frame_origin: None,
+                        args: Vec::new(),
+                        location: Some(playright_protocol::ConsoleLocation {
+                            url: parsed.full_url.clone(),
+                            line_number: 0,
+                            column_number: 0,
+                        }),
                     },
                 )
                 .await;
@@ -2263,10 +2289,8 @@ async fn handle_http_request(
                     request_id: Some(request_id),
                     detail: NetworkDetail {
                         request_headers: req_hdr_map,
-                        response_headers: BTreeMap::new(),
-                        status_text: None,
                         post_data: post_preview,
-                        frame_origin: None,
+                        ..NetworkDetail::default()
                     },
                 },
             )

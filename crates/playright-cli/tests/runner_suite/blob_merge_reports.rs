@@ -50,20 +50,21 @@ fn test_blob_reporter_writes_shard_aware_zips_and_merges_into_all_reporters() {
     let sock_path = env.runtime_dir.join("playrightd.sock");
     let _ = std::fs::remove_file(&sock_path);
 
-    // 1. JSON via --reporter=json
+    // 1. Playwright-compatible JSON via --reporter=json
     let out = env.run(&["merge-reports", "--reporter=json", "blob-report"]);
     assert!(out.status.success(), "{}", RunnerEnv::text(&out));
     assert!(!sock_path.exists(), "merge-reports must not start playrightd");
     let report: Value = serde_json::from_slice(&out.stdout)
         .unwrap_or_else(|e| panic!("invalid JSON: {e}\n{}", RunnerEnv::text(&out)));
-    assert_eq!(report["stats"]["passed"], 5);
-    assert_eq!(report["stats"]["failed"], 0);
+    assert_eq!(report["stats"]["expected"], 5);
+    assert_eq!(report["stats"]["unexpected"], 0);
     assert_eq!(report["stats"]["skipped"], 0);
-    let titles: BTreeSet<String> = report["tests"]
+    let titles: BTreeSet<String> = report["suites"]
         .as_array()
         .unwrap()
         .iter()
-        .map(|t| t["title"].as_str().unwrap().to_string())
+        .flat_map(|s| s["specs"].as_array().into_iter().flatten())
+        .map(|spec| spec["title"].as_str().unwrap().to_string())
         .collect();
     let expected: BTreeSet<String> = ["test a", "test b", "test c", "test d", "test e"]
         .into_iter()
@@ -71,7 +72,7 @@ fn test_blob_reporter_writes_shard_aware_zips_and_merges_into_all_reporters() {
         .collect();
     assert_eq!(titles, expected);
 
-    // 2. JSON via global --json flag
+    // 2. PlayRight JSON via global --json flag
     let out = env.run(&["merge-reports", "--json", "blob-report"]);
     assert!(out.status.success(), "{}", RunnerEnv::text(&out));
     let report2: Value = serde_json::from_slice(&out.stdout).unwrap();
@@ -256,7 +257,8 @@ fn test_merge_reports_with_config_and_error_cases() {
     let merged_json_path = env.project_dir.join("merged/report.json");
     assert!(merged_json_path.exists(), "expected merged/report.json");
     let parsed: Value = serde_json::from_str(&std::fs::read_to_string(&merged_json_path).unwrap()).unwrap();
-    assert_eq!(parsed["stats"]["passed"], 1);
+    assert_eq!(parsed["stats"]["expected"], 1);
+    assert!(parsed["suites"].is_array(), "expected Playwright JSON suites array");
 
     // Missing directory -> non-zero exit.
     let missing = env.run(&["merge-reports", "does-not-exist"]);

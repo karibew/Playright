@@ -2045,6 +2045,8 @@ pub struct FlightFailureSummary {
     pub error_code: String,
     pub message: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stack: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub actual: Option<String>,
@@ -3142,6 +3144,12 @@ pub fn materialize_flight_record(
         }
     }
 
+    let sanitized_stack = opts
+        .failure_stack
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .map(|s| truncate_utf8(&redact_flight_secrets(s), MAX_ERROR_TEXT_BYTES));
+
     let failure = actions
         .iter()
         .rev()
@@ -3153,6 +3161,7 @@ pub fn materialize_flight_record(
                 locator: a.locator.clone(),
                 error_code: err.code.clone(),
                 message: err.message.clone(),
+                stack: sanitized_stack.clone(),
                 expected: err.expected.clone(),
                 actual: err.actual.clone(),
                 near_matches: err.near_matches.clone(),
@@ -3168,6 +3177,7 @@ pub fn materialize_flight_record(
                     locator: actions.last().and_then(|a| a.locator.clone()),
                     error_code: "TEST_FAILURE".to_string(),
                     message: truncate_utf8(&redact_flight_secrets(msg), MAX_ERROR_TEXT_BYTES),
+                    stack: sanitized_stack.clone(),
                     expected: None,
                     actual: None,
                     near_matches: Vec::new(),
@@ -3181,6 +3191,7 @@ pub fn materialize_flight_record(
                     locator: None,
                     error_code: "UNCAUGHT_PAGE_ERROR".to_string(),
                     message: c.text.clone(),
+                    stack: sanitized_stack.clone(),
                     expected: None,
                     actual: None,
                     near_matches: Vec::new(),
@@ -3483,10 +3494,8 @@ mod tests {
             resource_type: Some("fetch".to_string()),
             detail: NetworkDetail {
                 request_headers: req_headers,
-                response_headers: BTreeMap::new(),
-                status_text: None,
                 post_data: Some(format!("user=alice&password={raw_pw}")),
-                frame_origin: None,
+                ..NetworkDetail::default()
             },
         });
         handle.record_telemetry(&TelemetryEventKind::HttpFailure {
@@ -3496,11 +3505,9 @@ mod tests {
             body_preview: Some(format!("{{\"jwt\":\"{raw_jwt}\"}}")),
             request_id: Some("r-42".to_string()),
             detail: NetworkDetail {
-                request_headers: BTreeMap::new(),
                 response_headers: res_headers,
                 status_text: Some("Unauthorized".to_string()),
-                post_data: None,
-                frame_origin: None,
+                ..NetworkDetail::default()
             },
         });
 

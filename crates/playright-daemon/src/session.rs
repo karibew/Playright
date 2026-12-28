@@ -700,6 +700,29 @@ impl DaemonState {
         }
     }
 
+    pub async fn browser_version_for(&self, kind: EngineKind) -> Option<String> {
+        match kind {
+            EngineKind::Chromium => self
+                .chromium_engine
+                .read()
+                .await
+                .as_ref()
+                .and_then(|e| e.browser_version()),
+            EngineKind::WebKit => self
+                .webkit_engine
+                .read()
+                .await
+                .as_ref()
+                .and_then(|e| e.browser_version()),
+            EngineKind::IosSafari => self
+                .ios_safari_engine
+                .read()
+                .await
+                .as_ref()
+                .and_then(|e| e.browser_version()),
+        }
+    }
+
     /// The engine together with the epoch it belongs to, read under the same engine lock:
     /// the epoch only changes while that lock is held for writing, so another worker's
     /// restart can no longer slip between the two reads.

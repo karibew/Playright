@@ -1308,7 +1308,7 @@ struct WorkerJobPayload {
     #[serde(skip_serializing_if = "Option::is_none")]
     grep_invert: Option<String>,
     line_filter: Option<u32>,
-    line_filters: HashMap<String, u32>,
+    line_filters: HashMap<String, Vec<u32>>,
     project_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     project_index: Option<usize>,
@@ -1449,6 +1449,39 @@ struct JsLauncher {
     extra_env: HashMap<String, String>,
 }
 
+fn extract_node_options_conditions(extra_env: &HashMap<String, String>) -> Vec<String> {
+    let mut combined = String::new();
+    if let Ok(v) = std::env::var("NODE_OPTIONS") {
+        combined.push_str(&v);
+        combined.push(' ');
+    }
+    if let Some(v) = extra_env.get("NODE_OPTIONS") {
+        combined.push_str(v);
+    }
+    let tokens: Vec<&str> = combined.split_whitespace().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < tokens.len() {
+        let tok = tokens[i];
+        if let Some(val) = tok
+            .strip_prefix("--conditions=")
+            .or_else(|| tok.strip_prefix("-C="))
+        {
+            if !val.is_empty() && !out.iter().any(|c| c == val) {
+                out.push(val.to_string());
+            }
+        } else if (tok == "--conditions" || tok == "-C") && i + 1 < tokens.len() {
+            let val = tokens[i + 1];
+            if !val.is_empty() && !out.iter().any(|c| c == val) {
+                out.push(val.to_string());
+            }
+            i += 1;
+        }
+        i += 1;
+    }
+    out
+}
+
 impl JsLauncher {
     fn command(&self) -> TokioCommand {
         let mut cmd = TokioCommand::new(&self.runtime_bin);
@@ -1456,6 +1489,9 @@ impl JsLauncher {
         cmd.envs(&self.extra_env);
         if self.is_bun {
             cmd.arg("--no-install");
+            for cond in extract_node_options_conditions(&self.extra_env) {
+                cmd.arg(format!("--conditions={cond}"));
+            }
             if let Some(preload) = bun_preload_path(&self.node_modules_root) {
                 cmd.arg("--preload").arg(preload);
             }
@@ -2373,7 +2409,7 @@ pub async fn run_test_command(paths: &RuntimePaths, mut opts: TestCmdOpts) -> an
     }
 
     let reporters = if opts.json {
-        vec![Reporter::simple("json")]
+        vec![Reporter::simple("playright-json")]
     } else {
         choose_reporters(
             opts.reporter.as_deref(),
@@ -2976,7 +3012,9 @@ pub async fn run_test_command(paths: &RuntimePaths, mut opts: TestCmdOpts) -> an
 
         let collected_units = if !parallel_candidates.is_empty() {
             let single_line = if line_filters.len() == 1 && parallel_candidates.len() == 1 {
-                line_filters.get(&parallel_candidates[0]).copied()
+                line_filters
+                    .get(&parallel_candidates[0])
+                    .and_then(|v| (v.len() == 1).then(|| v[0]))
             } else {
                 None
             };
@@ -3016,7 +3054,9 @@ pub async fn run_test_command(paths: &RuntimePaths, mut opts: TestCmdOpts) -> an
             for repeat_each_index in 0..repeat_each {
                 for unit in &units {
                     let single_line = if line_filters.len() == 1 {
-                        line_filters.get(&unit.file).copied()
+                        line_filters
+                            .get(&unit.file)
+                            .and_then(|v| (v.len() == 1).then(|| v[0]))
                     } else {
                         None
                     };
@@ -3057,7 +3097,9 @@ pub async fn run_test_command(paths: &RuntimePaths, mut opts: TestCmdOpts) -> an
             for repeat_each_index in 0..repeat_each {
                 for chunk in chunks.iter().filter(|c| !c.is_empty()) {
                     let single_line = if line_filters.len() == 1 && chunk.len() == 1 {
-                        line_filters.get(&chunk[0]).copied()
+                        line_filters
+                            .get(&chunk[0])
+                            .and_then(|v| (v.len() == 1).then(|| v[0]))
                     } else {
                         None
                     };
@@ -3190,8 +3232,8 @@ pub async fn run_test_command(paths: &RuntimePaths, mut opts: TestCmdOpts) -> an
         &all_results,
         &matrix_cells_by_project,
     );
-    crate::flakes_cmd::record_run_history(&cwd, &all_results);
-    crate::impact::record_impact_map(&cwd, opts.impact_map.as_deref(), &all_results);
+    crate::flakes_cmd::record_run_history_in(&cwd, &results_dir, &all_results);
+    crate::impact::record_impact_map_in(&cwd, &results_dir, opts.impact_map.as_deref(), &all_results);
 
     for reporter_kind in &reporters {
         render_report(
@@ -3336,7 +3378,7 @@ pub async fn run_merge_reports_command(
     };
 
     let reporters = if opts.json {
-        vec![Reporter::simple("json")]
+        vec![Reporter::simple("playright-json")]
     } else {
         choose_reporters(
             opts.reporter.as_deref(),
@@ -3395,13 +3437,81 @@ fn build_node_path_env(node_modules_root: &Path) -> std::ffi::OsString {
 /// TypeScript imports, this gives user modules what that transpiled CommonJS had:
 /// `__dirname` / `__filename` (global getters answering for the calling module) and JSON
 /// imports without `with { type: 'json' }`.
-const NODE_REGISTER_HOOKS: &str = r#"import { registerHooks } from 'node:module';
+const NODE_REGISTER_HOOKS: &str = r#"import { registerHooks, stripTypeScriptTypes, createRequire } from 'node:module';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 const TARGET_URL = pathToFileURL(__PR_INDEX_JSON__).href;
 const TSCONFIG_PATH = __PR_TSCONFIG_JSON__;
 const PR_SPECS = new Set(['@crewkit/playright', '@crewkit/playright/test', '@playright/test', '@playright/test/test', '@playwright/test', '@playwright/test/test']);
+function desugarTsFallback(src) {
+  // Desugar TypeScript constructor parameter properties (`constructor(public readonly x: T)`)
+  // for runtimes (e.g. Node 26+) where `stripTypeScriptTypes` only supports `mode: 'strip'`.
+  let out = src.replace(
+    /constructor\s*\(([^)]*)\)\s*\{/g,
+    (match, params) => {
+      const paramProps = [];
+      const cleaned = params
+        .split(',')
+        .map((part) => {
+          const m = part.match(/^(\s*)(?:(?:public|private|protected|override|readonly)\s+)+([A-Za-z_$][\w$]*)([\s\S]*)$/);
+          if (!m) return part;
+          paramProps.push(m[2]);
+          return m[1] + m[2] + m[3];
+        })
+        .join(',');
+      if (paramProps.length === 0) return match;
+      const assigns = paramProps.map((n) => `this.${n} = ${n};`).join(' ');
+      return `constructor(${cleaned}) { /*__PR_ASSIGN__:${assigns}*/`;
+    }
+  );
+  // Place parameter property assignments after `super(...)` when present, else at start of body.
+  out = out.replace(
+    /\/\*__PR_ASSIGN__:([^*]*)\*\/([\s\S]*?)(super\s*\([^)]*\)\s*;?)/g,
+    '$2$3 $1'
+  );
+  out = out.replace(/\/\*__PR_ASSIGN__:([^*]*)\*\//g, '$1');
+  return stripTypeScriptTypes(out, { mode: 'strip' });
+}
+let cachedTsTranspiler = undefined;
+function getProjectTsTranspiler(filePath) {
+  if (cachedTsTranspiler !== undefined) return cachedTsTranspiler;
+  for (const base of [filePath, path.join(process.cwd(), 'package.json')]) {
+    try {
+      const req = createRequire(base);
+      const ts = req('typescript');
+      if (ts && typeof ts.transpileModule === 'function') {
+        cachedTsTranspiler = (code, fp) => ts.transpileModule(code, {
+          fileName: fp,
+          compilerOptions: {
+            target: ts.ScriptTarget?.ES2022 ?? 9,
+            module: ts.ModuleKind?.ESNext ?? 99,
+            jsx: fp.endsWith('.tsx') ? (ts.JsxEmit?.ReactJSX ?? 4) : (ts.JsxEmit?.Preserve ?? 1),
+            sourceMap: false,
+            inlineSourceMap: false,
+          },
+        }).outputText;
+        return cachedTsTranspiler;
+      }
+    } catch {}
+  }
+  cachedTsTranspiler = null;
+  return null;
+}
+function transformFullTypeScript(source, filePath) {
+  try {
+    return stripTypeScriptTypes(source, { mode: 'transform', sourceUrl: filePath });
+  } catch (err) {
+    if (err && err.code !== 'ERR_INVALID_ARG_VALUE') {
+      // Fall through to project transpiler or desugarer if Node's transform rejected JSX/etc.
+    }
+  }
+  const tsTranspile = getProjectTsTranspiler(filePath);
+  if (tsTranspile) {
+    return tsTranspile(source, filePath);
+  }
+  return desugarTsFallback(source);
+}
 function stripJsonc(text) {
   let out = '';
   let i = 0;
@@ -3616,6 +3726,29 @@ registerHooks({
       }
       throw err;
     }
+  },
+  load(url, ctx, next) {
+    if (url.startsWith('file:')) {
+      const pathname = new URL(url).pathname;
+      if (/\.(?:ts|tsx|mts|cts)$/.test(pathname)) {
+        const filePath = fileURLToPath(url);
+        const raw = fs.readFileSync(filePath, 'utf8');
+        const format = pathname.endsWith('.cts') ? 'commonjs' : 'module';
+        if (pathname.endsWith('.tsx')) {
+          return { format, source: transformFullTypeScript(raw, filePath), shortCircuit: true };
+        }
+        try {
+          const stripped = stripTypeScriptTypes(raw, { mode: 'strip', sourceUrl: filePath });
+          return { format, source: stripped, shortCircuit: true };
+        } catch (err) {
+          if (err && err.code === 'ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX') {
+            return { format, source: transformFullTypeScript(raw, filePath), shortCircuit: true };
+          }
+          throw err;
+        }
+      }
+    }
+    return next(url, ctx);
   }
 });"#;
 
@@ -6380,19 +6513,21 @@ fn split_spec_target_line(raw: &str) -> (&str, Option<u32>) {
     (raw, None)
 }
 
+type LineFilterMap = HashMap<String, Vec<u32>>;
+
 fn discover_specs(
     cwd: &Path,
     config_dir: &Path,
     targets: &[String],
     config_test_dir: Option<&str>,
     any_source_file: bool,
-) -> anyhow::Result<(Vec<PathBuf>, HashMap<String, u32>)> {
+) -> anyhow::Result<(Vec<PathBuf>, LineFilterMap)> {
     let mut files = Vec::new();
-    let mut line_filters: HashMap<String, u32> = HashMap::new();
+    let mut line_filters: HashMap<String, Vec<u32>> = HashMap::new();
     let mut seen = HashSet::new();
 
-    if targets.is_empty() {
-        let base_dir = if let Some(td) = config_test_dir {
+    let default_base_dir = || {
+        if let Some(td) = config_test_dir {
             let td_path = Path::new(td);
             if td_path.is_absolute() {
                 td_path.to_path_buf()
@@ -6409,9 +6544,21 @@ fn discover_specs(
             cwd.join("e2e")
         } else {
             config_dir.to_path_buf()
-        };
+        }
+    };
+
+    let push_line = |map: &mut HashMap<String, Vec<u32>>, canon: &Path, ln: u32| {
+        let entry = map.entry(canon.to_string_lossy().to_string()).or_default();
+        if !entry.contains(&ln) {
+            entry.push(ln);
+        }
+    };
+
+    if targets.is_empty() {
+        let base_dir = default_base_dir();
         walk_specs(&base_dir, &mut files, &mut seen, any_source_file);
     } else {
+        let mut all_discovered: Option<Vec<PathBuf>> = None;
         for raw in targets {
             let (path_str, line_opt) = split_spec_target_line(raw);
             let p = PathBuf::from(path_str);
@@ -6421,13 +6568,47 @@ fn discover_specs(
             } else if abs.exists() {
                 let canon = abs.canonicalize().unwrap_or(abs);
                 if let Some(ln) = line_opt {
-                    line_filters.insert(canon.to_string_lossy().to_string(), ln);
+                    push_line(&mut line_filters, &canon, ln);
                 }
                 if seen.insert(canon.clone()) {
                     files.push(canon);
                 }
             } else {
-                anyhow::bail!("test target not found: {}", abs.display());
+                // Playwright-compatible substring / regex matching against discovered specs
+                // (e.g. `playright test gaps` or `playright test gaps:2`).
+                let candidates = all_discovered.get_or_insert_with(|| {
+                    let mut all = Vec::new();
+                    let mut s = HashSet::new();
+                    walk_specs(&default_base_dir(), &mut all, &mut s, any_source_file);
+                    all.sort();
+                    all
+                });
+                let glob = playright_engine::shared::GlobMatcher::new(path_str).ok();
+                let needle_lower = path_str.replace('\\', "/").to_ascii_lowercase();
+                let mut matched_any = false;
+                for cand in candidates.iter() {
+                    let rel = cand
+                        .strip_prefix(cwd)
+                        .or_else(|_| cand.strip_prefix(config_dir))
+                        .unwrap_or(cand)
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    let hit = rel.to_ascii_lowercase().contains(&needle_lower)
+                        || glob.as_ref().is_some_and(|g| g.is_match(&rel));
+                    if hit {
+                        matched_any = true;
+                        let canon = cand.canonicalize().unwrap_or_else(|_| cand.clone());
+                        if let Some(ln) = line_opt {
+                            push_line(&mut line_filters, &canon, ln);
+                        }
+                        if seen.insert(canon.clone()) {
+                            files.push(canon);
+                        }
+                    }
+                }
+                if !matched_any {
+                    anyhow::bail!("test target not found: {}", raw);
+                }
             }
         }
     }
@@ -6585,7 +6766,7 @@ impl Reporter {
     /// The variable naming a machine reporter's output file; `None` for the other reporters.
     fn output_env_var(name: &str) -> Option<&'static str> {
         match name {
-            "json" => Some("PLAYWRIGHT_JSON_OUTPUT_NAME"),
+            "json" | "playright-json" => Some("PLAYWRIGHT_JSON_OUTPUT_NAME"),
             "junit" => Some("PLAYWRIGHT_JUNIT_OUTPUT_NAME"),
             _ => None,
         }
@@ -6723,6 +6904,13 @@ fn choose_reporters(
                     .output_file
                     .map(|f| config_dir.join(f))
                     .or_else(|| env(var).filter(|f| !f.is_empty()).map(|f| cwd.join(f)))
+                    .or_else(|| {
+                        (name == "json" || name == "playright-json")
+                            .then(|| env("PLAYWRIGHT_JSON_OUTPUT_FILE"))
+                            .flatten()
+                            .filter(|f| !f.is_empty())
+                            .map(|f| cwd.join(f))
+                    })
             });
             (file, None, None)
         };
@@ -7143,14 +7331,26 @@ fn render_report(
                             forward_line(machine_stdout, &format!("        {line}"));
                         }
                     }
+                    let msg_has_expected = r
+                        .error_message
+                        .as_deref()
+                        .is_some_and(|m| m.contains("Expected:") || m.contains("Expected "));
+                    let msg_has_received = r
+                        .error_message
+                        .as_deref()
+                        .is_some_and(|m| m.contains("Received:") || m.contains("Received "));
                     if let Some(ref loc) = r.locator {
                         forward_line(machine_stdout, &format!("        Locator:  {loc}"));
                     }
-                    if let Some(ref exp) = r.expected {
-                        forward_line(machine_stdout, &format!("        Expected: {exp}"));
+                    if !msg_has_expected {
+                        if let Some(ref exp) = r.expected {
+                            forward_line(machine_stdout, &format!("        Expected: {exp}"));
+                        }
                     }
-                    if let Some(ref act) = r.actual {
-                        forward_line(machine_stdout, &format!("        Received: {act}"));
+                    if !msg_has_received {
+                        if let Some(ref act) = r.actual {
+                            forward_line(machine_stdout, &format!("        Received: {act}"));
+                        }
                     }
                     if let Some(near) = r.near_matches.as_ref().filter(|n| !n.is_empty()) {
                         let listed: Vec<String> = near
@@ -7180,7 +7380,9 @@ fn render_report(
                         forward_line(machine_stdout, &format!("        frame: {som}"));
                     }
                     if let Some(ref diag) = r.diagnosis {
-                        forward_line(machine_stdout, &format!("        {}", diag.compact_line()));
+                        if diag.category != crate::flake_diagnosis::FlakeCategory::Unknown {
+                            forward_line(machine_stdout, &format!("        {}", diag.compact_line()));
+                        }
                     }
                 }
             }
@@ -7220,8 +7422,19 @@ fn render_report(
             }
         }
         "json" => {
-            // Keep `stats` first so JSON starts with `{\n  "stats"` (preserving compatibility
-            // with consumers scanning stdout for the report header).
+            let body = build_playwright_json_report(
+                results,
+                elapsed_ms,
+                total_rss_mb,
+                list_base,
+                cwd,
+                metadata,
+            )?;
+            let _ = std::fs::create_dir_all(results_dir);
+            save_report("results.json", body.as_bytes());
+            emit_machine_report(reporter, &body)?;
+        }
+        "playright-json" => {
             #[derive(Serialize)]
             #[serde(rename_all = "camelCase")]
             struct JsonReportStats {
@@ -7395,11 +7608,13 @@ fn render_report(
                         }
                     }
                     if let Some(ref diag) = r.diagnosis {
-                        println!("\n  {}", diag.compact_line());
-                        for ev_line in &diag.evidence {
-                            println!("    - {ev_line}");
+                        if diag.category != crate::flake_diagnosis::FlakeCategory::Unknown {
+                            println!("\n  {}", diag.compact_line());
+                            for ev_line in &diag.evidence {
+                                println!("    - {ev_line}");
+                            }
+                            println!("    Suggestion: {}", diag.suggestion);
                         }
-                        println!("    Suggestion: {}", diag.suggestion);
                     }
                     println!("\n  Re-run single test:\n    playright test {}:{}\n", r.file, r.line);
                 }
@@ -7471,10 +7686,14 @@ fn render_report(
                         println!("        frame: {som}");
                     }
                     if let Some(ref diag) = r.diagnosis {
-                        println!("        {}", diag.compact_line());
+                        if diag.category != crate::flake_diagnosis::FlakeCategory::Unknown {
+                            println!("        {}", diag.compact_line());
+                        }
                     }
                 } else if let Some(ref diag) = r.diagnosis {
-                    println!("        {}", diag.compact_line());
+                    if diag.category != crate::flake_diagnosis::FlakeCategory::Unknown {
+                        println!("        {}", diag.compact_line());
+                    }
                 }
             }
             let ram_note = total_rss_mb
@@ -7488,6 +7707,318 @@ fn render_report(
     }
 
     Ok(())
+}
+
+/// Builds a Playwright-compatible JSON report (`{ config, suites, errors, stats }`).
+fn build_playwright_json_report(
+    results: &[TestResultEvent],
+    elapsed_ms: u64,
+    total_rss_mb: Option<f64>,
+    list_base: &Path,
+    cwd: &Path,
+    metadata: &serde_json::Map<String, serde_json::Value>,
+) -> anyhow::Result<String> {
+    use std::collections::BTreeMap;
+
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct PwJsonAttachment<'a> {
+        name: &'a str,
+        content_type: &'a str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        path: Option<&'a str>,
+    }
+
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct PwJsonError {
+        message: String,
+    }
+
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct PwJsonTestResult<'a> {
+        worker_index: usize,
+        parallel_index: usize,
+        status: String,
+        duration: u64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        error: Option<PwJsonError>,
+        errors: Vec<PwJsonError>,
+        stdout: Vec<serde_json::Value>,
+        stderr: Vec<serde_json::Value>,
+        retry: usize,
+        start_time: String,
+        attachments: Vec<PwJsonAttachment<'a>>,
+    }
+
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct PwJsonTest<'a> {
+        timeout: u64,
+        annotations: Vec<serde_json::Value>,
+        expected_status: &'static str,
+        project_id: String,
+        project_name: String,
+        results: Vec<PwJsonTestResult<'a>>,
+        status: &'static str,
+    }
+
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct PwJsonSpec<'a> {
+        title: String,
+        ok: bool,
+        tags: Vec<String>,
+        tests: Vec<PwJsonTest<'a>>,
+        id: String,
+        file: String,
+        line: u32,
+        column: u32,
+    }
+
+    #[derive(Serialize)]
+    #[serde(rename_all = "camelCase")]
+    struct PwJsonSuite<'a> {
+        title: String,
+        file: String,
+        column: u32,
+        line: u32,
+        specs: Vec<PwJsonSpec<'a>>,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        suites: Vec<PwJsonSuite<'a>>,
+    }
+
+    fn insert_into_suite<'a>(
+        suite: &mut PwJsonSuite<'a>,
+        describe_path: &[String],
+        spec: PwJsonSpec<'a>,
+    ) {
+        if describe_path.is_empty() {
+            suite.specs.push(spec);
+            return;
+        }
+        let head = &describe_path[0];
+        if let Some(child) = suite.suites.iter_mut().find(|s| s.title == *head) {
+            insert_into_suite(child, &describe_path[1..], spec);
+        } else {
+            let mut child = PwJsonSuite {
+                title: head.clone(),
+                file: suite.file.clone(),
+                column: 0,
+                line: 0,
+                specs: Vec::new(),
+                suites: Vec::new(),
+            };
+            insert_into_suite(&mut child, &describe_path[1..], spec);
+            suite.suites.push(child);
+        }
+    }
+
+    fn stable_hex_id(input: &str) -> String {
+        // Deterministic 16-hex-char FNV-1a 64-bit digest.
+        let mut h: u64 = 0xcbf29ce484222325;
+        for b in input.as_bytes() {
+            h ^= u64::from(*b);
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        format!("{h:016x}")
+    }
+
+    fn normalize_result_status(r: &TestResultEvent) -> String {
+        if r.status == "failed" {
+            if let Some(ref msg) = r.error_message {
+                if msg.starts_with("Test timeout of ")
+                    || msg.starts_with("\"beforeAll\" hook timeout of ")
+                    || msg.starts_with("\"afterAll\" hook timeout of ")
+                    || msg.starts_with("\"beforeEach\" hook timeout of ")
+                    || msg.starts_with("\"afterEach\" hook timeout of ")
+                {
+                    return "timedOut".to_string();
+                }
+            }
+        }
+        r.status.clone()
+    }
+
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let start_secs = now_ms.saturating_sub(elapsed_ms) / 1000;
+    let start_iso = format_unix_secs_iso8601(start_secs);
+
+    let mut file_order: Vec<String> = Vec::new();
+    let mut file_suites: BTreeMap<String, PwJsonSuite<'_>> = BTreeMap::new();
+    let mut expected_count = 0usize;
+    let mut skipped_count = 0usize;
+    let mut unexpected_count = 0usize;
+    let mut flaky_count = 0usize;
+
+    for r in results {
+        let rel_file = Path::new(&r.file)
+            .strip_prefix(list_base)
+            .or_else(|_| Path::new(&r.file).strip_prefix(cwd))
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_else(|_| r.file.replace('\\', "/"));
+
+        if !file_suites.contains_key(&rel_file) {
+            file_order.push(rel_file.clone());
+            file_suites.insert(
+                rel_file.clone(),
+                PwJsonSuite {
+                    title: rel_file.clone(),
+                    file: rel_file.clone(),
+                    column: 0,
+                    line: 0,
+                    specs: Vec::new(),
+                    suites: Vec::new(),
+                },
+            );
+        }
+
+        let res_status = normalize_result_status(r);
+        let (test_status, ok, expected_status) = match res_status.as_str() {
+            "passed" if r.retry > 0 => {
+                flaky_count += 1;
+                ("flaky", true, "passed")
+            }
+            "passed" => {
+                expected_count += 1;
+                ("expected", true, "passed")
+            }
+            "skipped" => {
+                skipped_count += 1;
+                ("skipped", true, "skipped")
+            }
+            _ => {
+                unexpected_count += 1;
+                ("unexpected", false, "passed")
+            }
+        };
+
+        let errors: Vec<PwJsonError> = r
+            .error_message
+            .as_ref()
+            .map(|m| vec![PwJsonError { message: m.clone() }])
+            .unwrap_or_default();
+        let error = errors.first().map(|e| PwJsonError {
+            message: e.message.clone(),
+        });
+        let attachments: Vec<PwJsonAttachment<'_>> = r
+            .attachments
+            .iter()
+            .map(|a| PwJsonAttachment {
+                name: a.name.as_str(),
+                content_type: a.content_type.as_str(),
+                path: a.path.as_deref(),
+            })
+            .collect();
+
+        // Derive describe path from `title_path`: strip leading filename (if present) and trailing test title.
+        let mut path_parts: &[String] = &r.title_path;
+        if path_parts.first().is_some_and(|first| {
+            first == &rel_file
+                || Path::new(first).file_name() == Path::new(&rel_file).file_name()
+        }) {
+            path_parts = &path_parts[1..];
+        }
+        let describe_path = if path_parts.len() > 1 {
+            &path_parts[..path_parts.len() - 1]
+        } else {
+            &[]
+        };
+
+        let spec_id = format!(
+            "{}-{}",
+            stable_hex_id(&rel_file),
+            stable_hex_id(&format!("{}::{}::{}", r.project_name, r.title_path.join("\0"), r.title))
+        );
+
+        let spec = PwJsonSpec {
+            title: r.title.clone(),
+            ok,
+            tags: Vec::new(),
+            tests: vec![PwJsonTest {
+                timeout: 30_000,
+                annotations: Vec::new(),
+                expected_status,
+                project_id: r.project_name.clone(),
+                project_name: r.project_name.clone(),
+                results: vec![PwJsonTestResult {
+                    worker_index: 0,
+                    parallel_index: 0,
+                    status: res_status,
+                    duration: r.duration_ms,
+                    error,
+                    errors,
+                    stdout: Vec::new(),
+                    stderr: Vec::new(),
+                    retry: r.retry,
+                    start_time: start_iso.clone(),
+                    attachments,
+                }],
+                status: test_status,
+            }],
+            id: spec_id,
+            file: rel_file.clone(),
+            line: r.line,
+            column: 1,
+        };
+
+        if let Some(suite) = file_suites.get_mut(&rel_file) {
+            insert_into_suite(suite, describe_path, spec);
+        }
+    }
+
+    let suites: Vec<PwJsonSuite<'_>> = file_order
+        .into_iter()
+        .filter_map(|k| file_suites.remove(&k))
+        .collect();
+
+    let mut stats = serde_json::json!({
+        "startTime": start_iso,
+        "duration": elapsed_ms,
+        "expected": expected_count,
+        "skipped": skipped_count,
+        "unexpected": unexpected_count,
+        "flaky": flaky_count,
+    });
+    if let Some(rss) = total_rss_mb {
+        stats["daemonTotalRssMb"] = serde_json::json!(rss);
+    }
+
+    let report = serde_json::json!({
+        "config": {
+            "rootDir": list_base.to_string_lossy(),
+            "version": env!("CARGO_PKG_VERSION"),
+            "metadata": metadata,
+        },
+        "suites": suites,
+        "errors": [],
+        "stats": stats,
+    });
+    Ok(serde_json::to_string_pretty(&report)?)
+}
+
+fn format_unix_secs_iso8601(secs: u64) -> String {
+    // Civil date from days since Unix epoch (Howard Hinnant algorithm).
+    let days = (secs / 86_400) as i64;
+    let rem = secs % 86_400;
+    let hour = rem / 3600;
+    let min = (rem % 3600) / 60;
+    let sec = rem % 60;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{min:02}:{sec:02}.000Z")
 }
 
 impl TestResultEvent {

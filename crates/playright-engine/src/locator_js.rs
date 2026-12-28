@@ -2330,6 +2330,11 @@ pub const LOCATOR_RUNTIME_INSTALL_JS: &str = concat!(
         const rawOk = actualList.length === expList.length
           && expList.every((m, idx) => __prMatches(actualList[idx], m, exactMode, ignoreCase, ignoreCase));
         const passed = NEGATE ? !rawOk : rawOk;
+        const multiCall = ASSERT.assert === 'to_have_text'
+          ? 'toHaveText(expected)'
+          : ASSERT.assert === 'to_contain_text'
+            ? 'toContainText(expected)'
+            : 'toHaveClass(expected)';
         const expectedStr = JSON.stringify(expList.map(m => m?.value ?? `/${m?.source}/`));
         const actualStr = JSON.stringify(actualList.map(__prNormWs));
         return {
@@ -2337,7 +2342,7 @@ pub const LOCATOR_RUNTIME_INSTALL_JS: &str = concat!(
           strict_violation: false,
           expected: NEGATE ? `not ${expectedStr}` : expectedStr,
           actual: actualStr,
-          message: passed ? '' : `expect(locator).${NEGATE ? 'not.' : ''}${ASSERT.assert}(${expectedStr}) failed`,
+          message: passed ? '' : `expect(locator).${NEGATE ? 'not.' : ''}${multiCall} failed\n\nExpected: ${NEGATE ? 'not ' : ''}${expectedStr}\nReceived: ${actualStr}`,
         };
       }
 
@@ -2499,21 +2504,25 @@ pub const LOCATOR_RUNTIME_INSTALL_JS: &str = concat!(
         }
         case 'to_be_enabled':
           rawOk = __prIsEnabled(el);
+          call = 'toBeEnabled()';
           expectedStr = 'enabled';
           actualStr = rawOk ? 'enabled' : 'disabled';
           break;
         case 'to_be_disabled':
           rawOk = !__prIsEnabled(el);
+          call = 'toBeDisabled()';
           expectedStr = 'disabled';
           actualStr = rawOk ? 'disabled' : 'enabled';
           break;
         case 'to_be_checked':
           rawOk = __prIsChecked(el) === ASSERT.checked;
-          expectedStr = String(ASSERT.checked);
-          actualStr = String(__prIsChecked(el));
+          call = ASSERT.checked ? 'toBeChecked()' : 'toBeChecked({ checked: false })';
+          expectedStr = ASSERT.checked ? 'checked' : 'unchecked';
+          actualStr = __prIsChecked(el) ? 'checked' : 'unchecked';
           break;
         case 'to_be_focused':
           rawOk = __prDeepActiveElement() === el;
+          call = 'toBeFocused()';
           expectedStr = 'focused';
           actualStr = rawOk ? 'focused' : __prDescribeEl(__prDeepActiveElement() || document.body);
           break;
@@ -2521,43 +2530,49 @@ pub const LOCATOR_RUNTIME_INSTALL_JS: &str = concat!(
           const actual = ASSERT.use_inner_text ? (el.innerText || '') : (el.textContent || '');
           const m = ASSERT.expected[0];
           rawOk = __prMatches(actual, m, true, !!ASSERT.ignore_case, !!ASSERT.ignore_case);
-          expectedStr = m?.value ?? `/${m?.source}/`;
-          actualStr = __prNormWs(actual);
+          call = 'toHaveText(expected)';
+          expectedStr = showMatcher(m);
+          actualStr = JSON.stringify(__prNormWs(actual));
           break;
         }
         case 'to_contain_text': {
           const actual = el.innerText || el.textContent || '';
           const m = ASSERT.expected[0];
           rawOk = __prMatches(actual, m, false, !!ASSERT.ignore_case, !!ASSERT.ignore_case);
-          expectedStr = m?.value ?? `/${m?.source}/`;
-          actualStr = __prNormWs(actual);
+          call = 'toContainText(expected)';
+          expectedStr = showMatcher(m);
+          actualStr = JSON.stringify(__prNormWs(actual));
           break;
         }
         case 'to_have_value': {
           const actual = el.value ?? '';
           rawOk = __prMatches(actual, ASSERT.expected, true);
-          expectedStr = ASSERT.expected?.value ?? `/${ASSERT.expected?.source}/`;
-          actualStr = actual;
+          call = 'toHaveValue(expected)';
+          expectedStr = showMatcher(ASSERT.expected);
+          actualStr = JSON.stringify(actual);
           break;
         }
         case 'to_have_attribute': {
           const actual = el.getAttribute(ASSERT.name);
+          call = 'toHaveAttribute(expected)';
           if (ASSERT.expected) {
             rawOk = actual !== null && __prMatches(actual, ASSERT.expected, true);
-            expectedStr = `${ASSERT.name}=${ASSERT.expected.value ?? ASSERT.expected.source}`;
+            expectedStr = showMatcher(ASSERT.expected);
+            actualStr = actual === null ? '<missing>' : JSON.stringify(actual);
           } else {
             rawOk = actual !== null;
-            expectedStr = `has attribute ${ASSERT.name}`;
+            expectedStr = JSON.stringify(ASSERT.name);
+            actualStr = actual === null ? '<missing>' : JSON.stringify(actual);
           }
-          actualStr = actual === null ? '<missing>' : `${ASSERT.name}=${actual}`;
           break;
         }
         case 'to_have_class': {
           const actual = el.getAttribute('class') || '';
           const m = ASSERT.expected[0];
           rawOk = __prMatches(actual, m, true);
-          expectedStr = m?.value ?? `/${m?.source}/`;
-          actualStr = actual;
+          call = 'toHaveClass(expected)';
+          expectedStr = showMatcher(m);
+          actualStr = JSON.stringify(actual);
           break;
         }
         case 'to_match_aria_snapshot': {

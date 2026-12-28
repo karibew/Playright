@@ -6,7 +6,7 @@ import { CDPSessionImpl } from './cdpSession.ts';
 import { ClockImpl } from './clock.ts';
 import type { UrlMatcher } from './frame.ts';
 import type { HarRecorder } from './har.ts';
-import { DaemonSocketClient, raceTestAbort } from './ipc.ts';
+import { DaemonSocketClient, raceTestAbort, TimeoutError } from './ipc.ts';
 import {
   DEFAULT_ACTION_TIMEOUT_MS,
   resolveInitScriptSource,
@@ -24,6 +24,7 @@ import type {
   AddCookieInput,
   APIRequestContext,
   BindingSource,
+  Browser,
   BrowserContext,
   CDPSession,
   Clock,
@@ -137,6 +138,7 @@ class LazyTracing implements Tracing {
 export class BrowserContextImpl implements BrowserContext {
   /** Set by the runner right after the context is created. */
   request!: APIRequestContext;
+  private browserRef: Browser | null = null;
   private primaryPage: PageImpl;
   private openPages: PageImpl[];
   private recordedVideos: VideoImpl[] = [];
@@ -717,6 +719,45 @@ export class BrowserContextImpl implements BrowserContext {
     return this.off(event, listener);
   }
 
+  setBrowser(browser: Browser): void {
+    this.browserRef = browser;
+  }
+
+  browser(): Browser | null {
+    return this.browserRef;
+  }
+
+  backgroundPages(): Page[] {
+    return [];
+  }
+
+  listenerCount(event: string): number {
+    return this.emitter.listenerCount(event);
+  }
+
+  async setStorageState(storageState: string | StorageState): Promise<void> {
+    const resolved: StorageState =
+      typeof storageState === 'string'
+        ? (JSON.parse(await fs.readFile(storageState, 'utf8')) as StorageState)
+        : storageState;
+    if (Array.isArray(resolved.cookies) && resolved.cookies.length > 0) {
+      await this.addCookies(resolved.cookies);
+    }
+    if (Array.isArray(resolved.origins) && resolved.origins.length > 0) {
+      const seeds = resolved.origins
+        .filter((o) => o && typeof o.origin === 'string' && Array.isArray(o.localStorage))
+        .map((o) => ({
+          origin: o.origin,
+          local_storage: o.localStorage.map((kv) => [kv.name, kv.value] as [string, string]),
+        }));
+      if (seeds.length > 0) {
+        await this.primaryPage.client.send(this.primaryPage.sessionId, 'context_seed_storage', {
+          origins: seeds,
+        });
+      }
+    }
+  }
+
   removeAllListeners(event?: string): this {
     if (event === undefined) {
       this.emitter.clearAll();
@@ -796,7 +837,7 @@ export class BrowserContextImpl implements BrowserContext {
           timeout === 0
             ? null
             : setTimeout(() => {
-                fail(new Error(`context.waitForEvent('${event}') timed out after ${timeout}ms`));
+                fail(new TimeoutError(`context.waitForEvent('${event}') timed out after ${timeout}ms`));
               }, timeout);
         this.on(event, handler);
       })
@@ -1048,6 +1089,7 @@ export class BrowserContextImpl implements BrowserContext {
 }
 
 instrumentApi(BrowserContextImpl.prototype, 'browserContext', undefined, [
+  'setBrowser',
   'attachChildSession',
   'syncPageRoutes',
   'syncServiceWorkers',

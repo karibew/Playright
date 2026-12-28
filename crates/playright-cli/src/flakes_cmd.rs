@@ -162,7 +162,29 @@ pub fn history_path_for(cwd: &Path) -> PathBuf {
             return PathBuf::from(trimmed);
         }
     }
-    cwd.join(".playright").join("history.jsonl")
+    let legacy = cwd.join(".playright").join("history.jsonl");
+    if legacy.exists() {
+        return legacy;
+    }
+    let in_results = cwd.join("test-results").join(".playright").join("history.jsonl");
+    if in_results.exists() {
+        return in_results;
+    }
+    legacy
+}
+
+pub fn history_path_for_output(cwd: &Path, results_dir: &Path) -> PathBuf {
+    if let Ok(env_path) = std::env::var("PLAYRIGHT_HISTORY_PATH") {
+        let trimmed = env_path.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    let legacy_dir = cwd.join(".playright");
+    if legacy_dir.exists() {
+        return legacy_dir.join("history.jsonl");
+    }
+    results_dir.join(".playright").join("history.jsonl")
 }
 
 pub fn quarantine_path_for(cwd: &Path) -> PathBuf {
@@ -233,12 +255,13 @@ pub fn load_history(path: &Path) -> Vec<HistoryRunRecord> {
         .collect()
 }
 
-/// Append the finished test run to `.playright/history.jsonl` (locked, auto-rotated to 200 runs).
-pub fn record_run_history(cwd: &Path, results: &[TestResultEvent]) {
+/// Append the finished test run to history (locked, auto-rotated to 200 runs).
+/// Stored under `<results_dir>/.playright/history.jsonl` (or `<cwd>/.playright/` if already present).
+pub fn record_run_history_in(cwd: &Path, results_dir: &Path, results: &[TestResultEvent]) {
     if results.is_empty() {
         return;
     }
-    let path = history_path_for(cwd);
+    let path = history_path_for_output(cwd, results_dir);
     let Ok(_lock) = acquire_sibling_lock(&path) else {
         return;
     };

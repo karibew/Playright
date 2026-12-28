@@ -148,10 +148,12 @@ pub(super) async fn handle_lease_test_context(
         } else {
             None
         };
+        let browser_version = state.browser_version_for(entry.engine_kind).await;
         Ok(ResponsePayload::LeaseCreated {
             session_id: test_sid.clone(),
             viewport: Some(vp),
             video_path,
+            browser_version,
         })
     }
     .await;
@@ -176,6 +178,9 @@ pub(super) async fn handle_release_test_context(
         flight_trace_path,
         attempt,
         dump_flight_record,
+        title,
+        failure_message,
+        failure_stack,
     } => {
         if let Some(ref snap_path) = capture_failure_snap {
             let arc_opt = { state.sessions.read().await.get(&session_id).cloned() };
@@ -242,9 +247,10 @@ pub(super) async fn handle_release_test_context(
                         output_dir: derived_dir,
                         trace_path: flight_trace_path,
                         capsule_path: None,
-                        title: None,
+                        title,
                         attempt: attempt_idx,
-                        failure_message: None,
+                        failure_message,
+                        failure_stack,
                         capture_final_state: false,
                     };
                     let paths_clone = state.paths.clone();

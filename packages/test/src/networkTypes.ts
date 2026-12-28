@@ -9,11 +9,17 @@ import type {
   BrowserContext,
   Cookie,
   EngineName,
+  Frame,
   Request,
+  RequestSizes,
+  RequestTiming,
   Response,
+  ResponseSecurityDetails,
+  ResponseServerAddr,
   Route,
   RouteFulfillOptions,
   ViewportSize,
+  Worker,
 } from './types.ts';
 
 export const DEFAULT_ACTION_TIMEOUT_MS = 5000;
@@ -61,7 +67,81 @@ export function headerRecord(raw: unknown): Record<string, string> {
   );
 }
 
-/** A `Request` from its parts; `response()` defaults to `null`. */
+const DEFAULT_TIMING: RequestTiming = {
+  startTime: -1,
+  domainLookupStart: -1,
+  domainLookupEnd: -1,
+  connectStart: -1,
+  secureConnectionStart: -1,
+  connectEnd: -1,
+  requestStart: -1,
+  responseStart: -1,
+  responseEnd: -1,
+};
+
+function parseTiming(raw: unknown): RequestTiming {
+  if (!raw || typeof raw !== 'object') return { ...DEFAULT_TIMING };
+  const t = raw as Record<string, unknown>;
+  const n = (k: string) => (typeof t[k] === 'number' && Number.isFinite(t[k] as number) ? (t[k] as number) : -1);
+  return {
+    startTime: n('startTime'),
+    domainLookupStart: n('domainLookupStart'),
+    domainLookupEnd: n('domainLookupEnd'),
+    connectStart: n('connectStart'),
+    secureConnectionStart: n('secureConnectionStart'),
+    connectEnd: n('connectEnd'),
+    requestStart: n('requestStart'),
+    responseStart: n('responseStart'),
+    responseEnd: n('responseEnd'),
+  };
+}
+
+function parseSizes(raw: unknown, reqHeaders: Record<string, string>, postData: string | null): RequestSizes {
+  if (raw && typeof raw === 'object') {
+    const s = raw as Record<string, unknown>;
+    const n = (k: string) => (typeof s[k] === 'number' && Number.isFinite(s[k] as number) ? (s[k] as number) : 0);
+    return {
+      requestBodySize: n('requestBodySize'),
+      requestHeadersSize: n('requestHeadersSize'),
+      responseBodySize: n('responseBodySize'),
+      responseHeadersSize: n('responseHeadersSize'),
+    };
+  }
+  let reqHdrBytes = 0;
+  for (const [k, v] of Object.entries(reqHeaders)) reqHdrBytes += k.length + v.length + 4;
+  return {
+    requestBodySize: postData ? Buffer.byteLength(postData, 'utf8') : 0,
+    requestHeadersSize: reqHdrBytes,
+    responseBodySize: 0,
+    responseHeadersSize: 0,
+  };
+}
+
+function parseSecurityDetails(raw: unknown): ResponseSecurityDetails | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const s = raw as Record<string, unknown>;
+  const out: ResponseSecurityDetails = {};
+  if (typeof s.issuer === 'string') out.issuer = s.issuer;
+  if (typeof s.protocol === 'string') out.protocol = s.protocol;
+  if (typeof s.subjectName === 'string') out.subjectName = s.subjectName;
+  if (typeof s.validFrom === 'number') out.validFrom = s.validFrom;
+  if (typeof s.validTo === 'number') out.validTo = s.validTo;
+  return Object.keys(out).length > 0 ? out : null;
+}
+
+export interface ManagedRequest extends Request {
+  /** Internal mutators used by PageImpl to preserve strict `===` identity across network lifecycle events. */
+  _updateFromEvent(kind: Record<string, unknown>): void;
+  _setResponse(resp: Response): void;
+  _setFailure(err: { errorText: string }): void;
+  _setRedirectedFrom(prev: ManagedRequest | null): void;
+  _setRedirectedTo(next: ManagedRequest | null): void;
+  _setResponseResolver(fn: () => Promise<Response | null>): void;
+  _markFinished(err: Error | null): void;
+  _waitFinished(): Promise<null | Error>;
+}
+
+/** A `Request` from its parts; supports mutable lifecycle updates so one object keeps `===` identity. */
 export function makeRequest(parts: {
   url: () => string;
   method: () => string;
@@ -71,15 +151,43 @@ export function makeRequest(parts: {
   isNavigationRequest?: () => boolean;
   response?: () => Promise<Response | null>;
   failure?: () => { errorText: string } | null;
-}): Request {
-  return {
+  resolveFrame?: () => Frame;
+  timing?: RequestTiming;
+  sizes?: RequestSizes;
+  redirectedFrom?: ManagedRequest | null;
+  serviceWorker?: () => Worker | null;
+}): ManagedRequest {
+  let cachedResponse: Response | null = null;
+  let failureVal: { errorText: string } | null = null;
+  let hasExplicitFailure = false;
+  let redirectedFromReq: ManagedRequest | null = parts.redirectedFrom ?? null;
+  let redirectedToReq: ManagedRequest | null = null;
+  let timingVal: RequestTiming = parts.timing ? { ...parts.timing } : { ...DEFAULT_TIMING };
+  let sizesVal: RequestSizes | null = parts.sizes ? { ...parts.sizes } : null;
+  let latestHeaders: Record<string, string> | null = null;
+  let latestPostData: string | null | undefined = undefined;
+  let responseResolver = parts.response ?? (async () => cachedResponse);
+  let resolveFinished!: (val: null | Error) => void;
+  let isFinished = false;
+  const finishedPromise = new Promise<null | Error>((resolve) => {
+    resolveFinished = resolve;
+  });
+
+  const getHeaders = () => latestHeaders ?? parts.headers();
+  const getPostData = () => (latestPostData !== undefined ? latestPostData : parts.postData());
+
+  const req: ManagedRequest = {
     url: parts.url,
     method: parts.method,
-    headers: parts.headers,
-    ...headerHelpers(parts.headers),
-    postData: parts.postData,
+    headers: getHeaders,
+    ...headerHelpers(getHeaders),
+    postData: getPostData,
+    postDataBuffer: () => {
+      const data = getPostData();
+      return data === null ? null : Buffer.from(data, 'utf8');
+    },
     postDataJSON: () => {
-      const data = parts.postData();
+      const data = getPostData();
       if (data === null) return null;
       try {
         return JSON.parse(data);
@@ -90,9 +198,57 @@ export function makeRequest(parts: {
     resourceType: parts.resourceType,
     isNavigationRequest:
       parts.isNavigationRequest ?? (() => parts.resourceType().toLowerCase() === 'document'),
-    response: parts.response ?? (async () => null),
-    failure: parts.failure ?? (() => null),
+    frame: () => {
+      if (parts.resolveFrame) return parts.resolveFrame();
+      throw new Error('Request is not associated with a Frame');
+    },
+    redirectedFrom: () => redirectedFromReq,
+    redirectedTo: () => redirectedToReq,
+    sizes: async () => sizesVal ?? parseSizes(undefined, getHeaders(), getPostData()),
+    timing: () => ({ ...timingVal }),
+    serviceWorker: parts.serviceWorker ?? (() => null),
+    existingResponse: () => cachedResponse,
+    response: async () => {
+      if (cachedResponse) return cachedResponse;
+      return responseResolver();
+    },
+    failure: () => (hasExplicitFailure ? failureVal : (parts.failure ? parts.failure() : null)),
+    _updateFromEvent(kind: Record<string, unknown>) {
+      const hdrs = headerRecord(kind.request_headers);
+      if (Object.keys(hdrs).length > 0) latestHeaders = hdrs;
+      if (typeof kind.post_data === 'string') latestPostData = kind.post_data;
+      if (kind.timing) timingVal = parseTiming(kind.timing);
+      if (kind.sizes) sizesVal = parseSizes(kind.sizes, getHeaders(), getPostData());
+    },
+    _setResponse(resp: Response) {
+      cachedResponse = resp;
+    },
+    _setFailure(err: { errorText: string }) {
+      hasExplicitFailure = true;
+      failureVal = err;
+      if (!isFinished) {
+        isFinished = true;
+        resolveFinished(new Error(err.errorText));
+      }
+    },
+    _setRedirectedFrom(prev: ManagedRequest | null) {
+      redirectedFromReq = prev;
+    },
+    _setRedirectedTo(next: ManagedRequest | null) {
+      redirectedToReq = next;
+    },
+    _setResponseResolver(fn: () => Promise<Response | null>) {
+      responseResolver = fn;
+    },
+    _markFinished(err: Error | null) {
+      if (!isFinished) {
+        isFinished = true;
+        resolveFinished(err);
+      }
+    },
+    _waitFinished: () => finishedPromise,
   };
+  return req;
 }
 
 /** Response whose body is fetched from the browser on demand. */
@@ -101,7 +257,9 @@ export function buildNetworkResponse(
   sessionId: string,
   reqUrl: string,
   status: number,
-  kind: Record<string, unknown>
+  kind: Record<string, unknown>,
+  existingRequest?: ManagedRequest,
+  resolveFrame?: () => Frame
 ): Response {
   const requestId = typeof kind.request_id === 'string' ? kind.request_id : undefined;
   const preview = kind.body_preview != null ? String(kind.body_preview) : undefined;
@@ -125,16 +283,30 @@ export function buildNetworkResponse(
   const method = String(kind.method ?? 'GET');
   const resourceType =
     typeof kind.resource_type === 'string' && kind.resource_type ? kind.resource_type : 'fetch';
-  let resObj: Response;
-  const request = makeRequest({
-    url: () => reqUrl,
-    method: () => method,
-    headers: () => headerRecord(kind.request_headers),
-    postData: () => (typeof kind.post_data === 'string' ? kind.post_data : null),
-    resourceType: () => resourceType,
-    response: async () => resObj,
-  });
-  resObj = {
+  const request: ManagedRequest =
+    existingRequest ??
+    makeRequest({
+      url: () => reqUrl,
+      method: () => method,
+      headers: () => headerRecord(kind.request_headers),
+      postData: () => (typeof kind.post_data === 'string' ? kind.post_data : null),
+      resourceType: () => resourceType,
+      resolveFrame,
+      timing: parseTiming(kind.timing),
+      sizes: kind.sizes ? parseSizes(kind.sizes, headerRecord(kind.request_headers), typeof kind.post_data === 'string' ? kind.post_data : null) : undefined,
+    });
+  request._updateFromEvent(kind);
+
+  const secDetails = parseSecurityDetails(kind.security_details);
+  const remoteIp = typeof kind.remote_ip === 'string' && kind.remote_ip ? kind.remote_ip : null;
+  const remotePort = typeof kind.remote_port === 'number' && kind.remote_port > 0 ? kind.remote_port : null;
+  const serverAddrVal: ResponseServerAddr | null =
+    remoteIp && remotePort !== null ? { ipAddress: remoteIp, port: remotePort } : null;
+  const fromSw = Boolean(kind.from_service_worker);
+  const httpVer =
+    typeof kind.http_version === 'string' && kind.http_version ? kind.http_version : 'HTTP/1.1';
+
+  const resObj: Response = {
     url: () => reqUrl,
     status: () => status,
     statusText: () => String(kind.status_text ?? ''),
@@ -142,10 +314,18 @@ export function buildNetworkResponse(
     headers: () => ({ ...resHeaders }),
     ...headerHelpers(() => resHeaders),
     request: () => request,
+    frame: () => request.frame(),
+    finished: async () => null,
+    securityDetails: async () => (secDetails ? { ...secDetails } : null),
+    serverAddr: async () => (serverAddrVal ? { ...serverAddrVal } : null),
+    fromServiceWorker: () => fromSw,
+    httpVersion: async () => httpVer,
     body,
     text,
     json: async () => JSON.parse(await text()),
   };
+  request._setResponse(resObj);
+  request._markFinished(null);
   return resObj;
 }
 
@@ -154,22 +334,22 @@ export function buildDocumentResponse(
   url: string,
   reported: number | undefined,
   readContent: () => Promise<string>,
-  readInnerText: () => Promise<string>
+  readInnerText: () => Promise<string>,
+  resolveFrame?: () => Frame
 ): Response | null {
   // An HTTP document always has a response, also when the engine could not read its status
   // in time: report 200 then, as before, rather than hand back `null`.
   if (typeof reported !== 'number' && !/^https?:/i.test(url)) return null;
   const status = typeof reported === 'number' ? reported : 200;
-  let docResponse: Response;
   const request = makeRequest({
     url: () => url,
     method: () => 'GET',
     headers: () => ({}),
     postData: () => null,
     resourceType: () => 'document',
-    response: async () => docResponse,
+    resolveFrame,
   });
-  docResponse = {
+  const docResponse: Response = {
     url: () => url,
     status: () => status,
     statusText: () => '',
@@ -177,6 +357,12 @@ export function buildDocumentResponse(
     headers: () => ({}),
     ...headerHelpers(() => ({})),
     request: () => request,
+    frame: () => request.frame(),
+    finished: async () => null,
+    securityDetails: async () => null,
+    serverAddr: async () => null,
+    fromServiceWorker: () => false,
+    httpVersion: async () => 'HTTP/1.1',
     body: async () => Buffer.from(await readContent(), 'utf8'),
     text: readContent,
     // A JSON document is shown by the browser inside its own markup: parse what it shows.
@@ -189,6 +375,8 @@ export function buildDocumentResponse(
       }
     },
   };
+  request._setResponse(docResponse);
+  request._markFinished(null);
   return docResponse;
 }
 
@@ -229,6 +417,9 @@ export interface InterceptPayload {
   resource_type: string;
   headers: Record<string, string>;
   post_data?: string | null;
+  request_id?: string | null;
+  frame_id?: string | null;
+  frame_url?: string | null;
 }
 
 export interface RouteDispatchContext {
@@ -237,6 +428,8 @@ export interface RouteDispatchContext {
   sessionId: string;
   browserContext: BrowserContext & { engineName: EngineName };
   handlerChain: (url: string) => RouteEntry[];
+  resolveRequest?: (payload: InterceptPayload, fallback: () => ManagedRequest) => ManagedRequest;
+  resolveFrame?: (frameId?: string | null, frameUrl?: string | null) => Frame;
 }
 
 /** Dispatches a single intercepted request through the page + context route handler chain. */
@@ -268,13 +461,20 @@ export function dispatchRouteIntercept(
         ? overrides.postData
         : Buffer.from(overrides.postData).toString('utf8')
       : (payload.post_data ?? null);
-  const reqObj: Request = makeRequest({
-    url: () => overrides.url ?? payload.url,
-    method: () => overrides.method ?? payload.method,
-    headers: () => overrides.headers ?? payload.headers ?? {},
-    postData: postDataText,
-    resourceType: () => payload.resource_type,
-  });
+  const makeFallbackReq = () =>
+    makeRequest({
+      url: () => overrides.url ?? payload.url,
+      method: () => overrides.method ?? payload.method,
+      headers: () => overrides.headers ?? payload.headers ?? {},
+      postData: postDataText,
+      resourceType: () => payload.resource_type,
+      resolveFrame: ctx.resolveFrame
+        ? () => ctx.resolveFrame!(payload.frame_id, payload.frame_url)
+        : undefined,
+    });
+  const reqObj: Request = ctx.resolveRequest
+    ? ctx.resolveRequest(payload, makeFallbackReq)
+    : makeFallbackReq();
 
   const routeObj: Route = {
     request: () => reqObj,
