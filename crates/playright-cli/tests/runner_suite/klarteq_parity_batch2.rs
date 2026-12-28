@@ -35,6 +35,12 @@ fn spawn_batch2_server() -> (u16, Arc<AtomicBool>) {
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 13\r\nConnection: close\r\n\r\n{\"slow\":true}"
                     } else if path.starts_with("/api") {
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}"
+                    } else if path.starts_with("/redir-h0") {
+                        "HTTP/1.1 302 Found\r\nLocation: /redir-h1\r\nSet-Cookie: h0=1; Path=/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    } else if path.starts_with("/redir-h1") {
+                        "HTTP/1.1 302 Found\r\nLocation: /redir-h2\r\nSet-Cookie: h1=2; Path=/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    } else if path.starts_with("/redir-h2") {
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nSet-Cookie: h2=3; Path=/\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndone"
                     } else if path.starts_with("/redir") {
                         "HTTP/1.1 302 Found\r\nLocation: /api\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                     } else if path.starts_with("/500") {
@@ -604,6 +610,53 @@ test('route.fulfill and credentials:omit never stall allHeaders and never fabric
   expect(Date.now() - tSlow).toBeLessThan(400);
   expect(slowHdrs.cookie).toBe('a=1; b=2');
   await slowFetch;
+
+  // B1: 2-hop HTTP redirect (302 -> 302 -> 200) keeps cookies & set-cookie on destination without stalling.
+  const redirResp = await page.goto(u + '/redir-h0');
+  expect(redirResp).not.toBeNull();
+  const redirReqHdrs = await redirResp!.request().allHeaders();
+  const redirResHdrs = await redirResp!.allHeaders();
+  expect(redirReqHdrs.cookie).toContain('h0=1');
+  expect(redirReqHdrs.cookie).toContain('h1=2');
+  expect(redirResHdrs['set-cookie']).toContain('h2=3');
+
+  // B2: route.fulfill({{ status: 302 }}) (`redirectHasExtraInfo: false`) keeps destination cookie & response headers.
+  await page.route('**/fulfill-302', (route) =>
+    route.fulfill({{ status: 302, headers: {{ location: u + '/api' }} }})
+  );
+  const fulfillRedirResp = await page.goto(u + '/fulfill-302');
+  expect(fulfillRedirResp).not.toBeNull();
+  expect((await fulfillRedirResp!.request().allHeaders()).cookie).toContain('a=1');
+  expect((await fulfillRedirResp!.allHeaders())['content-type']).toContain('application/json');
+
+  // S1a: route.abort('aborted') settles headers immediately so repeated calls do not stall 500ms each.
+  await page.goto(u);
+  await page.route('**/abort-route', (route) => route.abort('aborted'));
+  const [abortedRouteReq] = await Promise.all([
+    page.waitForRequest('**/abort-route'),
+    page.evaluate(() => fetch('/abort-route').catch(() => {{}})),
+  ]);
+  const tAbortRoute = Date.now();
+  await abortedRouteReq.allHeaders();
+  await abortedRouteReq.headerValue('user-agent');
+  await abortedRouteReq.headersArray();
+  expect(Date.now() - tAbortRoute).toBeLessThan(350);
+
+  // S1b: AbortController.abort() settles headers immediately without 500ms-per-call stall.
+  const [abortedCtrlReq] = await Promise.all([
+    page.waitForRequest('**/slow-api?abort=1'),
+    page.evaluate(() => {{
+      const c = new AbortController();
+      const p = fetch('/slow-api?abort=1', {{ signal: c.signal }}).catch(() => {{}});
+      c.abort();
+      return p;
+    }}),
+  ]);
+  const tAbortCtrl = Date.now();
+  await abortedCtrlReq.allHeaders();
+  await abortedCtrlReq.headerValue('cookie');
+  await abortedCtrlReq.headersArray();
+  expect(Date.now() - tAbortCtrl).toBeLessThan(350);
 }});
 "#
         ),

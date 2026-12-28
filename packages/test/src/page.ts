@@ -4116,6 +4116,8 @@ instrumentApi(PageImpl.prototype, 'page', undefined, [
   'flushFrames',
   'deliverFrames',
   'syncTelemetryWatermark',
+  'currentNetworkSeq',
+  'pollTerminalNetworkHeaders',
   'runRouteLoop',
   'syncFetchPatterns',
   'ensureWsRouteInstalled',

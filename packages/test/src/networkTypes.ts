@@ -212,9 +212,9 @@ export function makeRequest(parts: {
         if (Object.keys(refreshed).length > 0) {
           latestHeaders = { ...(latestHeaders ?? parts.headers()), ...refreshed };
         }
-      } else if (isFinished) {
-        // Request already reached a terminal state without extra telemetry (e.g. route.abort);
-        // stop polling on subsequent allHeaders() calls.
+      } else if (!pausedInRoute) {
+        // Request reached a terminal/aborted/evicted state without extra telemetry;
+        // latch so subsequent allHeaders()/headerValue()/headersArray() calls do not re-stall.
         headersSettled = true;
       }
     }
@@ -313,6 +313,7 @@ export function makeRequest(parts: {
     _setFailure(err: { errorText: string }) {
       hasExplicitFailure = true;
       failureVal = err;
+      headersSettled = true;
       if (!isFinished) {
         isFinished = true;
         resolveFinished(new Error(err.errorText));
@@ -331,6 +332,9 @@ export function makeRequest(parts: {
       pausedInRoute = paused;
     },
     _markFinished(err: Error | null) {
+      if (err !== null) {
+        headersSettled = true;
+      }
       if (!isFinished) {
         isFinished = true;
         resolveFinished(err);
@@ -463,6 +467,10 @@ export function buildDocumentResponse(
         if (Object.keys(refreshed).length > 0) {
           latestResHeaders = { ...getHeaders(), ...refreshed };
         }
+      } else {
+        // Document telemetry timed out or rolled off the buffer; latch so repeated
+        // headerValue()/headersArray() calls do not re-stall 500ms each.
+        resHeadersSettled = true;
       }
     }
     return { ...getHeaders() };
@@ -724,6 +732,7 @@ export function dispatchRouteIntercept(
           error_reason: reason,
         },
       });
+      reqObj._markFinished(new Error(reason));
     },
     continue: async (opts) => {
       assertSupportedOptions('route.continue', opts);

@@ -261,7 +261,33 @@ pub(super) struct PendingExtraInfoResponse {
     pub(super) is_error: bool,
     pub(super) got_request_extra: bool,
     pub(super) got_response_extra: bool,
+    pub(super) pending_skipped_request_extra: u32,
+    pub(super) pending_skipped_response_extra: u32,
     pub(super) deadline: tokio::time::Instant,
+}
+
+impl PendingExtraInfoResponse {
+    pub(super) fn into_telemetry_event(self) -> TelemetryEventKind {
+        let request_id = (!self.hop_id.is_empty()).then_some(self.hop_id);
+        if self.is_error {
+            TelemetryEventKind::HttpFailure {
+                method: self.method,
+                url: self.url,
+                status: self.status,
+                body_preview: None,
+                request_id,
+                detail: self.detail,
+            }
+        } else {
+            TelemetryEventKind::HttpRequest {
+                method: self.method,
+                url: self.url,
+                status: self.status,
+                request_id,
+                detail: self.detail,
+            }
+        }
+    }
 }
 
 /// A 4xx/5xx response waiting for `Network.loadingFinished` so its error body can be fetched.
@@ -493,25 +519,9 @@ impl PageTelemetryState {
             self.early_response_headers.remove(&id);
             self.attempted_auth_requests.remove(&id);
             if let Some(pending) = self.pending_extra_info.remove(&id) {
-                let ev = if pending.is_error {
-                    TelemetryEventKind::HttpFailure {
-                        method: pending.method,
-                        url: pending.url,
-                        status: pending.status,
-                        body_preview: None,
-                        request_id: (!pending.hop_id.is_empty()).then_some(pending.hop_id),
-                        detail: pending.detail,
-                    }
-                } else {
-                    TelemetryEventKind::HttpRequest {
-                        method: pending.method,
-                        url: pending.url,
-                        status: pending.status,
-                        request_id: (!pending.hop_id.is_empty()).then_some(pending.hop_id),
-                        detail: pending.detail,
-                    }
-                };
-                let _ = self.events_tx.send(EngineRawEvent::Telemetry(ev));
+                let _ = self.events_tx.send(EngineRawEvent::Telemetry(
+                    pending.into_telemetry_event(),
+                ));
             }
             if let Some(err) = self.pending_error_bodies.remove(&id) {
                 let _ = self.events_tx.send(EngineRawEvent::Telemetry(TelemetryEventKind::HttpFailure {
