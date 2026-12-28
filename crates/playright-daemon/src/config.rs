@@ -10,6 +10,7 @@ pub struct RuntimePaths {
     pub runtime_dir: PathBuf,
     pub socket_path: PathBuf,
     pub pid_path: PathBuf,
+    pub daemon_version_path: PathBuf,
     pub lock_path: PathBuf,
     pub log_path: PathBuf,
     pub config_path: PathBuf,
@@ -36,6 +37,7 @@ impl RuntimePaths {
         Self {
             socket_path: runtime_dir.join("playrightd.sock"),
             pid_path: runtime_dir.join("playrightd.pid"),
+            daemon_version_path: runtime_dir.join("daemon.version"),
             lock_path: runtime_dir.join("playrightd.lock"),
             log_path: runtime_dir.join("playrightd.log"),
             config_path: runtime_dir.join("config.toml"),

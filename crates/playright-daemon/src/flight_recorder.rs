@@ -3331,6 +3331,7 @@ mod tests {
             config_path: root.join("config.toml"),
             socket_path: root.join("playrightd.sock"),
             pid_path: root.join("playrightd.pid"),
+            daemon_version_path: root.join("daemon.version"),
             lock_path: root.join("playrightd.lock"),
             log_path: root.join("playrightd.log"),
             chrome_profile_dir: root.join("chrome-profile"),

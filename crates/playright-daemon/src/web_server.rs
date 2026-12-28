@@ -329,6 +329,11 @@ impl Pool {
         self.changed.notify_waiters();
     }
 
+    pub(crate) fn active_lease_count(&self) -> u32 {
+        let leases: usize = self.servers.iter().map(|s| s.leases).sum();
+        u32::try_from(leases).unwrap_or(u32::MAX)
+    }
+
     pub(crate) fn snapshot(&self) -> Vec<crate::top::Server> {
         self.servers.iter().map(|s| crate::top::Server {
             pid: s.pgid as u32,

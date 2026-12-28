@@ -3128,6 +3128,14 @@ impl DaemonState {
         let webkit_rss = wk_health.as_ref().map(|h| h.tree_rss_bytes).unwrap_or(0)
             + ios_health.as_ref().map(|h| h.tree_rss_bytes).unwrap_or(0);
         let prewarmed = chrom_health.as_ref().map(|h| h.prewarmed_count).unwrap_or(0);
+        let active_worker_leases = u32::try_from(
+            self.config
+                .daemon
+                .max_workers
+                .saturating_sub(self.worker_budget.available_permits()),
+        )
+        .unwrap_or(u32::MAX);
+        let active_web_server_leases = self.web_servers.lock().await.active_lease_count();
 
         DaemonStatus {
             daemon_pid: std::process::id(),
@@ -3143,6 +3151,8 @@ impl DaemonState {
             cold_tabs,
             prewarmed_contexts: prewarmed,
             max_hot_tabs: self.effective_max_hot_tabs(),
+            active_worker_leases,
+            active_web_server_leases,
             headed: !self.config.engines.chromium.headless,
             daemon_version: env!("CARGO_PKG_VERSION").to_string(),
             launch_info: Some(DaemonLaunchInfo {
@@ -3472,7 +3482,7 @@ impl DaemonState {
 
         Ok(EngineDiffCapsule {
             session_id: session_id.to_string(),
-            url: target_url,
+            url: crate::redact::redact_url_secrets(&target_url),
             viewport,
             threshold: opts.threshold,
             within_threshold,
@@ -3538,6 +3548,7 @@ impl DaemonState {
         }
         let _ = std::fs::remove_file(&self.paths.socket_path);
         let _ = std::fs::remove_file(&self.paths.pid_path);
+        let _ = std::fs::remove_file(&self.paths.daemon_version_path);
         self.shutdown_notify.notify_waiters();
     }
 }
@@ -4405,7 +4416,7 @@ async fn capture_engine_for_diff(
                         | TelemetryEventKind::RequestFailed { .. }
                         | TelemetryEventKind::FrameworkErrorOverlay { .. }
                 ) {
-                    errors.push(kind);
+                    errors.push(sanitize_diff_telemetry_event(kind));
                 }
             }
         }
@@ -4415,6 +4426,111 @@ async fn capture_engine_for_diff(
 
     let _ = ctx.dispose().await;
     res
+}
+
+fn redact_network_detail_urls(detail: &mut playright_protocol::NetworkDetail) {
+    if let Some(ref mut origin) = detail.frame_origin {
+        *origin = crate::redact::redact_url_secrets(origin);
+    }
+    if let Some(ref mut extra) = detail.extra {
+        if let Some(ref mut frame_url) = extra.frame_url {
+            *frame_url = crate::redact::redact_url_secrets(frame_url);
+        }
+    }
+}
+
+/// Strips network headers/post data, clears `HttpFailure.body_preview`, and redacts URL secrets
+/// and secret-bearing text from telemetry events embedded in [`EngineDiffCapsule`].
+pub fn sanitize_diff_telemetry_event(kind: TelemetryEventKind) -> TelemetryEventKind {
+    let mut kind = kind.without_network_detail();
+    match &mut kind {
+        TelemetryEventKind::HttpFailure {
+            url,
+            body_preview,
+            detail,
+            ..
+        } => {
+            *url = crate::redact::redact_url_secrets(url);
+            *body_preview = None;
+            redact_network_detail_urls(detail);
+        }
+        TelemetryEventKind::HttpRequest { url, detail, .. }
+        | TelemetryEventKind::RequestStarted { url, detail, .. } => {
+            *url = crate::redact::redact_url_secrets(url);
+            redact_network_detail_urls(detail);
+        }
+        TelemetryEventKind::RequestFailed {
+            url,
+            error_text,
+            detail,
+            ..
+        } => {
+            *url = crate::redact::redact_url_secrets(url);
+            *error_text = crate::redact::redact_secrets(error_text);
+            redact_network_detail_urls(detail);
+        }
+        TelemetryEventKind::ConsoleError {
+            message,
+            frame_origin,
+            args,
+            location,
+        }
+        | TelemetryEventKind::ConsoleWarn {
+            message,
+            frame_origin,
+            args,
+            location,
+        }
+        | TelemetryEventKind::ConsoleInfo {
+            message,
+            frame_origin,
+            args,
+            location,
+            ..
+        } => {
+            *message = crate::redact::redact_secrets(message);
+            if let Some(ref mut origin) = frame_origin {
+                *origin = crate::redact::redact_url_secrets(origin);
+            }
+            for arg in args.iter_mut() {
+                if let Some(ref mut p) = arg.preview {
+                    *p = crate::redact::redact_secrets(p);
+                }
+                if let Some(ref mut v) = arg.value {
+                    *v = crate::redact::redact_json_value(v, false, None, None, false);
+                }
+            }
+            if let Some(ref mut loc) = location {
+                loc.url = crate::redact::redact_url_secrets(&loc.url);
+            }
+        }
+        TelemetryEventKind::UncaughtError {
+            message,
+            frame_origin,
+        } => {
+            *message = crate::redact::redact_secrets(message);
+            if let Some(ref mut origin) = frame_origin {
+                *origin = crate::redact::redact_url_secrets(origin);
+            }
+        }
+        TelemetryEventKind::FrameworkErrorOverlay { message, .. }
+        | TelemetryEventKind::Dialog { message, .. } => {
+            *message = crate::redact::redact_secrets(message);
+        }
+        TelemetryEventKind::Download { url, error, .. } => {
+            *url = crate::redact::redact_url_secrets(url);
+            if let Some(ref mut e) = error {
+                *e = crate::redact::redact_secrets(e);
+            }
+        }
+        TelemetryEventKind::FrameAttached { url, .. }
+        | TelemetryEventKind::FrameNavigated { url, .. } => {
+            *url = crate::redact::redact_url_secrets(url);
+        }
+        TelemetryEventKind::RequestHeadersUpdated { .. }
+        | TelemetryEventKind::FrameDetached { .. } => {}
+    }
+    kind
 }
 
 fn compute_layout_shifts(
@@ -5321,6 +5437,115 @@ mod engine_recovery_tests {
                 Some("https://example.test/649")
             );
         }
+        cleanup(&st).await;
+    }
+
+    #[test]
+    fn engine_diff_capsule_redaction_strips_headers_body_and_url_secrets() {
+        use playright_protocol::{ConsoleLocation, NetworkDetail, NetworkDetailExtra};
+
+        let mut req_headers = BTreeMap::new();
+        req_headers.insert("cookie".to_string(), "sess=TOPSECRET".to_string());
+        req_headers.insert("authorization".to_string(), "Bearer JWT123".to_string());
+        let mut resp_headers = BTreeMap::new();
+        resp_headers.insert("set-cookie".to_string(), "sid=COOKIE999".to_string());
+
+        let http_failure = sanitize_diff_telemetry_event(TelemetryEventKind::HttpFailure {
+            method: "POST".to_string(),
+            url: "http://alice:USERPASS@127.0.0.1:9999/api?token=URLSECRET&page=2".to_string(),
+            status: 401,
+            body_preview: Some("{\"echo\":\"Bearer JWT123\",\"cookie\":\"TOPSECRET\"}".to_string()),
+            request_id: Some("r1".to_string()),
+            detail: NetworkDetail {
+                request_headers: req_headers.clone(),
+                response_headers: resp_headers,
+                status_text: Some("Unauthorized".to_string()),
+                post_data: Some("password=POSTSECRET".to_string()),
+                frame_origin: Some("http://alice:USERPASS@127.0.0.1:9999".to_string()),
+                extra: Some(Box::new(NetworkDetailExtra {
+                    frame_url: Some("http://127.0.0.1:9999/app?api_key=FRAMEKEY".to_string()),
+                    ..Default::default()
+                })),
+            },
+        });
+        let console_err = sanitize_diff_telemetry_event(TelemetryEventKind::ConsoleError {
+            message: "failed auth Bearer JWT123".to_string(),
+            frame_origin: None,
+            args: Vec::new(),
+            location: Some(ConsoleLocation {
+                url: "http://127.0.0.1:9999/api?token=LOCSECRET".to_string(),
+                line_number: 1,
+                column_number: 2,
+            }),
+        });
+        let req_failed = sanitize_diff_telemetry_event(TelemetryEventKind::RequestFailed {
+            method: "POST".to_string(),
+            url: "http://127.0.0.1:9999/api?token=FAILSECRET".to_string(),
+            error_text: "Bearer JWT123 failed".to_string(),
+            request_id: Some("r2".to_string()),
+            detail: NetworkDetail {
+                request_headers: req_headers,
+                post_data: Some("password=POSTSECRET".to_string()),
+                ..Default::default()
+            },
+        });
+
+        let capsule = EngineDiffCapsule {
+            session_id: "default".to_string(),
+            url: crate::redact::redact_url_secrets(
+                "http://alice:USERPASS@127.0.0.1:9999/view?token=URLSECRET&page=2",
+            ),
+            viewport: ViewportConfig::default(),
+            threshold: 0.15,
+            within_threshold: true,
+            diff_pixels: 0,
+            total_pixels: 100,
+            divergence_pct: 0.0,
+            chromium_frame_path: "/tmp/c.webp".to_string(),
+            webkit_frame_path: "/tmp/w.webp".to_string(),
+            diff_frame_path: "/tmp/d.webp".to_string(),
+            layout_shifts: Vec::new(),
+            chromium_errors: vec![http_failure, console_err],
+            webkit_errors: vec![req_failed],
+            elapsed_ms: 10,
+        };
+
+        let json = serde_json::to_string(&capsule).unwrap();
+        for secret in [
+            "TOPSECRET",
+            "JWT123",
+            "COOKIE999",
+            "URLSECRET",
+            "POSTSECRET",
+            "USERPASS",
+            "FRAMEKEY",
+            "LOCSECRET",
+            "FAILSECRET",
+        ] {
+            assert!(!json.contains(secret), "leaked '{secret}' in {json}");
+        }
+        for key in ["\"request_headers\"", "\"response_headers\"", "\"post_data\""] {
+            assert!(!json.contains(key), "must omit {key} in {json}");
+        }
+        assert!(json.contains("\"status\":401"));
+        assert!(json.contains("page=2"));
+        assert!(json.contains("\"body_preview\":null"));
+    }
+
+    #[tokio::test]
+    async fn daemon_status_reports_active_worker_leases() {
+        let st = state("status-leases");
+        let before = st.daemon_status().await;
+        assert_eq!(before.active_worker_leases, 0);
+        assert_eq!(before.active_web_server_leases, 0);
+
+        let lease = st.worker_budget.acquire_many(1).await.unwrap();
+        let during = st.daemon_status().await;
+        assert_eq!(during.active_worker_leases, 1);
+        drop(lease);
+
+        let after = st.daemon_status().await;
+        assert_eq!(after.active_worker_leases, 0);
         cleanup(&st).await;
     }
 }

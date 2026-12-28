@@ -111,7 +111,14 @@ pub async fn run_daemon_with_options(opts: DaemonRunOptions) -> anyhow::Result<(
         std::fs::remove_file(&web_socket)?;
     }
     let web_listener = UnixListener::bind(&web_socket)?;
-    let listener = UnixListener::bind(&paths.socket_path)?;
+    write_daemon_version_marker(&paths)?;
+    let listener = match UnixListener::bind(&paths.socket_path) {
+        Ok(l) => l,
+        Err(e) => {
+            let _ = std::fs::remove_file(&paths.daemon_version_path);
+            return Err(e.into());
+        }
+    };
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -280,5 +287,39 @@ pub async fn run_daemon_with_options(opts: DaemonRunOptions) -> anyhow::Result<(
     if has_tcp {
         remote::cleanup_remote_files(&runtime_dir_for_cleanup, generated_token);
     }
+    Ok(())
+}
+
+/// Atomically writes `<runtime_dir>/daemon.version` (`0o600`, `O_NOFOLLOW`, temp file + rename)
+/// inside the `0o700` runtime directory after acquiring `daemon-instance.lock` and before binding
+/// `playrightd.sock`.
+fn write_daemon_version_marker(paths: &RuntimePaths) -> anyhow::Result<()> {
+    let version = env!("CARGO_PKG_VERSION");
+    let tmp_path = paths
+        .runtime_dir
+        .join(format!("daemon.version.tmp.{}", std::process::id()));
+    let _ = std::fs::remove_file(&tmp_path);
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut file = opts.open(&tmp_path)?;
+        use std::io::Write;
+        file.write_all(version.as_bytes())?;
+        file.flush()?;
+        drop(file);
+        std::fs::rename(&tmp_path, &paths.daemon_version_path)?;
+        Ok(())
+    })();
+
+    if write_res.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+    write_res?;
     Ok(())
 }

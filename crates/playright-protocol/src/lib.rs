@@ -1240,7 +1240,17 @@ impl TelemetryEvent {
     /// `Authorization` and form passwords: they are served only on explicit request
     /// (`get_network`, i.e. `request.headers()`), never in failure windows, capsules or reports.
     pub fn without_network_detail(mut self) -> Self {
-        match &mut self.kind {
+        self.kind = self.kind.without_network_detail();
+        self
+    }
+}
+
+impl TelemetryEventKind {
+    /// The event kind without request/response headers and post data. Those carry cookies,
+    /// `Authorization` and form passwords: they are served only on explicit request
+    /// (`get_network`, i.e. `request.headers()`), never in failure windows, capsules or reports.
+    pub fn without_network_detail(mut self) -> Self {
+        match &mut self {
             TelemetryEventKind::HttpFailure { detail, .. }
             | TelemetryEventKind::HttpRequest { detail, .. }
             | TelemetryEventKind::RequestStarted { detail, .. }
@@ -1594,6 +1604,10 @@ pub struct DaemonStatus {
     pub prewarmed_contexts: usize,
     pub max_hot_tabs: usize,
     #[serde(default)]
+    pub active_worker_leases: u32,
+    #[serde(default)]
+    pub active_web_server_leases: u32,
+    #[serde(default)]
     pub headed: bool,
     #[serde(default)]
     pub daemon_version: String,
@@ -1747,6 +1761,150 @@ mod frame_origin_tests {
         }))
         .unwrap();
         assert_eq!(route.frame_origin.as_deref(), Some("http://other.test:81"));
+    }
+
+    #[test]
+    fn telemetry_event_kind_without_network_detail_strips_all_network_variants() {
+        let mut req_headers = std::collections::BTreeMap::new();
+        req_headers.insert("authorization".to_string(), "Bearer SECRET".to_string());
+        req_headers.insert("cookie".to_string(), "sess=SECRET".to_string());
+        let mut resp_headers = std::collections::BTreeMap::new();
+        resp_headers.insert("set-cookie".to_string(), "sid=SECRET".to_string());
+        let make_detail = || NetworkDetail {
+            request_headers: req_headers.clone(),
+            response_headers: resp_headers.clone(),
+            status_text: Some("Unauthorized".to_string()),
+            post_data: Some("password=SECRET".to_string()),
+            frame_origin: Some("http://sub.test".to_string()),
+            extra: None,
+        };
+
+        let http_failure = TelemetryEventKind::HttpFailure {
+            method: "POST".to_string(),
+            url: "http://x/api".to_string(),
+            status: 401,
+            body_preview: Some("denied".to_string()),
+            request_id: Some("r1".to_string()),
+            detail: make_detail(),
+        }
+        .without_network_detail();
+        match http_failure {
+            TelemetryEventKind::HttpFailure {
+                status,
+                body_preview,
+                detail,
+                ..
+            } => {
+                assert_eq!(status, 401);
+                assert_eq!(body_preview.as_deref(), Some("denied"));
+                assert!(detail.request_headers.is_empty());
+                assert!(detail.response_headers.is_empty());
+                assert!(detail.post_data.is_none());
+                assert_eq!(detail.frame_origin.as_deref(), Some("http://sub.test"));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        let http_request = TelemetryEventKind::HttpRequest {
+            method: "GET".to_string(),
+            url: "http://x/ok".to_string(),
+            status: 200,
+            request_id: Some("r2".to_string()),
+            detail: make_detail(),
+        }
+        .without_network_detail();
+        match http_request {
+            TelemetryEventKind::HttpRequest { detail, .. } => {
+                assert!(detail.request_headers.is_empty());
+                assert!(detail.response_headers.is_empty());
+                assert!(detail.post_data.is_none());
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        let req_started = TelemetryEventKind::RequestStarted {
+            method: "POST".to_string(),
+            url: "http://x/start".to_string(),
+            request_id: Some("r3".to_string()),
+            resource_type: Some("fetch".to_string()),
+            detail: make_detail(),
+        }
+        .without_network_detail();
+        match req_started {
+            TelemetryEventKind::RequestStarted { detail, .. } => {
+                assert!(detail.request_headers.is_empty());
+                assert!(detail.response_headers.is_empty());
+                assert!(detail.post_data.is_none());
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        let req_failed = TelemetryEventKind::RequestFailed {
+            method: "POST".to_string(),
+            url: "http://x/fail".to_string(),
+            error_text: "net::ERR_FAILED".to_string(),
+            request_id: Some("r4".to_string()),
+            detail: make_detail(),
+        }
+        .without_network_detail();
+        match req_failed {
+            TelemetryEventKind::RequestFailed { detail, .. } => {
+                assert!(detail.request_headers.is_empty());
+                assert!(detail.response_headers.is_empty());
+                assert!(detail.post_data.is_none());
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        let headers_updated = TelemetryEventKind::RequestHeadersUpdated {
+            request_id: "r5".to_string(),
+            request_headers: req_headers.clone(),
+        }
+        .without_network_detail();
+        match headers_updated {
+            TelemetryEventKind::RequestHeadersUpdated {
+                request_id,
+                request_headers,
+            } => {
+                assert_eq!(request_id, "r5");
+                assert!(request_headers.is_empty());
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        let console_err = TelemetryEventKind::ConsoleError {
+            message: "boom".to_string(),
+            frame_origin: None,
+            args: Vec::new(),
+            location: None,
+        }
+        .without_network_detail();
+        assert!(matches!(
+            console_err,
+            TelemetryEventKind::ConsoleError { message, .. } if message == "boom"
+        ));
+    }
+
+    #[test]
+    fn daemon_status_defaults_active_leases_for_backward_compat() {
+        let old_json = serde_json::json!({
+            "daemon_pid": 42,
+            "uptime_secs": 10,
+            "daemon_rss_bytes": 100,
+            "chromium_pid": null,
+            "chromium_tree_rss_bytes": 0,
+            "total_rss_bytes": 100,
+            "hot_tabs": 0,
+            "frozen_tabs": 0,
+            "cold_tabs": 0,
+            "prewarmed_contexts": 0,
+            "max_hot_tabs": 4,
+            "daemon_version": "1.7.0"
+        });
+        let st: DaemonStatus = serde_json::from_value(old_json).unwrap();
+        assert_eq!(st.active_worker_leases, 0);
+        assert_eq!(st.active_web_server_leases, 0);
+        assert_eq!(st.daemon_version, "1.7.0");
     }
 
     #[test]
