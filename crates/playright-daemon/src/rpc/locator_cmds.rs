@@ -380,8 +380,8 @@ pub(super) async fn dispatch_other(
                 LocatorActionKind::SetInputFiles { .. } => LocatorMode::Attached,
                 LocatorActionKind::Hover { force: false, .. } => LocatorMode::Hover,
                 LocatorActionKind::Click { force: true, .. }
-                | LocatorActionKind::Check { force: true }
-                | LocatorActionKind::Uncheck { force: true }
+                | LocatorActionKind::Check { force: true, .. }
+                | LocatorActionKind::Uncheck { force: true, .. }
                 | LocatorActionKind::Hover { force: true, .. }
                 | LocatorActionKind::ScrollIntoView
                 | LocatorActionKind::Focus
@@ -392,9 +392,17 @@ pub(super) async fn dispatch_other(
                 _ => LocatorMode::Pointer { force: false },
             };
             let force = matches!(mode, LocatorMode::Pointer { force: true });
+            let action_position = match &action {
+                LocatorActionKind::Click { position, .. }
+                | LocatorActionKind::Check { position, .. }
+                | LocatorActionKind::Uncheck { position, .. }
+                | LocatorActionKind::Hover { position, .. }
+                | LocatorActionKind::Tap { position, .. } => position.map(|p| (p.x, p.y)),
+                _ => None,
+            };
             let ap = live
                 .page
-                .resolve_strict_locator_for_action(&locator, mode, timeout)
+                .resolve_strict_locator_for_action(&locator, mode, timeout, action_position)
                 .await
                 .map_err(CodedAppError::from_engine)?;
             let (x, y, bnid) = action_point(ap, &locator)?;
@@ -402,9 +410,12 @@ pub(super) async fn dispatch_other(
             let navigation_mode = crate::settle::is_navigation_mode(settle_mode.as_deref());
             // Playwright waits after a click and a press only (`waitForSignalsCreatedBy`); not
             // after a dblclick (the SDK sends it with settle mode `none`), a tap, a hover or a
-            // check.
+            // check, and never on `trial: true`.
             let signals = (navigation_mode
-                && matches!(action, LocatorActionKind::Click { .. } | LocatorActionKind::Press { .. }))
+                && matches!(
+                    action,
+                    LocatorActionKind::Click { trial: false, .. } | LocatorActionKind::Press { .. }
+                ))
             .then(|| live.page.navigation_signals());
             let mut should_settle = false;
             match action {
@@ -412,27 +423,31 @@ pub(super) async fn dispatch_other(
                     button,
                     click_count,
                     modifiers,
+                    trial,
                     ..
                 } => {
-                    act_on_hit_target(
-                        live.page.as_ref(),
-                        &locator,
-                        force,
-                        timeout,
-                        action_deadline,
-                        (x, y, bnid),
-                        |x, y, _| {
-                            let (page, modifiers) = (&live.page, &modifiers);
-                            async move {
-                                with_modifiers(page, modifiers, async {
-                                    page.mouse_click(x, y, button, click_count).await
-                                })
-                                .await
-                            }
-                        },
-                    )
-                    .await?;
-                    should_settle = true;
+                    if !trial {
+                        act_on_hit_target(
+                            live.page.as_ref(),
+                            &locator,
+                            force,
+                            action_position,
+                            timeout,
+                            action_deadline,
+                            (x, y, bnid),
+                            |x, y, _| {
+                                let (page, modifiers) = (&live.page, &modifiers);
+                                async move {
+                                    with_modifiers(page, modifiers, async {
+                                        page.mouse_click(x, y, button, click_count).await
+                                    })
+                                    .await
+                                }
+                            },
+                        )
+                        .await?;
+                        should_settle = true;
+                    }
                 }
                 LocatorActionKind::Fill { value } => {
                     let secret_before = if entry.flight_recorder.is_active() {
@@ -518,25 +533,30 @@ pub(super) async fn dispatch_other(
                         .map_err(CodedAppError::from_engine)?;
                     return Ok(ResponsePayload::QueryResult(serde_json::json!(selected)));
                 }
-                LocatorActionKind::Check { .. } | LocatorActionKind::Uncheck { .. } => {
-                    let checked = matches!(action, LocatorActionKind::Check { .. });
-                    act_on_hit_target(
-                        live.page.as_ref(),
-                        &locator,
-                        force,
-                        timeout,
-                        action_deadline,
-                        (x, y, bnid),
-                        |x, y, bnid| live.page.set_checked(x, y, bnid, None, checked),
-                    )
-                    .await?;
+                LocatorActionKind::Check { trial, .. } | LocatorActionKind::Uncheck { trial, .. } => {
+                    if !trial {
+                        let checked = matches!(action, LocatorActionKind::Check { .. });
+                        act_on_hit_target(
+                            live.page.as_ref(),
+                            &locator,
+                            force,
+                            action_position,
+                            timeout,
+                            action_deadline,
+                            (x, y, bnid),
+                            |x, y, bnid| live.page.set_checked(x, y, bnid, None, checked),
+                        )
+                        .await?;
+                    }
                 }
-                LocatorActionKind::Hover { modifiers, .. } => {
-                    with_modifiers(&live.page, &modifiers, async {
-                        live.page.mouse_move(x, y).await
-                    })
-                    .await
-                    .map_err(CodedAppError::from_engine)?;
+                LocatorActionKind::Hover { modifiers, trial, .. } => {
+                    if !trial {
+                        with_modifiers(&live.page, &modifiers, async {
+                            live.page.mouse_move(x, y).await
+                        })
+                        .await
+                        .map_err(CodedAppError::from_engine)?;
+                    }
                 }
                 LocatorActionKind::Focus | LocatorActionKind::Press { .. } => {
                     let focused = live.page
@@ -598,6 +618,7 @@ pub(super) async fn dispatch_other(
                             live.page.as_ref(),
                             &locator,
                             force,
+                            action_position,
                             timeout,
                             action_deadline,
                             (x, y, bnid),
@@ -693,7 +714,7 @@ pub(super) async fn dispatch_other(
                     let drag_res: Result<(), CodedAppError> = async {
                         let ap_dst = live
                             .page
-                            .resolve_strict_locator_for_action(&target, LocatorMode::Pointer { force }, timeout)
+                            .resolve_strict_locator_for_action(&target, LocatorMode::Pointer { force }, timeout, None)
                             .await
                             .map_err(CodedAppError::from_engine)?;
                         let (tx, ty) = match ap_dst {

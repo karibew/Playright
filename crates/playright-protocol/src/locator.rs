@@ -63,7 +63,7 @@ impl LocatorChain {
                 LocatorStep::AltText { matcher, .. } => format!("getByAltText({})", matcher.describe()),
                 LocatorStep::Title { matcher, .. } => format!("getByTitle({})", matcher.describe()),
                 LocatorStep::TestId { matcher, .. } => format!("getByTestId({})", matcher.describe()),
-                LocatorStep::Filter { has_text, has_not_text, has, has_not } => {
+                LocatorStep::Filter { has_text, has_not_text, has, has_not, visible } => {
                     let mut opts = Vec::new();
                     if let Some(m) = has_text {
                         opts.push(format!("hasText: {}", m.describe()));
@@ -76,6 +76,9 @@ impl LocatorChain {
                     }
                     if let Some(c) = has_not {
                         opts.push(format!("hasNot: {}", c.describe()));
+                    }
+                    if let Some(v) = visible {
+                        opts.push(format!("visible: {v}"));
                     }
                     format!("filter({{ {} }})", opts.join(", "))
                 }
@@ -199,6 +202,8 @@ pub enum LocatorStep {
         has: Option<Box<LocatorChain>>,
         #[serde(default)]
         has_not: Option<Box<LocatorChain>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        visible: Option<bool>,
     },
     And {
         other: Box<LocatorChain>,
@@ -210,6 +215,12 @@ pub enum LocatorStep {
         index: i32,
     },
     EnterFrame,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq)]
+pub struct ActionPosition {
+    pub x: f64,
+    pub y: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -225,6 +236,10 @@ pub enum LocatorActionKind {
         /// Keys held during the click (`Alt`, `Control`, `ControlOrMeta`, `Meta`, `Shift`).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         modifiers: Vec<String>,
+        #[serde(default)]
+        trial: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        position: Option<ActionPosition>,
     },
     Fill {
         value: String,
@@ -247,16 +262,28 @@ pub enum LocatorActionKind {
     Check {
         #[serde(default)]
         force: bool,
+        #[serde(default)]
+        trial: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        position: Option<ActionPosition>,
     },
     Uncheck {
         #[serde(default)]
         force: bool,
+        #[serde(default)]
+        trial: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        position: Option<ActionPosition>,
     },
     Hover {
         #[serde(default)]
         force: bool,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         modifiers: Vec<String>,
+        #[serde(default)]
+        trial: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        position: Option<ActionPosition>,
     },
     Focus,
     Blur,
@@ -267,6 +294,8 @@ pub enum LocatorActionKind {
         modifiers: Vec<String>,
         #[serde(default)]
         trial: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        position: Option<ActionPosition>,
     },
     SelectText {
         #[serde(default)]
@@ -413,6 +442,8 @@ pub enum LocatorAssertionKind {
         ignore_case: bool,
         #[serde(default)]
         match_all: bool,
+        #[serde(default)]
+        use_inner_text: bool,
     },
     ToHaveValue {
         expected: StringMatcher,
@@ -421,6 +452,8 @@ pub enum LocatorAssertionKind {
         name: String,
         #[serde(default)]
         expected: Option<StringMatcher>,
+        #[serde(default)]
+        ignore_case: bool,
     },
     ToHaveClass {
         expected: Vec<StringMatcher>,
@@ -538,6 +571,14 @@ pub struct LeaseContextOpts {
     #[serde(default)]
     pub color_scheme: Option<String>,
     #[serde(default)]
+    pub reduced_motion: Option<String>,
+    #[serde(default)]
+    pub forced_colors: Option<String>,
+    #[serde(default)]
+    pub contrast: Option<String>,
+    #[serde(default)]
+    pub device_scale_factor: Option<f64>,
+    #[serde(default)]
     pub locale: Option<String>,
     #[serde(default)]
     pub timezone_id: Option<String>,
@@ -571,6 +612,10 @@ impl Default for LeaseContextOpts {
             engine: None,
             viewport: None,
             color_scheme: None,
+            reduced_motion: None,
+            forced_colors: None,
+            contrast: None,
+            device_scale_factor: None,
             locale: None,
             timezone_id: None,
             extra_headers: BTreeMap::new(),
@@ -676,6 +721,15 @@ pub struct CookieInputSpec {
     pub secure: Option<bool>,
     #[serde(default)]
     pub same_site: Option<String>,
+}
+
+/// Identifies a specific cookie to delete without wiping untouched cookies in the context.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CookieDeleteSpec {
+    pub name: String,
+    pub domain: String,
+    pub path: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

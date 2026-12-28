@@ -715,6 +715,35 @@ impl EngineContext for WebKitContext {
         Ok(())
     }
 
+    async fn delete_cookies(
+        &self,
+        cookies: Vec<playright_protocol::CookieDeleteSpec>,
+    ) -> Result<(), EngineError> {
+        if cookies.is_empty() {
+            return Ok(());
+        }
+        let specs: Vec<Value> = cookies
+            .into_iter()
+            .map(|c| {
+                json!({
+                    "name": c.name,
+                    "domain": c.domain,
+                    "path": c.path,
+                })
+            })
+            .collect();
+        self.transport
+            .call(
+                "clear_cookies",
+                json!({
+                    "context_id": self.context_id,
+                    "cookies": specs,
+                }),
+            )
+            .await?;
+        Ok(())
+    }
+
     async fn new_page_context(&self) -> Result<Box<dyn EngineContext>, EngineError> {
         let res = self
             .transport
@@ -2612,12 +2641,14 @@ impl EnginePage for WebKitPage {
         chain: &LocatorChain,
         mode: LocatorMode,
         timeout_ms: u64,
+        position: Option<(f64, f64)>,
     ) -> Result<ActionPointResult, EngineError> {
         let val = if !self.javascript_enabled {
             match engine_shared::poll_strict_locator_js_disabled(
                 chain,
                 mode,
                 timeout_ms,
+                position,
                 Self::is_eval_interrupted_by_nav,
                 |script| async move {
                     self.eval_in_world_with_timeout("playright", &script, true, 5_000)
@@ -2632,7 +2663,7 @@ impl EnginePage for WebKitPage {
         } else {
             match self
                 .eval_with_nav_retry("playright", timeout_ms, true, |rem| {
-                    build_resolve_strict_locator_js(chain, mode, rem)
+                    build_resolve_strict_locator_js(chain, mode, rem, position)
                 })
                 .await
             {

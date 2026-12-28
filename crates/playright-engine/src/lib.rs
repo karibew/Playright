@@ -590,6 +590,17 @@ pub trait EngineContext: Send + Sync {
     ) -> Result<(), EngineError>;
     async fn set_extra_headers(&self, headers: BTreeMap<String, String>) -> Result<(), EngineError>;
     async fn clear_cookies(&self) -> Result<(), EngineError>;
+    /// Deletes only the specified cookies (by exact name, domain, path) without wiping untouched cookies.
+    async fn delete_cookies(
+        &self,
+        _cookies: Vec<playright_protocol::CookieDeleteSpec>,
+    ) -> Result<(), EngineError> {
+        Err(EngineError::coded(
+            ErrorCode::UnsupportedByEngine,
+            "filtered cookie deletion is not supported by this engine".to_string(),
+            false,
+        ))
+    }
     /// `context.grantPermissions(permissions, { origin })`; names are validated by the caller.
     async fn grant_permissions(
         &self,
@@ -957,6 +968,7 @@ pub trait EnginePage: Send + Sync {
         chain: &LocatorChain,
         mode: LocatorMode,
         timeout_ms: u64,
+        position: Option<(f64, f64)>,
     ) -> Result<ActionPointResult, EngineError>;
 
     async fn query_locator(

@@ -337,6 +337,7 @@ mod macos {
                 fn seed_storage_origins(&self, origins: Vec<(String, Vec<(String, String)>)>) -> Result<(), EngineError>;
                 fn set_extra_headers(&self, headers: BTreeMap<String, String>) -> Result<(), EngineError>;
                 fn clear_cookies(&self) -> Result<(), EngineError>;
+                fn delete_cookies(&self, cookies: Vec<playright_protocol::CookieDeleteSpec>) -> Result<(), EngineError>;
                 fn grant_permissions(&self, permissions: &[String], origin: Option<&str>) -> Result<(), EngineError>;
                 fn clear_permissions(&self) -> Result<(), EngineError>;
                 fn set_offline(&self, offline: bool) -> Result<(), EngineError>;
@@ -462,7 +463,7 @@ mod macos {
                 fn start_screencast(&self, max_width: u32, max_height: u32, quality: u8) -> Result<Option<mpsc::Receiver<ScreencastFrame>>, EngineError>;
                 fn stop_screencast(&self) -> Result<(), EngineError>;
                 fn apply_emulation(&self, color_scheme: Option<&str>, locale: Option<&str>, timezone_id: Option<&str>) -> Result<(), EngineError>;
-                fn resolve_strict_locator_for_action(&self, chain: &LocatorChain, mode: LocatorMode, timeout_ms: u64) -> Result<ActionPointResult, EngineError>;
+                fn resolve_strict_locator_for_action(&self, chain: &LocatorChain, mode: LocatorMode, timeout_ms: u64, position: Option<(f64, f64)>) -> Result<ActionPointResult, EngineError>;
                 fn query_locator(&self, chain: Option<&LocatorChain>, query: &LocatorQueryKind, timeout_ms: u64) -> Result<serde_json::Value, EngineError>;
                 fn eval_locator_assertion(&self, chain: &LocatorChain, assertion: &LocatorAssertionKind, negate: bool, timeout_ms: u64) -> Result<AssertionOutcome, EngineError>;
                 fn eval_page_assertion(&self, assertion: &PageAssertionKind, negate: bool, timeout_ms: u64) -> Result<AssertionOutcome, EngineError>;

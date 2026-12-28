@@ -2524,12 +2524,14 @@ impl EnginePage for ChromiumPage {
         chain: &LocatorChain,
         mode: LocatorMode,
         timeout_ms: u64,
+        position: Option<(f64, f64)>,
     ) -> Result<ActionPointResult, EngineError> {
         let val = if !self.javascript_enabled {
             match engine_shared::poll_strict_locator_js_disabled(
                 chain,
                 mode,
                 timeout_ms,
+                position,
                 Self::is_nav_interrupted,
                 |script| async move {
                     self.eval_internal_json_with_timeout(&script, true, 5_000)
@@ -2544,7 +2546,7 @@ impl EnginePage for ChromiumPage {
         } else {
             match self
                 .eval_internal_with_nav_retry(timeout_ms, |rem| {
-                    build_resolve_strict_locator_js(chain, mode, rem)
+                    build_resolve_strict_locator_js(chain, mode, rem, position)
                 })
                 .await
             {

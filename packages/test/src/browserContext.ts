@@ -19,6 +19,7 @@ import { PageImpl } from './page.ts';
 import { VideoImpl, WorkerImpl } from './pageObjects.ts';
 import type { TracingContextHost, TracingImpl } from './tracing.ts';
 import { PollingFeed, SimpleEventEmitter } from './utils.ts';
+import { assertSupportedOptions } from './optionGuard.ts';
 import type { WsRouteEntry } from './ws_route.ts';
 import type {
   AddCookieInput,
@@ -266,14 +267,37 @@ export class BrowserContextImpl implements BrowserContext {
   /** Routes every page of the context, also pages opened later (as Playwright's `context.route`). */
   async route(
     url: UrlMatcher,
-    handler: (route: Route, request: Request) => Promise<void> | void
+    handler: (route: Route, request: Request) => Promise<void> | void,
+    options?: { times?: number }
   ): Promise<void> {
-    this.contextRoutes.push({ matcher: url, cdpPattern: toCdpFetchPattern(url), handler });
+    assertSupportedOptions('context.route', options);
+    const times = options?.times;
+    if (times !== undefined && (!Number.isInteger(times) || times < 0)) {
+      throw new Error(`context.route: options.times must be a non-negative integer, got ${String(times)}`);
+    }
+    if (times === 0) return;
+    const entry: RouteEntry = {
+      matcher: url,
+      cdpPattern: toCdpFetchPattern(url),
+      handler,
+      remainingTimes: times,
+      onExhausted: () => {
+        const idx = this.contextRoutes.indexOf(entry);
+        if (idx >= 0) {
+          this.contextRoutes.splice(idx, 1);
+        }
+      },
+      onExhaustedAfter: () => {
+        return this.syncPageRoutes().catch(() => undefined);
+      },
+    };
+    this.contextRoutes.push(entry);
     await this.syncPageRoutes();
   }
 
   /** Serves matching requests from a HAR archive, or records live traffic when `options.update` is true. */
   async routeFromHAR(har: string, options?: RouteFromHAROptions): Promise<void> {
+    assertSupportedOptions('context.routeFromHAR', options);
     const pattern = options?.url ?? '**/*';
     const { HarRecorder, HarRouter } = await import('./har.ts');
     if (options?.update) {
@@ -894,11 +918,49 @@ export class BrowserContextImpl implements BrowserContext {
     });
   }
 
-  async clearCookies(): Promise<void> {
-    await this.primaryPage.client.send(this.primaryPage.sessionId, 'context_clear_cookies');
+  async clearCookies(options?: {
+    name?: string | RegExp;
+    domain?: string | RegExp;
+    path?: string | RegExp;
+  }): Promise<void> {
+    assertSupportedOptions('context.clearCookies', options);
+    const hasFilter =
+      options !== undefined &&
+      (options.name !== undefined || options.domain !== undefined || options.path !== undefined);
+    if (!hasFilter) {
+      await this.primaryPage.client.send(this.primaryPage.sessionId, 'context_clear_cookies');
+      return;
+    }
+    const current = await this.cookies();
+    const matches = (value: string, filter: string | RegExp | undefined): boolean => {
+      if (filter === undefined) return true;
+      if (filter instanceof RegExp) {
+        filter.lastIndex = 0;
+        return filter.test(value);
+      }
+      return value === filter;
+    };
+    const doomed = current
+      .filter(
+        (c) =>
+          matches(c.name, options.name) &&
+          matches(c.domain, options.domain) &&
+          matches(c.path, options.path)
+      )
+      .map((c) => ({
+        name: c.name,
+        domain: c.domain,
+        path: c.path,
+      }));
+    if (doomed.length > 0) {
+      await this.primaryPage.client.send(this.primaryPage.sessionId, 'context_delete_cookies', {
+        cookies: doomed,
+      });
+    }
   }
 
   async grantPermissions(permissions: string[], options?: { origin?: string }): Promise<void> {
+    assertSupportedOptions('context.grantPermissions', options);
     await this.primaryPage.client.send(this.primaryPage.sessionId, 'context_grant_permissions', {
       permissions,
       origin: options?.origin ?? null,
@@ -1005,6 +1067,7 @@ export class BrowserContextImpl implements BrowserContext {
   }
 
   async storageState(options?: StorageStateOptions): Promise<StorageState> {
+    assertSupportedOptions('context.storageState', options);
     const resp = await this.primaryPage.client.send(
       this.primaryPage.sessionId,
       'context_storage_state',

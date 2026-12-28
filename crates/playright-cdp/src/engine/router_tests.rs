@@ -1412,6 +1412,7 @@ fn chain_has_enter_frame_detects_direct_and_nested_steps() {
             has_not_text: None,
             has: Some(Box::new(direct)),
             has_not: None,
+            visible: None,
         }],
     };
     assert!(chain_has_enter_frame(&nested));

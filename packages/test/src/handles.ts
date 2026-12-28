@@ -1,6 +1,11 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { abortableDelay, isTestAbortedError, TimeoutError, type DaemonSocketClient } from './ipc.ts';
+import {
+  BROWSER_SERIALIZE_RESULT_EXPR,
+  canWrapAsExpression,
+  decodeEvaluateResult,
+} from './evaluateCodec.ts';
 import { selectorToSteps } from './locator.ts';
 import { serializeEvaluateArg } from './serializeArg.ts';
 import { guessMimeType, normalizeFnSource } from './utils.ts';
@@ -424,10 +429,10 @@ export class RemoteJSHandleImpl<T = unknown> implements JSHandle<T> {
     if (this.handleId !== null && this.host) {
       const { wireArgs, needsHydration } = marshalSingleArg(arg);
       const functionDeclaration = needsHydration
-        ? `function(__tree, ...__handles) { ${HYDRATE_HELPER_SRC} return (${fnSrc})(this, __prHydrate(__tree, __handles)); }`
+        ? `async function(__tree, ...__handles) { ${HYDRATE_HELPER_SRC} const __v = await (${fnSrc})(this, __prHydrate(__tree, __handles)); return (${BROWSER_SERIALIZE_RESULT_EXPR})(__v); }`
         : wireArgs.length > 0
-          ? `function(__arg) { return (${fnSrc})(this, __arg); }`
-          : `function() { return (${fnSrc})(this); }`;
+          ? `async function(__arg) { const __v = await (${fnSrc})(this, __arg); return (${BROWSER_SERIALIZE_RESULT_EXPR})(__v); }`
+          : `async function() { const __v = await (${fnSrc})(this); return (${BROWSER_SERIALIZE_RESULT_EXPR})(__v); }`;
       const resp = await this.host.client.send(this.host.sessionId, 'call_on_handle', {
         handle_id: this.handleId,
         function_declaration: functionDeclaration,
@@ -436,7 +441,7 @@ export class RemoteJSHandleImpl<T = unknown> implements JSHandle<T> {
         await_promise: true,
       });
       if (!resp.page_url) await this.host.syncUrlBestEffort();
-      return unwrapReturnByValue<R>(resp.data?.payload);
+      return decodeEvaluateResult(unwrapReturnByValue<unknown>(resp.data?.payload)) as R;
     }
 
     if (this.localUnserializable) {
@@ -449,10 +454,10 @@ export class RemoteJSHandleImpl<T = unknown> implements JSHandle<T> {
           ? { kind: 'undefined' }
           : { kind: 'value', value: this.localValue };
       const expression = needsHydration
-        ? `(__self, __tree, ...__handles) => { ${HYDRATE_HELPER_SRC} return (${fnSrc})(__self, __prHydrate(__tree, __handles)); }`
+        ? `async (__self, __tree, ...__handles) => { ${HYDRATE_HELPER_SRC} const __v = await (${fnSrc})(__self, __prHydrate(__tree, __handles)); return (${BROWSER_SERIALIZE_RESULT_EXPR})(__v); }`
         : wireArgs.length > 0
-          ? `(__self, __arg) => (${fnSrc})(__self, __arg)`
-          : `(__self) => (${fnSrc})(__self)`;
+          ? `async (__self, __arg) => { const __v = await (${fnSrc})(__self, __arg); return (${BROWSER_SERIALIZE_RESULT_EXPR})(__v); }`
+          : `async (__self) => { const __v = await (${fnSrc})(__self); return (${BROWSER_SERIALIZE_RESULT_EXPR})(__v); }`;
       const resp = await this.host.client.send(this.host.sessionId, 'eval_handle', {
         expression,
         args: [selfArg, ...wireArgs],
@@ -460,7 +465,7 @@ export class RemoteJSHandleImpl<T = unknown> implements JSHandle<T> {
         await_promise: true,
         frame_id: this.frameId ?? undefined,
       });
-      return unwrapReturnByValue<R>(resp.data?.payload);
+      return decodeEvaluateResult(unwrapReturnByValue<unknown>(resp.data?.payload)) as R;
     }
     if (this.fallbackPage) {
       const selfLit = serializeEvaluateArg(this.localValue);
@@ -1213,17 +1218,23 @@ export async function evalWithHandlesOnHost<R, Arg = unknown>(
   const { wireArgs, needsHydration } = marshalSingleArg(arg);
   let expression: string;
   let args: HandleArgWire[];
+  let wrapped = true;
   if (typeof fn === 'string' && arg === undefined) {
-    expression = fn;
+    if (canWrapAsExpression(fn)) {
+      expression = `async () => { const __v = await (${fn}); return (${BROWSER_SERIALIZE_RESULT_EXPR})(__v); }`;
+    } else {
+      expression = fn;
+      wrapped = false;
+    }
     args = [];
   } else if (needsHydration) {
-    expression = `(__tree, ...__handles) => { ${HYDRATE_HELPER_SRC} return (${fnSrc})(__prHydrate(__tree, __handles)); }`;
+    expression = `async (__tree, ...__handles) => { ${HYDRATE_HELPER_SRC} const __v = await (${fnSrc})(__prHydrate(__tree, __handles)); return (${BROWSER_SERIALIZE_RESULT_EXPR})(__v); }`;
     args = wireArgs;
   } else if (wireArgs.length > 0) {
-    expression = fnSrc;
+    expression = `async (__arg) => { const __v = await (${fnSrc})(__arg); return (${BROWSER_SERIALIZE_RESULT_EXPR})(__v); }`;
     args = wireArgs;
   } else {
-    expression = `(${fnSrc})()`;
+    expression = `async () => { const __v = await (${fnSrc})(); return (${BROWSER_SERIALIZE_RESULT_EXPR})(__v); }`;
     args = [];
   }
   const resp = await host.client.send(host.sessionId, 'eval_handle', {
@@ -1235,7 +1246,8 @@ export async function evalWithHandlesOnHost<R, Arg = unknown>(
     timeout_ms: host.defaultTimeout() || undefined,
   });
   if (!resp.page_url) await host.syncUrlBestEffort();
-  return unwrapReturnByValue<R>(resp.data?.payload);
+  const raw = unwrapReturnByValue<unknown>(resp.data?.payload);
+  return (wrapped ? decodeEvaluateResult(raw) : raw) as R;
 }
 
 export async function evalHandleOnHost<R, Arg = unknown>(
@@ -1357,16 +1369,16 @@ export async function doubleDollarEvalOnHost<R, Arg = unknown>(
     let expression: string;
     let args: HandleArgWire[];
     if (needsHydration) {
-      expression = `(...__all) => { ${HYDRATE_HELPER_SRC} const __els = __all.slice(0, ${count}); const __tree = __all[${count}]; const __hs = __all.slice(${count + 1}); return (${fnSrc})(__els, __prHydrate(__tree, __hs)); }`;
+      expression = `async (...__all) => { ${HYDRATE_HELPER_SRC} const __els = __all.slice(0, ${count}); const __tree = __all[${count}]; const __hs = __all.slice(${count + 1}); const __v = await (${fnSrc})(__els, __prHydrate(__tree, __hs)); return (${BROWSER_SERIALIZE_RESULT_EXPR})(__v); }`;
       args = [...elemArgs, ...extraArgs];
     } else if (extraArgs.length > 0) {
-      expression = `(...__all) => { const __els = __all.slice(0, ${count}); return (${fnSrc})(__els, __all[${count}]); }`;
+      expression = `async (...__all) => { const __els = __all.slice(0, ${count}); const __v = await (${fnSrc})(__els, __all[${count}]); return (${BROWSER_SERIALIZE_RESULT_EXPR})(__v); }`;
       args = [...elemArgs, ...extraArgs];
     } else if (elemArgs.length === 0) {
-      expression = `(${fnSrc})([])`;
+      expression = `async () => { const __v = await (${fnSrc})([]); return (${BROWSER_SERIALIZE_RESULT_EXPR})(__v); }`;
       args = [];
     } else {
-      expression = `(...__els) => (${fnSrc})(__els)`;
+      expression = `async (...__els) => { const __v = await (${fnSrc})(__els); return (${BROWSER_SERIALIZE_RESULT_EXPR})(__v); }`;
       args = elemArgs;
     }
     const resp = await host.client.send(host.sessionId, 'eval_handle', {
@@ -1377,7 +1389,7 @@ export async function doubleDollarEvalOnHost<R, Arg = unknown>(
       frame_id: opts?.frameId || undefined,
       timeout_ms: host.defaultTimeout() || undefined,
     });
-    return unwrapReturnByValue<R>(resp.data?.payload);
+    return decodeEvaluateResult(unwrapReturnByValue<unknown>(resp.data?.payload)) as R;
   } finally {
     await Promise.all(handles.map((h) => h.dispose().catch(() => {})));
   }

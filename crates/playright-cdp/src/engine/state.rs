@@ -287,6 +287,10 @@ pub(super) struct TrackedFrame {
 #[derive(Debug)]
 pub(super) struct PageTelemetryState {
     pub(super) in_flight: HashMap<String, TrackedRequest>,
+    /// CDP requestIds intentionally ignored (`data:` URLs, automatic browser `/favicon.ico` probes)
+    /// so their subsequent `responseReceived` / `loadingFinished` / `loadingFailed` stay silent.
+    pub(super) ignored_requests: HashSet<String>,
+    pub(super) ignored_requests_order: VecDeque<String>,
     pub(super) pending_error_bodies: HashMap<String, (String, String, u16, NetworkDetail)>,
     /// `requestWillBeSentExtraInfo` headers that arrived before their `requestWillBeSent`.
     pub(super) early_request_headers: HashMap<String, BTreeMap<String, String>>,
@@ -510,10 +514,32 @@ impl PageTelemetryState {
         self.early_request_headers.entry(req_id).or_default().extend(headers);
     }
 
+    pub(super) fn mark_ignored_request(&mut self, req_id: String) {
+        if req_id.is_empty() || self.ignored_requests.contains(&req_id) {
+            return;
+        }
+        while self.ignored_requests.len() >= EARLY_HEADERS_MAX {
+            match self.ignored_requests_order.pop_front() {
+                Some(old) => {
+                    self.ignored_requests.remove(&old);
+                }
+                None => break,
+            }
+        }
+        self.ignored_requests.insert(req_id.clone());
+        self.ignored_requests_order.push_back(req_id);
+        if self.ignored_requests_order.len() > EARLY_HEADERS_MAX * 4 {
+            let live: HashSet<String> = self.ignored_requests.iter().cloned().collect();
+            self.ignored_requests_order.retain(|k| live.contains(k));
+        }
+    }
+
     pub(super) fn new() -> Self {
         let (events_tx, _) = broadcast::channel(512);
         Self {
             in_flight: HashMap::new(),
+            ignored_requests: HashSet::new(),
+            ignored_requests_order: VecDeque::new(),
             pending_error_bodies: HashMap::new(),
             early_request_headers: HashMap::new(),
             early_order: VecDeque::new(),

@@ -812,9 +812,9 @@ fn sweep(
             }
             continue;
         };
-        // Active browser trees can be changing while we count. Automatic passes
-        // need no measurements of scratch data that they cannot reclaim.
-        if state.is_some() && r.tree() && alive(r.pid) {
+        // Active browser trees can be changing while we count (both during daemon maintenance
+        // and during `playright doctor` dry runs). Skip live trees instead of counting races as errors.
+        if r.tree() && alive(r.pid) {
             continue;
         }
         let bytes = if r.tree() {

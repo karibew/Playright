@@ -836,6 +836,26 @@ impl EngineContext for ChromiumContext {
         Ok(())
     }
 
+    async fn delete_cookies(
+        &self,
+        cookies: Vec<playright_protocol::CookieDeleteSpec>,
+    ) -> Result<(), EngineError> {
+        for c in cookies {
+            self.conn
+                .call(
+                    Some(&self.cdp_session_id),
+                    "Network.deleteCookies",
+                    Some(json!({
+                        "name": c.name,
+                        "domain": c.domain,
+                        "path": c.path,
+                    })),
+                )
+                .await?;
+        }
+        Ok(())
+    }
+
     async fn new_page_context(&self) -> Result<Box<dyn EngineContext>, EngineError> {
         let _create_guard = self.target_create_lock.lock().await;
         let target_res = self
@@ -929,7 +949,7 @@ impl EngineContext for ChromiumContext {
 
     async fn dispose(&self) -> Result<(), EngineError> {
         let dispose_timeout = Duration::from_secs(5);
-        let (pending_dialog_sids, oopif_sids) = {
+        let (pending_dialog_sids, oopif_sids, worker_sids) = {
             let mut guard = self.telemetry.lock().await;
             guard.intercept_dialogs = false;
             guard.dialog_queue.clear();
@@ -941,11 +961,15 @@ impl EngineContext for ChromiumContext {
             guard.binding_queue.clear();
             guard.pending_bindings.clear();
             guard.pending_binding_order.clear();
-            guard.workers.clear();
-            guard.service_worker_sessions.clear();
+            let mut w_sids: Vec<String> = guard
+                .workers
+                .drain(..)
+                .map(|w| w.worker_id)
+                .collect();
+            w_sids.extend(guard.service_worker_sessions.drain().map(|(_, s)| s));
             let dlg_sids: Vec<String> = guard.pending_dialogs.drain(..).map(|(_, s)| s).collect();
             let oopifs: Vec<String> = guard.oopif_sessions.drain().map(|(s, _)| s).collect();
-            (dlg_sids, oopifs)
+            (dlg_sids, oopifs, w_sids)
         };
         for dlg_sid in pending_dialog_sids {
             let _ = self
@@ -965,12 +989,12 @@ impl EngineContext for ChromiumContext {
         {
             let mut disp = self.page_dispatchers.write().await;
             disp.remove(&self.cdp_session_id);
-            for sid in &oopif_sids {
+            for sid in oopif_sids.iter().chain(worker_sids.iter()) {
                 disp.remove(sid);
             }
         }
         self.conn.remove_session(&self.cdp_session_id);
-        for sid in &oopif_sids {
+        for sid in oopif_sids.iter().chain(worker_sids.iter()) {
             self.conn.remove_session(sid);
         }
         let _ = self

@@ -1526,6 +1526,7 @@ function __prEvalStep(roots, step, scopeRoots) {
     }
     case 'filter': {
       return roots.filter(el => {
+        if (typeof step.visible === 'boolean' && __prIsVisible(el) !== step.visible) return false;
         const txt = el.innerText || el.textContent || '';
         if (step.has_text && !__prMatches(txt, step.has_text, false, true)) return false;
         if (step.has_not_text && __prMatches(txt, step.has_not_text, false, true)) return false;
@@ -1991,7 +1992,7 @@ function __prAriaRender(root) {
 }
 
 /// Version tag stamped on `globalThis.__prLocatorRuntime.v`.
-pub const LOCATOR_RUNTIME_VERSION: u32 = 2;
+pub const LOCATOR_RUNTIME_VERSION: u32 = 3;
 
 /// Sentinel returned by compact per-step locator scripts when `globalThis.__prLocatorRuntime`
 /// is missing or from an older version (e.g. after `document.open()` or before `NewDocument`
@@ -2088,7 +2089,7 @@ pub const LOCATOR_RUNTIME_INSTALL_JS: &str = concat!(
     crate::secret_field_fn_js!(),
     r#";
 
-  async function __prRtResolveStrict(CHAIN, FORCE, HOVER, KEYBOARD, ATTACHED, TIMEOUT_MS, SKIP_FRAME_WAIT) {
+  async function __prRtResolveStrict(CHAIN, FORCE, HOVER, KEYBOARD, ATTACHED, TIMEOUT_MS, SKIP_FRAME_WAIT, POSITION) {
     const nextFrame = () => new Promise(resolve => {
       let done = false;
       const finish = () => { if (!done) { done = true; resolve(); } };
@@ -2141,13 +2142,18 @@ pub const LOCATOR_RUNTIME_INSTALL_JS: &str = concat!(
         const hT = r2.visB > r2.visT ? r2.visT : r2.top;
         const hW = r2.visR > r2.visL ? (r2.visR - r2.visL) : r2.width;
         const hH = r2.visB > r2.visT ? (r2.visB - r2.visT) : r2.height;
-        const points = [
-          [hL + hW * 0.5, hT + hH * 0.5],
-          [hL + hW * 0.25, hT + hH * 0.5],
-          [hL + hW * 0.75, hT + hH * 0.5],
-          [hL + hW * 0.5, hT + hH * 0.25],
-          [hL + hW * 0.5, hT + hH * 0.75],
-        ];
+        const csPos = POSITION ? getComputedStyle(el) : null;
+        const padLeft = csPos ? (parseFloat(csPos.borderLeftWidth) || 0) : 0;
+        const padTop = csPos ? (parseFloat(csPos.borderTopWidth) || 0) : 0;
+        const points = POSITION
+          ? [[r2.left + padLeft + POSITION.x, r2.top + padTop + POSITION.y]]
+          : [
+              [hL + hW * 0.5, hT + hH * 0.5],
+              [hL + hW * 0.25, hT + hH * 0.5],
+              [hL + hW * 0.75, hT + hH * 0.5],
+              [hL + hW * 0.5, hT + hH * 0.25],
+              [hL + hW * 0.5, hT + hH * 0.75],
+            ];
         let lastBlocker = 'outside viewport';
         let readyPt = null;
         let readyHit = null;
@@ -2172,6 +2178,12 @@ pub const LOCATOR_RUNTIME_INSTALL_JS: &str = concat!(
       const r = __prTopViewportRect(el);
       window.__pr_loc_target = el;
       window.__pr_loc_hit = null;
+      if (POSITION) {
+        const csForce = getComputedStyle(el);
+        const fPadL = parseFloat(csForce.borderLeftWidth) || 0;
+        const fPadT = parseFloat(csForce.borderTopWidth) || 0;
+        return { status: 'ready', x: r.left + fPadL + POSITION.x, y: r.top + fPadT + POSITION.y };
+      }
       return { status: 'ready', x: r.left + r.width * 0.5, y: r.top + r.height * 0.5 };
     }
 
@@ -2323,12 +2335,24 @@ pub const LOCATOR_RUNTIME_INSTALL_JS: &str = concat!(
         const expList = ASSERT.expected || [];
         const actualList = matched.map(node => {
           if (ASSERT.assert === 'to_have_class') return node.getAttribute('class') || '';
-          return ASSERT.assert === 'to_have_text' && ASSERT.use_inner_text ? (node.innerText || '') : (node.textContent || node.innerText || '');
+          return ASSERT.use_inner_text ? (node.innerText || '') : (node.textContent || node.innerText || '');
         });
         const exactMode = ASSERT.assert !== 'to_contain_text';
         const ignoreCase = !!ASSERT.ignore_case;
-        const rawOk = actualList.length === expList.length
-          && expList.every((m, idx) => __prMatches(actualList[idx], m, exactMode, ignoreCase, ignoreCase));
+        let rawOk;
+        if (ASSERT.assert === 'to_contain_text') {
+          // Playwright `to.contain.text.array`: ordered subsequence match across matched elements.
+          let mi = 0;
+          let ri = 0;
+          while (mi < expList.length && ri < actualList.length) {
+            if (__prMatches(actualList[ri], expList[mi], false, ignoreCase, ignoreCase)) mi++;
+            ri++;
+          }
+          rawOk = mi === expList.length;
+        } else {
+          rawOk = actualList.length === expList.length
+            && expList.every((m, idx) => __prMatches(actualList[idx], m, exactMode, ignoreCase, ignoreCase));
+        }
         const passed = NEGATE ? !rawOk : rawOk;
         const multiCall = ASSERT.assert === 'to_have_text'
           ? 'toHaveText(expected)'
@@ -2359,24 +2383,28 @@ pub const LOCATOR_RUNTIME_INSTALL_JS: &str = concat!(
       if (ASSERT.assert === 'to_be_visible') {
         const rawOk = matched.length === 1 && __prIsVisible(matched[0]);
         const passed = NEGATE ? !rawOk : rawOk;
+        const actualState = rawOk ? 'visible' : (matched.length === 0 ? 'not found' : 'hidden');
+        const expectedState = NEGATE ? 'hidden' : 'visible';
         return {
           passed,
           strict_violation: false,
-          expected: NEGATE ? 'hidden' : 'visible',
-          actual: rawOk ? 'visible' : (matched.length === 0 ? 'not found' : 'hidden'),
-          message: passed ? '' : `expected element to be ${NEGATE ? 'hidden' : 'visible'}`,
+          expected: expectedState,
+          actual: actualState,
+          message: passed ? '' : `expect(locator).${NEGATE ? 'not.' : ''}toBeVisible() failed\nExpected: ${expectedState}\nReceived: ${actualState}`,
         };
       }
 
       if (ASSERT.assert === 'to_be_hidden') {
         const rawOk = matched.length === 0 || !__prIsVisible(matched[0]);
         const passed = NEGATE ? !rawOk : rawOk;
+        const actualState = rawOk ? 'hidden' : 'visible';
+        const expectedState = NEGATE ? 'visible' : 'hidden';
         return {
           passed,
           strict_violation: false,
-          expected: NEGATE ? 'visible' : 'hidden',
-          actual: rawOk ? 'hidden' : 'visible',
-          message: passed ? '' : `expected element to be ${NEGATE ? 'visible' : 'hidden'}`,
+          expected: expectedState,
+          actual: actualState,
+          message: passed ? '' : `expect(locator).${NEGATE ? 'not.' : ''}toBeHidden() failed\nExpected: ${expectedState}\nReceived: ${actualState}`,
         };
       }
 
@@ -2554,9 +2582,10 @@ pub const LOCATOR_RUNTIME_INSTALL_JS: &str = concat!(
         }
         case 'to_have_attribute': {
           const actual = el.getAttribute(ASSERT.name);
+          const ignoreCase = !!ASSERT.ignore_case;
           call = 'toHaveAttribute(expected)';
           if (ASSERT.expected) {
-            rawOk = actual !== null && __prMatches(actual, ASSERT.expected, true);
+            rawOk = actual !== null && __prMatches(actual, ASSERT.expected, true, ignoreCase, ignoreCase);
             expectedStr = showMatcher(ASSERT.expected);
             actualStr = actual === null ? '<missing>' : JSON.stringify(actual);
           } else {
@@ -2870,7 +2899,7 @@ pub const LOCATOR_RUNTIME_INSTALL_JS: &str = concat!(
 
   Object.defineProperty(globalThis, '__prLocatorRuntime', {
     value: Object.freeze({
-      v: 2,
+      v: 3,
       resolveStrict: __prRtResolveStrict,
       queryLocator: __prRtQueryLocator,
       assertLocator: __prRtAssertLocator,
@@ -2897,14 +2926,19 @@ pub fn build_resolve_strict_locator_js(
     chain: &LocatorChain,
     mode: LocatorMode,
     timeout_ms: u64,
+    position: Option<(f64, f64)>,
 ) -> String {
-    build_resolve_strict_locator_js_inner(chain, mode, timeout_ms, false)
+    build_resolve_strict_locator_js_inner(chain, mode, timeout_ms, false, position)
 }
 
 /// Single-shot strict locator resolution that avoids in-page `setTimeout` / `requestAnimationFrame` /
 /// `MutationObserver`, used when page scripts are disabled (`javaScriptEnabled: false`).
-pub fn build_resolve_strict_locator_sync_js(chain: &LocatorChain, mode: LocatorMode) -> String {
-    build_resolve_strict_locator_js_inner(chain, mode, 0, true)
+pub fn build_resolve_strict_locator_sync_js(
+    chain: &LocatorChain,
+    mode: LocatorMode,
+    position: Option<(f64, f64)>,
+) -> String {
+    build_resolve_strict_locator_js_inner(chain, mode, 0, true, position)
 }
 
 fn build_resolve_strict_locator_js_inner(
@@ -2912,14 +2946,19 @@ fn build_resolve_strict_locator_js_inner(
     mode: LocatorMode,
     timeout_ms: u64,
     skip_frame_wait: bool,
+    position: Option<(f64, f64)>,
 ) -> String {
     let chain_json = json!(chain);
     let force = matches!(mode, LocatorMode::Pointer { force: true });
     let hover = matches!(mode, LocatorMode::Hover);
     let keyboard = matches!(mode, LocatorMode::Keyboard);
     let attached = matches!(mode, LocatorMode::Attached);
+    let pos_json = match position {
+        Some((x, y)) => json!({ "x": x, "y": y }).to_string(),
+        None => "null".to_string(),
+    };
     format!(
-        "(() => {{ const rt = globalThis.__prLocatorRuntime; return (!rt || rt.v !== {LOCATOR_RUNTIME_VERSION}) ? \"{LOCATOR_RUNTIME_SENTINEL}\" : rt.resolveStrict({chain_json}, {force}, {hover}, {keyboard}, {attached}, {timeout_ms}, {skip_frame_wait}); }})()"
+        "(() => {{ const rt = globalThis.__prLocatorRuntime; return (!rt || rt.v !== {LOCATOR_RUNTIME_VERSION}) ? \"{LOCATOR_RUNTIME_SENTINEL}\" : rt.resolveStrict({chain_json}, {force}, {hover}, {keyboard}, {attached}, {timeout_ms}, {skip_frame_wait}, {pos_json}); }})()"
     )
 }
 
@@ -3101,7 +3140,7 @@ pub fn extract_resilient_selector_fn_js() -> &'static str {
 /// isolated world (~180 bytes instead of 65 KB), returning `LOCATOR_RUNTIME_SENTINEL` if not installed.
 pub const EXTRACT_RESILIENT_SELECTOR_STUB_FN_JS: &str = r#"function(fallbackCss) {
   const rt = globalThis.__prLocatorRuntime;
-  if (!rt || rt.v !== 2 || typeof rt.extractResilientSelector !== 'function') return "__PR_NEEDS_RUNTIME__";
+  if (!rt || rt.v !== 3 || typeof rt.extractResilientSelector !== 'function') return "__PR_NEEDS_RUNTIME__";
   return rt.extractResilientSelector(this, fallbackCss);
 }"#;
 
@@ -3270,6 +3309,7 @@ mod tests {
             &chain,
             LocatorMode::Pointer { force: false },
             5000,
+            None,
         );
         let query_js = build_query_locator_js(
             Some(&chain),
@@ -3587,6 +3627,8 @@ mod tests {
         assert!(we.len() < 280, "we len {}", we.len());
         assert!(ce.len() < 280, "ce len {}", ce.len());
         assert!(EXTRACT_RESILIENT_SELECTOR_STUB_FN_JS.len() < 260);
+        assert!(EXTRACT_RESILIENT_SELECTOR_STUB_FN_JS.contains(&format!("rt.v !== {LOCATOR_RUNTIME_VERSION}")));
+        assert!(LOCATOR_RUNTIME_INSTALL_JS.contains(&format!("v: {LOCATOR_RUNTIME_VERSION},")));
         assert!(q1.contains(LOCATOR_RUNTIME_SENTINEL));
         assert!(we.contains(LOCATOR_RUNTIME_SENTINEL));
     }

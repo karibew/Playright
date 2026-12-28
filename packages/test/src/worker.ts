@@ -32,6 +32,7 @@ import { CookieJar, type StorageStateLike } from './cookieJar.ts';
 import { BrowserCDPSessionImpl } from './cdpSession.ts';
 import { getCachedBrowserVersion, setCachedBrowserVersion, warmEngine } from './warmup.ts';
 import { BrowserContextImpl } from './browserContext.ts';
+import { assertSupportedOptions } from './optionGuard.ts';
 import { PageImpl, viewportOf } from './page.ts';
 import {
   fixtureParamNames,
@@ -429,6 +430,10 @@ async function leaseBrowserContext(
           }
         : undefined,
       color_scheme: useOpts.colorScheme,
+      reduced_motion: useOpts.reducedMotion,
+      forced_colors: useOpts.forcedColors,
+      contrast: useOpts.contrast,
+      device_scale_factor: useOpts.deviceScaleFactor,
       locale: useOpts.locale,
       timezone_id: useOpts.timezoneId,
       extra_headers: useOpts.extraHTTPHeaders ?? {},
@@ -564,6 +569,7 @@ function makeBrowser(args: {
   const emitter = new SimpleEventEmitter();
   const browser: Browser = {
     newContext: async (o: NewContextOptions = {}) => {
+      assertSupportedOptions('browser.newContext', o);
       if (args.ensureWarmed) await args.ensureWarmed();
       const ctxOpts: PlayRightUseOptions = { ...args.baseUse() };
       if (!('recordHar' in o)) {
@@ -821,6 +827,9 @@ const CONTEXT_OPTION_KEYS = [
   'locale',
   'timezoneId',
   'colorScheme',
+  'reducedMotion',
+  'forcedColors',
+  'contrast',
   'offline',
   'geolocation',
   'userAgent',
@@ -1950,6 +1959,9 @@ async function executeJob(
       locale: fileUse.locale,
       timezoneId: fileUse.timezoneId,
       colorScheme: fileUse.colorScheme,
+      reducedMotion: fileUse.reducedMotion,
+      forcedColors: fileUse.forcedColors,
+      contrast: fileUse.contrast,
       offline: fileUse.offline,
       geolocation: fileUse.geolocation,
       userAgent: fileUse.userAgent,
@@ -2761,6 +2773,9 @@ async function executeJob(
                   locale: useOpts.locale,
                   timezoneId: useOpts.timezoneId,
                   colorScheme: useOpts.colorScheme,
+                  reducedMotion: useOpts.reducedMotion,
+                  forcedColors: useOpts.forcedColors,
+                  contrast: useOpts.contrast,
                   offline: useOpts.offline,
                   geolocation: useOpts.geolocation,
                   userAgent: useOpts.userAgent,

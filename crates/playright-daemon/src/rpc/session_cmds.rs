@@ -90,13 +90,29 @@ pub(super) async fn handle_lease_test_context(
     entry.javascript_enabled = opts.javascript_enabled;
     entry.record_video = opts.record_video.clone();
     entry.sync_meta();
+    let effective_viewport = match (opts.viewport.as_ref(), opts.device_scale_factor) {
+        (Some(vp), Some(dpr)) => {
+            let mut v = vp.clone();
+            if (v.device_scale_factor - 1.0).abs() < f64::EPSILON {
+                v.device_scale_factor = dpr;
+            }
+            Some(v)
+        }
+        (Some(vp), None) => Some(vp.clone()),
+        (None, Some(dpr)) => Some(playright_protocol::ViewportConfig {
+            width: 1280,
+            height: 720,
+            device_scale_factor: dpr,
+        }),
+        (None, None) => None,
+    };
     let res = async {
         let _ = state
             .ensure_session_hot(
                 &mut entry,
                 opts.engine,
                 opts.as_profile.as_deref(),
-                opts.viewport.as_ref(),
+                effective_viewport.as_ref(),
                 true,
             )
             .await?;
@@ -127,9 +143,31 @@ pub(super) async fn handle_lease_test_context(
             )
             .await
             .map_err(CodedAppError::from_engine)?;
+        if opts.reduced_motion.is_some()
+            || opts.forced_colors.is_some()
+            || opts.contrast.is_some()
+        {
+            live.page
+                .emulate_media(
+                    None,
+                    opts.color_scheme.as_deref(),
+                    opts.reduced_motion.as_deref(),
+                    opts.forced_colors.as_deref(),
+                    opts.contrast.as_deref(),
+                )
+                .await
+                .map_err(CodedAppError::from_engine)?;
+        }
         let page_arc = Arc::clone(&live.page);
         let vp = entry.viewport.clone();
-        entry.test_emulation = Some((opts.color_scheme, opts.locale, opts.timezone_id));
+        entry.test_emulation = Some(crate::session::TestEmulationOpts {
+            color_scheme: opts.color_scheme,
+            locale: opts.locale,
+            timezone_id: opts.timezone_id,
+            reduced_motion: opts.reduced_motion,
+            forced_colors: opts.forced_colors,
+            contrast: opts.contrast,
+        });
         let video_path = if let Some(ref rv) = opts.record_video {
             match crate::video::VideoRecorder::start(page_arc, rv, &vp).await {
                 Ok(rec) => {

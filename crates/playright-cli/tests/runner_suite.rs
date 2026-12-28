@@ -12,6 +12,8 @@ mod flake_diagnosis;
 mod fully_parallel;
 #[path = "runner_suite/klarteq_parity_batch1.rs"]
 mod klarteq_parity_batch1;
+#[path = "runner_suite/klarteq_parity_batch2.rs"]
+mod klarteq_parity_batch2;
 #[path = "runner_suite/native_esm_loader.rs"]
 mod native_esm_loader;
 #[path = "runner_suite/reporters_list_github.rs"]

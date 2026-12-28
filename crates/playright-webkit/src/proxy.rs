@@ -1893,13 +1893,30 @@ async fn handle_http_request(
                         },
                     )
                     .await;
+                    let mapped_err = match error_reason.as_deref() {
+                        Some("Aborted") => "net::ERR_ABORTED".to_string(),
+                        Some("AccessDenied") => "net::ERR_ACCESS_DENIED".to_string(),
+                        Some("AddressUnreachable") => "net::ERR_ADDRESS_UNREACHABLE".to_string(),
+                        Some("BlockedByClient") => "net::ERR_BLOCKED_BY_CLIENT".to_string(),
+                        Some("BlockedByResponse") => "net::ERR_BLOCKED_BY_RESPONSE".to_string(),
+                        Some("ConnectionAborted") => "net::ERR_CONNECTION_ABORTED".to_string(),
+                        Some("ConnectionClosed") => "net::ERR_CONNECTION_CLOSED".to_string(),
+                        Some("ConnectionFailed") => "net::ERR_CONNECTION_FAILED".to_string(),
+                        Some("ConnectionRefused") => "net::ERR_CONNECTION_REFUSED".to_string(),
+                        Some("ConnectionReset") => "net::ERR_CONNECTION_RESET".to_string(),
+                        Some("InternetDisconnected") => "net::ERR_INTERNET_DISCONNECTED".to_string(),
+                        Some("NameNotResolved") => "net::ERR_NAME_NOT_RESOLVED".to_string(),
+                        Some("TimedOut") => "net::ERR_TIMED_OUT".to_string(),
+                        Some("Failed") | None => "net::ERR_FAILED".to_string(),
+                        Some(other) => other.to_string(),
+                    };
                     emit_telemetry_attributed(
                         ctx.state,
                         attr,
                         TelemetryEventKind::RequestFailed {
                             method,
                             url: parsed.full_url.clone(),
-                            error_text: error_reason.unwrap_or_else(|| "net::ERR_FAILED".to_string()),
+                            error_text: mapped_err,
                             request_id: Some(request_id),
                             detail: NetworkDetail {
                                 request_headers: req_hdr_map,

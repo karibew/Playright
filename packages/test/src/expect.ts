@@ -15,6 +15,7 @@ import { hasActiveApiCallTracking, trackApiCall } from './apiCall.ts';
 import { isLocatorLike, LocatorImpl, toStringMatcher } from './locator.ts';
 import type { PageImpl } from './page.ts';
 import { isPageBrand, sanitizeForFilePath } from './utils.ts';
+import { assertSupportedOptions } from './optionGuard.ts';
 import type {
   AccessibilityAuditOptions,
   AriaRole,
@@ -699,9 +700,9 @@ function resolveAriaSnapshotPath(name: string | undefined, ctx: ActiveExpectCont
 
 export interface LocatorAssertions extends Omit<ValueAssertions, 'not' | 'resolves' | 'rejects'> {
   readonly not: LocatorAssertions;
-  toBeVisible(options?: TimeoutOption): Promise<void>;
+  toBeVisible(options?: { visible?: boolean; timeout?: number }): Promise<void>;
   toBeHidden(options?: TimeoutOption): Promise<void>;
-  toBeEnabled(options?: TimeoutOption): Promise<void>;
+  toBeEnabled(options?: { enabled?: boolean; timeout?: number }): Promise<void>;
   toBeDisabled(options?: TimeoutOption): Promise<void>;
   toBeChecked(options?: { checked?: boolean; timeout?: number }): Promise<void>;
   toBeFocused(options?: TimeoutOption): Promise<void>;
@@ -711,13 +712,14 @@ export interface LocatorAssertions extends Omit<ValueAssertions, 'not' | 'resolv
   ): Promise<void>;
   toContainText(
     expected: string | RegExp | Array<string | RegExp>,
-    options?: { ignoreCase?: boolean; timeout?: number }
+    options?: { useInnerText?: boolean; ignoreCase?: boolean; timeout?: number }
   ): Promise<void>;
   toHaveValue(value: string | RegExp, options?: TimeoutOption): Promise<void>;
+  toHaveAttribute(name: string, options?: TimeoutOption): Promise<void>;
   toHaveAttribute(
     name: string,
-    value?: string | RegExp,
-    options?: TimeoutOption
+    value: string | RegExp,
+    options?: { ignoreCase?: boolean; timeout?: number }
   ): Promise<void>;
   toHaveClass(
     expected: string | RegExp | Array<string | RegExp>,
@@ -782,7 +784,7 @@ export interface PageAssertions extends Omit<ValueAssertions, 'not' | 'resolves'
   readonly not: PageAssertions;
   toHaveURL(
     urlOrRegExp: string | RegExp | ((url: URL) => boolean),
-    options?: TimeoutOption
+    options?: { ignoreCase?: boolean; timeout?: number }
   ): Promise<void>;
   toHaveTitle(titleOrRegExp: string | RegExp, options?: TimeoutOption): Promise<void>;
   /** `toMatchAriaSnapshot` on the page's `<body>` (inline YAML template or `.aria.yml` snapshot file). */
@@ -907,10 +909,11 @@ function makeLocatorAssertions(
   loc: LocatorImpl,
   negate: boolean,
   soft = false,
-  customMatchers: CustomMatchers = {}
+  customMatchers: CustomMatchers = {},
+  configuredTimeout?: number
 ): LocatorAssertions {
   return attachCustomMatchers(
-    new LocatorAssertionsImpl(loc, negate, soft, customMatchers),
+    new LocatorAssertionsImpl(loc, negate, soft, customMatchers, configuredTimeout),
     loc,
     negate,
     soft,
@@ -923,10 +926,11 @@ function makePageAssertions(
   page: PageImpl,
   negate: boolean,
   soft = false,
-  customMatchers: CustomMatchers = {}
+  customMatchers: CustomMatchers = {},
+  configuredTimeout?: number
 ): PageAssertions {
   return attachCustomMatchers(
-    new PageAssertionsImpl(page, negate, soft, customMatchers),
+    new PageAssertionsImpl(page, negate, soft, customMatchers, configuredTimeout),
     page,
     negate,
     soft,
@@ -940,10 +944,11 @@ function makeValueAssertions(
   negate: boolean,
   soft = false,
   inPoll = false,
-  customMatchers: CustomMatchers = {}
+  customMatchers: CustomMatchers = {},
+  configuredTimeout?: number
 ): ValueAssertions {
   return attachCustomMatchers(
-    new ValueAssertionsImpl(actual, negate, soft, inPoll, customMatchers),
+    new ValueAssertionsImpl(actual, negate, soft, inPoll, customMatchers, configuredTimeout),
     actual,
     negate,
     soft,
@@ -958,19 +963,22 @@ class BaseValueAssertions implements Omit<ValueAssertions, 'not' | 'resolves' | 
   protected readonly soft: boolean;
   protected readonly inPoll: boolean;
   protected readonly customMatchers: CustomMatchers;
+  protected readonly configuredTimeout?: number;
 
   constructor(
     actual: unknown,
     negate: boolean,
     soft: boolean,
     inPoll: boolean,
-    customMatchers: CustomMatchers
+    customMatchers: CustomMatchers,
+    configuredTimeout?: number
   ) {
     this.actual = actual;
     this.negate = negate;
     this.soft = soft;
     this.inPoll = inPoll;
     this.customMatchers = customMatchers;
+    this.configuredTimeout = configuredTimeout;
   }
 
   protected check(cond: boolean, message: string): void {
@@ -1560,13 +1568,14 @@ class BaseValueAssertions implements Omit<ValueAssertions, 'not' | 'resolves' | 
   }
 
   async toPass(options?: { timeout?: number; intervals?: number[] }): Promise<void> {
+    assertSupportedOptions('expect.toPass', options);
     if (!this.soft && !this.inPoll) clearTransientErrorMeta(getActiveExpectContext());
     if (typeof this.actual !== 'function') {
       handleSoftOrThrow(new Error('expect(fn).toPass() requires a function'), this.soft);
       return;
     }
     const defaults = getActiveExpectContext()?.defaultToPass;
-    const timeout = options?.timeout ?? defaults?.timeout ?? 0;
+    const timeout = options?.timeout ?? this.configuredTimeout ?? defaults?.timeout ?? 0;
     const intervals = options?.intervals ?? defaults?.intervals ?? [100, 250, 500, 1000];
     // `0`: no deadline of its own; the test's timeout stops the loop.
     const deadline = timeout > 0 ? Date.now() + timeout : Number.POSITIVE_INFINITY;
@@ -1602,7 +1611,8 @@ class ValueAssertionsImpl extends BaseValueAssertions implements ValueAssertions
       !this.negate,
       this.soft,
       this.inPoll,
-      this.customMatchers
+      this.customMatchers,
+      this.configuredTimeout
     );
   }
 
@@ -1623,30 +1633,47 @@ class LocatorAssertionsImpl extends BaseValueAssertions implements LocatorAssert
     loc: LocatorImpl,
     negate: boolean,
     soft: boolean,
-    customMatchers: CustomMatchers
+    customMatchers: CustomMatchers,
+    configuredTimeout?: number
   ) {
     super(loc, negate, soft, false, customMatchers);
     this.loc = loc;
-    this.defaultTimeout = getActiveExpectContext()?.defaultExpectTimeout ?? 5000;
+    this.defaultTimeout = configuredTimeout ?? getActiveExpectContext()?.defaultExpectTimeout ?? 5000;
   }
 
   get not(): LocatorAssertions {
-    return makeLocatorAssertions(this.loc, !this.negate, this.soft, this.customMatchers);
+    return makeLocatorAssertions(this.loc, !this.negate, this.soft, this.customMatchers, this.defaultTimeout);
   }
 
   private async runAssert(assertion: unknown, timeout?: number): Promise<void> {
     if (!this.soft) {
       clearTransientErrorMeta(getActiveExpectContext());
     }
+    const timeoutMs = timeout ?? this.defaultTimeout;
     try {
       await this.loc.client.send(this.loc.sessionId, 'assert_locator', {
         locator: this.loc.chain,
         assertion,
         negate: this.negate,
-        timeout_ms: timeout ?? this.defaultTimeout,
+        timeout_ms: timeoutMs,
       });
     } catch (err) {
       if (isTestAbortedError(err)) throw err;
+      if (isPlayRightRpcError(err) && !err.message.includes('Locator:')) {
+        const orig = err.message;
+        const pageUrl = this.loc.ownerPage?.url();
+        const details = [`Locator: ${this.loc.toString()}`];
+        if (pageUrl) details.push(`Page: ${pageUrl}`);
+        details.push(`Timeout: ${timeoutMs}ms`);
+        const enriched = `${orig}\n${details.join('\n')}`;
+        err.message = enriched;
+        if (typeof err.stack === 'string') {
+          const idx = err.stack.indexOf(orig);
+          if (idx >= 0) {
+            err.stack = `${err.stack.slice(0, idx)}${enriched}${err.stack.slice(idx + orig.length)}`;
+          }
+        }
+      }
       try {
         recordErrorMeta(err, this.loc.describe());
       } catch (recorded) {
@@ -1711,7 +1738,8 @@ class LocatorAssertionsImpl extends BaseValueAssertions implements LocatorAssert
     );
   }
 
-  toBeInViewport(opts?: { ratio?: number; timeout?: number }): Promise<void> {
+  async toBeInViewport(opts?: { ratio?: number; timeout?: number }): Promise<void> {
+    assertSupportedOptions('expect.toBeInViewport', opts);
     const ratio = opts?.ratio;
     return this.runPolled<number>(
       'toBeInViewport()',
@@ -1722,7 +1750,8 @@ class LocatorAssertionsImpl extends BaseValueAssertions implements LocatorAssert
     );
   }
 
-  toHaveCSS(name: string, value: string | RegExp, opts?: TimeoutOption): Promise<void> {
+  async toHaveCSS(name: string, value: string | RegExp, opts?: TimeoutOption): Promise<void> {
+    assertSupportedOptions('expect.toHaveCSS', opts);
     return this.runPolled<string>(
       `toHaveCSS(${JSON.stringify(name)})`,
       fmtValue(value),
@@ -1739,37 +1768,52 @@ class LocatorAssertionsImpl extends BaseValueAssertions implements LocatorAssert
     );
   }
 
-  toBeVisible(opts?: TimeoutOption): Promise<void> {
-    return this.runAssert({ assert: 'to_be_visible' }, opts?.timeout);
+  async toBeVisible(opts?: { visible?: boolean; timeout?: number }): Promise<void> {
+    assertSupportedOptions('expect.toBeVisible', opts);
+    const wantVisible = opts?.visible ?? true;
+    return this.runAssert(
+      { assert: wantVisible ? 'to_be_visible' : 'to_be_hidden' },
+      opts?.timeout
+    );
   }
 
-  toBeHidden(opts?: TimeoutOption): Promise<void> {
+  async toBeHidden(opts?: TimeoutOption): Promise<void> {
+    assertSupportedOptions('expect.toBeHidden', opts);
     return this.runAssert({ assert: 'to_be_hidden' }, opts?.timeout);
   }
 
-  toBeEnabled(opts?: TimeoutOption): Promise<void> {
-    return this.runAssert({ assert: 'to_be_enabled' }, opts?.timeout);
+  async toBeEnabled(opts?: { enabled?: boolean; timeout?: number }): Promise<void> {
+    assertSupportedOptions('expect.toBeEnabled', opts);
+    const wantEnabled = opts?.enabled ?? true;
+    return this.runAssert(
+      { assert: wantEnabled ? 'to_be_enabled' : 'to_be_disabled' },
+      opts?.timeout
+    );
   }
 
-  toBeDisabled(opts?: TimeoutOption): Promise<void> {
+  async toBeDisabled(opts?: TimeoutOption): Promise<void> {
+    assertSupportedOptions('expect.toBeDisabled', opts);
     return this.runAssert({ assert: 'to_be_disabled' }, opts?.timeout);
   }
 
-  toBeChecked(opts?: { checked?: boolean; timeout?: number }): Promise<void> {
+  async toBeChecked(opts?: { checked?: boolean; timeout?: number }): Promise<void> {
+    assertSupportedOptions('expect.toBeChecked', opts);
     return this.runAssert(
       { assert: 'to_be_checked', checked: opts?.checked ?? true },
       opts?.timeout
     );
   }
 
-  toBeFocused(opts?: TimeoutOption): Promise<void> {
+  async toBeFocused(opts?: TimeoutOption): Promise<void> {
+    assertSupportedOptions('expect.toBeFocused', opts);
     return this.runAssert({ assert: 'to_be_focused' }, opts?.timeout);
   }
 
-  toHaveText(
+  async toHaveText(
     expected: string | RegExp | Array<string | RegExp>,
     opts?: { useInnerText?: boolean; ignoreCase?: boolean; timeout?: number }
   ): Promise<void> {
+    assertSupportedOptions('expect.toHaveText', opts);
     const matchAll = Array.isArray(expected);
     const arr = matchAll ? expected : [expected];
     const matchers: StringMatcherPayload[] = arr.map((x) => toStringMatcher(x, true));
@@ -1785,10 +1829,11 @@ class LocatorAssertionsImpl extends BaseValueAssertions implements LocatorAssert
     );
   }
 
-  toContainText(
+  async toContainText(
     expected: string | RegExp | Array<string | RegExp>,
-    opts?: { ignoreCase?: boolean; timeout?: number }
+    opts?: { useInnerText?: boolean; ignoreCase?: boolean; timeout?: number }
   ): Promise<void> {
+    assertSupportedOptions('expect.toContainText', opts);
     const matchAll = Array.isArray(expected);
     const arr = matchAll ? expected : [expected];
     const matchers: StringMatcherPayload[] = arr.map((x) => toStringMatcher(x, false));
@@ -1796,6 +1841,7 @@ class LocatorAssertionsImpl extends BaseValueAssertions implements LocatorAssert
       {
         assert: 'to_contain_text',
         expected: matchers,
+        use_inner_text: !!opts?.useInnerText,
         ignore_case: !!opts?.ignoreCase,
         match_all: matchAll,
       },
@@ -1803,32 +1849,49 @@ class LocatorAssertionsImpl extends BaseValueAssertions implements LocatorAssert
     );
   }
 
-  toHaveValue(value: string | RegExp, opts?: TimeoutOption): Promise<void> {
+  async toHaveValue(value: string | RegExp, opts?: TimeoutOption): Promise<void> {
+    assertSupportedOptions('expect.toHaveValue', opts);
     return this.runAssert(
       { assert: 'to_have_value', expected: toStringMatcher(value, true) },
       opts?.timeout
     );
   }
 
-  toHaveAttribute(
+  async toHaveAttribute(
     name: string,
-    value?: string | RegExp,
-    opts?: TimeoutOption
+    valueOrOpts?: string | RegExp | TimeoutOption,
+    opts?: { ignoreCase?: boolean; timeout?: number }
   ): Promise<void> {
+    let value: string | RegExp | undefined;
+    let resolvedOpts: { ignoreCase?: boolean; timeout?: number } | undefined = opts;
+    if (
+      resolvedOpts === undefined &&
+      valueOrOpts !== undefined &&
+      typeof valueOrOpts === 'object' &&
+      !(valueOrOpts instanceof RegExp)
+    ) {
+      resolvedOpts = valueOrOpts;
+      value = undefined;
+    } else {
+      value = valueOrOpts as string | RegExp | undefined;
+    }
+    assertSupportedOptions('expect.toHaveAttribute', resolvedOpts);
     return this.runAssert(
       {
         assert: 'to_have_attribute',
         name,
         expected: value !== undefined ? toStringMatcher(value, true) : undefined,
+        ignore_case: !!resolvedOpts?.ignoreCase,
       },
-      opts?.timeout
+      resolvedOpts?.timeout
     );
   }
 
-  toHaveClass(
+  async toHaveClass(
     expected: string | RegExp | Array<string | RegExp>,
     opts?: TimeoutOption
   ): Promise<void> {
+    assertSupportedOptions('expect.toHaveClass', opts);
     const matchAll = Array.isArray(expected);
     const arr = matchAll ? expected : [expected];
     const matchers: StringMatcherPayload[] = arr.map((x) => toStringMatcher(x, true));
@@ -1838,7 +1901,8 @@ class LocatorAssertionsImpl extends BaseValueAssertions implements LocatorAssert
     );
   }
 
-  toContainClass(expected: string | string[], opts?: TimeoutOption): Promise<void> {
+  async toContainClass(expected: string | string[], opts?: TimeoutOption): Promise<void> {
+    assertSupportedOptions('expect.toContainClass', opts);
     if (Array.isArray(expected)) {
       const requiredLists = expected.map((e) => e.trim().split(/\s+/).filter(Boolean));
       return this.runPolled<string[]>(
@@ -1874,46 +1938,53 @@ class LocatorAssertionsImpl extends BaseValueAssertions implements LocatorAssert
     );
   }
 
-  toHaveCount(count: number, opts?: TimeoutOption): Promise<void> {
+  async toHaveCount(count: number, opts?: TimeoutOption): Promise<void> {
+    assertSupportedOptions('expect.toHaveCount', opts);
     return this.runAssert({ assert: 'to_have_count', count }, opts?.timeout);
   }
 
-  toBeEmpty(opts?: TimeoutOption): Promise<void> {
+  async toBeEmpty(opts?: TimeoutOption): Promise<void> {
+    assertSupportedOptions('expect.toBeEmpty', opts);
     return this.runAssert({ assert: 'to_be_empty' }, opts?.timeout);
   }
 
-  toBeAttached(opts?: { attached?: boolean; timeout?: number }): Promise<void> {
+  async toBeAttached(opts?: { attached?: boolean; timeout?: number }): Promise<void> {
+    assertSupportedOptions('expect.toBeAttached', opts);
     return this.runAssert(
       { assert: 'to_be_attached', attached: opts?.attached ?? true },
       opts?.timeout
     );
   }
 
-  toBeEditable(opts?: { editable?: boolean; timeout?: number }): Promise<void> {
+  async toBeEditable(opts?: { editable?: boolean; timeout?: number }): Promise<void> {
+    assertSupportedOptions('expect.toBeEditable', opts);
     return this.runAssert(
       { assert: 'to_be_editable', editable: opts?.editable ?? true },
       opts?.timeout
     );
   }
 
-  toHaveId(id: string | RegExp, opts?: TimeoutOption): Promise<void> {
+  async toHaveId(id: string | RegExp, opts?: TimeoutOption): Promise<void> {
+    assertSupportedOptions('expect.toHaveId', opts);
     return this.runAssert(
       { assert: 'to_have_id', expected: toStringMatcher(id, true) },
       opts?.timeout
     );
   }
 
-  toHaveValues(values: Array<string | RegExp>, opts?: TimeoutOption): Promise<void> {
+  async toHaveValues(values: Array<string | RegExp>, opts?: TimeoutOption): Promise<void> {
+    assertSupportedOptions('expect.toHaveValues', opts);
     return this.runAssert(
       { assert: 'to_have_values', expected: values.map((v) => toStringMatcher(v, true)) },
       opts?.timeout
     );
   }
 
-  toHaveAccessibleName(
+  async toHaveAccessibleName(
     name: string | RegExp,
     opts?: { ignoreCase?: boolean; timeout?: number }
   ): Promise<void> {
+    assertSupportedOptions('expect.toHaveAccessibleName', opts);
     return this.runAssert(
       {
         assert: 'to_have_accessible_name',
@@ -1924,10 +1995,11 @@ class LocatorAssertionsImpl extends BaseValueAssertions implements LocatorAssert
     );
   }
 
-  toHaveAccessibleDescription(
+  async toHaveAccessibleDescription(
     description: string | RegExp,
     opts?: { ignoreCase?: boolean; timeout?: number }
   ): Promise<void> {
+    assertSupportedOptions('expect.toHaveAccessibleDescription', opts);
     return this.runAssert(
       {
         assert: 'to_have_accessible_description',
@@ -1938,10 +2010,11 @@ class LocatorAssertionsImpl extends BaseValueAssertions implements LocatorAssert
     );
   }
 
-  toHaveAccessibleErrorMessage(
+  async toHaveAccessibleErrorMessage(
     errorMessage: string | RegExp,
     opts?: { ignoreCase?: boolean; timeout?: number }
   ): Promise<void> {
+    assertSupportedOptions('expect.toHaveAccessibleErrorMessage', opts);
     return this.runAssert(
       {
         assert: 'to_have_accessible_error_message',
@@ -1952,11 +2025,13 @@ class LocatorAssertionsImpl extends BaseValueAssertions implements LocatorAssert
     );
   }
 
-  toHaveRole(role: AriaRole, opts?: TimeoutOption): Promise<void> {
+  async toHaveRole(role: AriaRole, opts?: TimeoutOption): Promise<void> {
+    assertSupportedOptions('expect.toHaveRole', opts);
     return this.runAssert({ assert: 'to_have_role', role }, opts?.timeout);
   }
 
-  toHaveJSProperty(name: string, value: unknown, opts?: TimeoutOption): Promise<void> {
+  async toHaveJSProperty(name: string, value: unknown, opts?: TimeoutOption): Promise<void> {
+    assertSupportedOptions('expect.toHaveJSProperty', opts);
     return this.runPolled<unknown>(
       `toHaveJSProperty(${JSON.stringify(name)})`,
       fmtValue(value),
@@ -1994,6 +2069,11 @@ class LocatorAssertionsImpl extends BaseValueAssertions implements LocatorAssert
     expectedOrOpts?: string | AriaSnapshotOptions,
     opts?: TimeoutOption
   ): Promise<void> {
+    if (typeof expectedOrOpts === 'string') {
+      assertSupportedOptions('expect.toMatchAriaSnapshot', opts);
+    } else if (expectedOrOpts && typeof expectedOrOpts === 'object' && !Array.isArray(expectedOrOpts)) {
+      assertSupportedOptions('expect.toMatchAriaSnapshot', expectedOrOpts);
+    }
     const ctx = getActiveExpectContext();
     if (typeof expectedOrOpts === 'string') {
       let assertion: unknown;
@@ -2178,10 +2258,12 @@ class LocatorAssertionsImpl extends BaseValueAssertions implements LocatorAssert
     );
   }
 
-  toHaveScreenshot(
+  async toHaveScreenshot(
     nameOrOpts?: string | VisualDiffOptions,
     opts?: VisualDiffOptions
   ): Promise<void> {
+    const resolvedOpts = typeof nameOrOpts === 'string' ? opts : nameOrOpts;
+    assertSupportedOptions('expect.toHaveScreenshot', resolvedOpts);
     return runMatchScreenshot(
       this.loc.client,
       this.loc.sessionId,
@@ -2221,15 +2303,16 @@ class PageAssertionsImpl extends BaseValueAssertions implements PageAssertions {
     page: PageImpl,
     negate: boolean,
     soft: boolean,
-    customMatchers: CustomMatchers
+    customMatchers: CustomMatchers,
+    configuredTimeout?: number
   ) {
     super(page, negate, soft, false, customMatchers);
     this.page = page;
-    this.defaultTimeout = getActiveExpectContext()?.defaultExpectTimeout ?? 5000;
+    this.defaultTimeout = configuredTimeout ?? getActiveExpectContext()?.defaultExpectTimeout ?? 5000;
   }
 
   get not(): PageAssertions {
-    return makePageAssertions(this.page, !this.negate, this.soft, this.customMatchers);
+    return makePageAssertions(this.page, !this.negate, this.soft, this.customMatchers, this.defaultTimeout);
   }
 
   /** True when the assertion passed, along with whether the reply already stamped `page_url`. */
@@ -2282,53 +2365,55 @@ class PageAssertionsImpl extends BaseValueAssertions implements PageAssertions {
     return makeLocatorAssertions(
       this.page.locator('body') as unknown as LocatorImpl,
       this.negate,
-      this.soft
+      this.soft,
+      this.customMatchers,
+      this.defaultTimeout
     ).toMatchAriaSnapshot(expectedOrOpts as never, opts);
   }
 
-  toHaveURL(
+  async toHaveURL(
     urlOrRegExp: string | RegExp | ((url: URL) => boolean),
-    opts?: TimeoutOption
+    opts?: { ignoreCase?: boolean; timeout?: number }
   ): Promise<void> {
+    assertSupportedOptions('expect.toHaveURL', opts);
     if (typeof urlOrRegExp === 'function') {
       const predicate = urlOrRegExp;
-      return (async () => {
-        if (!this.soft) clearTransientErrorMeta(getActiveExpectContext());
-        const deadline = Date.now() + (opts?.timeout ?? this.defaultTimeout);
-        let last = '';
-        for (;;) {
-          let ok = false;
-          try {
-            const resp = await this.page.client.send(this.page.sessionId, 'locator_query', {
-              query: { query: 'page_url' },
-            });
-            last = String(resp.data?.payload ?? '');
-            ok = !!predicate(new URL(last));
-          } catch (err) {
-            if (isTestAbortedError(err)) throw err;
-            // Mid-navigation read or a URL the predicate rejects: try again.
-            ok = false;
-          }
-          if (ok !== this.negate) {
-            if (ok) this.page.setKnownUrl(last);
-            return;
-          }
-          if (Date.now() >= deadline) break;
-          await abortableDelay(Math.min(50, Math.max(1, deadline - Date.now())));
+      if (!this.soft) clearTransientErrorMeta(getActiveExpectContext());
+      const deadline = Date.now() + (opts?.timeout ?? this.defaultTimeout);
+      let last = '';
+      for (;;) {
+        let ok = false;
+        try {
+          const resp = await this.page.client.send(this.page.sessionId, 'locator_query', {
+            query: { query: 'page_url' },
+          });
+          last = String(resp.data?.payload ?? '');
+          ok = !!predicate(new URL(last));
+        } catch (err) {
+          if (isTestAbortedError(err)) throw err;
+          // Mid-navigation read or a URL the predicate rejects: try again.
+          ok = false;
         }
-        const ctx = getActiveExpectContext();
-        if (ctx) {
-          ctx.lastFailedLocator = 'page';
-          ctx.lastExpected = `${this.negate ? 'not ' : ''}URL accepted by the predicate`;
-          ctx.lastActual = last;
+        if (ok !== this.negate) {
+          if (ok) this.page.setKnownUrl(last);
+          return;
         }
-        handleSoftOrThrow(
-          new Error(
-            `expect(page).${this.negate ? 'not.' : ''}toHaveURL(predicate) failed\nReceived: ${last}`
-          ),
-          this.soft
-        );
-      })();
+        if (Date.now() >= deadline) break;
+        await abortableDelay(Math.min(50, Math.max(1, deadline - Date.now())));
+      }
+      const ctx = getActiveExpectContext();
+      if (ctx) {
+        ctx.lastFailedLocator = 'page';
+        ctx.lastExpected = `${this.negate ? 'not ' : ''}URL accepted by the predicate`;
+        ctx.lastActual = last;
+      }
+      handleSoftOrThrow(
+        new Error(
+          `expect(page).${this.negate ? 'not.' : ''}toHaveURL(predicate) failed\nReceived: ${last}`
+        ),
+        this.soft
+      );
+      return;
     }
     const resolved =
       typeof urlOrRegExp === 'string' &&
@@ -2336,16 +2421,23 @@ class PageAssertionsImpl extends BaseValueAssertions implements PageAssertions {
       !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(urlOrRegExp)
         ? new URL(urlOrRegExp, this.page.baseURL).toString()
         : urlOrRegExp;
-    return (async () => {
-      const { passed, hasPageUrl } = await this.runAssert(
-        { assert: 'to_have_url', expected: toStringMatcher(resolved, true) },
-        opts?.timeout
-      );
-      if (passed && !this.negate && !hasPageUrl) await this.syncPageUrl();
-    })();
+    let effective: string | RegExp = resolved;
+    if (opts?.ignoreCase) {
+      if (typeof resolved === 'string') {
+        effective = new RegExp(`^${resolved.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, 'i');
+      } else if (!resolved.flags.includes('i')) {
+        effective = new RegExp(resolved.source, `${resolved.flags}i`);
+      }
+    }
+    const { passed, hasPageUrl } = await this.runAssert(
+      { assert: 'to_have_url', expected: toStringMatcher(effective, true) },
+      opts?.timeout
+    );
+    if (passed && !this.negate && !hasPageUrl) await this.syncPageUrl();
   }
 
   async toHaveTitle(titleOrRegExp: string | RegExp, opts?: TimeoutOption): Promise<void> {
+    assertSupportedOptions('expect.toHaveTitle', opts);
     await this.runAssert(
       {
         assert: 'to_have_title',
@@ -2370,10 +2462,12 @@ class PageAssertionsImpl extends BaseValueAssertions implements PageAssertions {
     );
   }
 
-  toHaveScreenshot(
+  async toHaveScreenshot(
     nameOrOpts?: string | VisualDiffOptions,
     opts?: VisualDiffOptions
   ): Promise<void> {
+    const resolvedOpts = typeof nameOrOpts === 'string' ? opts : nameOrOpts;
+    assertSupportedOptions('expect.toHaveScreenshot', resolvedOpts);
     return runMatchScreenshot(
       this.page.client,
       this.page.sessionId,
@@ -2645,6 +2739,7 @@ export interface ExpectFn<M extends CustomMatchers = Record<never, never>> {
     fn: () => T | Promise<T>,
     options?: { timeout?: number; intervals?: number[]; message?: string }
   ) => ExtendedPollAssertions<M>;
+  configure(options: { timeout?: number; soft?: boolean; message?: string }): ExpectFn<M>;
   extend<Added extends CustomMatchers>(
     matchers: Added & ThisType<ExpectMatcherState>
   ): ExpectFn<Omit<M, keyof Added> & Added>;
@@ -3003,7 +3098,14 @@ function withMessage<T extends object>(target: T, message: unknown): T {
   const decorate = (err: unknown) => {
     // The abort error is one shared object reported as the test's timeout: leave it alone.
     if (err instanceof Error && !isTestAbortedError(err) && !err.message.startsWith(text)) {
-      err.message = `${text}\n\n${err.message}`;
+      const prevMsg = err.message;
+      err.message = `${text}\n\n${prevMsg}`;
+      if (typeof err.stack === 'string' && !err.stack.includes(text)) {
+        const header = `${err.name}: ${prevMsg}`;
+        err.stack = err.stack.startsWith(header)
+          ? `${err.name}: ${err.message}${err.stack.slice(header.length)}`
+          : `${err.name}: ${err.message}\n${err.stack}`;
+      }
     }
     return err;
   };
@@ -3044,52 +3146,96 @@ function withMessage<T extends object>(target: T, message: unknown): T {
   });
 }
 
+interface ExpectConfig {
+  timeout?: number;
+  soft?: boolean;
+  message?: string;
+}
+
 function expectImpl(
   actual: unknown,
   soft = false,
   message?: unknown,
-  customMatchers: CustomMatchers = {}
+  customMatchers: CustomMatchers = {},
+  cfg?: ExpectConfig
 ): LocatorAssertions | PageAssertions | ValueAssertions {
+  const effectiveSoft = soft || !!cfg?.soft;
+  const effectiveMessage = message ?? cfg?.message;
   if (isLocatorLike(actual)) {
     return withMessage(
-      trackAssertions(makeLocatorAssertions(actual, false, soft, customMatchers), 'expect', actual),
-      message
+      trackAssertions(
+        makeLocatorAssertions(actual, false, effectiveSoft, customMatchers, cfg?.timeout),
+        'expect',
+        actual
+      ),
+      effectiveMessage
     );
   }
   if (isPageBrand(actual)) {
     return withMessage(
-      trackAssertions(makePageAssertions(actual as PageImpl, false, soft, customMatchers), 'expect'),
-      message
+      trackAssertions(
+        makePageAssertions(actual as PageImpl, false, effectiveSoft, customMatchers, cfg?.timeout),
+        'expect'
+      ),
+      effectiveMessage
     );
   }
   return withMessage(
-    trackAssertions(makeValueAssertions(actual, false, soft, false, customMatchers), 'expect'),
-    message
+    trackAssertions(
+      makeValueAssertions(actual, false, effectiveSoft, false, customMatchers, cfg?.timeout),
+      'expect'
+    ),
+    effectiveMessage
   );
 }
 
-function createExpect<M extends CustomMatchers>(customMatchers: M): ExpectFn<M> {
+function createExpect<M extends CustomMatchers>(
+  customMatchers: M,
+  cfg?: ExpectConfig
+): ExpectFn<M> {
+  const withDefaultPollOpts = (
+    options?: { timeout?: number; intervals?: number[]; message?: string }
+  ) => {
+    assertSupportedOptions('expect.poll', options);
+    return {
+      ...(cfg?.timeout !== undefined ? { timeout: cfg.timeout } : {}),
+      ...(cfg?.message !== undefined ? { message: cfg.message } : {}),
+      ...(options ?? {}),
+    };
+  };
   const softFn = Object.assign(
-    (actual: unknown, message?: unknown) => expectImpl(actual, true, message, customMatchers),
+    (actual: unknown, message?: unknown) => expectImpl(actual, true, message, customMatchers, cfg),
     {
       poll: <T>(
         fn: () => T | Promise<T>,
         options?: { timeout?: number; intervals?: number[]; message?: string }
-      ) => trackAssertions(makePollAssertions(fn, false, options, true, customMatchers), 'expect.poll'),
+      ) =>
+        trackAssertions(
+          makePollAssertions(fn, false, withDefaultPollOpts(options), true, customMatchers),
+          'expect.poll'
+        ),
     }
   ) as ExpectFn<M>['soft'];
 
   const fn = Object.assign(
     ((actual: unknown, message?: unknown) =>
-      expectImpl(actual, false, message, customMatchers)) as ExpectFn<M>,
+      expectImpl(actual, false, message, customMatchers, cfg)) as ExpectFn<M>,
     {
       soft: softFn,
       poll: <T>(
         fn: () => T | Promise<T>,
         options?: { timeout?: number; intervals?: number[]; message?: string }
-      ) => trackAssertions(makePollAssertions(fn, false, options, false, customMatchers), 'expect.poll'),
+      ) =>
+        trackAssertions(
+          makePollAssertions(fn, false, withDefaultPollOpts(options), !!cfg?.soft, customMatchers),
+          'expect.poll'
+        ),
+      configure: (options: ExpectConfig) => {
+        assertSupportedOptions('expect.configure', options);
+        return createExpect(customMatchers, { ...(cfg ?? {}), ...(options ?? {}) });
+      },
       extend: <Added extends CustomMatchers>(matchers: Added & ThisType<ExpectMatcherState>) =>
-        createExpect({ ...customMatchers, ...matchers } as Omit<M, keyof Added> & Added),
+        createExpect({ ...customMatchers, ...matchers } as Omit<M, keyof Added> & Added, cfg),
       ...asymmetricFactories,
     }
   );

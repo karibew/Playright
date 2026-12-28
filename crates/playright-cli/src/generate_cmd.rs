@@ -1475,6 +1475,8 @@ pub async fn run_generate_command(paths: &RuntimePaths, opts: GenerateOpts) -> R
                             click_count: 1,
                             force: false,
                             modifiers: Vec::new(),
+                            trial: false,
+                            position: None,
                         },
                         timeout_ms: opts.timeout_ms,
                         settle_mode: None,
@@ -1489,7 +1491,11 @@ pub async fn run_generate_command(paths: &RuntimePaths, opts: GenerateOpts) -> R
                     },
                     PlannedStep::Check { target } => Command::LocatorAction {
                         locator: field_locator_chain(target),
-                        action: LocatorActionKind::Check { force: false },
+                        action: LocatorActionKind::Check {
+                            force: false,
+                            trial: false,
+                            position: None,
+                        },
                         timeout_ms: opts.timeout_ms,
                         settle_mode: None,
                     },

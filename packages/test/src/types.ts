@@ -118,6 +118,7 @@ export type LocatorStepPayload =
       has_not_text?: StringMatcherPayload;
       has?: LocatorChainPayload;
       has_not?: LocatorChainPayload;
+      visible?: boolean;
     }
   | { kind: 'and'; other: LocatorChainPayload }
   | { kind: 'or'; other: LocatorChainPayload }
@@ -194,6 +195,9 @@ export interface PlayRightUseOptions {
   locale?: string;
   timezoneId?: string;
   colorScheme?: 'light' | 'dark' | 'no-preference';
+  reducedMotion?: 'reduce' | 'no-preference';
+  forcedColors?: 'active' | 'none';
+  contrast?: 'no-preference' | 'more';
   /** Whether or not to enable JavaScript in the context (defaults to `true`). */
   javaScriptEnabled?: boolean;
   extraHTTPHeaders?: Record<string, string>;
@@ -784,12 +788,21 @@ export interface ElementHandle<T = any> extends JSHandle<T> {
 /** Keys held during a click or hover; `ControlOrMeta` is Meta on macOS, Control elsewhere. */
 export type KeyModifier = 'Alt' | 'Control' | 'ControlOrMeta' | 'Meta' | 'Shift';
 
+export interface ActionPosition {
+  x: number;
+  y: number;
+}
+
 export interface ClickOptions extends ForceTimeoutOptions {
   button?: 'left' | 'right' | 'middle';
   clickCount?: number;
   modifiers?: KeyModifier[];
   /** Return right after the click, without waiting for a navigation it starts. */
   noWaitAfter?: boolean;
+  /** Offset relative to the top-left corner of the element's padding box. */
+  position?: ActionPosition;
+  /** Perform actionability checks without actually clicking. */
+  trial?: boolean;
 }
 
 export interface PressOptions extends TimeoutOption {
@@ -799,12 +812,22 @@ export interface PressOptions extends TimeoutOption {
 
 export interface HoverOptions extends ForceTimeoutOptions {
   modifiers?: KeyModifier[];
+  noWaitAfter?: boolean;
+  position?: ActionPosition;
+  trial?: boolean;
+}
+
+export interface CheckOptions extends ForceTimeoutOptions {
+  noWaitAfter?: boolean;
+  position?: ActionPosition;
+  trial?: boolean;
 }
 
 export interface TapOptions extends ForceTimeoutOptions {
   modifiers?: KeyModifier[];
   /** Return right after the tap, without waiting for a navigation it starts. */
   noWaitAfter?: boolean;
+  position?: ActionPosition;
   /** Perform actionability checks without actually dispatching touch events. */
   trial?: boolean;
 }
@@ -901,6 +924,7 @@ export interface LocatorFilterOptions {
   hasNotText?: string | RegExp;
   has?: Locator;
   hasNot?: Locator;
+  visible?: boolean;
 }
 
 export interface SelectOptionInput {
@@ -955,10 +979,10 @@ export interface Locator {
     values: string | string[] | SelectOptionInput | SelectOptionInput[],
     options?: TimeoutOption
   ): Promise<string[]>;
-  check(options?: ForceTimeoutOptions): Promise<void>;
-  uncheck(options?: ForceTimeoutOptions): Promise<void>;
+  check(options?: CheckOptions): Promise<void>;
+  uncheck(options?: CheckOptions): Promise<void>;
   /** `check()` when `checked`, else `uncheck()`. */
-  setChecked(checked: boolean, options?: ForceTimeoutOptions): Promise<void>;
+  setChecked(checked: boolean, options?: CheckOptions): Promise<void>;
   hover(options?: HoverOptions): Promise<void>;
   focus(options?: TimeoutOption): Promise<void>;
   /** Calls `blur` on the matching element. */
@@ -1005,6 +1029,8 @@ export interface Locator {
   ): Promise<{ x: number; y: number; width: number; height: number } | null>;
   screenshot(options?: ScreenshotOptions): Promise<Uint8Array>;
   dragTo(target: Locator, options?: ForceTimeoutOptions): Promise<void>;
+  /** Returns Playwright-style locator description (e.g. `locator('li').first()`). */
+  toString(): string;
   contentFrame(): FrameLocator;
   /** Runs `fn(element, arg)` in the page on the single matching element. */
   evaluate<R, Arg = unknown>(
@@ -1081,7 +1107,6 @@ export interface Frame {
     options?: {
       timeout?: number;
       waitUntil?: 'load' | 'domcontentloaded' | 'networkidle' | 'commit';
-      referer?: string;
     }
   ): Promise<Response | null>;
   waitForLoadState(
@@ -1562,10 +1587,16 @@ export interface Page {
     waitUntil?: 'load' | 'domcontentloaded' | 'networkidle' | 'commit';
     timeout?: number;
   }): Promise<Response | null>;
-  /** Waits as `goto` does without `waitUntil`. */
-  goBack(options?: TimeoutOption): Promise<Response | null>;
-  /** Waits as `goto` does without `waitUntil`. */
-  goForward(options?: TimeoutOption): Promise<Response | null>;
+  /** Waits as `goto` does. */
+  goBack(options?: {
+    waitUntil?: 'smart' | 'load' | 'domcontentloaded' | 'commit' | 'networkidle';
+    timeout?: number;
+  }): Promise<Response | null>;
+  /** Waits as `goto` does. */
+  goForward(options?: {
+    waitUntil?: 'smart' | 'load' | 'domcontentloaded' | 'commit' | 'networkidle';
+    timeout?: number;
+  }): Promise<Response | null>;
   url(): string;
   title(): Promise<string>;
   content(): Promise<string>;
@@ -1656,7 +1687,8 @@ export interface Page {
   ): Promise<Request>;
   route(
     url: string | RegExp | ((url: URL) => boolean),
-    handler: (route: Route, request: Request) => Promise<void> | void
+    handler: (route: Route, request: Request) => Promise<void> | void,
+    options?: { times?: number }
   ): Promise<void>;
   /** Serves matching requests from a HAR file, or records live traffic when `options.update` is true. */
   routeFromHAR(har: string, options?: RouteFromHAROptions): Promise<void>;
@@ -1862,7 +1894,11 @@ export interface BrowserContext {
   /** Tracing controller for recording Playwright-compatible `trace.zip` archives. */
   readonly tracing: Tracing;
   /** Routes the requests of every page of the context, pages opened later included. */
-  route(url: string | RegExp | ((url: URL) => boolean), handler: (route: Route, request: Request) => Promise<void> | void): Promise<void>;
+  route(
+    url: string | RegExp | ((url: URL) => boolean),
+    handler: (route: Route, request: Request) => Promise<void> | void,
+    options?: { times?: number }
+  ): Promise<void>;
   /** Serves matching requests from a HAR file for every page of the context, or records when `options.update` is true. */
   routeFromHAR(har: string, options?: RouteFromHAROptions): Promise<void>;
   /** Intercepts WebSocket connections matching `url` across every page in this context, pages opened later included. */
@@ -1952,7 +1988,11 @@ export interface BrowserContext {
   waitForEvent(event: string, optionsOrPredicate?: WaitForEventOptions<unknown>): Promise<unknown>;
   cookies(urls?: string | string[]): Promise<Cookie[]>;
   addCookies(cookies: AddCookieInput[]): Promise<void>;
-  clearCookies(): Promise<void>;
+  clearCookies(options?: {
+    name?: string | RegExp;
+    domain?: string | RegExp;
+    path?: string | RegExp;
+  }): Promise<void>;
   /**
    * Grant permissions (all origins, or `options.origin`). Chromium only: on WebKit this throws
    * `UnsupportedByEngine` (WKWebView has no per-context permission API).
@@ -2183,6 +2223,9 @@ export interface NewContextOptions {
   viewport?: { width: number; height: number } | null;
   deviceScaleFactor?: number;
   colorScheme?: 'light' | 'dark' | 'no-preference';
+  reducedMotion?: 'reduce' | 'no-preference';
+  forcedColors?: 'active' | 'none';
+  contrast?: 'no-preference' | 'more';
   locale?: string;
   timezoneId?: string;
   offline?: boolean;

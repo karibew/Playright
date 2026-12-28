@@ -3,6 +3,7 @@ import path from 'node:path';
 import { APIRequestContextImpl, contextCookieStore } from './apiRequest.ts';
 import type { UrlMatcher } from './frame.ts';
 import { DaemonSocketClient } from './ipc.ts';
+import { assertSupportedOptions } from './optionGuard.ts';
 import { serializeEvaluateArg } from './serializeArg.ts';
 import { matchesStringOrRegexUrl, normalizeFnSource } from './utils.ts';
 import type {
@@ -158,6 +159,7 @@ export function makeRequest(parts: {
   response?: () => Promise<Response | null>;
   failure?: () => { errorText: string } | null;
   resolveFrame?: () => Frame;
+  refreshHeaders?: () => Promise<Record<string, string> | null>;
   timing?: RequestTiming;
   sizes?: RequestSizes;
   redirectedFrom?: ManagedRequest | null;
@@ -192,12 +194,41 @@ export function makeRequest(parts: {
       : latestPostData !== undefined
         ? latestPostData
         : parts.postData();
+  const loadAllHeaders = async (): Promise<Record<string, string>> => {
+    if (!overrideHeaders && parts.refreshHeaders) {
+      const refreshed = await parts.refreshHeaders().catch(() => null);
+      if (refreshed && Object.keys(refreshed).length > 0) {
+        latestHeaders = { ...(latestHeaders ?? parts.headers()), ...refreshed };
+      }
+    }
+    return { ...getHeaders() };
+  };
 
   const req: ManagedRequest = {
     url: getUrl,
     method: getMethod,
     headers: getHeaders,
     ...headerHelpers(getHeaders),
+    allHeaders: loadAllHeaders,
+    headersArray: async () =>
+      Object.entries(await loadAllHeaders()).map(([name, value]) => ({ name, value })),
+    headerValue: async (name: string) => {
+      const target = name.toLowerCase();
+      const hdrs = await loadAllHeaders();
+      for (const [k, v] of Object.entries(hdrs)) {
+        if (k.toLowerCase() === target) return v;
+      }
+      return null;
+    },
+    headerValues: async (name: string) => {
+      const target = name.toLowerCase();
+      const hdrs = await loadAllHeaders();
+      const out: string[] = [];
+      for (const [k, v] of Object.entries(hdrs)) {
+        if (k.toLowerCase() === target) out.push(v);
+      }
+      return out;
+    },
     postData: getPostData,
     postDataBuffer: () => {
       const data = getPostData();
@@ -450,6 +481,9 @@ export interface RouteEntry {
   matcher: UrlMatcher;
   cdpPattern: string;
   handler: (route: Route, request: Request) => Promise<void> | void;
+  remainingTimes?: number;
+  onExhausted?: () => void;
+  onExhaustedAfter?: () => Promise<void> | void;
 }
 
 export interface InterceptPayload {
@@ -521,6 +555,7 @@ export function dispatchRouteIntercept(
   const routeObj: Route = {
     request: () => reqObj,
     fetch: async (opts) => {
+      assertSupportedOptions('route.fetch', opts);
       // Not `context.request`: its cookie lookups go through this page's session, which
       // is busy with the navigation waiting for this very request (a deadlock until the
       // navigation gives up). Chromium hands the intercepted request with the cookies it
@@ -569,12 +604,14 @@ export function dispatchRouteIntercept(
       });
     },
     fallback: async (opts) => {
+      assertSupportedOptions('route.fallback', opts);
       if (resolved || stepDone) throw new Error('Route is already handled!');
       overrides = { ...overrides, ...(opts ?? {}) };
       reqObj._applyRouteOverrides(overrides);
       markHandled(false);
     },
     fulfill: async (opts?: RouteFulfillOptions) => {
+      assertSupportedOptions('route.fulfill', opts);
       markHandled(true);
       // `response` (from `route.fetch()`) supplies the status, headers and body that the
       // options leave out, as in Playwright. Its body is already decoded and its length
@@ -627,6 +664,7 @@ export function dispatchRouteIntercept(
       });
     },
     continue: async (opts) => {
+      assertSupportedOptions('route.continue', opts);
       markHandled(true);
       opts = { ...overrides, ...(opts ?? {}) };
       reqObj._applyRouteOverrides(opts);
@@ -650,10 +688,19 @@ export function dispatchRouteIntercept(
   };
 
   void (async () => {
+    const postSyncs: Array<() => Promise<void> | void> = [];
     try {
       // Page routes before context routes, the latest registered first; a handler that
       // calls `route.fallback()` passes the request on to the next one, as in Playwright.
       for (const entry of ctx.handlerChain(payload.url)) {
+        if (entry.remainingTimes !== undefined) {
+          if (entry.remainingTimes <= 0) continue;
+          entry.remainingTimes -= 1;
+          if (entry.remainingTimes === 0) {
+            entry.onExhausted?.();
+            if (entry.onExhaustedAfter) postSyncs.push(entry.onExhaustedAfter);
+          }
+        }
         stepDone = false;
         const handled = new Promise<boolean>((resolve) => {
           settleStep = resolve;
@@ -674,6 +721,14 @@ export function dispatchRouteIntercept(
           await routeObj.continue();
         } catch {
           // Ignore cleanup failure when session or socket is closing
+        }
+      }
+    } finally {
+      for (const sync of postSyncs) {
+        try {
+          await sync();
+        } catch {
+          // Ignore sync failure when session or socket is closing
         }
       }
     }

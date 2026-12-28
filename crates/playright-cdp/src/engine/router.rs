@@ -912,8 +912,26 @@ pub(super) async fn cdp_session_event_router(
             "Network.requestWillBeSent" => {
                 let req_id = ev.params["requestId"].as_str().unwrap_or_default().to_string();
                 let url = ev.params["request"]["url"].as_str().unwrap_or_default().to_string();
-                let method = ev.params["request"]["method"].as_str().unwrap_or("GET").to_string();
                 let resource_type = ev.params["type"].as_str().unwrap_or("Other").to_string();
+                let initiator_type = ev.params["initiator"]["type"].as_str().unwrap_or("");
+                let is_data = url.len() >= 5 && url[..5].eq_ignore_ascii_case("data:");
+                // Playwright skips `data:` URLs and automatic browser `/favicon.ico` probes
+                // (`type=Other`, `initiator.type=other`), while still reporting explicit
+                // `fetch('/favicon.ico')`, XHR, `<img>`, or `page.goto('/favicon.ico')`.
+                let is_auto_favicon = resource_type.eq_ignore_ascii_case("other")
+                    && (initiator_type.is_empty() || initiator_type.eq_ignore_ascii_case("other"))
+                    && url
+                        .split_once("://")
+                        .and_then(|(_, rest)| rest.find('/').map(|i| &rest[i..]))
+                        .map(|path_and_query| path_and_query.split(['?', '#']).next().unwrap_or(""))
+                        == Some("/favicon.ico");
+                if is_data || is_auto_favicon {
+                    if !req_id.is_empty() {
+                        state_arc.lock().await.mark_ignored_request(req_id);
+                    }
+                    continue;
+                }
+                let method = ev.params["request"]["method"].as_str().unwrap_or("GET").to_string();
                 let mut request_headers = cap_headers(&ev.params["request"]["headers"]);
                 let post_data = ev.params["request"]["postData"].as_str().map(cap_post_data);
                 let has_post_data = post_data.is_some() || ev.params["request"]["hasPostData"].as_bool().unwrap_or(false);
@@ -961,7 +979,7 @@ pub(super) async fn cdp_session_event_router(
                                 let prev_furl = prev.frame_url.clone();
                                 let prev_redir_from = prev.redirected_from_hop_id.clone();
                                 let prev_wall_time = prev.wall_time;
-                                let next_count = prev.redirect_count + 1;
+                                let next_count = prev.redirect_count.saturating_add(1);
                                 let redir_resp = &ev.params["redirectResponse"];
                                 let redir_status =
                                     redir_resp["status"].as_u64().unwrap_or(302) as u16;
@@ -1043,7 +1061,33 @@ pub(super) async fn cdp_session_event_router(
                 if req_id.is_empty() {
                     continue;
                 }
-                let headers = cap_headers(&ev.params["headers"]);
+                let mut headers = cap_headers(&ev.params["headers"]);
+                // Some Chromium builds report cookies in `associatedCookies` without duplicating
+                // them into `headers.cookie`. Synthesize the `cookie` header from unblocked cookies.
+                if !headers.contains_key("cookie") {
+                    if let Some(assoc) = ev.params["associatedCookies"].as_array() {
+                        let pairs: Vec<String> = assoc
+                            .iter()
+                            .filter(|entry| {
+                                entry["blockedReasons"]
+                                    .as_array()
+                                    .is_none_or(|b| b.is_empty())
+                            })
+                            .filter_map(|entry| {
+                                let c = &entry["cookie"];
+                                let n = c["name"].as_str()?;
+                                let v = c["value"].as_str().unwrap_or_default();
+                                (!n.is_empty()).then(|| format!("{n}={v}"))
+                            })
+                            .collect();
+                        if !pairs.is_empty() {
+                            headers.insert(
+                                "cookie".to_string(),
+                                cap_chars(&pairs.join("; "), MAX_HEADER_VALUE),
+                            );
+                        }
+                    }
+                }
                 let mut guard = state_arc.lock().await;
                 if let Some(req) = guard.in_flight.get_mut(&req_id) {
                     req.request_headers.extend(headers);
@@ -1054,11 +1098,18 @@ pub(super) async fn cdp_session_event_router(
             "Network.responseReceived" => {
                 let req_id = ev.params["requestId"].as_str().unwrap_or_default().to_string();
                 let resp = &ev.params["response"];
+                let resp_url = resp["url"].as_str().unwrap_or_default();
+                if resp_url.len() >= 5 && resp_url[..5].eq_ignore_ascii_case("data:") {
+                    continue;
+                }
                 let status = resp["status"].as_u64().unwrap_or(0) as u16;
                 // A body too large to be inlined in `requestWillBeSent` is fetched on demand,
                 // off the router loop (it would otherwise stall every other event for up to the
                 // timeout): errors fetch it when they finish, the others in a task.
                 let mut guard = state_arc.lock().await;
+                if guard.ignored_requests.contains(&req_id) {
+                    continue;
+                }
                 let (
                     method,
                     request_headers,
@@ -1152,6 +1203,10 @@ pub(super) async fn cdp_session_event_router(
                 let hop_id;
                 let maybe_err = {
                     let mut guard = state_arc.lock().await;
+                    if guard.ignored_requests.remove(&req_id) {
+                        guard.early_request_headers.remove(&req_id);
+                        continue;
+                    }
                     let err_info = guard.pending_error_bodies.remove(&req_id);
                     hop_id = guard
                         .in_flight
@@ -1229,6 +1284,10 @@ pub(super) async fn cdp_session_event_router(
                     .unwrap_or("net::ERR_FAILED")
                     .to_string();
                 let mut guard = state_arc.lock().await;
+                if guard.ignored_requests.remove(&req_id) {
+                    guard.early_request_headers.remove(&req_id);
+                    continue;
+                }
                 let removed = guard.in_flight.remove(&req_id);
                 guard.early_request_headers.remove(&req_id);
                 guard.early_rewrites.remove(&req_id);

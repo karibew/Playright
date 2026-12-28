@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 pub use batch::{parse_batch_step, BatchStep};
 pub use locator::{
-    CookieInputSpec, ExposedBindingCallPayload, FileChooserPayloadFile, GeolocationSpec,
+    CookieDeleteSpec, CookieInputSpec, ExposedBindingCallPayload, FileChooserPayloadFile, GeolocationSpec,
     HttpCredentialsSpec, IndexedDbDatabaseSpec, IndexedDbIndexSpec, IndexedDbRecordSpec,
     IndexedDbStoreSpec, InterceptedDialogPayload, InterceptedFileChooserPayload,
     InterceptedRequestPayload, LeaseContextOpts, LocatorActionKind, LocatorAssertionKind,
@@ -537,6 +537,9 @@ pub enum Command {
         cookies: Vec<CookieInputSpec>,
     },
     ContextClearCookies,
+    ContextDeleteCookies {
+        cookies: Vec<CookieDeleteSpec>,
+    },
     ContextGrantPermissions {
         permissions: Vec<String>,
         #[serde(default)]

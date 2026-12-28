@@ -14,6 +14,12 @@ import type {
 } from './types.ts';
 import { serializeEvaluateArg } from './serializeArg.ts';
 import {
+  BROWSER_SERIALIZE_RESULT_EXPR,
+  canWrapAsExpression,
+  decodeEvaluateResult,
+} from './evaluateCodec.ts';
+import { assertSupportedOptions } from './optionGuard.ts';
+import {
   installSelectorShorthands,
   normalizeFnSource,
   type SelectorShorthandMethods,
@@ -182,9 +188,9 @@ export class FrameImpl implements Frame {
           ? `(${pageFunction})(${serializeEvaluateArg(arg)})`
           : pageFunction;
     const wrapBox =
-      typeof pageFunction === 'function' || arg !== undefined || !/[;{}]/.test(rawExpr);
+      typeof pageFunction === 'function' || arg !== undefined || canWrapAsExpression(rawExpr);
     const expression = wrapBox
-      ? `(async () => { const __v = await (${rawExpr}); return __v === undefined ? { __pr_undef: true } : { __pr_val: __v }; })()`
+      ? `(async () => { const __v = await (${rawExpr}); return { __pr_wire: (${BROWSER_SERIALIZE_RESULT_EXPR})(__v) }; })()`
       : rawExpr;
     const rawPayload = await this.tree.host.evalInFrame(
       this.frameId,
@@ -193,11 +199,15 @@ export class FrameImpl implements Frame {
       this.tree.host.defaultTimeout()
     );
     if (wrapBox && rawPayload && typeof rawPayload === 'object') {
-      if ('__pr_undef' in (rawPayload as Record<string, unknown>)) {
+      const box = rawPayload as { __pr_wire?: unknown; __pr_undef?: boolean; __pr_val?: R };
+      if (typeof box.__pr_wire === 'string') {
+        return decodeEvaluateResult(box.__pr_wire) as R;
+      }
+      if ('__pr_undef' in box) {
         return undefined as R;
       }
-      if ('__pr_val' in (rawPayload as Record<string, unknown>)) {
-        return (rawPayload as { __pr_val: R }).__pr_val;
+      if ('__pr_val' in box) {
+        return box.__pr_val as R;
       }
     }
     return rawPayload as R;
@@ -262,6 +272,7 @@ export class FrameImpl implements Frame {
     selector: string,
     options?: WaitForSelectorOptions
   ): Promise<ElementHandle | null> {
+    assertSupportedOptions('frame.waitForSelector', options);
     this.assertAttached('waitForSelector');
     return waitForSelectorOnHost(this.tree.host.handleHost(), selector, options, {
       frameId: this.isMain ? undefined : this.frameId,
@@ -273,9 +284,9 @@ export class FrameImpl implements Frame {
     options?: {
       timeout?: number;
       waitUntil?: 'load' | 'domcontentloaded' | 'networkidle' | 'commit';
-      referer?: string;
     }
   ): Promise<Response | null> {
+    assertSupportedOptions('frame.goto', options);
     this.assertAttached('goto');
     if (this.isMain) {
       return await this.page().goto(url, options);

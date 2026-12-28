@@ -1692,6 +1692,7 @@ mod tests {
                 &btn_chain,
                 LocatorMode::Pointer { force: false },
                 3_000,
+                None,
             )
             .await
             .expect("resolve_strict_locator_for_action");
