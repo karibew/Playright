@@ -204,3 +204,455 @@ fn migrate_report_errors_on_missing_directory() {
         "unexpected stderr: {stderr}"
     );
 }
+
+#[test]
+fn compat_clean_drop_in_repo_scores_100_with_worker_scope_and_teardown() {
+    let env = TempSuite::new("compat-clean");
+    env.write(
+        "playwright.config.ts",
+        r#"import { defineConfig, devices } from 'playwright/test';
+import type { Reporter } from '@playwright/test/reporter';
+
+export default defineConfig({
+  testDir: './tests',
+  fullyParallel: true,
+  globalSetup: ['./setup-a.ts', './setup-b.ts'],
+  globalTeardown: ['./teardown-a.ts'],
+  reporter: [['list'], ['html']],
+  projects: [
+    { name: 'setup', testMatch: /.*\.setup\.ts/, teardown: 'cleanup' },
+    { name: 'cleanup', testMatch: /.*\.teardown\.ts/ },
+    {
+      name: 'chromium',
+      testDir: './tests',
+      outputDir: './test-results/chromium',
+      retries: 2,
+      timeout: 45000,
+      dependencies: ['setup'],
+      use: { ...devices['Desktop Chrome'] },
+    },
+  ],
+  webServer: { command: 'npm run dev', url: 'http://127.0.0.1:3000' },
+});
+"#,
+    );
+    env.write(
+        "tests/fixtures.ts",
+        r#"import { test as base } from 'playwright/test';
+export const test = base.extend<{}, { workerDb: string }>({
+  workerDb: [async ({}, use) => { await use('db'); }, { scope: 'worker' }],
+});
+"#,
+    );
+    env.write(
+        "tests/app.spec.ts",
+        r#"import { expect } from '@playwright/test';
+import type { Page } from 'playwright-core';
+import { test } from './fixtures';
+
+test('loads app cleanly', async ({ page, browser }) => {
+  const ctx = await browser.newContext({ viewport: { width: 1280, height: 720 }, defaultBrowserType: 'chromium' });
+  await page.goto('/dashboard', { waitUntil: 'domcontentloaded', timeout: 10000 });
+  await page.getByRole('button', { name: 'Save', exact: true }).click({ force: true });
+  await expect(page).toHaveScreenshot({ maxDiffPixels: 10, animations: 'disabled' });
+  await ctx.close();
+});
+"#,
+    );
+
+    let json_out = env
+        .cli()
+        .arg("compat")
+        .arg(&env.0)
+        .arg("--json")
+        .output()
+        .expect("run playright compat --json");
+    assert!(
+        json_out.status.success(),
+        "playright compat failed: {}",
+        String::from_utf8_lossy(&json_out.stderr)
+    );
+    assert!(
+        !env.0.join(".rt/playrightd.sock").exists(),
+        "playright compat must not start playrightd"
+    );
+
+    let report: Value = serde_json::from_slice(&json_out.stdout).expect("parse compat JSON");
+    assert_eq!(report["compatibilityScore"], 100, "report: {report}");
+    assert_eq!(report["verdict"], "drop_in_ready", "report: {report}");
+    assert_eq!(report["summary"]["partialCount"], 0, "report: {report}");
+    assert_eq!(report["summary"]["unsupportedCount"], 0, "report: {report}");
+
+    let findings = report["findings"].as_array().expect("findings");
+    assert!(
+        findings
+            .iter()
+            .any(|f| f["id"] == "fixture_worker_scope" && f["status"] == "supported"),
+        "expected worker scope to be supported: {findings:?}"
+    );
+    assert!(
+        findings
+            .iter()
+            .any(|f| f["id"] == "config_project_teardown" && f["status"] == "supported"),
+        "expected projects[].teardown to be recognized: {findings:?}"
+    );
+    assert!(
+        findings
+            .iter()
+            .any(|f| f["id"] == "config_global_hooks" && f["status"] == "supported"),
+        "expected globalSetup/globalTeardown to be recognized: {findings:?}"
+    );
+}
+
+#[test]
+fn compat_flags_unsupported_options_firefox_chromium_launch_and_webserver_wait() {
+    let env = TempSuite::new("compat-unsupported");
+    env.write(
+        "playwright.config.ts",
+        r#"import { defineConfig, devices } from '@playwright/test';
+export default defineConfig({
+  testDir: './tests',
+  projects: [
+    { name: 'ff', use: { ...devices['Desktop Firefox'] } },
+  ],
+  webServer: {
+    command: 'npm run dev',
+    wait: { stdout: /listening on (?<port>\d+)/ },
+  },
+});
+"#,
+    );
+    env.write(
+        "tests/bad.spec.ts",
+        r#"import { test, expect } from '@playwright/test';
+import { chromium } from 'playwright';
+
+test('uses unsupported apis and options', async ({ page, browser }) => {
+  const b = await chromium.launch({ headless: true });
+  const ctx = await browser.newContext({ permissions: ['clipboard-read'] });
+  await page.goto('http://127.0.0.1:3000', {
+    waitUntil: 'load',
+    referer: 'https://referrer.example',
+  });
+  await page.locator('#name').fill('alice', { force: true });
+  await expect(page).toHaveScreenshot({ stylePath: './hide.css', maxDiffPixels: 5 });
+  await ctx.close();
+  await b.close();
+});
+"#,
+    );
+
+    let json_out = env
+        .cli()
+        .arg("compat")
+        .arg(&env.0)
+        .arg("--json")
+        .output()
+        .expect("run playright compat --json");
+    assert!(
+        json_out.status.success(),
+        "playright compat failed: {}",
+        String::from_utf8_lossy(&json_out.stderr)
+    );
+    let report: Value = serde_json::from_slice(&json_out.stdout).expect("parse JSON");
+    assert_eq!(report["verdict"], "needs_adjustments");
+    let findings = report["findings"].as_array().expect("findings");
+
+    // 1. Firefox
+    let ff = findings
+        .iter()
+        .find(|f| f["id"] == "engine_firefox" && f["status"] == "unsupported")
+        .expect("expected engine_firefox unsupported finding");
+    assert_eq!(ff["locations"][0]["file"], "playwright.config.ts");
+    assert_eq!(ff["locations"][0]["line"], 5);
+
+    // 2. webServer.wait stdout/stderr regex matching
+    let ws_wait = findings
+        .iter()
+        .find(|f| f["id"] == "config_webserver_wait_regex" && f["status"] == "unsupported")
+        .expect("expected config_webserver_wait_regex unsupported finding");
+    assert_eq!(ws_wait["locations"][0]["file"], "playwright.config.ts");
+    assert_eq!(ws_wait["locations"][0]["line"], 9);
+
+    // 3. chromium.launch()
+    let launch = findings
+        .iter()
+        .find(|f| f["id"] == "api_browser_launch" && f["status"] == "unsupported")
+        .expect("expected api_browser_launch unsupported finding");
+    assert_eq!(launch["locations"][0]["file"], "tests/bad.spec.ts");
+    assert_eq!(launch["locations"][0]["line"], 5);
+
+    // 4. Unsupported method options with exact line numbers
+    let has_opt = |opt_name: &str, expected_line: u64| {
+        findings.iter().any(|f| {
+            f["status"] == "unsupported"
+                && f["id"]
+                    .as_str()
+                    .is_some_and(|id| id.starts_with("unsupported_option_") && id.ends_with(opt_name))
+                && f["locations"]
+                    .as_array()
+                    .is_some_and(|locs| {
+                        locs.iter()
+                            .any(|l| l["file"] == "tests/bad.spec.ts" && l["line"] == expected_line)
+                    })
+        })
+    };
+    assert!(has_opt("permissions", 6), "missing permissions option finding: {findings:?}");
+    assert!(has_opt("referer", 9), "missing referer option finding: {findings:?}");
+    assert!(has_opt("force", 11), "missing force option finding: {findings:?}");
+    assert!(has_opt("stylePath", 12), "missing stylePath option finding: {findings:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn compat_enforces_symlink_size_and_depth_bounds() {
+    use std::os::unix::fs::symlink;
+
+    let env = TempSuite::new("compat-bounds");
+    let outside = TempSuite::new("compat-outside");
+    outside.write(
+        "secret.spec.ts",
+        "import { firefox } from 'playwright';\nawait firefox.launch();\n",
+    );
+
+    env.write(
+        "playwright.config.ts",
+        "import { defineConfig } from '@playwright/test';\nexport default defineConfig({ testDir: './tests' });\n",
+    );
+    env.write(
+        "tests/ok.spec.ts",
+        "import { test, expect } from '@playwright/test';\ntest('ok', async ({ page }) => { await expect(page).toHaveTitle('ok'); });\n",
+    );
+
+    // 1. Symlinked spec file & symlinked directory pointing outside root
+    symlink(
+        outside.0.join("secret.spec.ts"),
+        env.0.join("tests/linked.spec.ts"),
+    )
+    .expect("create symlinked file");
+    symlink(&outside.0, env.0.join("tests/linked-dir")).expect("create symlinked dir");
+
+    // 2. Oversized file (> 2 MiB) containing unsupported firefox.launch()
+    let mut big = String::from("import { test } from '@playwright/test';\n// ");
+    big.push_str(&"a".repeat(2 * 1024 * 1024 + 4096));
+    big.push_str("\nawait firefox.launch();\n");
+    env.write("tests/huge.spec.ts", &big);
+
+    // 3. Deeply nested file beyond depth 32 containing unsupported firefox.launch()
+    let mut deep = PathBuf::from("tests");
+    for i in 0..36 {
+        deep.push(format!("d{i}"));
+    }
+    deep.push("deep.spec.ts");
+    env.write(
+        deep.to_str().unwrap(),
+        "import { test } from '@playwright/test';\nawait firefox.launch();\n",
+    );
+
+    let json_out = env
+        .cli()
+        .arg("compat")
+        .arg(&env.0)
+        .arg("--json")
+        .output()
+        .expect("run playright compat --json on bounded repo");
+    assert!(
+        json_out.status.success(),
+        "compat failed: {}",
+        String::from_utf8_lossy(&json_out.stderr)
+    );
+    let report: Value = serde_json::from_slice(&json_out.stdout).expect("parse JSON");
+    assert_eq!(report["verdict"], "drop_in_ready", "report: {report}");
+    assert_eq!(report["compatibilityScore"], 100, "report: {report}");
+    assert_eq!(report["summary"]["unsupportedCount"], 0, "report: {report}");
+    assert!(
+        !report["findings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["id"] == "engine_firefox"),
+        "symlinked/oversized/deep files must not be scanned: {report}"
+    );
+}
+
+#[test]
+fn compat_option_guard_drift_flags_zero_supported_options() {
+    let guard_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../packages/test/src/optionGuard.ts");
+    let guard_src = fs::read_to_string(&guard_path).expect("read optionGuard.ts");
+
+    // Parse `'method.name': [ 'opt1', 'opt2', ... ]` from SUPPORTED_OPTIONS
+    let mut parsed: Vec<(String, Vec<String>)> = Vec::new();
+    let start = guard_src
+        .find("export const SUPPORTED_OPTIONS")
+        .expect("SUPPORTED_OPTIONS");
+    let block = &guard_src[start..];
+    let end = block.find("} as const").expect("end of SUPPORTED_OPTIONS");
+    let body = &block[..end];
+
+    let mut cur_method: Option<String> = None;
+    let mut cur_opts: Vec<String> = Vec::new();
+    for line in body.lines() {
+        let trimmed = line.trim();
+        if let Some((left, right)) = trimmed.split_once(':') {
+            let key = left.trim().trim_matches('\'').trim_matches('"');
+            if key.contains('.') && right.contains('[') {
+                if let Some(m) = cur_method.take() {
+                    parsed.push((m, std::mem::take(&mut cur_opts)));
+                }
+                cur_method = Some(key.to_string());
+                for part in right.split('\'').skip(1).step_by(2) {
+                    if !part.is_empty() {
+                        cur_opts.push(part.to_string());
+                    }
+                }
+                if right.contains(']') {
+                    if let Some(m) = cur_method.take() {
+                        parsed.push((m, std::mem::take(&mut cur_opts)));
+                    }
+                }
+                continue;
+            }
+        }
+        if cur_method.is_some() {
+            for part in trimmed.split('\'').skip(1).step_by(2) {
+                if !part.is_empty() {
+                    cur_opts.push(part.to_string());
+                }
+            }
+            if trimmed.contains(']') {
+                if let Some(m) = cur_method.take() {
+                    parsed.push((m, std::mem::take(&mut cur_opts)));
+                }
+            }
+        }
+    }
+    assert!(
+        parsed.len() >= 40,
+        "expected >=40 methods in optionGuard.ts, parsed {}",
+        parsed.len()
+    );
+
+    // Generate a synthetic spec calling every method with all of its supported options
+    let mut spec = String::from(
+        "import { test, expect } from '@playwright/test';\n\
+         test('all supported options', async ({ browser, context, page }) => {\n\
+         const loc = page.locator('#el');\n\
+         const frame = page.mainFrame();\n",
+    );
+    for (method, opts) in &parsed {
+        let obj = opts
+            .iter()
+            .map(|k| format!("{k}: undefined"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let call = match method.as_str() {
+            "browser.newContext" => format!("await browser.newContext({{ {obj} }});"),
+            m if m.starts_with("context.") => {
+                let name = &m["context.".len()..];
+                if name == "route" {
+                    format!("await context.route('**/*', (r) => r.continue(), {{ {obj} }});")
+                } else if name == "grantPermissions" || name == "routeFromHAR" {
+                    format!("await context.{name}('x' as any, {{ {obj} }});")
+                } else {
+                    format!("await context.{name}({{ {obj} }});")
+                }
+            }
+            m if m.starts_with("page.") => {
+                let name = &m["page.".len()..];
+                if name == "route" {
+                    format!("await page.route('**/*', (r) => r.continue(), {{ {obj} }});")
+                } else if matches!(
+                    name,
+                    "goto" | "setContent" | "waitForURL" | "waitForSelector" | "waitForRequest" | "waitForResponse" | "routeFromHAR"
+                ) {
+                    format!("await page.{name}('x' as any, {{ {obj} }});")
+                } else {
+                    format!("await page.{name}({{ {obj} }});")
+                }
+            }
+            m if m.starts_with("frame.") => {
+                let name = &m["frame.".len()..];
+                format!("await frame.{name}('x' as any, {{ {obj} }});")
+            }
+            m if m.starts_with("route.") => {
+                let name = &m["route.".len()..];
+                format!("await page.route('**/*', async (route) => {{ await route.{name}({{ {obj} }}); }});")
+            }
+            m if m.starts_with("locator.") => {
+                let name = &m["locator.".len()..];
+                if matches!(
+                    name,
+                    "getByRole" | "getByText" | "getByLabel" | "getByPlaceholder" | "getByAltText" | "getByTitle"
+                    | "setChecked" | "fill" | "press" | "pressSequentially" | "type" | "selectOption" | "setInputFiles" | "dragTo"
+                ) {
+                    format!("await loc.{name}('x' as any, {{ {obj} }});")
+                } else if name == "dispatchEvent" {
+                    format!("await loc.dispatchEvent('click', {{}}, {{ {obj} }});")
+                } else {
+                    format!("await loc.{name}({{ {obj} }});")
+                }
+            }
+            m if m.starts_with("expect.") => {
+                let name = &m["expect.".len()..];
+                if name == "configure" {
+                    format!("expect.configure({{ {obj} }});")
+                } else if name == "poll" {
+                    format!("await expect.poll(() => 1, {{ {obj} }}).toBe(1);")
+                } else if matches!(
+                    name,
+                    "toHaveText" | "toContainText" | "toHaveClass" | "toContainClass" | "toHaveCount"
+                    | "toHaveValue" | "toHaveValues" | "toHaveId" | "toHaveAccessibleName"
+                    | "toHaveAccessibleDescription" | "toHaveAccessibleErrorMessage" | "toHaveRole"
+                    | "toHaveURL" | "toHaveTitle" | "toMatchAriaSnapshot"
+                ) {
+                    format!("await expect(loc).{name}('x' as any, {{ {obj} }});")
+                } else if matches!(name, "toHaveAttribute" | "toHaveCSS" | "toHaveJSProperty") {
+                    format!("await expect(loc).{name}('a', 'b', {{ {obj} }});")
+                } else {
+                    format!("await expect(loc).{name}({{ {obj} }});")
+                }
+            }
+            other => panic!("unexpected method group in optionGuard.ts: {other}"),
+        };
+        spec.push_str("  ");
+        spec.push_str(&call);
+        spec.push('\n');
+    }
+    spec.push_str("});\n");
+
+    let env = TempSuite::new("compat-drift");
+    env.write(
+        "playwright.config.ts",
+        "import { defineConfig } from '@playwright/test';\nexport default defineConfig({ testDir: './tests' });\n",
+    );
+    env.write("tests/supported.spec.ts", &spec);
+
+    let json_out = env
+        .cli()
+        .arg("compat")
+        .arg(&env.0)
+        .arg("--json")
+        .output()
+        .expect("run playright compat --json");
+    assert!(
+        json_out.status.success(),
+        "compat failed: {}",
+        String::from_utf8_lossy(&json_out.stderr)
+    );
+    let report: Value = serde_json::from_slice(&json_out.stdout).expect("parse JSON");
+    let bad_opts: Vec<&Value> = report["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|f| {
+            f["id"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("unsupported_option_"))
+        })
+        .collect();
+    assert!(
+        bad_opts.is_empty(),
+        "SUPPORTED_OPTIONS keys must NEVER be flagged as unsupported: {bad_opts:#?}"
+    );
+}

@@ -745,6 +745,11 @@ enum Subcommands {
         #[arg(long)]
         keep_playwright: bool,
     },
+    /// Audit a Playwright repository for drop-in compatibility with PlayRight (read-only)
+    Compat {
+        /// Target directory to scan (defaults to current working directory)
+        path: Option<String>,
+    },
     /// Migrate an existing Playwright repository to @crewkit/playright, or audit compatibility with `--report`
     Migrate {
         /// Optional target directory (positional shorthand for `--dir`)
@@ -1193,6 +1198,9 @@ fn dispatch_cli() -> anyhow::Result<()> {
             keep_playwright,
             cli.json,
         ),
+        Subcommands::Compat { path } => {
+            migrate_report::run_migrate_report(path.as_deref(), cli.json, cli.quiet)
+        }
         Subcommands::Migrate {
             path,
             dir,
@@ -1358,6 +1366,7 @@ async fn real_main(cli: Cli, paths: RuntimePaths, effective_headed: bool) -> any
         Subcommands::Init { .. }
             | Subcommands::Fix { verify: false, .. }
             | Subcommands::Codemod { .. }
+            | Subcommands::Compat { .. }
             | Subcommands::Migrate { .. }
             | Subcommands::Install { .. }
             | Subcommands::Upgrade { .. }
@@ -2268,6 +2277,7 @@ async fn real_main(cli: Cli, paths: RuntimePaths, effective_headed: bool) -> any
         | Subcommands::Init { .. }
         | Subcommands::Fix { .. }
         | Subcommands::Codemod { .. }
+        | Subcommands::Compat { .. }
         | Subcommands::Migrate { .. } => {
             unreachable!()
         }
@@ -2912,6 +2922,28 @@ mod tests {
         assert!(validate_codegen_browser(Some("webkit")).is_err());
         assert!(validate_codegen_target(Some("playwright-test")).is_ok());
         assert!(validate_codegen_target(Some("python")).is_err());
+    }
+
+    #[test]
+    fn cli_parses_compat_positional_and_json() {
+        let parsed = Cli::try_parse_from(["playright", "compat", "./e2e", "--json"])
+            .expect("parse compat ./e2e --json");
+        assert!(parsed.json);
+        match parsed.command {
+            Subcommands::Compat { path } => {
+                assert_eq!(path.as_deref(), Some("./e2e"));
+            }
+            _ => panic!("expected Subcommands::Compat"),
+        }
+
+        let defaults = Cli::try_parse_from(["playright", "compat"]).expect("parse compat defaults");
+        assert!(!defaults.json);
+        match defaults.command {
+            Subcommands::Compat { path } => {
+                assert!(path.is_none());
+            }
+            _ => panic!("expected Subcommands::Compat"),
+        }
     }
 
     #[test]
