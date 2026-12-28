@@ -855,6 +855,23 @@ pub(super) async fn dispatch(
         .await;
         (res, None)
     }
+    Command::ContextDeleteCookies { cookies } => {
+        let arc = state.get_or_create_session(&session_id).await;
+        let mut entry = arc.lock().await;
+        let res = async {
+            let _ = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
+            let live = entry.live.as_ref().unwrap();
+            live.context
+                .delete_cookies(cookies)
+                .await
+                .map_err(CodedAppError::from_engine)?;
+            Ok(ResponsePayload::Ack {
+                message: "cookies deleted".to_string(),
+            })
+        }
+        .await;
+        (res, None)
+    }
     Command::ContextGrantPermissions { permissions, origin } => {
         let arc = state.get_or_create_session(&session_id).await;
         let mut entry = arc.lock().await;

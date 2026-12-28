@@ -337,6 +337,7 @@ mod macos {
                 fn seed_storage_origins(&self, origins: Vec<(String, Vec<(String, String)>)>) -> Result<(), EngineError>;
                 fn set_extra_headers(&self, headers: BTreeMap<String, String>) -> Result<(), EngineError>;
                 fn clear_cookies(&self) -> Result<(), EngineError>;
+                fn delete_cookies(&self, cookies: Vec<playright_protocol::CookieDeleteSpec>) -> Result<(), EngineError>;
                 fn grant_permissions(&self, permissions: &[String], origin: Option<&str>) -> Result<(), EngineError>;
                 fn clear_permissions(&self) -> Result<(), EngineError>;
                 fn set_offline(&self, offline: bool) -> Result<(), EngineError>;

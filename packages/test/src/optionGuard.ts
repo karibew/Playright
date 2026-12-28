@@ -1,6 +1,9 @@
 /**
  * Runtime option validation so PlayRight NEVER silently ignores an unknown or unsupported
  * option passed to a public API method.
+ *
+ * Every key listed here MUST be genuinely implemented end-to-end and every entry MUST be
+ * invoked via `assertSupportedOptions('<entry>', ...)` (enforced by `api_parity_surface.test.mjs`).
  */
 
 export const SUPPORTED_OPTIONS = {
@@ -27,20 +30,27 @@ export const SUPPORTED_OPTIONS = {
     'baseURL',
     'recordVideo',
     'recordHar',
-    'testIdAttribute',
     'actionTimeout',
     'navigationTimeout',
     'as',
   ],
   'context.clearCookies': ['name', 'domain', 'path'],
+  'context.grantPermissions': ['origin'],
   'context.route': ['times'],
+  'context.routeFromHAR': ['url', 'notFound', 'update', 'updateMode', 'updateContent'],
+  'context.storageState': ['path', 'indexedDB'],
   'page.route': ['times'],
+  'page.routeFromHAR': ['url', 'notFound', 'update', 'updateMode', 'updateContent'],
   'page.goto': ['waitUntil', 'timeout'],
   'page.reload': ['waitUntil', 'timeout'],
   'page.goBack': ['waitUntil', 'timeout'],
   'page.goForward': ['waitUntil', 'timeout'],
   'page.setContent': ['waitUntil', 'timeout'],
   'page.emulateMedia': ['media', 'colorScheme', 'reducedMotion', 'forcedColors', 'contrast'],
+  'page.waitForURL': ['timeout'],
+  'page.waitForSelector': ['state', 'timeout'],
+  'page.waitForRequest': ['timeout'],
+  'page.waitForResponse': ['timeout'],
   'page.screenshot': [
     'path',
     'fullPage',
@@ -54,9 +64,30 @@ export const SUPPORTED_OPTIONS = {
     'caret',
     'scale',
     'timeout',
-    'style',
   ],
+  'frame.goto': ['waitUntil', 'timeout'],
+  'frame.waitForSelector': ['state', 'timeout'],
+  'route.fulfill': ['status', 'headers', 'contentType', 'body', 'json', 'response'],
+  'route.continue': ['url', 'method', 'headers', 'postData'],
+  'route.fallback': ['url', 'method', 'headers', 'postData'],
+  'route.fetch': ['url', 'method', 'headers', 'postData', 'maxRedirects', 'timeout'],
   'locator.filter': ['hasText', 'hasNotText', 'has', 'hasNot', 'visible'],
+  'locator.getByRole': [
+    'checked',
+    'disabled',
+    'exact',
+    'expanded',
+    'includeHidden',
+    'level',
+    'name',
+    'pressed',
+    'selected',
+  ],
+  'locator.getByText': ['exact'],
+  'locator.getByLabel': ['exact'],
+  'locator.getByPlaceholder': ['exact'],
+  'locator.getByAltText': ['exact'],
+  'locator.getByTitle': ['exact'],
   'locator.click': [
     'button',
     'clickCount',
@@ -85,6 +116,14 @@ export const SUPPORTED_OPTIONS = {
   'locator.clear': ['timeout'],
   'locator.press': ['noWaitAfter', 'timeout'],
   'locator.pressSequentially': ['delay', 'timeout'],
+  'locator.type': ['delay', 'noWaitAfter', 'timeout'],
+  'locator.selectOption': ['timeout'],
+  'locator.setInputFiles': ['timeout'],
+  'locator.focus': ['timeout'],
+  'locator.blur': ['timeout'],
+  'locator.selectText': ['force', 'timeout'],
+  'locator.scrollIntoViewIfNeeded': ['timeout'],
+  'locator.dispatchEvent': ['timeout'],
   'locator.waitFor': ['state', 'timeout'],
   'locator.screenshot': [
     'path',
@@ -97,7 +136,6 @@ export const SUPPORTED_OPTIONS = {
     'caret',
     'scale',
     'timeout',
-    'style',
   ],
   'locator.dragTo': ['force', 'timeout'],
   'expect.toBeVisible': ['visible', 'timeout'],
@@ -105,16 +143,38 @@ export const SUPPORTED_OPTIONS = {
   'expect.toBeEnabled': ['enabled', 'timeout'],
   'expect.toBeDisabled': ['timeout'],
   'expect.toBeChecked': ['checked', 'timeout'],
+  'expect.toBeFocused': ['timeout'],
   'expect.toBeAttached': ['attached', 'timeout'],
   'expect.toBeEditable': ['editable', 'timeout'],
+  'expect.toBeEmpty': ['timeout'],
+  'expect.toBeInViewport': ['ratio', 'timeout'],
   'expect.toHaveText': ['ignoreCase', 'useInnerText', 'timeout'],
   'expect.toContainText': ['ignoreCase', 'useInnerText', 'timeout'],
   'expect.toHaveAttribute': ['ignoreCase', 'timeout'],
   'expect.toHaveClass': ['timeout'],
+  'expect.toContainClass': ['timeout'],
   'expect.toHaveCount': ['timeout'],
   'expect.toHaveValue': ['timeout'],
+  'expect.toHaveValues': ['timeout'],
+  'expect.toHaveId': ['timeout'],
+  'expect.toHaveCSS': ['timeout'],
+  'expect.toHaveAccessibleName': ['ignoreCase', 'timeout'],
+  'expect.toHaveAccessibleDescription': ['ignoreCase', 'timeout'],
+  'expect.toHaveAccessibleErrorMessage': ['ignoreCase', 'timeout'],
+  'expect.toHaveRole': ['timeout'],
+  'expect.toHaveJSProperty': ['timeout'],
+  'expect.toHaveScreenshot': [
+    'threshold',
+    'maxDiffPixels',
+    'maxDiffPixelRatio',
+    'animations',
+    'mask',
+    'fullPage',
+  ],
+  'expect.toMatchAriaSnapshot': ['name', 'timeout'],
   'expect.toHaveURL': ['ignoreCase', 'timeout'],
   'expect.toHaveTitle': ['timeout'],
+  'expect.toPass': ['intervals', 'timeout'],
   'expect.configure': ['timeout', 'soft', 'message'],
   'expect.poll': ['intervals', 'message', 'timeout'],
 } as const satisfies Record<string, readonly string[]>;
@@ -132,7 +192,7 @@ function getAllowedSet(methodName: keyof typeof SUPPORTED_OPTIONS): ReadonlySet<
 
 /**
  * Throws a clear error naming the first unsupported option key if `options` contains any own
- * enumerable key with a defined value that is not supported by `methodName`.
+ * or inherited enumerable key with a defined value that is not supported by `methodName`.
  */
 export function assertSupportedOptions(
   methodName: keyof typeof SUPPORTED_OPTIONS,
@@ -140,8 +200,11 @@ export function assertSupportedOptions(
 ): void {
   if (!options || typeof options !== 'object') return;
   const allowed = getAllowedSet(methodName);
-  for (const key of Object.keys(options as Record<string, unknown>)) {
-    if ((options as Record<string, unknown>)[key] === undefined) continue;
+  const rec = options as Record<string, unknown>;
+  const keys = new Set<string>(Object.keys(rec));
+  for (const k in rec) keys.add(k);
+  for (const key of keys) {
+    if (rec[key] === undefined) continue;
     if (!allowed.has(key)) {
       throw new Error(
         `PlayRight: unsupported option "${key}" in ${methodName}(). ` +

@@ -986,6 +986,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
     }
 
     func setViewport(width: Int, height: Int, dpr: Double) {
+        let prevDpr = self.deviceScaleFactor
         self.viewportWidth = max(1, width)
         self.viewportHeight = max(1, height)
         self.deviceScaleFactor = max(1.0, dpr)
@@ -993,10 +994,14 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
         window.setContentSize(NSSize(width: self.viewportWidth, height: self.viewportHeight))
         webView.frame = frame
         window.layoutIfNeeded()
-        if abs(self.deviceScaleFactor - 1.0) > 0.001 {
+        if abs(self.deviceScaleFactor - prevDpr) > 0.001 || abs(self.deviceScaleFactor - 1.0) > 0.001 {
             rebuildUserScripts()
-            let dprJs = "try { Object.defineProperty(window, 'devicePixelRatio', { configurable: true, get: function() { return \(self.deviceScaleFactor); } }); } catch (_) {}"
-            webView.evaluateJavaScript(dprJs, completionHandler: nil)
+            if abs(self.deviceScaleFactor - 1.0) > 0.001 {
+                let dprJs = "try { Object.defineProperty(window, 'devicePixelRatio', { configurable: true, get: function() { return \(self.deviceScaleFactor); } }); } catch (_) {}"
+                webView.evaluateJavaScript(dprJs, completionHandler: nil)
+            } else {
+                webView.evaluateJavaScript("try { delete window.devicePixelRatio; } catch (_) {}", completionHandler: nil)
+            }
         }
     }
 
@@ -1952,6 +1957,24 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
             return c === 'include' || c === 'omit' ? c : 'same-origin';
           };
           let reqSeq = 1;
+          const mapAbortReason = (raw) => {
+            const r = Str(raw || 'Aborted');
+            if (r === 'Aborted') return 'net::ERR_ABORTED';
+            if (r === 'AccessDenied') return 'net::ERR_ACCESS_DENIED';
+            if (r === 'AddressUnreachable') return 'net::ERR_ADDRESS_UNREACHABLE';
+            if (r === 'BlockedByClient') return 'net::ERR_BLOCKED_BY_CLIENT';
+            if (r === 'BlockedByResponse') return 'net::ERR_BLOCKED_BY_RESPONSE';
+            if (r === 'ConnectionAborted') return 'net::ERR_CONNECTION_ABORTED';
+            if (r === 'ConnectionClosed') return 'net::ERR_CONNECTION_CLOSED';
+            if (r === 'ConnectionFailed') return 'net::ERR_CONNECTION_FAILED';
+            if (r === 'ConnectionRefused') return 'net::ERR_CONNECTION_REFUSED';
+            if (r === 'ConnectionReset') return 'net::ERR_CONNECTION_RESET';
+            if (r === 'InternetDisconnected') return 'net::ERR_INTERNET_DISCONNECTED';
+            if (r === 'NameNotResolved') return 'net::ERR_NAME_NOT_RESOLVED';
+            if (r === 'TimedOut') return 'net::ERR_TIMED_OUT';
+            if (r === 'Failed') return 'net::ERR_FAILED';
+            return r;
+          };
           const origFetch = window.fetch.bind(window);
           window.fetch = function fetch(input, init) {
             return new PromiseC((resolve, reject) => {
@@ -1987,24 +2010,6 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
             }
             let postData = init ? postDataOf(init.body) : null;
 
-            const mapAbortReason = (raw) => {
-              const r = Str(raw || 'Aborted');
-              if (r === 'Aborted') return 'net::ERR_ABORTED';
-              if (r === 'AccessDenied') return 'net::ERR_ACCESS_DENIED';
-              if (r === 'AddressUnreachable') return 'net::ERR_ADDRESS_UNREACHABLE';
-              if (r === 'BlockedByClient') return 'net::ERR_BLOCKED_BY_CLIENT';
-              if (r === 'BlockedByResponse') return 'net::ERR_BLOCKED_BY_RESPONSE';
-              if (r === 'ConnectionAborted') return 'net::ERR_CONNECTION_ABORTED';
-              if (r === 'ConnectionClosed') return 'net::ERR_CONNECTION_CLOSED';
-              if (r === 'ConnectionFailed') return 'net::ERR_CONNECTION_FAILED';
-              if (r === 'ConnectionRefused') return 'net::ERR_CONNECTION_REFUSED';
-              if (r === 'ConnectionReset') return 'net::ERR_CONNECTION_RESET';
-              if (r === 'InternetDisconnected') return 'net::ERR_INTERNET_DISCONNECTED';
-              if (r === 'NameNotResolved') return 'net::ERR_NAME_NOT_RESOLVED';
-              if (r === 'TimedOut') return 'net::ERR_TIMED_OUT';
-              if (r === 'Failed') return 'net::ERR_FAILED';
-              return r;
-            };
             const isDataUrl = (u) => sSlice(sLower(Str(u || '')), 0, 5) === 'data:';
             // The request itself, with `url` and a null-prototype init whose headers are `hdrs`.
             const send = (url, initObj, m, reportUrl, reportHeaders, post) => {
@@ -2215,13 +2220,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
                   return;
                 }
                 if (rr.resolution === 'abort') {
-                  const rawErr = Str(rr.error_reason || 'Aborted');
-                  const mappedErr = rawErr === 'BlockedByClient' ? 'net::ERR_BLOCKED_BY_CLIENT'
-                    : rawErr === 'Aborted' ? 'net::ERR_ABORTED'
-                    : rawErr === 'Failed' ? 'net::ERR_FAILED'
-                    : rawErr === 'AccessDenied' ? 'net::ERR_ACCESS_DENIED'
-                    : rawErr === 'TimedOut' ? 'net::ERR_TIMED_OUT'
-                    : rawErr;
+                  const mappedErr = mapAbortReason(rr.error_reason);
                   reportRequestStart(id, method, url, 'xhr', reqHeaders, postData);
                   postTel({ type: 'request_failed', request_id: id, method, url, error_text: mappedErr, request_headers: capObj(reqHeaders), post_data: postData });
                   fail();
@@ -3759,18 +3758,14 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
             keyCode: keyCode
         ) {
             webView.keyDown(with: down)
-            // Headless AppKit helper has no NSMenu Edit menu, so Command shortcuts must
-            // explicitly invoke standard editing selectors on the responder chain.
+            // Headless AppKit helper has no NSMenu Edit menu, so Command+A must invoke
+            // `selectAll:` directly on `webView`. Never invoke `copy:`/`cut:`/`paste:` here:
+            // AppKit clipboard selectors touch the host's `NSPasteboard.general`, violating
+            // headless context isolation and risking host clipboard exfiltration/corruption.
             if mods.contains(.command) && !mods.contains(.control) && !mods.contains(.option) {
                 let lower = unmod.lowercased()
                 if lower == "a" && !mods.contains(.shift) {
                     NSApp.sendAction(#selector(NSText.selectAll(_:)), to: webView, from: nil)
-                } else if lower == "c" && !mods.contains(.shift) {
-                    NSApp.sendAction(#selector(NSText.copy(_:)), to: webView, from: nil)
-                } else if lower == "x" && !mods.contains(.shift) {
-                    NSApp.sendAction(#selector(NSText.cut(_:)), to: webView, from: nil)
-                } else if lower == "v" && !mods.contains(.shift) {
-                    NSApp.sendAction(#selector(NSText.paste(_:)), to: webView, from: nil)
                 }
             }
         }
@@ -3867,18 +3862,14 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
             keyCode: keyCode
         ) {
             webView.keyDown(with: down)
-            // Headless AppKit helper has no NSMenu Edit menu, so Command shortcuts must
-            // explicitly invoke standard editing selectors on the responder chain.
+            // Headless AppKit helper has no NSMenu Edit menu, so Command+A must invoke
+            // `selectAll:` directly on `webView`. Never invoke `copy:`/`cut:`/`paste:` here:
+            // AppKit clipboard selectors touch the host's `NSPasteboard.general`, violating
+            // headless context isolation and risking host clipboard exfiltration/corruption.
             if mods.contains(.command) && !mods.contains(.control) && !mods.contains(.option) {
                 let lower = unmod.lowercased()
                 if lower == "a" && !mods.contains(.shift) {
                     NSApp.sendAction(#selector(NSText.selectAll(_:)), to: webView, from: nil)
-                } else if lower == "c" && !mods.contains(.shift) {
-                    NSApp.sendAction(#selector(NSText.copy(_:)), to: webView, from: nil)
-                } else if lower == "x" && !mods.contains(.shift) {
-                    NSApp.sendAction(#selector(NSText.cut(_:)), to: webView, from: nil)
-                } else if lower == "v" && !mods.contains(.shift) {
-                    NSApp.sendAction(#selector(NSText.paste(_:)), to: webView, from: nil)
                 }
             }
         }
@@ -4883,14 +4874,29 @@ final class WebKitServer {
                 return
             }
             let store = host.dataStore.httpCookieStore
+            let targets = params["cookies"] as? [[String: Any]]
             store.getAllCookies { list in
+                let doomed: [HTTPCookie]
+                if let targets = targets {
+                    var targetKeys = Set<String>()
+                    for t in targets {
+                        if let n = t["name"] as? String,
+                           let d = t["domain"] as? String,
+                           let p = t["path"] as? String {
+                            targetKeys.insert("\(n)\0\(d)\0\(p)")
+                        }
+                    }
+                    doomed = list.filter { targetKeys.contains("\($0.name)\0\($0.domain)\0\($0.path)") }
+                } else {
+                    doomed = list
+                }
                 let group = DispatchGroup()
-                for c in list {
+                for c in doomed {
                     group.enter()
                     store.delete(c) { group.leave() }
                 }
                 group.notify(queue: .main) {
-                    self.sendOk(id: reqId, result: ["cleared": list.count], to: clientFd)
+                    self.sendOk(id: reqId, result: ["cleared": doomed.count], to: clientFd)
                 }
             }
 

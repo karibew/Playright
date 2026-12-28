@@ -13,7 +13,12 @@ import type {
   WaitForSelectorOptions,
 } from './types.ts';
 import { serializeEvaluateArg } from './serializeArg.ts';
-import { BROWSER_SERIALIZE_RESULT_EXPR, decodeEvaluateResult } from './evaluateCodec.ts';
+import {
+  BROWSER_SERIALIZE_RESULT_EXPR,
+  canWrapAsExpression,
+  decodeEvaluateResult,
+} from './evaluateCodec.ts';
+import { assertSupportedOptions } from './optionGuard.ts';
 import {
   installSelectorShorthands,
   normalizeFnSource,
@@ -183,7 +188,7 @@ export class FrameImpl implements Frame {
           ? `(${pageFunction})(${serializeEvaluateArg(arg)})`
           : pageFunction;
     const wrapBox =
-      typeof pageFunction === 'function' || arg !== undefined || !/[;{}\n]/.test(rawExpr);
+      typeof pageFunction === 'function' || arg !== undefined || canWrapAsExpression(rawExpr);
     const expression = wrapBox
       ? `(async () => { const __v = await (${rawExpr}); return { __pr_wire: (${BROWSER_SERIALIZE_RESULT_EXPR})(__v) }; })()`
       : rawExpr;
@@ -267,6 +272,7 @@ export class FrameImpl implements Frame {
     selector: string,
     options?: WaitForSelectorOptions
   ): Promise<ElementHandle | null> {
+    assertSupportedOptions('frame.waitForSelector', options);
     this.assertAttached('waitForSelector');
     return waitForSelectorOnHost(this.tree.host.handleHost(), selector, options, {
       frameId: this.isMain ? undefined : this.frameId,
@@ -278,9 +284,9 @@ export class FrameImpl implements Frame {
     options?: {
       timeout?: number;
       waitUntil?: 'load' | 'domcontentloaded' | 'networkidle' | 'commit';
-      referer?: string;
     }
   ): Promise<Response | null> {
+    assertSupportedOptions('frame.goto', options);
     this.assertAttached('goto');
     if (this.isMain) {
       return await this.page().goto(url, options);

@@ -297,6 +297,7 @@ export class BrowserContextImpl implements BrowserContext {
 
   /** Serves matching requests from a HAR archive, or records live traffic when `options.update` is true. */
   async routeFromHAR(har: string, options?: RouteFromHAROptions): Promise<void> {
+    assertSupportedOptions('context.routeFromHAR', options);
     const pattern = options?.url ?? '**/*';
     const { HarRecorder, HarRouter } = await import('./har.ts');
     if (options?.update) {
@@ -931,7 +932,6 @@ export class BrowserContextImpl implements BrowserContext {
       return;
     }
     const current = await this.cookies();
-    await this.primaryPage.client.send(this.primaryPage.sessionId, 'context_clear_cookies');
     const matches = (value: string, filter: string | RegExp | undefined): boolean => {
       if (filter === undefined) return true;
       if (filter instanceof RegExp) {
@@ -940,29 +940,27 @@ export class BrowserContextImpl implements BrowserContext {
       }
       return value === filter;
     };
-    const survivors: AddCookieInput[] = current
+    const doomed = current
       .filter(
         (c) =>
-          !matches(c.name, options.name) ||
-          !matches(c.domain, options.domain) ||
-          !matches(c.path, options.path)
+          matches(c.name, options.name) &&
+          matches(c.domain, options.domain) &&
+          matches(c.path, options.path)
       )
       .map((c) => ({
         name: c.name,
-        value: c.value,
         domain: c.domain,
         path: c.path,
-        ...(c.expires > 0 ? { expires: c.expires } : {}),
-        httpOnly: c.httpOnly,
-        secure: c.secure,
-        sameSite: c.sameSite,
       }));
-    if (survivors.length > 0) {
-      await this.addCookies(survivors);
+    if (doomed.length > 0) {
+      await this.primaryPage.client.send(this.primaryPage.sessionId, 'context_delete_cookies', {
+        cookies: doomed,
+      });
     }
   }
 
   async grantPermissions(permissions: string[], options?: { origin?: string }): Promise<void> {
+    assertSupportedOptions('context.grantPermissions', options);
     await this.primaryPage.client.send(this.primaryPage.sessionId, 'context_grant_permissions', {
       permissions,
       origin: options?.origin ?? null,
@@ -1069,6 +1067,7 @@ export class BrowserContextImpl implements BrowserContext {
   }
 
   async storageState(options?: StorageStateOptions): Promise<StorageState> {
+    assertSupportedOptions('context.storageState', options);
     const resp = await this.primaryPage.client.send(
       this.primaryPage.sessionId,
       'context_storage_state',

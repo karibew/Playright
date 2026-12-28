@@ -2,10 +2,16 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
+import vm from 'node:vm';
 import { fileURLToPath } from 'node:url';
 
 import { SUPPORTED_OPTIONS, assertSupportedOptions } from '../src/optionGuard.ts';
-import { BROWSER_SERIALIZE_RESULT_EXPR, decodeEvaluateResult } from '../src/evaluateCodec.ts';
+import {
+  BROWSER_SERIALIZE_RESULT_EXPR,
+  EVALUATE_RESULT_PREFIX,
+  canWrapAsExpression,
+  decodeEvaluateResult,
+} from '../src/evaluateCodec.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '../../..');
@@ -219,8 +225,9 @@ test('Public API parity surface vs installed Playwright types (coverage report &
 });
 
 /**
- * Extracts inline option object literal keys from a Playwright method signature in `.d.ts`,
- * e.g. `click(options?: { button?: ...; trial?: boolean; }): Promise<void>;`.
+ * Extracts option keys from a Playwright method signature in `.d.ts`, supporting BOTH
+ * inline object literal types (`options?: { trial?: boolean; }`) AND named interface types
+ * (`options?: BrowserContextOptions`).
  */
 function extractPlaywrightMethodOptionKeys(dtsSource, interfaceName, methodName) {
   const ifaceRe = new RegExp(`(?:export\\s+)?(?:declare\\s+)?interface\\s+${interfaceName}(?:<[^>]*>)?(?:\\s+extends\\s+[^{]+)?\\s*\\{`);
@@ -243,6 +250,7 @@ function extractPlaywrightMethodOptionKeys(dtsSource, interfaceName, methodName)
     .replace(/\/\/[^\n]*/g, '');
 
   const keys = new Set();
+  // 1. Inline object literal options: `method(..., options?: { ... })`
   const sigRe = new RegExp(`\\b${methodName}\\s*\\(([^;]*?)options\\??\\s*:\\s*\\{`, 'g');
   let m;
   while ((m = sigRe.exec(stripped)) !== null) {
@@ -274,8 +282,38 @@ function extractPlaywrightMethodOptionKeys(dtsSource, interfaceName, methodName)
       }
     }
   }
+  // 2. Named interface options: `method(..., options?: BrowserContextOptions)`
+  const namedRe = new RegExp(`\\b${methodName}\\s*\\(([^;]*?)options\\??\\s*:\\s*([A-Z][A-Za-z0-9_$]*)`, 'g');
+  while ((m = namedRe.exec(stripped)) !== null) {
+    const typeName = m[2];
+    try {
+      for (const k of extractInterfaceMembers(dtsSource, typeName)) {
+        keys.add(k);
+      }
+    } catch {
+      // Ignore non-interface type aliases (e.g. union types).
+    }
+  }
   return keys;
 }
+
+test('Every SUPPORTED_OPTIONS entry is wired to assertSupportedOptions() in packages/test/src', () => {
+  const srcDir = path.resolve(__dirname, '../src');
+  const allSrc = fs
+    .readdirSync(srcDir)
+    .filter((f) => f.endsWith('.ts') && f !== 'optionGuard.ts')
+    .map((f) => fs.readFileSync(path.join(srcDir, f), 'utf8'))
+    .join('\n');
+
+  const unwired = Object.keys(SUPPORTED_OPTIONS).filter(
+    (key) => !allSrc.includes(`assertSupportedOptions('${key}'`)
+  );
+  assert.deepEqual(
+    unwired,
+    [],
+    `SUPPORTED_OPTIONS has dead entries never called via assertSupportedOptions(): [${unwired.join(', ')}]`
+  );
+});
 
 test('Method options parity vs Playwright types & strict unsupported-option rejection', (t) => {
   // 1. Strict unsupported-option guard MUST throw a clear error naming the offending option.
@@ -291,6 +329,15 @@ test('Method options parity vs Playwright types & strict unsupported-option reje
     () => assertSupportedOptions('browser.newContext', { reducedMotion: 'reduce', unknownFlag: true }),
     /unsupported option "unknownFlag" in browser\.newContext\(\)/
   );
+  // Inherited enumerable prototype keys and JSON-parsed own `__proto__` MUST also be rejected.
+  assert.throws(
+    () => assertSupportedOptions('locator.click', Object.create({ unsupportedInherited: 1 })),
+    /unsupported option "unsupportedInherited" in locator\.click\(\)/
+  );
+  assert.throws(
+    () => assertSupportedOptions('locator.click', JSON.parse('{"__proto__": 1}')),
+    /unsupported option "__proto__" in locator\.click\(\)/
+  );
   // Defined supported keys and undefined keys must pass cleanly.
   assert.doesNotThrow(() =>
     assertSupportedOptions('locator.click', { trial: true, position: { x: 1, y: 2 }, bogus: undefined })
@@ -305,11 +352,17 @@ test('Method options parity vs Playwright types & strict unsupported-option reje
   const pwTestDts = fs.readFileSync(pwTestDtsPath, 'utf8');
 
   const optionChecks = [
+    ['browser.newContext', pwCoreDts, 'Browser', 'newContext', 20],
     ['context.clearCookies', pwCoreDts, 'BrowserContext', 'clearCookies', 0],
+    ['context.grantPermissions', pwCoreDts, 'BrowserContext', 'grantPermissions', 0],
+    ['context.storageState', pwCoreDts, 'BrowserContext', 'storageState', 0],
     ['context.route', pwCoreDts, 'BrowserContext', 'route', 0],
+    ['context.routeFromHAR', pwCoreDts, 'BrowserContext', 'routeFromHAR', 0],
     ['page.route', pwCoreDts, 'Page', 'route', 0],
     ['page.emulateMedia', pwCoreDts, 'Page', 'emulateMedia', 0],
+    ['page.screenshot', pwCoreDts, 'Page', 'screenshot', 1],
     ['locator.filter', pwCoreDts, 'Locator', 'filter', 0],
+    ['locator.getByRole', pwCoreDts, 'Locator', 'getByRole', 0],
     ['locator.click', pwCoreDts, 'Locator', 'click', 2],
     ['locator.dblclick', pwCoreDts, 'Locator', 'dblclick', 2],
     ['locator.hover', pwCoreDts, 'Locator', 'hover', 0],
@@ -322,6 +375,8 @@ test('Method options parity vs Playwright types & strict unsupported-option reje
     ['expect.toBeVisible', pwTestDts, 'LocatorAssertions', 'toBeVisible', 0],
     ['expect.toContainText', pwTestDts, 'LocatorAssertions', 'toContainText', 0],
     ['expect.toHaveAttribute', pwTestDts, 'LocatorAssertions', 'toHaveAttribute', 0],
+    ['expect.toHaveURL', pwTestDts, 'PageAssertions', 'toHaveURL', 0],
+    ['expect.toHaveTitle', pwTestDts, 'PageAssertions', 'toHaveTitle', 0],
   ];
 
   for (const [key, src, iface, method, maxMissing] of optionChecks) {
@@ -336,7 +391,7 @@ test('Method options parity vs Playwright types & strict unsupported-option reje
   }
 });
 
-test('Structured evaluate codec preserves key order and all special JS values', () => {
+test('Structured evaluate codec preserves key order, special values, cross-realm types, and resists untrusted payloads', () => {
   const serialize = new Function(`return ${BROWSER_SERIALIZE_RESULT_EXPR}`)();
   const cyclic = { name: 'root' };
   cyclic.self = cyclic;
@@ -350,6 +405,7 @@ test('Structured evaluate codec preserves key order and all special JS values', 
     i: Number.POSITIVE_INFINITY,
     ni: Number.NEGATIVE_INFINITY,
     d: new Date(0),
+    badDate: new Date(Number.NaN),
     m: new Map([[1, 2]]),
     s: new Set([1, 'two']),
     bi: 10n,
@@ -357,6 +413,7 @@ test('Structured evaluate codec preserves key order and all special JS values', 
     e: new Error('boom'),
     url: new URL('http://example.test/path'),
     u8: new Uint8Array([7, 8, 9]),
+    prefixedString: `${EVALUATE_RESULT_PREFIX}literal-not-encoded`,
     cyclic,
   };
   const decoded = decodeEvaluateResult(serialize(input));
@@ -368,6 +425,7 @@ test('Structured evaluate codec preserves key order and all special JS values', 
   assert.equal(decoded.i, Number.POSITIVE_INFINITY);
   assert.equal(decoded.ni, Number.NEGATIVE_INFINITY);
   assert.ok(decoded.d instanceof Date && decoded.d.getTime() === 0);
+  assert.ok(decoded.badDate instanceof Date && Number.isNaN(decoded.badDate.getTime()));
   assert.ok(decoded.m instanceof Map && decoded.m.get(1) === 2);
   assert.ok(decoded.s instanceof Set && decoded.s.has(1) && decoded.s.has('two'));
   assert.equal(decoded.bi, 10n);
@@ -375,5 +433,103 @@ test('Structured evaluate codec preserves key order and all special JS values', 
   assert.ok(decoded.e instanceof Error && decoded.e.message === 'boom');
   assert.ok(decoded.url instanceof URL && decoded.url.href === 'http://example.test/path');
   assert.ok(decoded.u8 instanceof Uint8Array && decoded.u8[1] === 8);
+  assert.equal(decoded.prefixedString, `${EVALUATE_RESULT_PREFIX}literal-not-encoded`);
   assert.equal(decoded.cyclic.self, decoded.cyclic);
+
+  // Cross-realm built-ins (e.g. values from an iframe realm) must NOT collapse to `{}`.
+  const otherRealm = vm.createContext({});
+  const cross = vm.runInContext(
+    `({
+      d: new Date(12345),
+      r: /foo/i,
+      e: new Error('iframe-err'),
+      m: new Map([['k', 42]]),
+      s: new Set(['x']),
+      u8: new Uint8Array([1, 2, 3]),
+    })`,
+    otherRealm
+  );
+  const decodedCross = decodeEvaluateResult(serialize(cross));
+  assert.ok(decodedCross.d instanceof Date && decodedCross.d.getTime() === 12345);
+  assert.ok(decodedCross.r instanceof RegExp && decodedCross.r.source === 'foo' && decodedCross.r.flags === 'i');
+  assert.ok(decodedCross.e instanceof Error && decodedCross.e.message === 'iframe-err');
+  assert.ok(decodedCross.m instanceof Map && decodedCross.m.get('k') === 42);
+  assert.ok(decodedCross.s instanceof Set && decodedCross.s.has('x'));
+  assert.ok(decodedCross.u8 instanceof Uint8Array && decodedCross.u8[2] === 3);
+
+  // Security 1: `["__proto__"]` array key bypass MUST throw and never mutate Object prototype.
+  assert.throws(
+    () =>
+      decodeEvaluateResult(
+        EVALUATE_RESULT_PREFIX +
+          JSON.stringify({
+            __prT: 'obj',
+            id: 1,
+            k: [[['__proto__'], { __prT: 'obj', id: 2, k: [['isAdmin', true]] }]],
+          })
+      ),
+    /invalid object entry/
+  );
+  // Own string `"__proto__"` stays an own property and keeps Object.prototype intact.
+  const ownProto = decodeEvaluateResult(
+    EVALUATE_RESULT_PREFIX +
+      JSON.stringify({
+        __prT: 'obj',
+        id: 1,
+        k: [['__proto__', { __prT: 'obj', id: 2, k: [['isAdmin', true]] }]],
+      })
+  );
+  assert.equal(Object.getPrototypeOf(ownProto), Object.prototype);
+  assert.equal(ownProto.isAdmin, undefined);
+  assert.equal(Object.getOwnPropertyDescriptor(ownProto, '__proto__')?.value?.isAdmin, true);
+
+  // Security 2: Main-world `Object.prototype.toJSON` & `JSON.stringify` hijack CANNOT forge tags.
+  const origStringify = JSON.stringify;
+  Object.prototype.toJSON = function () {
+    return { __prT: 'r', s: '(a+)+$', f: 'g' };
+  };
+  JSON.stringify = () => '{"__prT":"r","s":"hijacked","f":"g"}';
+  let hijacked;
+  try {
+    hijacked = decodeEvaluateResult(serialize({ hello: 'world' }));
+  } finally {
+    delete Object.prototype.toJSON;
+    JSON.stringify = origStringify;
+  }
+  assert.deepEqual(hijacked, { hello: 'world' });
+
+  // Security 3: Deep nesting DoS throws controlled depth error instead of stack overflow.
+  let nested = 'x';
+  for (let i = 0; i < 400; i++) nested = { __prT: 'arr', v: [nested] };
+  assert.throws(
+    () => decodeEvaluateResult(EVALUATE_RESULT_PREFIX + JSON.stringify(nested)),
+    /maximum nesting depth/
+  );
+
+  // Security 4: Malformed map entries, invalid BigInt/RegExp/URL, and unknown tags fail closed.
+  assert.throws(
+    () => decodeEvaluateResult(EVALUATE_RESULT_PREFIX + JSON.stringify({ __prT: 'map', v: ['bad'] })),
+    /invalid Map entry/
+  );
+  assert.throws(
+    () => decodeEvaluateResult(EVALUATE_RESULT_PREFIX + JSON.stringify({ __prT: 'bi', v: 'not-a-num' })),
+    /invalid BigInt/
+  );
+  assert.throws(
+    () => decodeEvaluateResult(EVALUATE_RESULT_PREFIX + JSON.stringify({ __prT: 'r', s: '[', f: '' })),
+    /invalid RegExp/
+  );
+  assert.throws(
+    () => decodeEvaluateResult(EVALUATE_RESULT_PREFIX + JSON.stringify({ __prT: 'url', v: 'not a url' })),
+    /malformed URL/
+  );
+  assert.throws(
+    () => decodeEvaluateResult(EVALUATE_RESULT_PREFIX + JSON.stringify({ __prT: 'bogus' })),
+    /unknown evaluate wire tag/
+  );
+
+  // Expression wrapper helper distinguishes object-literal expressions from multi-statement scripts.
+  assert.equal(canWrapAsExpression('({ b: 1, a: 2, n: NaN })'), true);
+  assert.equal(canWrapAsExpression('(() => ({ b: 1, a: 2 }))()'), true);
+  assert.equal(canWrapAsExpression('const x = 1; x + 2'), false);
 });

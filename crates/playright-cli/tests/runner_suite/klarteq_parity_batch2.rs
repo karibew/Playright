@@ -179,13 +179,66 @@ fn klarteq_batch2_strict_options_expect_configure_failure_messages_and_doctor() 
 
 test('strict unsupported-option rejection never ignores unknown options silently', async ({ browser, context, page }) => {
   await expect(browser.newContext({ unsupportedContextOpt: 1 } as any)).rejects.toThrow(/unsupportedContextOpt/);
+  await expect(browser.newContext({ testIdAttribute: 'data-qa' } as any)).rejects.toThrow(/testIdAttribute/);
   await expect(context.clearCookies({ bogusFilter: 'x' } as any)).rejects.toThrow(/bogusFilter/);
   await expect(page.route('**/api', () => {}, { bogusRouteOpt: 1 } as any)).rejects.toThrow(/bogusRouteOpt/);
   expect(() => page.locator('div').filter({ bogusFilterOpt: true } as any)).toThrow(/bogusFilterOpt/);
   await page.setContent('<button>Go</button>');
   await expect(page.locator('button').click({ bogusClickOpt: true } as any)).rejects.toThrow(/bogusClickOpt/);
+  await expect(page.locator('button').waitFor({ state: 'visible', bogusWaitOpt: true } as any)).rejects.toThrow(/bogusWaitOpt/);
+  await expect(page.screenshot({ style: 'body{}' } as any)).rejects.toThrow(/style/);
   await expect(expect(page.locator('button')).toBeVisible({ bogusAssertOpt: true } as any)).rejects.toThrow(/bogusAssertOpt/);
+  await expect(expect(page).toHaveURL('/', { bogusUrlOpt: true } as any)).rejects.toThrow(/bogusUrlOpt/);
   expect(() => expect.configure({ bogusConfigureOpt: 1 } as any)).toThrow(/bogusConfigureOpt/);
+});
+
+test('review regressions: padding-box position, allHeaders isolation & no cookie fabrication, explicit favicon, string eval, ignoreCase toHaveURL', async ({ context, page }) => {
+  // 1. click({ position }) uses padding box (offsets account for CSS borders).
+  await page.setContent(`<div id="b" style="width:200px;height:100px;border:10px solid #000" onclick="window.p=[event.offsetX,event.offsetY]">x</div>`);
+  await page.locator('#b').click({ position: { x: 11, y: 12 } });
+  expect(await page.evaluate('window.p')).toEqual([11, 12]);
+
+  // 2. String expression with object literal preserves key order, NaN, and Invalid Date.
+  const strEval = await page.evaluate<any>('({ b: 1, a: 2, n: NaN, d: new Date(NaN) })');
+  expect(Object.keys(strEval)).toEqual(['b', 'a', 'n', 'd']);
+  expect(Number.isNaN(strEval.n)).toBe(true);
+  expect(strEval.d instanceof Date && Number.isNaN(strEval.d.getTime())).toBe(true);
+
+  // 3. Method shorthand in locator.evaluate works without syntax error.
+  const helper = { tag(el: Element) { return el.tagName; } };
+  expect(await page.locator('#b').evaluate(helper.tag)).toBe('DIV');
+
+  // 4. toHaveURL({ ignoreCase: true }) works.
+  await page.goto('/api');
+  await expect(page).toHaveURL('/API', { ignoreCase: true });
+
+  // 5. Repeated requests to the same URL keep distinct headers and credentials:'omit' does NOT fabricate cookies.
+  await context.addCookies([{ name: 'sess', value: 'secret', url: page.url() }]);
+  const reqs: any[] = [];
+  page.on('request', (r) => {
+    if (r.url().includes('/api')) reqs.push(r);
+  });
+  await page.goto('/');
+  await page.evaluate(async () => {
+    await fetch('/api', { headers: { 'x-id': '1' }, credentials: 'omit' });
+    await fetch('/api', { headers: { 'x-id': '2' }, credentials: 'include' });
+  });
+  await expect.poll(() => reqs.length, { timeout: 3000 }).toBeGreaterThanOrEqual(2);
+  const h1 = await reqs[0].allHeaders();
+  const h2 = await reqs[1].allHeaders();
+  expect(h1['x-id']).toBe('1');
+  expect(h2['x-id']).toBe('2');
+  expect(h1.cookie).toBeUndefined();
+  expect(h2.cookie).toContain('sess=secret');
+  expect(await reqs[1].headerValues('cookie')).toEqual([h2.cookie]);
+
+  // 6. Explicit fetch('/favicon.ico') is still reported by page.on('request') while data: stays silent.
+  const favReqs: string[] = [];
+  page.on('request', (r) => favReqs.push(r.url()));
+  await page.evaluate(async () => {
+    await fetch('/favicon.ico');
+  });
+  await expect.poll(() => favReqs.some((u) => u.endsWith('/favicon.ico')), { timeout: 3000 }).toBe(true);
 });
 
 test('expect.configure supports message, timeout, and soft mode', async ({ page }) => {
@@ -392,11 +445,19 @@ test('#36.4 requestfailed reports net::ERR_BLOCKED_BY_CLIENT on WebKit', async (
   await expect.poll(() => errText, { timeout: 3000 }).toBe('net::ERR_BLOCKED_BY_CLIENT');
 });
 
-test('#26 deviceScaleFactor on WebKit newContext', async ({ browser }) => {
+test('#26 deviceScaleFactor on WebKit newContext + atomic clearCookies filter', async ({ browser }) => {
   const c = await browser.newContext({ deviceScaleFactor: 2 });
+  await c.addCookies([
+    { name: 'keep', value: '1', url: 'http://127.0.0.1:1/' },
+    { name: 'drop', value: '2', url: 'http://127.0.0.1:1/' },
+  ]);
+  await c.clearCookies({ name: 'drop' });
+  const remaining = (await c.cookies()).map((x) => x.name);
+  expect(remaining).toEqual(['keep']);
   const p = await c.newPage();
   await p.goto('/');
   const dpr = await p.evaluate(() => window.devicePixelRatio);
+  await p.setViewportSize({ width: 640, height: 480 });
   await c.close();
   expect(dpr).toBe(2);
 });

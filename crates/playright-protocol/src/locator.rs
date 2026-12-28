@@ -723,6 +723,15 @@ pub struct CookieInputSpec {
     pub same_site: Option<String>,
 }
 
+/// Identifies a specific cookie to delete without wiping untouched cookies in the context.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CookieDeleteSpec {
+    pub name: String,
+    pub domain: String,
+    pub path: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "resolution", rename_all = "snake_case")]
 pub enum RouteResolution {

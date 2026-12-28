@@ -16,7 +16,7 @@ import {
   queryHandlesOnHost,
   type HandleHost,
 } from './handles.ts';
-import { guessMimeType } from './utils.ts';
+import { guessMimeType, normalizeFnSource } from './utils.ts';
 import { BROWSER_SERIALIZE_RESULT_EXPR, decodeEvaluateResult } from './evaluateCodec.ts';
 import { assertSupportedOptions } from './optionGuard.ts';
 import { serializeEvaluateArg } from './serializeArg.ts';
@@ -37,7 +37,6 @@ import type {
   LocatorStepPayload,
   LocatorWaitForOptions,
   ScreenshotOptions,
-  StringMatcherPayload,
   StringMatcherPayload,
   PressOptions,
   TapOptions,
@@ -659,6 +658,7 @@ export class LocatorImpl implements Locator {
   }
 
   getByRole(role: AriaRole, options?: ByRoleOptions): Locator {
+    assertSupportedOptions('locator.getByRole', options);
     return this.append({
       kind: 'role',
       role,
@@ -678,6 +678,7 @@ export class LocatorImpl implements Locator {
   }
 
   getByText(text: string | RegExp, options?: { exact?: boolean }): Locator {
+    assertSupportedOptions('locator.getByText', options);
     const exact = !!options?.exact;
     return this.append({
       kind: 'text',
@@ -687,6 +688,7 @@ export class LocatorImpl implements Locator {
   }
 
   getByLabel(text: string | RegExp, options?: { exact?: boolean }): Locator {
+    assertSupportedOptions('locator.getByLabel', options);
     const exact = !!options?.exact;
     return this.append({
       kind: 'label',
@@ -696,6 +698,7 @@ export class LocatorImpl implements Locator {
   }
 
   getByPlaceholder(text: string | RegExp, options?: { exact?: boolean }): Locator {
+    assertSupportedOptions('locator.getByPlaceholder', options);
     const exact = !!options?.exact;
     return this.append({
       kind: 'placeholder',
@@ -705,6 +708,7 @@ export class LocatorImpl implements Locator {
   }
 
   getByAltText(text: string | RegExp, options?: { exact?: boolean }): Locator {
+    assertSupportedOptions('locator.getByAltText', options);
     const exact = !!options?.exact;
     return this.append({
       kind: 'alt_text',
@@ -714,6 +718,7 @@ export class LocatorImpl implements Locator {
   }
 
   getByTitle(text: string | RegExp, options?: { exact?: boolean }): Locator {
+    assertSupportedOptions('locator.getByTitle', options);
     const exact = !!options?.exact;
     return this.append({
       kind: 'title',
@@ -821,11 +826,18 @@ export class LocatorImpl implements Locator {
     ) {
       const orig = err.message;
       const toStr = timeoutMs !== undefined ? ` (timeout ${timeoutMs}ms)` : '';
-      err.message =
+      const enriched =
         `locator.${actionLabel}: ${orig}${toStr}\n` +
         `Call log:\n` +
         `  - waiting for ${this.toString()}\n` +
         `  - ${orig}`;
+      err.message = enriched;
+      if (typeof err.stack === 'string') {
+        const idx = err.stack.indexOf(orig);
+        if (idx >= 0) {
+          err.stack = `${err.stack.slice(0, idx)}${enriched}${err.stack.slice(idx + orig.length)}`;
+        }
+      }
     }
     throw err;
   }
@@ -922,7 +934,7 @@ export class LocatorImpl implements Locator {
     timeout?: number,
     allowZero = false
   ): Promise<R> {
-    const fnSrc = typeof fn === 'function' ? fn.toString() : fn;
+    const fnSrc = typeof fn === 'function' ? normalizeFnSource(fn.toString()) : fn;
     const argExpr = arg !== undefined ? serializeEvaluateArg(arg) : 'undefined';
     const wrappedExpr =
       `async (__prTarget) => { const __v = await (${fnSrc})(__prTarget, ${argExpr}); return (${BROWSER_SERIALIZE_RESULT_EXPR})(__v); }`;
@@ -1103,8 +1115,8 @@ export class LocatorImpl implements Locator {
         ...(options?.position ? { position: options.position } : {}),
       },
       options?.timeout,
-      // Playwright's dblclick waits for no navigation; the smart settle still runs after it.
-      this.settleMode === 'navigation'
+      // Playwright's dblclick waits for no navigation; honor explicit noWaitAfter when supplied.
+      options?.noWaitAfter ?? (this.settleMode === 'navigation')
     );
   }
 
@@ -1127,6 +1139,7 @@ export class LocatorImpl implements Locator {
     text: string,
     options?: { delay?: number; timeout?: number }
   ): Promise<void> {
+    assertSupportedOptions('locator.pressSequentially', options);
     await this.runAction(
       { action: 'press_sequentially', text, delay_ms: options?.delay ?? 0 },
       options?.timeout
@@ -1138,10 +1151,12 @@ export class LocatorImpl implements Locator {
     text: string,
     options?: { delay?: number; noWaitAfter?: boolean; timeout?: number }
   ): Promise<void> {
-    await this.pressSequentially(text, {
-      delay: options?.delay,
-      timeout: options?.timeout,
-    });
+    assertSupportedOptions('locator.type', options);
+    await this.runAction(
+      { action: 'press_sequentially', text, delay_ms: options?.delay ?? 0 },
+      options?.timeout,
+      options?.noWaitAfter
+    );
   }
 
   /** Dispatches a DOM event on the matched element (Playwright parity, #198). */
@@ -1150,6 +1165,7 @@ export class LocatorImpl implements Locator {
     eventInit?: unknown,
     options?: TimeoutOption
   ): Promise<void> {
+    assertSupportedOptions('locator.dispatchEvent', options);
     await this.evaluate(
       (el, arg: { type: string; eventInit?: unknown }) => {
         const { type: evType, eventInit: rawInit } = arg;
@@ -1214,6 +1230,7 @@ export class LocatorImpl implements Locator {
       | Array<{ label?: string; value?: string; index?: number }>,
     options?: TimeoutOption
   ): Promise<string[]> {
+    assertSupportedOptions('locator.selectOption', options);
     const rawArr = Array.isArray(values) ? values : [values];
     const stringValues: string[] = [];
     const specs: Array<{ label?: string; value?: string; index?: number }> = [];
@@ -1289,10 +1306,12 @@ export class LocatorImpl implements Locator {
   }
 
   async focus(options?: TimeoutOption): Promise<void> {
+    assertSupportedOptions('locator.focus', options);
     await this.runAction({ action: 'focus' }, options?.timeout);
   }
 
   async blur(options?: TimeoutOption): Promise<void> {
+    assertSupportedOptions('locator.blur', options);
     await this.runAction({ action: 'blur' }, options?.timeout);
   }
 
@@ -1312,6 +1331,7 @@ export class LocatorImpl implements Locator {
   }
 
   async selectText(options?: ForceTimeoutOptions): Promise<void> {
+    assertSupportedOptions('locator.selectText', options);
     await this.runAction(
       { action: 'select_text', force: !!options?.force },
       options?.timeout
@@ -1323,6 +1343,7 @@ export class LocatorImpl implements Locator {
   }
 
   async scrollIntoViewIfNeeded(options?: TimeoutOption): Promise<void> {
+    assertSupportedOptions('locator.scrollIntoViewIfNeeded', options);
     await this.runAction({ action: 'scroll_into_view' }, options?.timeout);
   }
 
@@ -1330,6 +1351,7 @@ export class LocatorImpl implements Locator {
     files: string | FilePayload | Array<string | FilePayload>,
     options?: TimeoutOption
   ): Promise<void> {
+    assertSupportedOptions('locator.setInputFiles', options);
     const list = Array.isArray(files) ? files : [files];
     const hasPaths = list.some((f) => typeof f === 'string');
     if (hasPaths && !list.every((f) => typeof f === 'string')) {
@@ -1456,6 +1478,7 @@ export class LocatorImpl implements Locator {
   }
 
   async waitFor(options?: LocatorWaitForOptions): Promise<void> {
+    assertSupportedOptions('locator.waitFor', options);
     const state = options?.state ?? 'visible';
     let assertion: Record<string, unknown>;
     switch (state) {
@@ -1538,6 +1561,7 @@ export class LocatorImpl implements Locator {
   }
 
   async screenshot(options?: ScreenshotOptions): Promise<Uint8Array> {
+    assertSupportedOptions('locator.screenshot', options);
     const res = await this.runQuery<{ base64: string }>(
       buildScreenshotQuery(options),
       options?.timeout
@@ -1551,6 +1575,7 @@ export class LocatorImpl implements Locator {
   }
 
   async dragTo(target: Locator, options?: ForceTimeoutOptions): Promise<void> {
+    assertSupportedOptions('locator.dragTo', options);
     if (!isLocatorLike(target)) {
       throw new Error('dragTo() requires a PlayRight Locator');
     }
@@ -1575,47 +1600,51 @@ export class LocatorImpl implements Locator {
     const q = (s: string) => `'${s.replace(/\\/g, '\\\\').replace(/'/g, "\\'")}'`;
     const fmtSingle = (m: StringMatcherPayload): string =>
       m.match_kind === 'regex' ? `/${m.source}/${m.flags}` : q(m.value);
-    return this.chain.steps
-      .map((s) => {
-        switch (s.kind) {
-          case 'css':
-            return `locator(${q(s.selector)})`;
-          case 'x_path':
-            return `locator(${q('xpath=' + s.expression)})`;
-          case 'role':
-            return s.name
-              ? `getByRole(${q(s.role)}, { name: ${fmtSingle(s.name)} })`
-              : `getByRole(${q(s.role)})`;
-          case 'text':
-            return `getByText(${fmtSingle(s.matcher)})`;
-          case 'label':
-            return `getByLabel(${fmtSingle(s.matcher)})`;
-          case 'placeholder':
-            return `getByPlaceholder(${fmtSingle(s.matcher)})`;
-          case 'alt_text':
-            return `getByAltText(${fmtSingle(s.matcher)})`;
-          case 'title':
-            return `getByTitle(${fmtSingle(s.matcher)})`;
-          case 'test_id':
-            return `getByTestId(${fmtSingle(s.matcher)})`;
-          case 'filter': {
-            const parts: string[] = [];
-            if (s.has_text) parts.push(`hasText: ${fmtSingle(s.has_text)}`);
-            if (s.has_not_text) parts.push(`hasNotText: ${fmtSingle(s.has_not_text)}`);
-            if (s.visible !== undefined) parts.push(`visible: ${s.visible}`);
-            return `filter({ ${parts.join(', ')} })`;
+    const formatSteps = (steps: LocatorStepPayload[]): string =>
+      steps
+        .map((s) => {
+          switch (s.kind) {
+            case 'css':
+              return `locator(${q(s.selector)})`;
+            case 'x_path':
+              return `locator(${q('xpath=' + s.expression)})`;
+            case 'role':
+              return s.name
+                ? `getByRole(${q(s.role)}, { name: ${fmtSingle(s.name)} })`
+                : `getByRole(${q(s.role)})`;
+            case 'text':
+              return `getByText(${fmtSingle(s.matcher)})`;
+            case 'label':
+              return `getByLabel(${fmtSingle(s.matcher)})`;
+            case 'placeholder':
+              return `getByPlaceholder(${fmtSingle(s.matcher)})`;
+            case 'alt_text':
+              return `getByAltText(${fmtSingle(s.matcher)})`;
+            case 'title':
+              return `getByTitle(${fmtSingle(s.matcher)})`;
+            case 'test_id':
+              return `getByTestId(${fmtSingle(s.matcher)})`;
+            case 'filter': {
+              const parts: string[] = [];
+              if (s.has_text) parts.push(`hasText: ${fmtSingle(s.has_text)}`);
+              if (s.has_not_text) parts.push(`hasNotText: ${fmtSingle(s.has_not_text)}`);
+              if (s.has) parts.push(`has: ${formatSteps(s.has.steps)}`);
+              if (s.has_not) parts.push(`hasNot: ${formatSteps(s.has_not.steps)}`);
+              if (s.visible !== undefined) parts.push(`visible: ${s.visible}`);
+              return `filter({ ${parts.join(', ')} })`;
+            }
+            case 'and':
+              return `and(${formatSteps(s.other.steps)})`;
+            case 'or':
+              return `or(${formatSteps(s.other.steps)})`;
+            case 'nth':
+              return s.index === 0 ? 'first()' : s.index === -1 ? 'last()' : `nth(${s.index})`;
+            case 'enter_frame':
+              return 'contentFrame()';
           }
-          case 'and':
-            return 'and(...)';
-          case 'or':
-            return 'or(...)';
-          case 'nth':
-            return s.index === 0 ? 'first()' : s.index === -1 ? 'last()' : `nth(${s.index})`;
-          case 'enter_frame':
-            return 'contentFrame()';
-        }
-      })
-      .join('.');
+        })
+        .join('.');
+    return formatSteps(this.chain.steps);
   }
 
   describe(): string {

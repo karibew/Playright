@@ -796,7 +796,6 @@ export interface ActionPosition {
 export interface ClickOptions extends ForceTimeoutOptions {
   button?: 'left' | 'right' | 'middle';
   clickCount?: number;
-  delay?: number;
   modifiers?: KeyModifier[];
   /** Return right after the click, without waiting for a navigation it starts. */
   noWaitAfter?: boolean;
@@ -807,7 +806,6 @@ export interface ClickOptions extends ForceTimeoutOptions {
 }
 
 export interface PressOptions extends TimeoutOption {
-  delay?: number;
   /** Return right after the key, without waiting for a navigation it starts. */
   noWaitAfter?: boolean;
 }
@@ -1109,7 +1107,6 @@ export interface Frame {
     options?: {
       timeout?: number;
       waitUntil?: 'load' | 'domcontentloaded' | 'networkidle' | 'commit';
-      referer?: string;
     }
   ): Promise<Response | null>;
   waitForLoadState(
@@ -1590,10 +1587,16 @@ export interface Page {
     waitUntil?: 'load' | 'domcontentloaded' | 'networkidle' | 'commit';
     timeout?: number;
   }): Promise<Response | null>;
-  /** Waits as `goto` does without `waitUntil`. */
-  goBack(options?: TimeoutOption): Promise<Response | null>;
-  /** Waits as `goto` does without `waitUntil`. */
-  goForward(options?: TimeoutOption): Promise<Response | null>;
+  /** Waits as `goto` does. */
+  goBack(options?: {
+    waitUntil?: 'smart' | 'load' | 'domcontentloaded' | 'commit' | 'networkidle';
+    timeout?: number;
+  }): Promise<Response | null>;
+  /** Waits as `goto` does. */
+  goForward(options?: {
+    waitUntil?: 'smart' | 'load' | 'domcontentloaded' | 'commit' | 'networkidle';
+    timeout?: number;
+  }): Promise<Response | null>;
   url(): string;
   title(): Promise<string>;
   content(): Promise<string>;

@@ -10,7 +10,11 @@ import {
   type RequestCookieStore,
 } from './apiRequest.ts';
 import { DownloadFeed } from './download.ts';
-import { BROWSER_SERIALIZE_RESULT_EXPR, decodeEvaluateResult } from './evaluateCodec.ts';
+import {
+  BROWSER_SERIALIZE_RESULT_EXPR,
+  canWrapAsExpression,
+  decodeEvaluateResult,
+} from './evaluateCodec.ts';
 import { assertSupportedOptions } from './optionGuard.ts';
 import type { HarRecorder } from './har.ts';
 import type { BrowserContextImpl } from './browserContext.ts';
@@ -1188,8 +1192,12 @@ export class PageImpl implements Page {
     return this.networkFeed.flush();
   }
 
-  private isIgnoredNetworkUrl(url: string): boolean {
-    if (url.startsWith('data:')) return true;
+  private isIgnoredNetworkUrl(url: string, resourceType?: string): boolean {
+    if (url.slice(0, 5).toLowerCase() === 'data:') return true;
+    // Suppress only automatic browser `/favicon.ico` probes (resourceType 'other' or unknown);
+    // explicit `fetch('/favicon.ico')`, XHR, `<img>`, or `page.goto('/favicon.ico')` remain visible.
+    const rt = (resourceType ?? '').toLowerCase();
+    if (rt !== '' && rt !== 'other') return false;
     try {
       return new URL(url).pathname === '/favicon.ico';
     } catch {
@@ -1204,7 +1212,8 @@ export class PageImpl implements Page {
       this.networkSeq = ev.seq;
       const k = ev.kind;
       const reqUrl = String(k.url ?? '');
-      if (!reqUrl || this.isIgnoredNetworkUrl(reqUrl)) continue;
+      const rt = typeof k.resource_type === 'string' ? k.resource_type : undefined;
+      if (!reqUrl || this.isIgnoredNetworkUrl(reqUrl, rt)) continue;
       if (k.type === 'request_started') {
         const reqObj = this.makeStartedRequest(reqUrl, ev.seq, k);
         this.emit('request', reqObj);
@@ -1428,7 +1437,6 @@ export class PageImpl implements Page {
     options?: {
       waitUntil?: 'smart' | 'load' | 'domcontentloaded' | 'commit' | 'networkidle';
       timeout?: number;
-      referer?: string;
     }
   ): Promise<Response | null> {
     assertSupportedOptions('page.goto', options);
@@ -1470,14 +1478,17 @@ export class PageImpl implements Page {
     return this.makeDocumentResponse(cap?.http_status);
   }
 
-  async goBack(options?: TimeoutOption): Promise<Response | null> {
+  async goBack(options?: {
+    waitUntil?: 'smart' | 'load' | 'domcontentloaded' | 'commit' | 'networkidle';
+    timeout?: number;
+  }): Promise<Response | null> {
     assertSupportedOptions('page.goBack', options);
     const resp = await this.client.send(this.sessionId, 'navigate_history', {
       direction: 'back',
       snap: false,
       strict_settle: false,
       timeout_ms: this.resolveNavTimeout(options?.timeout),
-      ...this.navigationWaitUntil(),
+      ...this.navigationWaitUntil(options?.waitUntil),
     });
     const cap = resp.data?.payload as { url?: string } | undefined;
     if (cap?.url) this.currentUrl = cap.url;
@@ -1485,14 +1496,17 @@ export class PageImpl implements Page {
     return null;
   }
 
-  async goForward(options?: TimeoutOption): Promise<Response | null> {
+  async goForward(options?: {
+    waitUntil?: 'smart' | 'load' | 'domcontentloaded' | 'commit' | 'networkidle';
+    timeout?: number;
+  }): Promise<Response | null> {
     assertSupportedOptions('page.goForward', options);
     const resp = await this.client.send(this.sessionId, 'navigate_history', {
       direction: 'forward',
       snap: false,
       strict_settle: false,
       timeout_ms: this.resolveNavTimeout(options?.timeout),
-      ...this.navigationWaitUntil(),
+      ...this.navigationWaitUntil(options?.waitUntil),
     });
     const cap = resp.data?.payload as { url?: string } | undefined;
     if (cap?.url) this.currentUrl = cap.url;
@@ -1563,7 +1577,8 @@ export class PageImpl implements Page {
         : arg !== undefined
           ? `(${fn})(${serializeEvaluateArg(arg)})`
           : fn;
-    const wrapBox = typeof fn === 'function' || arg !== undefined || !/[;{}\n]/.test(rawExpr);
+    const wrapBox =
+      typeof fn === 'function' || arg !== undefined || canWrapAsExpression(rawExpr);
     const expression = wrapBox
       ? `(async () => { const __v = await (${rawExpr}); const __u = typeof location === 'object' && location ? location.href : ''; return { __pr_wire: (${BROWSER_SERIALIZE_RESULT_EXPR})(__v), __pr_url: __u }; })()`
       : rawExpr;
@@ -1632,6 +1647,7 @@ export class PageImpl implements Page {
     selector: string,
     options?: WaitForSelectorOptions
   ): Promise<ElementHandle | null> {
+    assertSupportedOptions('page.waitForSelector', options);
     return waitForSelectorOnHost(this.handleHost(), selector, options);
   }
 
@@ -2181,6 +2197,7 @@ ${rawExpr}
     url: string | RegExp | ((url: URL) => boolean),
     options?: TimeoutOption
   ): Promise<void> {
+    assertSupportedOptions('page.waitForURL', options);
     const timeout = this.resolveNavTimeout(options?.timeout);
     const matcher =
       typeof url === 'function'
@@ -2589,10 +2606,13 @@ ${rawExpr}
             const evKind = list[i]?.kind;
             if (!evKind) continue;
             const evRid = typeof evKind.request_id === 'string' ? evKind.request_id : undefined;
-            const matchId = requestId !== undefined && evRid !== undefined && evRid === requestId;
-            const matchUrl =
-              String(evKind.url ?? '') === reqUrl && String(evKind.method ?? 'GET') === method;
-            if (!matchId && !matchUrl) continue;
+            if (requestId !== undefined && evRid !== undefined) {
+              if (evRid !== requestId) continue;
+            } else {
+              const matchUrl =
+                String(evKind.url ?? '') === reqUrl && String(evKind.method ?? 'GET') === method;
+              if (!matchUrl) continue;
+            }
             const latest = headerRecord(evKind.request_headers);
             if (Object.keys(latest).length > 0) {
               merged = { ...latest };
@@ -2601,18 +2621,6 @@ ${rawExpr}
           }
         } catch {
           // Best-effort refresh from telemetry buffer
-        }
-        // If cookie header is still missing (e.g. WebKit loopback or request still in flight),
-        // synthesize from the browser context's matching cookies for this URL.
-        if (!('cookie' in merged) && /^https?:/i.test(reqUrl) && this.browserContext) {
-          try {
-            const matchedCookies = await this.browserContext.cookies(reqUrl);
-            if (matchedCookies.length > 0) {
-              merged.cookie = matchedCookies.map((c) => `${c.name}=${c.value}`).join('; ');
-            }
-          } catch {
-            // Ignore cookie lookup failures on closing context
-          }
         }
         return Object.keys(merged).length > 0 ? merged : null;
       },
@@ -2728,6 +2736,7 @@ ${rawExpr}
     predicate: string | RegExp | ((res: Response) => boolean | Promise<boolean>),
     options?: TimeoutOption
   ): Promise<Response> {
+    assertSupportedOptions('page.waitForResponse', options);
     const timeout = this.resolveActionTimeout(options?.timeout, 15000);
     const startSeq = this.lastWaitResponseSeq;
     const start = Date.now();
@@ -2747,7 +2756,8 @@ ${rawExpr}
         if (seq <= startSeq || this.claimedResponseSeqs.has(seq)) continue;
         const k = ev.kind;
         const reqUrl = String(k.url ?? '');
-        if (!reqUrl) continue;
+        const rt = typeof k.resource_type === 'string' ? k.resource_type : undefined;
+        if (!reqUrl || this.isIgnoredNetworkUrl(reqUrl, rt)) continue;
         if (k.type === 'request_started') {
           this.getOrCreateNetworkRequest(reqUrl, k, seq);
           continue;
@@ -2776,6 +2786,7 @@ ${rawExpr}
     predicate: string | RegExp | ((req: Request) => boolean | Promise<boolean>),
     options?: TimeoutOption
   ): Promise<Request> {
+    assertSupportedOptions('page.waitForRequest', options);
     const timeout = this.resolveActionTimeout(options?.timeout, 15000);
     const startSeq = this.lastWaitRequestSeq;
     const start = Date.now();
@@ -2796,7 +2807,8 @@ ${rawExpr}
         const k = ev.kind;
         if (k.type !== 'request_started') continue;
         const reqUrl = String(k.url ?? '');
-        if (!reqUrl || this.isIgnoredNetworkUrl(reqUrl)) continue;
+        const rt = typeof k.resource_type === 'string' ? k.resource_type : undefined;
+        if (!reqUrl || this.isIgnoredNetworkUrl(reqUrl, rt)) continue;
         const reqObj: Request = this.makeStartedRequest(reqUrl, seq, k);
         const matched =
           typeof predicate === 'function'
@@ -2860,6 +2872,7 @@ ${rawExpr}
   }
 
   async routeFromHAR(har: string, options?: RouteFromHAROptions): Promise<void> {
+    assertSupportedOptions('page.routeFromHAR', options);
     const pattern = options?.url ?? '**/*';
     const { HarRecorder, HarRouter } = await import('./har.ts');
     if (options?.update) {
@@ -3226,6 +3239,7 @@ ${rawExpr}
   }
 
   async screenshot(options?: ScreenshotOptions): Promise<Uint8Array> {
+    assertSupportedOptions('page.screenshot', options);
     const query = buildScreenshotQuery(options);
     const resp = await this.client.send(this.sessionId, 'locator_query', {
       query,

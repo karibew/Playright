@@ -2142,8 +2142,11 @@ pub const LOCATOR_RUNTIME_INSTALL_JS: &str = concat!(
         const hT = r2.visB > r2.visT ? r2.visT : r2.top;
         const hW = r2.visR > r2.visL ? (r2.visR - r2.visL) : r2.width;
         const hH = r2.visB > r2.visT ? (r2.visB - r2.visT) : r2.height;
+        const csPos = POSITION ? getComputedStyle(el) : null;
+        const padLeft = csPos ? (parseFloat(csPos.borderLeftWidth) || 0) : 0;
+        const padTop = csPos ? (parseFloat(csPos.borderTopWidth) || 0) : 0;
         const points = POSITION
-          ? [[r2.left + POSITION.x, r2.top + POSITION.y]]
+          ? [[r2.left + padLeft + POSITION.x, r2.top + padTop + POSITION.y]]
           : [
               [hL + hW * 0.5, hT + hH * 0.5],
               [hL + hW * 0.25, hT + hH * 0.5],
@@ -2175,9 +2178,13 @@ pub const LOCATOR_RUNTIME_INSTALL_JS: &str = concat!(
       const r = __prTopViewportRect(el);
       window.__pr_loc_target = el;
       window.__pr_loc_hit = null;
-      return POSITION
-        ? { status: 'ready', x: r.left + POSITION.x, y: r.top + POSITION.y }
-        : { status: 'ready', x: r.left + r.width * 0.5, y: r.top + r.height * 0.5 };
+      if (POSITION) {
+        const csForce = getComputedStyle(el);
+        const fPadL = parseFloat(csForce.borderLeftWidth) || 0;
+        const fPadT = parseFloat(csForce.borderTopWidth) || 0;
+        return { status: 'ready', x: r.left + fPadL + POSITION.x, y: r.top + fPadT + POSITION.y };
+      }
+      return { status: 'ready', x: r.left + r.width * 0.5, y: r.top + r.height * 0.5 };
     }
 
     const first = await probeOnce();

@@ -4,7 +4,11 @@ import { instrumentApi } from './apiCall.ts';
 import { RemoteJSHandleImpl } from './handles.ts';
 import { DaemonSocketClient, raceTestAbort, TimeoutError } from './ipc.ts';
 import { serializeEvaluateArg } from './serializeArg.ts';
-import { BROWSER_SERIALIZE_RESULT_EXPR, decodeEvaluateResult } from './evaluateCodec.ts';
+import {
+  BROWSER_SERIALIZE_RESULT_EXPR,
+  canWrapAsExpression,
+  decodeEvaluateResult,
+} from './evaluateCodec.ts';
 import { normalizeFnSource, SimpleEventEmitter } from './utils.ts';
 import type {
   Dialog,
@@ -291,7 +295,8 @@ export class WorkerImpl implements Worker {
         : arg !== undefined
           ? `(${pageFunction})(${serializeEvaluateArg(arg)})`
           : pageFunction;
-    const wrapBox = typeof pageFunction === 'function' || arg !== undefined || !/[;{}\n]/.test(rawExpr);
+    const wrapBox =
+      typeof pageFunction === 'function' || arg !== undefined || canWrapAsExpression(rawExpr);
     const expression = wrapBox
       ? `(async () => { const __v = await (${rawExpr}); return { __pr_wire: (${BROWSER_SERIALIZE_RESULT_EXPR})(__v) }; })()`
       : rawExpr;

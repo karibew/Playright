@@ -3,6 +3,7 @@ import path from 'node:path';
 import { APIRequestContextImpl, contextCookieStore } from './apiRequest.ts';
 import type { UrlMatcher } from './frame.ts';
 import { DaemonSocketClient } from './ipc.ts';
+import { assertSupportedOptions } from './optionGuard.ts';
 import { serializeEvaluateArg } from './serializeArg.ts';
 import { matchesStringOrRegexUrl, normalizeFnSource } from './utils.ts';
 import type {
@@ -218,6 +219,15 @@ export function makeRequest(parts: {
         if (k.toLowerCase() === target) return v;
       }
       return null;
+    },
+    headerValues: async (name: string) => {
+      const target = name.toLowerCase();
+      const hdrs = await loadAllHeaders();
+      const out: string[] = [];
+      for (const [k, v] of Object.entries(hdrs)) {
+        if (k.toLowerCase() === target) out.push(v);
+      }
+      return out;
     },
     postData: getPostData,
     postDataBuffer: () => {
@@ -545,6 +555,7 @@ export function dispatchRouteIntercept(
   const routeObj: Route = {
     request: () => reqObj,
     fetch: async (opts) => {
+      assertSupportedOptions('route.fetch', opts);
       // Not `context.request`: its cookie lookups go through this page's session, which
       // is busy with the navigation waiting for this very request (a deadlock until the
       // navigation gives up). Chromium hands the intercepted request with the cookies it
@@ -593,12 +604,14 @@ export function dispatchRouteIntercept(
       });
     },
     fallback: async (opts) => {
+      assertSupportedOptions('route.fallback', opts);
       if (resolved || stepDone) throw new Error('Route is already handled!');
       overrides = { ...overrides, ...(opts ?? {}) };
       reqObj._applyRouteOverrides(overrides);
       markHandled(false);
     },
     fulfill: async (opts?: RouteFulfillOptions) => {
+      assertSupportedOptions('route.fulfill', opts);
       markHandled(true);
       // `response` (from `route.fetch()`) supplies the status, headers and body that the
       // options leave out, as in Playwright. Its body is already decoded and its length
@@ -651,6 +664,7 @@ export function dispatchRouteIntercept(
       });
     },
     continue: async (opts) => {
+      assertSupportedOptions('route.continue', opts);
       markHandled(true);
       opts = { ...overrides, ...(opts ?? {}) };
       reqObj._applyRouteOverrides(opts);

@@ -836,6 +836,26 @@ impl EngineContext for ChromiumContext {
         Ok(())
     }
 
+    async fn delete_cookies(
+        &self,
+        cookies: Vec<playright_protocol::CookieDeleteSpec>,
+    ) -> Result<(), EngineError> {
+        for c in cookies {
+            self.conn
+                .call(
+                    Some(&self.cdp_session_id),
+                    "Network.deleteCookies",
+                    Some(json!({
+                        "name": c.name,
+                        "domain": c.domain,
+                        "path": c.path,
+                    })),
+                )
+                .await?;
+        }
+        Ok(())
+    }
+
     async fn new_page_context(&self) -> Result<Box<dyn EngineContext>, EngineError> {
         let _create_guard = self.target_create_lock.lock().await;
         let target_res = self

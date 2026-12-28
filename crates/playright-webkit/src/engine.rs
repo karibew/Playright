@@ -715,6 +715,35 @@ impl EngineContext for WebKitContext {
         Ok(())
     }
 
+    async fn delete_cookies(
+        &self,
+        cookies: Vec<playright_protocol::CookieDeleteSpec>,
+    ) -> Result<(), EngineError> {
+        if cookies.is_empty() {
+            return Ok(());
+        }
+        let specs: Vec<Value> = cookies
+            .into_iter()
+            .map(|c| {
+                json!({
+                    "name": c.name,
+                    "domain": c.domain,
+                    "path": c.path,
+                })
+            })
+            .collect();
+        self.transport
+            .call(
+                "clear_cookies",
+                json!({
+                    "context_id": self.context_id,
+                    "cookies": specs,
+                }),
+            )
+            .await?;
+        Ok(())
+    }
+
     async fn new_page_context(&self) -> Result<Box<dyn EngineContext>, EngineError> {
         let res = self
             .transport

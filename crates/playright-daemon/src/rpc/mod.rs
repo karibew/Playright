@@ -614,6 +614,7 @@ async fn dispatch_command(
             | Command::ContextGetCookies { .. }
             | Command::ContextAddCookies { .. }
             | Command::ContextClearCookies
+            | Command::ContextDeleteCookies { .. }
             | Command::ContextGrantPermissions { .. }
             | Command::ContextClearPermissions
             | Command::ContextSetOffline { .. }
