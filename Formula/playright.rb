@@ -1,28 +1,28 @@
 class Playright < Formula
   desc "Dual-engine agent-native browser runtime and @crewkit/playright test runner"
   homepage "https://github.com/karibew/Playright"
-  version "1.6.0"
+  version "1.7.0"
   license "MIT"
 
   on_macos do
     on_arm do
       url "https://github.com/karibew/Playright/releases/download/v#{version}/playright-aarch64-apple-darwin.tar.gz"
-      sha256 "75a2be7451736335ea478c9d8b04a66b854b87f4b04d836250d7ce4dd398fa1d"
+      sha256 "04c0f3ab22caad3a19d73825f90fec356fbe2e17221be51d5fbd26ddbf6819f7"
     end
     on_intel do
       url "https://github.com/karibew/Playright/releases/download/v#{version}/playright-x86_64-apple-darwin.tar.gz"
-      sha256 "357ee59c211061160a8ec454a215b762e40f23d1bf8d4ffac7fa37b5e8deafe0"
+      sha256 "2fbfdc75c34ee53c0db854928e69e9a7b7398c6ed9e601b329b8a559c715c270"
     end
   end
 
   on_linux do
     on_intel do
       url "https://github.com/karibew/Playright/releases/download/v#{version}/playright-x86_64-unknown-linux-gnu.tar.gz"
-      sha256 "ad8a98e52bb3ef5aae15e4ab99273553f32f25446925c7ca43b1c17dd3a83df3"
+      sha256 "064732d9b6fe15407397db75c0a389fbb5f6e303e2a5072b69168ba5b0e28c32"
     end
     on_arm do
       url "https://github.com/karibew/Playright/releases/download/v#{version}/playright-aarch64-unknown-linux-gnu.tar.gz"
-      sha256 "5d5b90991af252a90f846c1fe3130689d2c01f3b249291a61de4b79a1e317d6f"
+      sha256 "b7af3e7d854925ec86c4ece35ea83634324e22a045f171a8f49fc9b3aaf42b1b"
     end
   end
 
