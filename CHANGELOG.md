@@ -6,6 +6,26 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ## [Unreleased]
 
+## [1.6.0] - 2026-12-27
+
+### Added
+- **Upstream Playwright Fixture & Hook Compatibility (`#222`–`#229`, PR `#230`)**:
+  - Added the upstream Playwright compatibility harness (`bench/upstream/`) verifying **66/66** upstream fixture, hook, and project-option behaviors (`run.mjs`, `cases.mjs`, `adapter.mjs`, `report.mjs`, `baseline.json`).
+  - Implemented runner & SDK parity fixes for unnamed project fixture options (`#223`), config-helper suite hook registration guards (`#224`), premature exit-code-0 worker termination detection (`#225`), worker/automatic fixture lifecycle and scoping (`#226`–`#227`), suite hook failure attribution (`#228`), and `testInfo.skip` semantics (`#229`).
+
+### Changed
+- **Two-Pass Codebase, Runtime, Test Suite & CI Optimization (`PR #269`)**:
+  - **Runtime & SDK performance**: cut TypeScript SDK worker cold boot by **-78.5%** via lazy chunk loading, reduced per-step IPC overhead by **-50%**, added a persistent worker pool, moved `playright-webkit` frame captures onto zero-copy POSIX SHM fenced with `SlotRetireGuard`, pre-installed reusable JS runtime stubs, and replaced regex overhead with a zero-dependency `GlobMatcher` (`crates/playright-engine/src/shared.rs`).
+  - **Monolith decomposition**: split large source files into modular packages across `crates/playright-cdp/src/engine/`, `crates/playright-daemon/src/rpc/` + `redact.rs`, `crates/playright-cli/src/{local_http.rs,util.rs,results_common.rs}` + externalized `crates/playright-cli/assets/*.html`, and `packages/test/src/{apiRequest.ts,browserContext.ts,networkTypes.ts,pageObjects.ts,utils.ts,workerFixtures.ts}`.
+  - **Test suite consolidation & CI speedup**: consolidated **69 → 10** workspace integration test binaries sharing `crates/playright-cli/tests/common/mod.rs` (`SharedDaemon`), improved CI caching, and expanded SDK unit/regression coverage to **104** tests under `packages/test/tests/`.
+- **Refreshed `--release` Benchmarks & Documentation Sync**:
+  - Updated `README.md`, `docs/assets/ram-benchmark.svg`, `PROJECT-ROADMAP.md`, `PROJECT-CONTEXT.md`, and `PROJECT-MAP.md` with verified Apple Silicon median-of-3 `--release` measurements:
+    - **20-test E2E suite (`--workers=4`)**: **`721 ms`** (`0.72 s`) wall time at **`64.6 MB`** total RAM (down from `1,562 ms` / `239.8 MB`).
+    - **15 concurrent sessions RSS**: **`188.5 MB`** total RSS (down from `348.3 MB`; **41× lighter · ~97.6% less RAM** vs ~7,800 MB Playwright).
+    - **20-test dual-engine matrix (Chromium + WebKit)**: **`20/20`** passing at **`422.2 MB`** combined RSS (down from `591.0 MB`), **`206.6 MB`** for 4 live `WKWebView` contexts, and **`12 ms`** median `2560×1600` Retina SHM capture.
+    - **Warm page open + settle & batching**: **`79 ms`** warm open + settle incl. CLI spawn (down from `111 ms`) and **`244 ms`** for a 3-step `playright do` batch + SoM + telemetry delta (down from `250 ms`).
+    - **Shipped macOS release binaries & MCP**: **`19.3 MB`** Rust binary + **`456 KB`** Swift 6 WebKit helper, and **`26`** built-in `playright mcp` tools.
+
 ## [1.5.0] - 2026-12-19
 
 ### Added
