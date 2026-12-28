@@ -228,7 +228,7 @@ fn start_server() -> String {
 }
 
 fn new_env(name: &str) -> RunnerEnv {
-    RunnerEnv::with_engines("pr-v036p", name, None)
+    RunnerEnv::with_shared_engines("pr-v036p", name, None)
 }
 
 const NAV_SPEC: &str = r#"import { test, expect } from '@crewkit/playright';

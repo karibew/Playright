@@ -1,4 +1,4 @@
-.PHONY: build build-sdk install test test-sdk test-rust clippy bench-snapshot bench-release test-realistic uninstall
+.PHONY: build build-sdk install test test-fast test-sdk test-rust clippy bench-snapshot bench-release test-realistic uninstall
 
 PLAYRIGHT_BIN ?= $(CURDIR)/target/release/playright
 
@@ -14,8 +14,22 @@ install: build
 test-sdk: build-sdk
 	node --test packages/test/tests/*.test.ts packages/test/tests/sdk_audit_regressions.test.mjs
 
+test-fast: test-sdk
+	cargo test --lib --bins --workspace --exclude playright-daemon -- --test-threads=2
+	cargo test --lib --bins -p playright-daemon -- --test-threads=1
+	cargo test -p playright-cli --test cli_offline -- --test-threads=4
+
 test-rust:
-	cargo test --workspace -- --test-threads=1
+	cargo test --lib --bins --workspace --exclude playright-daemon -- --test-threads=2
+	cargo test --lib --bins -p playright-daemon -- --test-threads=1
+	cargo test -p playright-cli --test cli_offline -- --test-threads=4
+	cargo test -p playright-daemon --test flight_recorder_e2e -- --test-threads=1
+	@args=""; for f in crates/playright-cli/tests/*.rs; do \
+		name=$$(basename "$$f" .rs); \
+		[ "$$name" = "cli_offline" ] && continue; \
+		args="$$args --test $$name"; \
+	done; \
+	cargo test -p playright-cli $$args -- --test-threads=1
 
 test: test-sdk test-rust
 

@@ -1,5 +1,3 @@
-import { CLOCK_SOURCE } from './clockSource.ts';
-
 /** What the clock needs from a browser context. */
 export interface ClockHost {
   addInitScript(script: string): Promise<void>;
@@ -66,6 +64,7 @@ export class ClockImpl {
 
   private async installIfNeeded(): Promise<void> {
     if (this.installed) return;
+    const { CLOCK_SOURCE } = await import('./clockSource.ts');
     const script = `(() => {
       const module = {};
       ${CLOCK_SOURCE}

@@ -9,7 +9,7 @@ use serde_json::Value;
 use crate::common::{find_test as find, RunnerEnv};
 
 fn new_env(name: &str) -> RunnerEnv {
-    RunnerEnv::with_single_engine("pi", name, "chromium", None)
+    RunnerEnv::with_shared_single_engine("pi", name, "chromium", None)
         .with_env("GIT_CONFIG_GLOBAL", "/dev/null")
         .with_env("GIT_CONFIG_NOSYSTEM", "1")
 }

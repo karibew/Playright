@@ -17,7 +17,7 @@ use crate::common::RunnerEnv;
 
 fn new_env(name: &str) -> RunnerEnv {
     // The bug is Node's: Bun gives ESM `__dirname` and attribute-less JSON imports.
-    RunnerEnv::with_config(
+    RunnerEnv::with_shared_config(
         "pr-esm",
         name,
         "import { defineConfig } from '@crewkit/playright';\nexport default defineConfig({ testDir: './e2e', workers: 1 });\n",

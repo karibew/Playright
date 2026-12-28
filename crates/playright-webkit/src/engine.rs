@@ -1,27 +1,29 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use globset::{Glob, GlobSet, GlobSetBuilder};
 use playright_engine::dom_js::{
-    build_extract_interactive_with_node_ids_js, build_resolve_selector_js,
-    rebound_role_for_lost_node, CHECK_ACTIONABILITY_FN_JS, SELECT_OPTIONS_FN_JS,
+    build_extract_interactive_stub_js, dom_helpers_install_js, rebound_role_for_lost_node,
+    DOM_HELPERS_VERSION, PLAYRIGHT_WORLD_BOOTSTRAP_JS, SELECT_OPTIONS_FN_JS,
 };
 use playright_engine::locator_js::{
     build_assert_locator_js, build_query_chain_all_js, build_query_chain_first_js,
     build_query_locator_js, build_query_selector_js, build_query_selector_on_this_fn,
-    build_resolve_strict_locator_js, extract_resilient_selector_fn_js, LOCATOR_RUNTIME_INSTALL_JS,
-    LOCATOR_RUNTIME_SENTINEL,
+    build_resolve_strict_locator_js, EXTRACT_RESILIENT_SELECTOR_STUB_FN_JS,
+    LOCATOR_RUNTIME_INSTALL_JS, LOCATOR_RUNTIME_SENTINEL,
 };
 use playright_engine::process_mem::{snapshot_webkit_xpc_pids, webkit_footprint_bytes_async};
 use playright_engine::{
-    shared as engine_shared, ActionPointResult, AssertionOutcome, BrowserEngine,
-    CachedPatternMatcher, CaptureOptions, CapturedFrame, ContextOptions, CookieRecord,
-    EngineCapabilities, EngineContext, EngineError, EngineHealth, EnginePage, EngineRawEvent,
-    HitGuard, HitTarget, InteractiveElementRaw, LifecycleState, LocatorMode, MediaEmulationState,
-    NavigationOutcome, NavigationSignal, NavigationSignals, SettleStateSnapshot,
+    shared as engine_shared, ActionPointResult, AssertionOutcome, BorrowedRgbaFrame,
+    BorrowedRgbaVisitor, BrowserEngine, CachedPatternMatcher, CaptureOptions, CapturedFrame,
+    ContextOptions, CookieRecord, EngineCapabilities, EngineContext, EngineError, EngineHealth,
+    EnginePage, EngineRawEvent, GlobSetMatcher, HitGuard, HitTarget, InteractiveElementRaw,
+    LifecycleState, LocatorMode, MediaEmulationState, NavigationOutcome, NavigationSignal,
+    NavigationSignals, SettleStateSnapshot,
 };
 use playright_protocol::{
     EngineKind, ErrorCode, ExposedBindingCallPayload, FrameInfo, HandleArg, HandlePropertyEntry,
@@ -37,22 +39,60 @@ use crate::resolve_webkit_helper_binary;
 use crate::shm::ShmRingReader;
 use crate::transport::{PageEventDispatch, PageRouteSink, WebKitTransport};
 
-static WK_SETTLE_GLOB_CACHE: CachedPatternMatcher<Arc<GlobSet>> = CachedPatternMatcher::new();
+static WK_SETTLE_GLOB_CACHE: CachedPatternMatcher<Arc<GlobSetMatcher>> = CachedPatternMatcher::new();
 
-fn build_ignore_globset(patterns: &[String]) -> Arc<GlobSet> {
-    let mut builder = GlobSetBuilder::new();
-    for pat in patterns {
-        if let Ok(g) = Glob::new(pat) {
-            builder.add(g);
-        }
+fn build_ignore_globset(patterns: &[String]) -> Arc<GlobSetMatcher> {
+    Arc::new(GlobSetMatcher::from_patterns_lossy(patterns))
+}
+
+/// Decodes a WebKit helper `eval` / `eval_in_frame` response without a second JSON parse when the
+/// helper returns `"value"` directly, falling back to legacy `"value_json"` string parsing.
+fn decode_webkit_eval_value(mut res: Value) -> Value {
+    if let Some(val) = res.get_mut("value") {
+        val.take()
+    } else if let Some(raw_json) = res["value_json"].as_str() {
+        serde_json::from_str(raw_json).unwrap_or(Value::Null)
+    } else {
+        Value::Null
     }
-    Arc::new(builder.build().unwrap_or_else(|_| GlobSet::empty()))
+}
+
+fn playright_world_self_heal_js() -> &'static str {
+    static JS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        format!(
+            "{PLAYRIGHT_WORLD_BOOTSTRAP_JS}\n;\n{}\n;\n{LOCATOR_RUNTIME_INSTALL_JS}",
+            dom_helpers_install_js()
+        )
+    });
+    JS.as_str()
+}
+
+/// Standby prewarmed default-config WebKit context ready for instant claim.
+struct PrewarmedWebKitSlot {
+    context_id: String,
+    page_id: String,
+    viewport: ViewportConfig,
+    events_tx: broadcast::Sender<EngineRawEvent>,
+    route_sink: Arc<Mutex<PageRouteSink>>,
+    proxy: Arc<ContextProxy>,
+}
+
+const WEBKIT_PREWARM_MAX_LIVE_CONTEXTS: usize = 2;
+
+struct ReplenishResetGuard(Arc<AtomicBool>);
+impl Drop for ReplenishResetGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
 }
 
 pub struct WebKitEngine {
     transport: Arc<WebKitTransport>,
     shm_reader: Arc<ShmRingReader>,
     baseline_xpc_pids: HashSet<u32>,
+    prewarmed: Arc<Mutex<Option<PrewarmedWebKitSlot>>>,
+    live_contexts: Arc<AtomicUsize>,
+    replenishing: Arc<AtomicBool>,
 }
 
 impl WebKitEngine {
@@ -68,7 +108,148 @@ impl WebKitEngine {
             transport,
             shm_reader: Arc::new(ShmRingReader::new()),
             baseline_xpc_pids,
+            prewarmed: Arc::new(Mutex::new(None)),
+            live_contexts: Arc::new(AtomicUsize::new(0)),
+            replenishing: Arc::new(AtomicBool::new(false)),
         }))
+    }
+
+    fn can_use_prewarmed(opts: &ContextOptions) -> bool {
+        opts.extra_headers.is_empty()
+            && opts.http_credentials.is_none()
+            && !opts.ignore_https_errors
+            && opts.javascript_enabled
+            && opts.user_agent.is_none()
+            && !opts.is_mobile
+            && !opts.has_touch
+    }
+
+    async fn create_prewarmed_slot(
+        transport: &Arc<WebKitTransport>,
+    ) -> Result<PrewarmedWebKitSlot, EngineError> {
+        let viewport = ViewportConfig::default();
+        let proxy = ContextProxy::start(BTreeMap::new(), None).await?;
+        let res = match transport
+            .call(
+                "create_context",
+                json!({
+                    "width": viewport.width,
+                    "height": viewport.height,
+                    "device_scale_factor": viewport.device_scale_factor,
+                    "extra_headers": {},
+                    "ignore_https_errors": false,
+                    "javascript_enabled": true,
+                    "proxy_port": proxy.port(),
+                    "proxy_username": proxy.username(),
+                    "proxy_password": proxy.password(),
+                }),
+            )
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                proxy.shutdown().await;
+                return Err(e);
+            }
+        };
+
+        let ctx_id = match res["context_id"].as_str() {
+            Some(s) => s.to_string(),
+            None => {
+                proxy.shutdown().await;
+                return Err(EngineError::Internal("missing WebKit context_id".into()));
+            }
+        };
+        let page_id = match res["page_id"].as_str() {
+            Some(s) => s.to_string(),
+            None => {
+                proxy.shutdown().await;
+                return Err(EngineError::Internal("missing WebKit page_id".into()));
+            }
+        };
+        let native_proxy_active = res["native_proxy_active"].as_bool().unwrap_or(false);
+        if !native_proxy_active {
+            proxy.shutdown().await;
+        }
+
+        let (events_tx, _) = broadcast::channel(256);
+        let route_sink = Arc::new(Mutex::new(PageRouteSink::new()));
+        if native_proxy_active {
+            proxy.set_active(true);
+            proxy
+                .register_page(&page_id, events_tx.clone(), Arc::clone(&route_sink))
+                .await;
+        }
+        transport
+            .register_page(
+                &page_id,
+                PageEventDispatch {
+                    events_tx: events_tx.clone(),
+                    routes: Arc::clone(&route_sink),
+                },
+            )
+            .await;
+
+        Ok(PrewarmedWebKitSlot {
+            context_id: ctx_id,
+            page_id,
+            viewport,
+            events_tx,
+            route_sink,
+            proxy,
+        })
+    }
+
+    async fn dispose_prewarmed_slot(transport: &WebKitTransport, slot: PrewarmedWebKitSlot) {
+        slot.proxy.shutdown().await;
+        transport.unregister_page(&slot.page_id).await;
+        let _ = transport
+            .call("dispose_context", json!({ "context_id": slot.context_id }))
+            .await;
+    }
+
+    fn maybe_spawn_replenish(&self) {
+        if !self.transport.is_alive() {
+            return;
+        }
+        if self.live_contexts.load(Ordering::Acquire) > WEBKIT_PREWARM_MAX_LIVE_CONTEXTS {
+            return;
+        }
+        if self
+            .replenishing
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        let transport = Arc::clone(&self.transport);
+        let prewarmed = Arc::clone(&self.prewarmed);
+        let live_contexts = Arc::clone(&self.live_contexts);
+        let replenishing = Arc::clone(&self.replenishing);
+        tokio::spawn(async move {
+            let _reset = ReplenishResetGuard(replenishing);
+            if !transport.is_alive()
+                || live_contexts.load(Ordering::Acquire) > WEBKIT_PREWARM_MAX_LIVE_CONTEXTS
+                || prewarmed.lock().await.is_some()
+            {
+                return;
+            }
+            if let Ok(slot) = Self::create_prewarmed_slot(&transport).await {
+                if !transport.is_alive()
+                    || live_contexts.load(Ordering::Acquire) > WEBKIT_PREWARM_MAX_LIVE_CONTEXTS
+                {
+                    Self::dispose_prewarmed_slot(&transport, slot).await;
+                    return;
+                }
+                let mut guard = prewarmed.lock().await;
+                if guard.is_none() {
+                    *guard = Some(slot);
+                } else {
+                    drop(guard);
+                    Self::dispose_prewarmed_slot(&transport, slot).await;
+                }
+            }
+        });
     }
 }
 
@@ -95,11 +276,12 @@ impl BrowserEngine for WebKitEngine {
         } else {
             0
         };
+        let prewarmed_count = usize::from(self.prewarmed.lock().await.is_some());
         Ok(EngineHealth {
             alive,
             pid,
             tree_rss_bytes,
-            prewarmed_count: 0,
+            prewarmed_count,
         })
     }
 
@@ -126,6 +308,43 @@ impl BrowserEngine for WebKitEngine {
                 ),
                 false,
             ));
+        }
+
+        // Fast-path: claim the 1-slot prewarmed standby context for default options.
+        if Self::can_use_prewarmed(&opts) && self.transport.is_alive() {
+            let standby = self.prewarmed.lock().await.take();
+            if let Some(slot) = standby {
+                if slot.viewport != opts.viewport {
+                    let _ = self
+                        .transport
+                        .call(
+                            "set_viewport",
+                            json!({
+                                "page_id": slot.page_id,
+                                "width": opts.viewport.width,
+                                "height": opts.viewport.height,
+                                "device_scale_factor": opts.viewport.device_scale_factor,
+                            }),
+                        )
+                        .await;
+                }
+                self.live_contexts.fetch_add(1, Ordering::AcqRel);
+                self.maybe_spawn_replenish();
+                return Ok(Box::new(WebKitContext {
+                    context_id: slot.context_id,
+                    page_id: slot.page_id,
+                    viewport: Arc::new(Mutex::new(opts.viewport)),
+                    media_emulation: Arc::new(Mutex::new(MediaEmulationState::default())),
+                    transport: Arc::clone(&self.transport),
+                    shm_reader: Arc::clone(&self.shm_reader),
+                    events_tx: slot.events_tx,
+                    route_sink: slot.route_sink,
+                    javascript_enabled: true,
+                    proxy: slot.proxy,
+                    is_root: true,
+                    live_contexts: Arc::clone(&self.live_contexts),
+                }));
+            }
         }
 
         let proxy = ContextProxy::start(
@@ -209,6 +428,15 @@ impl BrowserEngine for WebKitEngine {
             )
             .await;
 
+        self.live_contexts.fetch_add(1, Ordering::AcqRel);
+        if Self::can_use_prewarmed(&opts) {
+            self.maybe_spawn_replenish();
+        } else if self.live_contexts.load(Ordering::Acquire) > WEBKIT_PREWARM_MAX_LIVE_CONTEXTS {
+            if let Some(slot) = self.prewarmed.lock().await.take() {
+                Self::dispose_prewarmed_slot(&self.transport, slot).await;
+            }
+        }
+
         Ok(Box::new(WebKitContext {
             context_id: ctx_id,
             page_id,
@@ -221,10 +449,14 @@ impl BrowserEngine for WebKitEngine {
             javascript_enabled: opts.javascript_enabled,
             proxy,
             is_root: true,
+            live_contexts: Arc::clone(&self.live_contexts),
         }))
     }
 
     async fn shutdown(&self) -> Result<(), EngineError> {
+        if let Some(slot) = self.prewarmed.lock().await.take() {
+            Self::dispose_prewarmed_slot(&self.transport, slot).await;
+        }
         self.transport.shutdown().await;
         Ok(())
     }
@@ -242,6 +474,7 @@ pub struct WebKitContext {
     javascript_enabled: bool,
     proxy: Arc<ContextProxy>,
     is_root: bool,
+    live_contexts: Arc<AtomicUsize>,
 }
 
 #[async_trait]
@@ -473,6 +706,7 @@ impl EngineContext for WebKitContext {
             javascript_enabled: self.javascript_enabled,
             proxy: Arc::clone(&self.proxy),
             is_root: false,
+            live_contexts: Arc::clone(&self.live_contexts),
         }))
     }
 
@@ -529,6 +763,7 @@ impl EngineContext for WebKitContext {
                     javascript_enabled: self.javascript_enabled,
                     proxy: Arc::clone(&self.proxy),
                     is_root: false,
+                    live_contexts: Arc::clone(&self.live_contexts),
                 };
                 let nav_deadline = tokio::time::Instant::now() + Duration::from_millis(1500);
                 loop {
@@ -559,6 +794,9 @@ impl EngineContext for WebKitContext {
 
     async fn dispose(&self) -> Result<(), EngineError> {
         if self.is_root {
+            let _ = self
+                .live_contexts
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| Some(n.saturating_sub(1)));
             self.proxy.shutdown().await;
         } else {
             self.proxy.unregister_page(&self.page_id).await;
@@ -621,9 +859,7 @@ impl HitGuard for WebKitHitGuard<'_> {
         };
         tokio::select! {
             biased;
-            answer = stop => HitTarget::from_stop(answer.map(|res| {
-                serde_json::from_str(res["value_json"].as_str().unwrap_or("null")).unwrap_or(Value::Null)
-            })),
+            answer = stop => HitTarget::from_stop(answer.map(decode_webkit_eval_value)),
             _ = dialog_opened => HitTarget::Reached,
         }
     }
@@ -995,9 +1231,7 @@ impl WebKitPage {
                 rpc_timeout,
             )
             .await?;
-        let raw_json = res["value_json"].as_str().unwrap_or("null");
-        let parsed: Value = serde_json::from_str(raw_json).unwrap_or(Value::Null);
-        Ok(parsed)
+        Ok(decode_webkit_eval_value(res))
     }
 
     async fn eval_in_world_with_timeout(
@@ -1011,7 +1245,7 @@ impl WebKitPage {
             .eval_in_world_raw(world, script, await_promise, timeout_ms)
             .await?;
         if world == "playright" && parsed.as_str() == Some(LOCATOR_RUNTIME_SENTINEL) {
-            self.eval_in_world_raw("playright", LOCATOR_RUNTIME_INSTALL_JS, false, 5_000)
+            self.eval_in_world_raw("playright", playright_world_self_heal_js(), false, 5_000)
                 .await?;
             return self
                 .eval_in_world_raw(world, script, await_promise, timeout_ms)
@@ -1287,7 +1521,7 @@ impl EnginePage for WebKitPage {
                 json!({ "page_id": self.page_id, "request_id": request_id }),
             )
             .await?;
-        let v: Value = serde_json::from_str(res["value_json"].as_str().unwrap_or("null")).unwrap_or(Value::Null);
+        let v = decode_webkit_eval_value(res);
         match v["body"].as_str() {
             Some(body) => Ok((body.to_string(), v["base64"].as_bool().unwrap_or(false))),
             None => {
@@ -1324,7 +1558,7 @@ impl EnginePage for WebKitPage {
         full_page: bool,
         max_badges: usize,
     ) -> Result<Vec<InteractiveElementRaw>, EngineError> {
-        let js = build_extract_interactive_with_node_ids_js(full_page, max_badges);
+        let js = build_extract_interactive_stub_js(full_page, max_badges, true);
         let val = self.eval_in_world("playright", &js, false).await?;
         let items: Vec<InteractiveElementRaw> = serde_json::from_value(val).unwrap_or_default();
         Ok(items)
@@ -1340,16 +1574,25 @@ impl EnginePage for WebKitPage {
         timeout_ms: u64,
     ) -> Result<ActionPointResult, EngineError> {
         let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+        let resolve_args_call = |css: Option<&str>, rn: Option<(&str, &str)>, tq: Option<&str>| {
+            let css_json = serde_json::to_string(&css).unwrap_or_else(|_| "null".into());
+            let role_json = serde_json::to_string(&rn.map(|(r, _)| r)).unwrap_or_else(|_| "null".into());
+            let name_json = serde_json::to_string(&rn.map(|(_, n)| n)).unwrap_or_else(|_| "null".into());
+            let text_json = serde_json::to_string(&tq).unwrap_or_else(|_| "null".into());
+            format!("h.resolveSelector({css_json}, {role_json}, {name_json}, {text_json})")
+        };
         let combined_js = if let Some(bnid) = backend_node_id {
             let fallback_js = match rebound_role_for_lost_node(role_name, fallback_css, text_query) {
                 Some(rebound_role) => {
                     let role_pair = rebound_role.as_ref().map(|(r, n)| (r.as_str(), n.as_str()));
-                    build_resolve_selector_js(fallback_css, role_pair, text_query)
+                    resolve_args_call(fallback_css, role_pair, text_query)
                 }
                 None => "(window.__prAmbiguousTarget = 0, null)".to_string(),
             };
             format!(
                 r#"(async () => {{
+  const h = globalThis.__prDomHelpers;
+  if (!h || h.v !== {DOM_HELPERS_VERSION}) return "{LOCATOR_RUNTIME_SENTINEL}";
   const __prById = (id) => {{
     const m = window.__pr_node_map;
     if (!m) return null;
@@ -1363,21 +1606,23 @@ impl EnginePage for WebKitPage {
     return n > 0 ? {{ status: 'ambiguous', count: n }} : {{ status: 'not_found' }};
   }}
   window.__pr_loc_target = el;
-  return await ({CHECK_ACTIONABILITY_FN_JS}).call(el, {force}, __PR_LENIENT__, {skip_frame_wait});
+  return await h.checkActionability.call(el, {force}, __PR_LENIENT__, {skip_frame_wait});
 }})()"#,
                 skip_frame_wait = !self.javascript_enabled,
             )
         } else {
-            let resolve_js = build_resolve_selector_js(fallback_css, role_name, text_query);
+            let resolve_js = resolve_args_call(fallback_css, role_name, text_query);
             format!(
                 r#"(async () => {{
+  const h = globalThis.__prDomHelpers;
+  if (!h || h.v !== {DOM_HELPERS_VERSION}) return "{LOCATOR_RUNTIME_SENTINEL}";
   const el = ({resolve_js});
   if (!el) {{
     const n = window.__prAmbiguousTarget | 0;
     return n > 0 ? {{ status: 'ambiguous', count: n }} : {{ status: 'not_found' }};
   }}
   window.__pr_loc_target = el;
-  return await ({CHECK_ACTIONABILITY_FN_JS}).call(el, {force}, __PR_LENIENT__, {skip_frame_wait});
+  return await h.checkActionability.call(el, {force}, __PR_LENIENT__, {skip_frame_wait});
 }})()"#,
                 skip_frame_wait = !self.javascript_enabled,
             )
@@ -1979,6 +2224,61 @@ impl EnginePage for WebKitPage {
         })
     }
 
+    async fn capture_rgba_zero_copy(
+        &self,
+        opts: CaptureOptions,
+        visitor: BorrowedRgbaVisitor,
+    ) -> Result<bool, EngineError> {
+        let slot_idx = self.shm_reader.next_slot_index();
+        let mut slot_guard = self.shm_reader.lock_slot_owned(slot_idx).await;
+        let info = self
+            .transport
+            .call(
+                "capture_rgba",
+                json!({
+                    "page_id": self.page_id,
+                    "full_page": opts.full_page,
+                    "omit_background": opts.omit_background,
+                    "slot": slot_idx,
+                }),
+            )
+            .await?;
+        let shm_name = info["shm_name"]
+            .as_str()
+            .ok_or_else(|| EngineError::Internal("missing shm_name from webkit helper".into()))?
+            .to_string();
+        let width = info["width"].as_u64().unwrap_or(1) as u32;
+        let height = info["height"].as_u64().unwrap_or(1) as u32;
+        let stride = info["stride"].as_u64().unwrap_or((width * 4) as u64) as usize;
+        let css_width = info["css_width"].as_u64().unwrap_or(width as u64) as u32;
+        let css_height = info["css_height"].as_u64().unwrap_or(height as u64) as u32;
+        let byte_len = (height as usize)
+            .checked_mul(stride)
+            .ok_or_else(|| EngineError::Internal("webkit snapshot size overflow".into()))?;
+        let expected_packed = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|px| px.checked_mul(4));
+        if expected_packed != Some(byte_len) {
+            return Err(EngineError::Internal(format!(
+                "webkit snapshot stride mismatch: {width}x{height} stride={stride} byte_len={byte_len}"
+            )));
+        }
+
+        tokio::task::spawn_blocking(move || {
+            let pixels = ShmRingReader::borrow_locked_slot(&mut slot_guard, &shm_name, byte_len)?;
+            visitor(BorrowedRgbaFrame {
+                pixels,
+                width,
+                height,
+                css_width,
+                css_height,
+            })
+        })
+        .await
+        .map_err(|e| EngineError::Internal(format!("zero-copy snapshot worker panicked: {e}")))??;
+        Ok(true)
+    }
+
     async fn wait_for_raf(&self, count: u8) -> Result<(), EngineError> {
         engine_shared::wait_for_raf_via_page(self, self.javascript_enabled, count).await
     }
@@ -2371,13 +2671,12 @@ impl EnginePage for WebKitPage {
         fallback_css: Option<&str>,
     ) -> Result<Option<String>, EngineError> {
         let css_json = serde_json::to_string(&fallback_css).unwrap_or("null".into());
-        let extract_js = extract_resilient_selector_fn_js();
         let js = format!(
             r#"(() => {{
   const css = {css_json};
   {WEBKIT_RESOLVE_TARGET_EL_JS}
   if (!el) return null;
-  return ({extract_js}).call(el, css);
+  return ({EXTRACT_RESILIENT_SELECTOR_STUB_FN_JS}).call(el, css);
 }})()"#
         );
         let val = self.eval_in_world("playright", &js, false).await?;
@@ -2645,8 +2944,7 @@ impl EnginePage for WebKitPage {
                 Duration::from_millis(total_ms.saturating_add(2_000)),
             )
             .await?;
-        let raw = res["value_json"].as_str().unwrap_or("null");
-        Ok(serde_json::from_str(raw).unwrap_or(Value::Null))
+        Ok(decode_webkit_eval_value(res))
     }
 
     async fn navigate_frame(
@@ -3244,9 +3542,22 @@ where
     }
 }
 
+fn extract_probe_timing(res: &Value) -> Cow<'_, Value> {
+    if let Some(obj) = res.get("timing").filter(|v| v.is_object()) {
+        Cow::Borrowed(obj)
+    } else if let Some(parsed) = res["timing_json"]
+        .as_str()
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+    {
+        Cow::Owned(parsed)
+    } else {
+        Cow::Owned(json!({ "last": 0.0, "now": 1000.0 }))
+    }
+}
+
 /// (pending descriptions, last DOM mutation, now): a probe that did not answer is pending and
 /// never quiet, whatever the ignore patterns say; a closed page has nothing pending.
-fn probe_state(outcome: &ProbeOutcome, globset: &GlobSet) -> (Vec<String>, f64, f64) {
+fn probe_state(outcome: &ProbeOutcome, globset: &GlobSetMatcher) -> (Vec<String>, f64, f64) {
     match outcome {
         ProbeOutcome::PageGone => (Vec::new(), 0.0, 1000.0),
         ProbeOutcome::Unanswered => (vec![PROBE_UNAVAILABLE.to_string()], 0.0, 0.0),
@@ -3264,10 +3575,7 @@ fn probe_state(outcome: &ProbeOutcome, globset: &GlobSet) -> (Vec<String>, f64, 
                         .collect()
                 })
                 .unwrap_or_default();
-            let timing: Value = res["timing_json"]
-                .as_str()
-                .and_then(|s| serde_json::from_str(s).ok())
-                .unwrap_or_else(|| json!({ "last": 0.0, "now": 1000.0 }));
+            let timing = extract_probe_timing(res);
             (
                 pending,
                 timing["last"].as_f64().unwrap_or(0.0),
@@ -3279,10 +3587,8 @@ fn probe_state(outcome: &ProbeOutcome, globset: &GlobSet) -> (Vec<String>, f64, 
 
 fn probe_finite_animations(outcome: &ProbeOutcome) -> usize {
     match outcome {
-        ProbeOutcome::Answer(res) => res["timing_json"]
-            .as_str()
-            .and_then(|s| serde_json::from_str::<Value>(s).ok())
-            .and_then(|v| v["anims"].as_u64())
+        ProbeOutcome::Answer(res) => extract_probe_timing(res)["anims"]
+            .as_u64()
             .unwrap_or(0) as usize,
         _ => 0,
     }
@@ -3365,7 +3671,7 @@ mod settle_probe_tests {
             .await
             .unwrap();
             assert_eq!(calls.load(Ordering::SeqCst), 1, "no retry on a closed page");
-            let (pending, last, now) = probe_state(&out, &GlobSet::empty());
+            let (pending, last, now) = probe_state(&out, &GlobSetMatcher::empty());
             assert!(pending.is_empty());
             assert!(now - last >= 1000.0, "quiet");
         }
@@ -3382,10 +3688,33 @@ mod settle_probe_tests {
 
     #[test]
     fn an_unanswered_probe_is_pending_and_never_quiet_even_with_ignore_globs() {
-        let all = GlobSetBuilder::new().add(Glob::new("**").unwrap()).build().unwrap();
+        let all = GlobSetMatcher::from_patterns(&["**"]).unwrap();
         let (pending, last, now) = probe_state(&ProbeOutcome::Unanswered, &all);
         assert_eq!(pending, vec![PROBE_UNAVAILABLE.to_string()]);
         assert!(now - last < 1.0);
+    }
+
+    #[test]
+    fn decode_webkit_eval_value_supports_direct_value_and_legacy_value_json() {
+        assert_eq!(
+            decode_webkit_eval_value(json!({ "value": { "ok": true, "n": 42 } })),
+            json!({ "ok": true, "n": 42 })
+        );
+        assert_eq!(decode_webkit_eval_value(json!({ "value": null })), Value::Null);
+        assert_eq!(
+            decode_webkit_eval_value(json!({ "value_json": "{\"legacy\":1}" })),
+            json!({ "legacy": 1 })
+        );
+        assert_eq!(decode_webkit_eval_value(json!({})), Value::Null);
+
+        let direct = ProbeOutcome::Answer(json!({
+            "pending": [],
+            "timing": { "last": 12.5, "now": 150.0, "anims": 2 }
+        }));
+        let (pending, last, now) = probe_state(&direct, &GlobSetMatcher::empty());
+        assert!(pending.is_empty());
+        assert_eq!((last, now), (12.5, 150.0));
+        assert_eq!(probe_finite_animations(&direct), 2);
     }
 
     #[tokio::test]

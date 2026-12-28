@@ -11,7 +11,7 @@ use serde_json::Value;
 use crate::common::RunnerEnv;
 
 fn new_env(name: &str) -> RunnerEnv {
-    RunnerEnv::new("pr-r", name).with_max_hot_tabs("4")
+    RunnerEnv::with_shared_daemon("pr-r", name)
 }
 
 /// Issue #68: the `list` reporter prints one line per test as it finishes (streaming),

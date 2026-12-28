@@ -871,4 +871,59 @@ test('passes body before worker teardown fails', ({ explosive }) => {
     assert.strictEqual(ext.fail, ext.fail);
     assert.notStrictEqual(ext.skip, ext.only);
   });
+
+  it('expect.poll resets fnDidIpc on every iteration so refreshing resumes after an IPC-free attempt', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pr-poll-reset-'));
+    const sockPath = path.join(tmpDir, 'mock.sock');
+    const { server } = await startMockDaemon(sockPath);
+    const client = new DaemonSocketClient(sockPath);
+    let url = 'http://app.test/initial';
+    let refreshes = 0;
+    let pollCalls = 0;
+
+    onPageUrl('poll-fnDidIpc-reset', {
+      listener: () => {},
+      refresh: async () => {
+        refreshes++;
+        // Attempt 0 refreshes (refreshes=1); attempt 1 skips refresh because attempt 0 did IPC;
+        // attempt 2 MUST refresh again (refreshes=2) once attempt 1 did no IPC!
+        if (refreshes >= 2) {
+          url = 'http://app.test/refreshed-after-idle';
+        }
+      },
+    });
+    try {
+      await expect
+        .poll(
+          async () => {
+            pollCalls++;
+            if (pollCalls === 1) {
+              // Iteration 0 performs a daemon IPC -> fnDidIpc = true.
+              await client.send('poll-fnDidIpc-reset', 'status');
+            }
+            // Iterations 1+ do NOT perform any IPC -> fnDidIpc must reset to false.
+            return url;
+          },
+          { timeout: 1000, intervals: [15] }
+        )
+        .toContain('/refreshed-after-idle');
+      assert.ok(refreshes >= 2, `expected >= 2 refreshes after idle iteration, got ${refreshes}`);
+      assert.ok(pollCalls >= 3, `expected >= 3 poll iterations, got ${pollCalls}`);
+    } finally {
+      onPageUrl('poll-fnDidIpc-reset', null);
+      client.close();
+      server.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('expect() uses shared prototype matchers (zero per-call closure allocation) and preserves withMessage + .not', () => {
+    const a = expect(42);
+    const b = expect(99);
+    assert.strictEqual(Object.getPrototypeOf(a), Object.getPrototypeOf(b));
+    assert.strictEqual(a.toBe, b.toBe);
+    assert.strictEqual(a.toEqual, b.toEqual);
+    assert.throws(() => expect(42, 'custom-msg').not.toBe(42), /custom-msg/);
+    expect(42, 'custom-msg').not.toBe(43);
+  });
 });

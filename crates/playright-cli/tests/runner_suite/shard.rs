@@ -12,7 +12,7 @@ use serde_json::Value;
 use crate::common::RunnerEnv;
 
 fn new_env(name: &str) -> RunnerEnv {
-    RunnerEnv::new("pr-shard", name).with_max_hot_tabs("4")
+    RunnerEnv::with_shared_daemon("pr-shard", name)
 }
 
 fn spec(title: &str) -> String {

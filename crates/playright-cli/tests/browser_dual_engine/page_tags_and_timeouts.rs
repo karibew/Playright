@@ -61,7 +61,7 @@ fn start_server() -> String {
 }
 
 fn new_env(name: &str, base: &str) -> RunnerEnv {
-    RunnerEnv::with_engines("pr-tt", name, Some(base))
+    RunnerEnv::with_shared_engines("pr-tt", name, Some(base))
 }
 
 const PAGE_TAGS_SPEC: &str = r#"import { test, expect } from '@crewkit/playright';

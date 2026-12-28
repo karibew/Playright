@@ -82,9 +82,24 @@ jobs:
           mkdir -p "$HOME/.local/bin"
           ln -sf "$SHELL_BIN" "$HOME/.local/bin/chrome-headless-shell"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-      - name: Full unit & E2E acceptance suite
+      - name: Fast unit tests & offline CLI suite
+        shell: bash
+        run: |
+          cargo test --lib --bins --workspace --exclude playright-daemon -- --test-threads=2
+          cargo test --lib --bins -p playright-daemon -- --test-threads=1
+          cargo test -p playright-cli --test cli_offline -- --test-threads=4
+      - name: Browser & E2E acceptance suite
         # The --debug acceptance test launches headed Chromium even on CI.
-        run: xvfb-run -a cargo test --workspace --no-fail-fast -- --test-threads=1
+        shell: bash
+        run: |
+          xvfb-run -a cargo test -p playright-daemon --test flight_recorder_e2e --no-fail-fast -- --test-threads=1
+          CLI_TESTS=()
+          for f in crates/playright-cli/tests/*.rs; do
+            name="$(basename "$f" .rs)"
+            [ "$name" = "cli_offline" ] && continue
+            CLI_TESTS+=(--test "$name")
+          done
+          xvfb-run -a cargo test -p playright-cli "${CLI_TESTS[@]}" --no-fail-fast -- --test-threads=1
 
   macos-apple-silicon:
     runs-on: macos-15
@@ -153,8 +168,25 @@ jobs:
       # Bare loopback addresses bypass the proxy and cannot exercise interception.
       - name: Resolve the WebKit network fixture on loopback
         run: echo '127.0.0.1 playright-test.localhost' | sudo tee -a /etc/hosts
-      - name: Full dual-engine unit & E2E acceptance suite (Chromium + WKWebView)
-        # Keep per-test daemon paths below the macOS Unix socket length limit.
+      - name: Fast unit tests & offline CLI suite
+        shell: bash
         run: |
           export TMPDIR="$(mktemp -d /tmp/pr.XXXXXX)"
-          cargo test --workspace --no-fail-fast -- --test-threads=1
+          trap 'rm -rf "$TMPDIR"' EXIT
+          cargo test --lib --bins --workspace --exclude playright-daemon -- --test-threads=2
+          cargo test --lib --bins -p playright-daemon -- --test-threads=1
+          cargo test -p playright-cli --test cli_offline -- --test-threads=4
+      - name: Dual-engine browser & E2E acceptance suite (Chromium + WKWebView)
+        # Keep per-test daemon paths below the macOS Unix socket length limit.
+        shell: bash
+        run: |
+          export TMPDIR="$(mktemp -d /tmp/pr.XXXXXX)"
+          trap 'rm -rf "$TMPDIR"' EXIT
+          cargo test -p playright-daemon --test flight_recorder_e2e --no-fail-fast -- --test-threads=1
+          CLI_TESTS=()
+          for f in crates/playright-cli/tests/*.rs; do
+            name="$(basename "$f" .rs)"
+            [ "$name" = "cli_offline" ] && continue
+            CLI_TESTS+=(--test "$name")
+          done
+          cargo test -p playright-cli "${CLI_TESTS[@]}" --no-fail-fast -- --test-threads=1

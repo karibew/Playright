@@ -254,10 +254,20 @@ pub(crate) fn build_heal_report(results: &[TestResultEvent]) -> HealReport {
     }
 }
 
-/// Persists `test-results/.playright-heal.json` atomically (`0600`) after a test run.
+/// Persists `test-results/.playright-heal.json` atomically (`0600`) after a test run
+/// when at least one heal entry was produced. When zero heals occurred, skips writing
+/// (and removes any stale `.playright-heal.json` file if present).
 pub(crate) fn save_heal_report(results_dir: &Path, results: &[TestResultEvent]) {
     let report = build_heal_report(results);
     let path = results_dir.join(HEAL_FILENAME);
+    if report.entries.is_empty() {
+        if let Ok(meta) = fs::symlink_metadata(&path) {
+            if meta.file_type().is_file() {
+                let _ = fs::remove_file(&path);
+            }
+        }
+        return;
+    }
     if let Ok(json) = serde_json::to_string_pretty(&report) {
         let _ = write_atomic_0600(&path, json.as_bytes());
     }
@@ -2894,5 +2904,30 @@ test('second', async ({ page }) => {
         let pat = build_test_title_grep_regex("Checkout (v2) > saves $10.00+").unwrap();
         assert_eq!(pat, r"^Checkout \(v2\)(?:\s+>\s+|\s+)saves \$10\.00\+$");
         assert!(build_test_title_grep_regex("visits [REDACTED]").is_none());
+    }
+
+    #[test]
+    fn save_heal_report_skips_write_when_empty_and_cleans_stale_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "pr-heal-empty-{}-{}",
+            std::process::id(),
+            ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let heal_path = dir.join(HEAL_FILENAME);
+
+        // Zero heals on fresh dir: must not create dir or empty heal file.
+        save_heal_report(&dir, &[]);
+        assert!(!heal_path.exists());
+        assert!(!dir.exists());
+
+        // Zero heals when a stale report exists: must remove stale file.
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&heal_path, r#"{"schema_version":1,"entries":[]}"#).unwrap();
+        assert!(heal_path.is_file());
+        save_heal_report(&dir, &[]);
+        assert!(!heal_path.exists());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

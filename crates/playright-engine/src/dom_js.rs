@@ -604,52 +604,45 @@ pub const FULL_PAGE_PRESCROLL_JS: &str = r#"(async () => {
   return { stops };
 })()"#;
 
+/// Version tag stamped on `globalThis.__prDomHelpers.v` inside the `"playright"` isolated world.
+pub const DOM_HELPERS_VERSION: u32 = 1;
+
 /// Single-pass interactive DOM/ShadowDOM/iframe extractor storing `window.__pr_last_nodes` for backendNodeId binding.
 pub fn build_extract_interactive_js(full_page: bool, max_badges: usize) -> String {
-    build_extract_interactive_js_inner(full_page, max_badges, false)
+    format!(
+        "({})({full_page}, {max_badges}, false)",
+        extract_interactive_fn_js()
+    )
 }
 
 /// Same as [`build_extract_interactive_js`], plus assigns per-document DOM node IDs in
 /// `window.__pr_el_ids` / `window.__pr_node_map` so engines without CDP `backendNodeId`
 /// (WebKit) still have real node identity and detect same-URL reloads.
 pub fn build_extract_interactive_with_node_ids_js(full_page: bool, max_badges: usize) -> String {
-    build_extract_interactive_js_inner(full_page, max_badges, true)
+    format!(
+        "({})({full_page}, {max_badges}, true)",
+        extract_interactive_fn_js()
+    )
 }
 
-fn build_extract_interactive_js_inner(
+/// Compact ~155-byte stub invoking pre-installed `globalThis.__prDomHelpers.extractInteractive(...)`
+/// in the `"playright"` isolated world, returning `LOCATOR_RUNTIME_SENTINEL` if the world needs
+/// bootstrap self-healing.
+pub fn build_extract_interactive_stub_js(
     full_page: bool,
     max_badges: usize,
     assign_js_node_ids: bool,
 ) -> String {
-    let bind_node_ids_js = if assign_js_node_ids {
-        r#"  const elIds = (window.__pr_el_ids = window.__pr_el_ids || new WeakMap());
-  const nodeMap = (window.__pr_node_map = window.__pr_node_map || new Map());
-  if (!window.__pr_node_base) {
-    window.__pr_node_base = (Math.floor(Math.random() * 8000000) + 1) * 1000000;
-    window.__pr_node_seq = 0;
-  }
-  if (nodeMap.size > 512) {
-    for (const [k, v] of nodeMap) {
-      const live = v && typeof v.deref === 'function' ? v.deref() : v;
-      if (!live || !live.isConnected) nodeMap.delete(k);
-    }
-  }
-  for (const item of capped) {
-    let id = elIds.get(item.el);
-    if (!id) {
-      id = window.__pr_node_base + (++window.__pr_node_seq);
-      elIds.set(item.el, id);
-    }
-    nodeMap.set(id, typeof WeakRef === 'function' ? new WeakRef(item.el) : item.el);
-    item.meta.backend_node_id = id;
-  }"#
-    } else {
-        ""
-    };
     format!(
-        r#"(() => {{
-  const FULL_PAGE = {full_page};
-  const MAX_BADGES = {max_badges};
+        "(() => {{ const h = globalThis.__prDomHelpers; return (!h || h.v !== {DOM_HELPERS_VERSION}) ? \"{}\" : h.extractInteractive({full_page}, {max_badges}, {assign_js_node_ids}); }})()",
+        crate::locator_js::LOCATOR_RUNTIME_SENTINEL,
+    )
+}
+
+fn extract_interactive_fn_js() -> &'static str {
+    static JS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        format!(
+            r#"function(FULL_PAGE, MAX_BADGES, ASSIGN_JS_NODE_IDS) {{
   const VW = window.innerWidth || 1280;
   const VH = window.innerHeight || 800;
   const __prIsSecret = {SECRET_FIELD_FN_JS};
@@ -1071,10 +1064,40 @@ fn build_extract_interactive_js_inner(
 
   const capped = items.slice(0, MAX_BADGES);
   window.__pr_last_nodes = capped.map(x => x.el);
-{bind_node_ids_js}
+  if (ASSIGN_JS_NODE_IDS) {{
+    const elIds = (window.__pr_el_ids = window.__pr_el_ids || new WeakMap());
+    const nodeMap = (window.__pr_node_map = window.__pr_node_map || new Map());
+    if (!window.__pr_node_base) {{
+      window.__pr_node_base = (Math.floor(Math.random() * 8000000) + 1) * 1000000;
+      window.__pr_node_seq = 0;
+    }}
+    if (nodeMap.size > 512) {{
+      for (const [k, v] of nodeMap) {{
+        const live = v && typeof v.deref === 'function' ? v.deref() : v;
+        if (!live || !live.isConnected) nodeMap.delete(k);
+      }}
+    }}
+    for (const item of capped) {{
+      let id = elIds.get(item.el);
+      if (!id) {{
+        id = window.__pr_node_base + (++window.__pr_node_seq);
+        elIds.set(item.el, id);
+      }}
+      nodeMap.set(id, typeof WeakRef === 'function' ? new WeakRef(item.el) : item.el);
+      item.meta.backend_node_id = id;
+    }}
+  }} else if (window.__pr_cdp_bnids) {{
+    const bnids = window.__pr_cdp_bnids;
+    for (const item of capped) {{
+      const cached = bnids.get(item.el);
+      if (typeof cached === 'number') item.meta.backend_node_id = cached;
+    }}
+  }}
   return capped.map(x => x.meta);
-}})()"#
-    )
+}}"#
+        )
+    });
+    JS.as_str()
 }
 
 pub fn build_resolve_selector_js(
@@ -1086,13 +1109,34 @@ pub fn build_resolve_selector_js(
     let role_json = serde_json::to_string(&role_name.map(|(r, _)| r)).unwrap_or("null".into());
     let name_json = serde_json::to_string(&role_name.map(|(_, n)| n)).unwrap_or("null".into());
     let text_json = serde_json::to_string(&text_query).unwrap_or("null".into());
-
     format!(
-        r#"(() => {{
-  const css = {css_json};
-  const role = {role_json};
-  const accName = {name_json};
-  const textQuery = {text_json};
+        "({})({css_json}, {role_json}, {name_json}, {text_json})",
+        resolve_selector_fn_js()
+    )
+}
+
+/// Compact ~160-byte stub invoking pre-installed `globalThis.__prDomHelpers.resolveSelector(...)`
+/// in the `"playright"` isolated world, returning `LOCATOR_RUNTIME_SENTINEL` if the world needs
+/// bootstrap self-healing.
+pub fn build_resolve_selector_stub_js(
+    fallback_css: Option<&str>,
+    role_name: Option<(&str, &str)>,
+    text_query: Option<&str>,
+) -> String {
+    let css_json = serde_json::to_string(&fallback_css).unwrap_or("null".into());
+    let role_json = serde_json::to_string(&role_name.map(|(r, _)| r)).unwrap_or("null".into());
+    let name_json = serde_json::to_string(&role_name.map(|(_, n)| n)).unwrap_or("null".into());
+    let text_json = serde_json::to_string(&text_query).unwrap_or("null".into());
+    format!(
+        "(() => {{ const h = globalThis.__prDomHelpers; return (!h || h.v !== {DOM_HELPERS_VERSION}) ? \"{}\" : h.resolveSelector({css_json}, {role_json}, {name_json}, {text_json}); }})()",
+        crate::locator_js::LOCATOR_RUNTIME_SENTINEL,
+    )
+}
+
+fn resolve_selector_fn_js() -> &'static str {
+    static JS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        format!(
+            r#"function(css, role, accName, textQuery) {{
   window.__prAmbiguousTarget = 0;
 
   function allElements(root = document.body) {{
@@ -1628,8 +1672,46 @@ pub fn build_resolve_selector_js(
   }}
 
   return null;
-}})()"#
-    )
+}}"#
+        )
+    });
+    JS.as_str()
+}
+
+/// Compact ~175-byte `Runtime.callFunctionOn` stub invoking pre-installed
+/// `globalThis.__prDomHelpers.checkActionability` on `this` in the `"playright"` isolated world.
+pub const CHECK_ACTIONABILITY_STUB_FN_JS: &str = r#"async function(force, lenient, skipFrameWait) {
+  const h = globalThis.__prDomHelpers;
+  return (!h || h.v !== 1) ? "__PR_NEEDS_RUNTIME__" : await h.checkActionability.call(this, force, lenient, skipFrameWait);
+}"#;
+
+/// Idempotent `"playright"`-world installer for `globalThis.__prDomHelpers` (`extractInteractive`,
+/// `resolveSelector`, `checkActionability`). Pre-installed once per isolated world so repeated
+/// `snap` and actionability calls transmit compact ~155-byte stubs instead of 18-25 KB of JS.
+pub fn dom_helpers_install_js() -> &'static str {
+    static JS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        format!(
+            r#"(() => {{
+  if (globalThis.__prDomHelpers && globalThis.__prDomHelpers.v === {DOM_HELPERS_VERSION}) return true;
+  Object.defineProperty(globalThis, '__prDomHelpers', {{
+    value: Object.freeze({{
+      v: {DOM_HELPERS_VERSION},
+      extractInteractive: {extract},
+      resolveSelector: {resolve},
+      checkActionability: {action},
+    }}),
+    configurable: true,
+    enumerable: false,
+    writable: false,
+  }});
+  return true;
+}})()"#,
+            extract = extract_interactive_fn_js(),
+            resolve = resolve_selector_fn_js(),
+            action = CHECK_ACTIONABILITY_FN_JS,
+        )
+    });
+    JS.as_str()
 }
 
 /// Evaluates actionability (connected, scrolled into view, 2-frame stable, enabled, hit-test verified) on `this` element.
@@ -3014,6 +3096,65 @@ console.log('ok');
             .arg(&harness)
             .output()
             .expect("node must be available to run dom_js bootstrap test");
+        assert!(
+            output.status.success(),
+            "node harness failed: stdout={}, stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "ok");
+    }
+
+    #[test]
+    fn dom_helper_stubs_are_compact_and_install_cleanly() {
+        let extract_full = build_extract_interactive_js(false, 80);
+        let extract_stub = build_extract_interactive_stub_js(false, 80, false);
+        assert!(extract_full.len() > 12_000, "full extract JS expected >12KB");
+        assert!(extract_stub.len() < 260, "extract stub should be <260B, got {}", extract_stub.len());
+        assert!(extract_stub.contains(crate::locator_js::LOCATOR_RUNTIME_SENTINEL));
+
+        let resolve_full = build_resolve_selector_js(Some("#btn"), Some(("button", "Save")), None);
+        let resolve_stub = build_resolve_selector_stub_js(Some("#btn"), Some(("button", "Save")), None);
+        assert!(resolve_full.len() > 12_000, "full resolve JS expected >12KB");
+        assert!(resolve_stub.len() < 280, "resolve stub should be <280B, got {}", resolve_stub.len());
+        assert!(resolve_stub.contains(crate::locator_js::LOCATOR_RUNTIME_SENTINEL));
+
+        assert!(CHECK_ACTIONABILITY_FN_JS.len() > 4_000);
+        assert!(CHECK_ACTIONABILITY_STUB_FN_JS.len() < 240);
+        assert!(CHECK_ACTIONABILITY_STUB_FN_JS.contains(crate::locator_js::LOCATOR_RUNTIME_SENTINEL));
+
+        let install = dom_helpers_install_js();
+        assert!(install.contains("globalThis.__prDomHelpers"));
+        assert!(install.contains("extractInteractive"));
+        assert!(install.contains("resolveSelector"));
+        assert!(install.contains("checkActionability"));
+
+        // Verify in Node that stub returns sentinel before install and executes after install.
+        let harness = format!(
+            r#"
+globalThis.window = globalThis;
+const before = {resolve_stub};
+if (before !== {sentinel}) {{
+  console.error('Expected sentinel before install, got:', before);
+  process.exit(1);
+}}
+const installed = {install};
+if (installed !== true || !globalThis.__prDomHelpers || globalThis.__prDomHelpers.v !== {ver}) {{
+  console.error('Install failed');
+  process.exit(1);
+}}
+// Idempotent second install
+if ({install} !== true) process.exit(1);
+console.log('ok');
+"#,
+            sentinel = serde_json::to_string(crate::locator_js::LOCATOR_RUNTIME_SENTINEL).unwrap(),
+            ver = DOM_HELPERS_VERSION,
+        );
+        let output = Command::new("node")
+            .arg("-e")
+            .arg(&harness)
+            .output()
+            .expect("node must be available to test dom_helpers_install_js");
         assert!(
             output.status.success(),
             "node harness failed: stdout={}, stderr={}",

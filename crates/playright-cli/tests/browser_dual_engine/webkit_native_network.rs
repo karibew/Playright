@@ -155,7 +155,7 @@ fn start_server() -> (String, Arc<Mutex<ServerLog>>) {
 }
 
 fn new_env(name: &str, base: &str) -> RunnerEnv {
-    RunnerEnv::with_config(
+    RunnerEnv::with_shared_config(
         "pr-wknet",
         name,
         &format!(

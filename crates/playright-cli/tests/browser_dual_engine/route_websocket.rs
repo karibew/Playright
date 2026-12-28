@@ -278,7 +278,7 @@ fn start_http_and_ws_server() -> (String, String) {
 }
 
 fn new_env(name: &str, base: &str) -> RunnerEnv {
-    RunnerEnv::with_engines("pr-ws-route", name, Some(base))
+    RunnerEnv::with_shared_engines("pr-ws-route", name, Some(base))
 }
 
 #[test]

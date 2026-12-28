@@ -4,7 +4,10 @@ use std::io::Write;
 use std::os::unix::fs::symlink;
 use std::path::PathBuf;
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+static GC_DIR_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 use playright_daemon::config::{PlayRightConfig, RuntimePaths};
 use playright_daemon::retention::{self, Kind};
@@ -13,11 +16,12 @@ use serde_json::Value;
 struct TestDir(PathBuf);
 impl TestDir {
     fn new() -> Self {
+        let seq = GC_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
         let id = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir = PathBuf::from(format!("/tmp/pr-gc-{}-{id:x}", std::process::id()));
+        let dir = PathBuf::from(format!("/tmp/pr-gc-{}-{seq}-{id:x}", std::process::id()));
         fs::create_dir(&dir).unwrap();
         let env = Self(dir);
         env.paths().ensure_dirs().unwrap();

@@ -32,7 +32,7 @@ fn start_server() -> String {
 }
 
 fn new_env(name: &str) -> RunnerEnv {
-    RunnerEnv::with_engines("pr-scriptnav", name, None).with_max_hot_tabs("4")
+    RunnerEnv::with_shared_engines("pr-scriptnav", name, None)
 }
 
 /// Each action must return well before its timeout (navigation 15 s, action 5 s): the page is

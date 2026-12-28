@@ -48,7 +48,7 @@ fn start_server() -> String {
 }
 
 fn new_env(name: &str, base: &str) -> RunnerEnv {
-    RunnerEnv::with_config(
+    RunnerEnv::with_shared_config(
         "pr-shot",
         name,
         &format!(

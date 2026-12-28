@@ -1,0 +1,1413 @@
+use super::*;
+
+fn state() -> Arc<Mutex<PageTelemetryState>> {
+    let mut st = PageTelemetryState::new();
+    st.browser_context_id = "ctx".to_string();
+    Arc::new(Mutex::new(st))
+}
+
+fn hdr(v: &str) -> BTreeMap<String, String> {
+    BTreeMap::from([("x".to_string(), v.to_string())])
+}
+
+fn track(st: &mut PageTelemetryState, id: &str, frame: &str, loader: &str) {
+    st.in_flight.insert(
+        id.to_string(),
+        TrackedRequest {
+            method: "GET".into(),
+            url: format!("http://x/{id}"),
+            resource_type: "Fetch".into(),
+            failed_status: None,
+            request_headers: BTreeMap::new(),
+            post_data: None,
+            has_post_data: false,
+            frame_id: frame.into(),
+            loader_id: loader.into(),
+            rewritten_url: None,
+        },
+    );
+}
+
+#[test]
+fn a_continue_to_another_url_is_kept_for_its_request_only() {
+    let mut st = PageTelemetryState::new();
+    let mut rx = st.events_tx.subscribe();
+    track(&mut st, "N1", "MAIN", "L1");
+    track(&mut st, "N2", "MAIN", "L1");
+    st.intercept_network_ids.insert("I1".into(), "N1".into());
+    st.intercept_network_ids.insert("I2".into(), "N2".into());
+
+    st.settle_intercept("I1", Some("http://x/rewritten"));
+    st.settle_intercept("I2", None);
+
+    assert_eq!(st.in_flight["N1"].rewritten_url.as_deref(), Some("http://x/rewritten"));
+    assert_eq!(st.in_flight["N2"].rewritten_url, None);
+    assert!(st.intercept_network_ids.is_empty(), "a settled intercept is forgotten");
+    match rx.try_recv() {
+        Ok(EngineRawEvent::Telemetry(TelemetryEventKind::RequestStarted { url, .. })) => {
+            assert_eq!(url, "http://x/rewritten");
+        }
+        other => panic!("expected RequestStarted for rewritten URL, got {other:?}"),
+    }
+    assert!(
+        rx.try_recv().is_err(),
+        "unchanged settle_intercept must not emit a duplicate RequestStarted"
+    );
+}
+
+#[test]
+fn a_rewrite_settled_before_chrome_reports_the_request_waits_for_it() {
+    let mut st = PageTelemetryState::new();
+    st.intercept_network_ids.insert("I3".into(), "N3".into());
+
+    st.settle_intercept("I3", Some("http://x/later"));
+
+    assert!(st.in_flight.is_empty());
+    assert_eq!(st.take_early_rewrite("N3", false).as_deref(), Some("http://x/later"));
+    assert!(st.early_rewrites.is_empty());
+
+    // Reported first as a redirect hop: the rewrite is dropped, not applied.
+    st.intercept_network_ids.insert("I4".into(), "N4".into());
+    st.settle_intercept("I4", Some("http://x/other"));
+    assert_eq!(st.take_early_rewrite("N4", true), None);
+    assert!(st.early_rewrites.is_empty());
+}
+
+fn in_flight_ids(st: &PageTelemetryState) -> Vec<String> {
+    let mut ids: Vec<String> = st.in_flight.keys().cloned().collect();
+    ids.sort();
+    ids
+}
+
+#[test]
+fn main_frame_navigation_forgets_the_old_document_and_its_iframes() {
+    let mut st = PageTelemetryState::new();
+    track(&mut st, "old-main", "MAIN", "L1");
+    track(&mut st, "old-iframe", "CHILD", "C1");
+    track(&mut st, "new-main", "MAIN", "L2");
+    track(&mut st, "no-loader", "MAIN", "");
+    track(&mut st, "worker", "", "");
+    st.pending_error_bodies
+        .insert("old-main".into(), ("GET".into(), "http://x/old-main".into(), 500, NetworkDetail::default()));
+    let mut rx = st.events_tx.subscribe();
+
+    st.forget_requests_of_gone_documents("MAIN", Some("L2"), true);
+
+    assert_eq!(in_flight_ids(&st), ["new-main", "no-loader", "worker"]);
+    // The 5xx still waiting for its body is reported once, without it.
+    match rx.try_recv() {
+        Ok(EngineRawEvent::Telemetry(TelemetryEventKind::HttpFailure { url, body_preview, .. })) => {
+            assert_eq!(url, "http://x/old-main");
+            assert!(body_preview.is_none());
+        }
+        other => panic!("expected one HttpFailure, got {other:?}"),
+    }
+    assert!(rx.try_recv().is_err());
+}
+
+#[test]
+fn iframe_navigation_and_removal_touch_that_frame_only() {
+    let mut st = PageTelemetryState::new();
+    track(&mut st, "main", "MAIN", "L1");
+    track(&mut st, "child-old", "CHILD", "C1");
+    track(&mut st, "child-new", "CHILD", "C2");
+    track(&mut st, "other", "OTHER", "O1");
+
+    st.forget_requests_of_gone_documents("CHILD", Some("C2"), false);
+    assert_eq!(in_flight_ids(&st), ["child-new", "main", "other"]);
+
+    st.forget_requests_of_gone_documents("OTHER", None, false);
+    assert_eq!(in_flight_ids(&st), ["child-new", "main"]);
+}
+
+#[tokio::test]
+async fn early_headers_evict_the_oldest_arrival() {
+    let mut st = PageTelemetryState::new();
+    for i in 0..EARLY_HEADERS_MAX + 5 {
+        st.stash_early_headers(format!("r{i}"), hdr("v"));
+    }
+    assert_eq!(st.early_request_headers.len(), EARLY_HEADERS_MAX);
+    for i in 0..5 {
+        assert!(!st.early_request_headers.contains_key(&format!("r{i}")), "r{i} should be evicted");
+    }
+    assert!(st.early_request_headers.contains_key("r5"));
+    assert!(st.early_request_headers.contains_key(&format!("r{}", EARLY_HEADERS_MAX + 4)));
+    // A second set for a known request merges instead of evicting.
+    st.stash_early_headers("r5".to_string(), BTreeMap::from([("y".to_string(), "w".to_string())]));
+    assert_eq!(st.early_request_headers.len(), EARLY_HEADERS_MAX);
+    assert_eq!(st.early_request_headers["r5"].len(), 2);
+}
+
+#[tokio::test]
+async fn download_events_wait_for_their_frame_and_keep_the_terminal_progress() {
+    let page = state();
+    let mut rx = page.lock().await.events_tx.subscribe();
+    let dispatchers: TelemetryMap = Arc::new(RwLock::new(HashMap::new()));
+    dispatchers.write().await.insert("sess".to_string(), page.clone());
+    let mut owners: DownloadOwners = HashMap::new();
+    let mut queue = VecDeque::new();
+    let begin = json!({ "frameId": "F1", "guid": "g1", "url": "http://x/f", "suggestedFilename": "f.csv" });
+    let done = json!({ "guid": "g1", "state": "completed" });
+    // Neither the begin nor the (terminal) progress has an owner yet: both are held.
+    for (is_begin, params) in [(true, &begin), (false, &done)] {
+        if !route_download_event(&dispatchers, &mut owners, is_begin, params).await {
+            queue.push_back((std::time::Instant::now(), is_begin, params.clone()));
+        }
+    }
+    assert_eq!(queue.len(), 2);
+    retry_unrouted_downloads(&dispatchers, &mut owners, &mut queue).await;
+    assert_eq!(queue.len(), 2, "still no page owns frame F1");
+    // The page registers its frame: the next retry delivers both, in order.
+    page.lock().await.frames.insert("F1".to_string());
+    retry_unrouted_downloads(&dispatchers, &mut owners, &mut queue).await;
+    assert!(queue.is_empty());
+    let mut states = Vec::new();
+    while let Ok(EngineRawEvent::Telemetry(TelemetryEventKind::Download { state, path, .. })) = rx.try_recv() {
+        states.push((state, path.is_some()));
+    }
+    assert_eq!(states, vec![("started".to_string(), false), ("completed".to_string(), true)]);
+}
+
+#[test]
+fn mac_user_agent_without_a_version_never_gets_a_non_mac_host_version() {
+    let got = derive_platform_version("Mozilla/5.0 (Macintosh)", "macOS", Some("6.8.0"));
+    assert_eq!(got, if cfg!(target_os = "macos") { "6.8.0" } else { "" });
+}
+
+#[test]
+fn linux_user_agent_never_gets_a_non_linux_host_version() {
+    let linux_ua = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36";
+    let got = derive_platform_version(linux_ua, "Linux", Some("26.2.0"));
+    assert_eq!(got, if cfg!(target_os = "linux") { "26.2.0" } else { "" });
+}
+
+#[test]
+fn derive_ua_metadata_populates_vendor_brand_and_platform_version() {
+    let mac_chrome = derive_ua_metadata(
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/143.0.7499.41 Safari/537.36",
+        "Chrome/143.0.7499.41",
+        Some(Path::new("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")),
+        Some("15.4.1"),
+    )
+    .expect("derived metadata");
+    let brands: Vec<&str> = mac_chrome["brands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|b| b["brand"].as_str())
+        .collect();
+    assert!(brands.contains(&"Chromium"), "brands={brands:?}");
+    assert!(brands.contains(&"Google Chrome"), "brands={brands:?}");
+    assert_eq!(
+        mac_chrome["fullVersionList"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|b| b["brand"] == "Google Chrome")
+            .and_then(|b| b["version"].as_str()),
+        Some("143.0.7499.41")
+    );
+    assert_eq!(mac_chrome["platform"], "macOS");
+    let expected_mac_ver = if cfg!(target_os = "macos") {
+        "15.4.1"
+    } else {
+        "10.15.7"
+    };
+    assert_eq!(mac_chrome["platformVersion"], expected_mac_ver);
+
+    // Google Chrome in `--headless=new` reports `HeadlessChrome/...` in Browser.getVersion
+    // and navigator.userAgent, yet keeps `"Google Chrome"` in `userAgentData.brands`.
+    let mac_headless_chrome = derive_ua_metadata(
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/143.0.7499.41 Safari/537.36",
+        "HeadlessChrome/143.0.7499.41",
+        Some(Path::new("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")),
+        Some("15.4.1"),
+    )
+    .expect("mac headless chrome metadata");
+    assert!(mac_headless_chrome["brands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|b| b["brand"] == "Google Chrome"));
+
+    let headless_linux = derive_ua_metadata(
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/146.0.7680.153 Safari/537.36",
+        "HeadlessChrome/146.0.7680.153",
+        Some(Path::new("/opt/playright/browsers/chromium-146/chrome-headless-shell")),
+        Some("6.8.0"),
+    )
+    .expect("headless metadata");
+    let hl_brands: Vec<&str> = headless_linux["brands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|b| b["brand"].as_str())
+        .collect();
+    assert!(hl_brands.contains(&"Chromium"));
+    assert!(hl_brands.contains(&"HeadlessChrome"), "brands={hl_brands:?}");
+    assert_eq!(headless_linux["platform"], "Linux");
+    // Only a Linux host knows a Linux version; any other host's version is never borrowed.
+    assert_eq!(
+        headless_linux["platformVersion"],
+        if cfg!(target_os = "linux") { "6.8.0" } else { "" }
+    );
+
+    let unbranded = derive_ua_metadata(
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36",
+        "Chrome/140.0.0.0",
+        Some(Path::new("/usr/bin/chromium")),
+        Some("6.5.12"),
+    )
+    .expect("unbranded metadata");
+    let ub_brands: Vec<&str> = unbranded["brands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|b| b["brand"].as_str())
+        .collect();
+    assert_eq!(ub_brands, vec!["Chromium", "Not.A/Brand"]);
+
+    let win = derive_ua_metadata(
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/142.0.1.2 Safari/537.36 Edg/142.0.1.2",
+        "Chrome/142.0.1.2",
+        None,
+        None,
+    )
+    .expect("windows edge metadata");
+    assert_eq!(win["platform"], "Windows");
+    assert_eq!(win["platformVersion"], "10.0.0");
+    assert!(win["brands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|b| b["brand"] == "Microsoft Edge" && b["version"] == "142"));
+
+    let opt_chrome = derive_ua_metadata(
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/146.0.0.0 Safari/537.36",
+        "HeadlessChrome/146.0.0.0",
+        Some(Path::new("/opt/google/chrome/chrome")),
+        Some("6.8.0"),
+    )
+    .expect("opt google chrome metadata");
+    assert!(opt_chrome["brands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|b| b["brand"] == "Google Chrome"));
+
+    let cft = derive_ua_metadata(
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/146.0.0.0 Safari/537.36",
+        "Chrome/146.0.0.0",
+        Some(Path::new("/Applications/Google Chrome for Testing.app/Contents/MacOS/Google Chrome for Testing")),
+        Some("15.4.1"),
+    )
+    .expect("chrome for testing metadata");
+    assert!(cft["brands"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|b| b["brand"] == "Google Chrome for Testing"));
+}
+
+#[test]
+fn print_to_pdf_defaults_match_playwright() {
+    let params = build_print_to_pdf_params(&playright_protocol::PdfOpts::default())
+        .expect("default pdf params");
+    assert_eq!(params["landscape"], false);
+    assert_eq!(params["displayHeaderFooter"], false);
+    assert_eq!(params["printBackground"], false);
+    assert_eq!(params["scale"], 1.0);
+    assert_eq!(params["paperWidth"], 8.5);
+    assert_eq!(params["paperHeight"], 11.0);
+    assert_eq!(params["marginTop"], 0.0);
+    assert_eq!(params["marginBottom"], 0.0);
+    assert_eq!(params["marginLeft"], 0.0);
+    assert_eq!(params["marginRight"], 0.0);
+    assert_eq!(params["pageRanges"], "");
+    assert_eq!(params["headerTemplate"], "");
+    assert_eq!(params["footerTemplate"], "");
+    assert_eq!(params["preferCSSPageSize"], false);
+    assert_eq!(params["generateDocumentOutline"], false);
+    assert_eq!(params["generateTaggedPDF"], false);
+    assert_eq!(params["transferMode"], "ReturnAsBase64");
+}
+
+#[test]
+fn print_to_pdf_formats_units_and_validation() {
+    // Case-insensitive paper format takes priority over width/height.
+    let a4 = build_print_to_pdf_params(&playright_protocol::PdfOpts {
+        format: Some("a4".to_string()),
+        width: Some("200px".to_string()),
+        height: Some("300px".to_string()),
+        landscape: Some(true),
+        print_background: Some(true),
+        scale: Some(0.5),
+        margin: Some(playright_protocol::PdfMargin {
+            top: Some("1in".to_string()),
+            right: Some("2.54cm".to_string()),
+            bottom: Some("25.4mm".to_string()),
+            left: Some("96px".to_string()),
+        }),
+        page_ranges: Some("1-2".to_string()),
+        display_header_footer: Some(true),
+        header_template: Some("<span>H</span>".to_string()),
+        footer_template: Some("<span>F</span>".to_string()),
+        prefer_css_page_size: Some(true),
+        outline: Some(true),
+        tagged: Some(true),
+    })
+    .expect("a4 params");
+    assert_eq!(a4["paperWidth"], 8.27);
+    assert_eq!(a4["paperHeight"], 11.7);
+    assert_eq!(a4["landscape"], true);
+    assert_eq!(a4["printBackground"], true);
+    assert_eq!(a4["scale"], 0.5);
+    assert!((a4["marginTop"].as_f64().unwrap() - 1.0).abs() < 1e-9);
+    assert!((a4["marginRight"].as_f64().unwrap() - 1.0).abs() < 1e-9);
+    assert!((a4["marginBottom"].as_f64().unwrap() - 1.0).abs() < 1e-9);
+    assert!((a4["marginLeft"].as_f64().unwrap() - 1.0).abs() < 1e-9);
+    assert_eq!(a4["pageRanges"], "1-2");
+    assert_eq!(a4["displayHeaderFooter"], true);
+    assert_eq!(a4["headerTemplate"], "<span>H</span>");
+    assert_eq!(a4["footerTemplate"], "<span>F</span>");
+    assert_eq!(a4["preferCSSPageSize"], true);
+    assert_eq!(a4["generateDocumentOutline"], true);
+    assert_eq!(a4["generateTaggedPDF"], true);
+
+    // Custom width/height with unitless CSS px and inches.
+    let custom = build_print_to_pdf_params(&playright_protocol::PdfOpts {
+        width: Some("480".to_string()),
+        height: Some("6in".to_string()),
+        ..Default::default()
+    })
+    .expect("custom dimensions");
+    assert!((custom["paperWidth"].as_f64().unwrap() - 5.0).abs() < 1e-9);
+    assert!((custom["paperHeight"].as_f64().unwrap() - 6.0).abs() < 1e-9);
+
+    // Unknown format rejected with InvalidRequest.
+    let err = build_print_to_pdf_params(&playright_protocol::PdfOpts {
+        format: Some("B5".to_string()),
+        ..Default::default()
+    })
+    .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::InvalidRequest);
+
+    // Out-of-range scale rejected with InvalidRequest.
+    for bad_scale in [0.05, 2.5, f64::NAN] {
+        let err = build_print_to_pdf_params(&playright_protocol::PdfOpts {
+            scale: Some(bad_scale),
+            ..Default::default()
+        })
+        .unwrap_err();
+        assert_eq!(err.code(), ErrorCode::InvalidRequest);
+    }
+
+    // Invalid unit rejected with InvalidRequest.
+    let err = build_print_to_pdf_params(&playright_protocol::PdfOpts {
+        width: Some("10em".to_string()),
+        ..Default::default()
+    })
+    .unwrap_err();
+    assert_eq!(err.code(), ErrorCode::InvalidRequest);
+}
+
+#[test]
+fn media_emulation_merges_and_resets_contrast() {
+    let mut state = MediaEmulation::default();
+    assert_eq!(state.cdp_params(), json!({ "media": "", "features": [] }));
+
+    state.apply(None, Some("dark"), None, None, Some("more"));
+    assert_eq!(
+        state.cdp_params(),
+        json!({
+            "media": "",
+            "features": [
+                { "name": "prefers-color-scheme", "value": "dark" },
+                { "name": "prefers-contrast", "value": "more" }
+            ]
+        })
+    );
+
+    // Omitting contrast preserves it while updating another dimension.
+    state.apply(Some("print"), None, Some("reduce"), None, None);
+    assert_eq!(
+        state.cdp_params(),
+        json!({
+            "media": "print",
+            "features": [
+                { "name": "prefers-color-scheme", "value": "dark" },
+                { "name": "prefers-reduced-motion", "value": "reduce" },
+                { "name": "prefers-contrast", "value": "more" }
+            ]
+        })
+    );
+
+    // Changing contrast to no-preference updates only prefers-contrast.
+    state.apply(None, None, None, None, Some("no-preference"));
+    assert_eq!(
+        state.cdp_params(),
+        json!({
+            "media": "print",
+            "features": [
+                { "name": "prefers-color-scheme", "value": "dark" },
+                { "name": "prefers-reduced-motion", "value": "reduce" },
+                { "name": "prefers-contrast", "value": "no-preference" }
+            ]
+        })
+    );
+
+    // Resetting contrast via "null" removes prefers-contrast while keeping the rest.
+    state.apply(None, None, None, None, Some("null"));
+    assert_eq!(
+        state.cdp_params(),
+        json!({
+            "media": "print",
+            "features": [
+                { "name": "prefers-color-scheme", "value": "dark" },
+                { "name": "prefers-reduced-motion", "value": "reduce" }
+            ]
+        })
+    );
+}
+
+#[test]
+fn http_credentials_helpers_handle_origins_and_always_headers() {
+    assert!(origins_match("http://localhost:8080", "http://localhost:8080/api"));
+    assert!(origins_match("HTTP://EXAMPLE.COM:80", "http://example.com"));
+    assert!(!origins_match("http://localhost:8080", "http://localhost:8081"));
+    assert!(!origins_match("https://example.com", "http://example.com"));
+
+    let always_all = HttpCredentialsSpec {
+        username: "alice".to_string(),
+        password: "s3cr3t".to_string(),
+        origin: None,
+        send: Some("always".to_string()),
+    };
+    let merged = merge_always_auth_headers(&BTreeMap::new(), Some(&always_all));
+    assert_eq!(
+        merged.get("Authorization").map(String::as_str),
+        Some("Basic YWxpY2U6czNjcjN0")
+    );
+
+    // Explicit Authorization header is not overwritten.
+    let mut custom = BTreeMap::new();
+    custom.insert("authorization".to_string(), "Bearer tok".to_string());
+    let merged_custom = merge_always_auth_headers(&custom, Some(&always_all));
+    assert_eq!(merged_custom.len(), 1);
+    assert_eq!(merged_custom.get("authorization").map(String::as_str), Some("Bearer tok"));
+
+    // Origin-scoped send: always uses Fetch pattern rather than global extra headers.
+    let always_scoped = HttpCredentialsSpec {
+        username: "alice".to_string(),
+        password: "s3cr3t".to_string(),
+        origin: Some("http://127.0.0.1:9000".to_string()),
+        send: Some("always".to_string()),
+    };
+    assert!(merge_always_auth_headers(&BTreeMap::new(), Some(&always_scoped)).is_empty());
+    assert_eq!(
+        fetch_enable_params_for_auth(&always_scoped),
+        json!({
+            "handleAuthRequests": true,
+            "patterns": [{ "urlPattern": "http://127.0.0.1:9000*", "requestStage": "Request" }],
+        })
+    );
+
+    let always_unnormalized = HttpCredentialsSpec {
+        username: "alice".to_string(),
+        password: "s3cr3t".to_string(),
+        origin: Some("HTTP://EXAMPLE.COM:80/".to_string()),
+        send: Some("always".to_string()),
+    };
+    assert_eq!(
+        fetch_enable_params_for_auth(&always_unnormalized),
+        json!({
+            "handleAuthRequests": true,
+            "patterns": [{ "urlPattern": "http://example.com*", "requestStage": "Request" }],
+        })
+    );
+}
+
+#[test]
+fn cdp_console_preview_and_location_extraction() {
+    use crate::isolated_world::parse_cdp_preview_value;
+    let obj_preview = json!({
+        "type": "object",
+        "description": "Object",
+        "overflow": false,
+        "properties": [
+            { "name": "a", "type": "number", "value": "42" },
+            { "name": "b", "type": "string", "value": "hello" },
+            { "name": "c", "type": "boolean", "value": "true" },
+            { "name": "d", "type": "object", "subtype": "null", "value": "null" }
+        ]
+    });
+    assert_eq!(
+        parse_cdp_preview_value(&obj_preview),
+        Some(json!({ "a": 42, "b": "hello", "c": true, "d": null }))
+    );
+
+    let arr_preview = json!({
+        "type": "object",
+        "subtype": "array",
+        "overflow": false,
+        "properties": [
+            { "name": "0", "type": "number", "value": "1" },
+            { "name": "1", "type": "string", "value": "two" }
+        ]
+    });
+    assert_eq!(
+        parse_cdp_preview_value(&arr_preview),
+        Some(json!([1, "two"]))
+    );
+
+    let overflow_preview = json!({
+        "type": "object",
+        "overflow": true,
+        "properties": [{ "name": "a", "type": "number", "value": "1" }]
+    });
+    assert_eq!(parse_cdp_preview_value(&overflow_preview), None);
+
+    let params = json!({
+        "stackTrace": {
+            "callFrames": [
+                {
+                    "functionName": "logIt",
+                    "url": "http://127.0.0.1:8080/script.js",
+                    "lineNumber": 9,
+                    "columnNumber": 14
+                }
+            ]
+        }
+    });
+    assert_eq!(
+        extract_cdp_console_location(&params),
+        Some(ConsoleLocation {
+            url: "http://127.0.0.1:8080/script.js".to_string(),
+            line_number: 9,
+            column_number: 14,
+        })
+    );
+    assert_eq!(extract_cdp_console_location(&json!({})), None);
+}
+
+fn make_test_page(
+    conn: &Arc<CdpConnection>,
+    target_id: &str,
+    cdp_session_id: &str,
+    telemetry: Arc<Mutex<PageTelemetryState>>,
+) -> ChromiumPage {
+    let events_tx = {
+        let g = telemetry.try_lock().expect("uncontended test telemetry");
+        g.events_tx.clone()
+    };
+    ChromiumPage {
+        conn: Arc::clone(conn),
+        target_id: target_id.to_string(),
+        cdp_session_id: cdp_session_id.to_string(),
+        telemetry,
+        events_tx,
+        viewport: Arc::new(Mutex::new(ViewportConfig {
+            width: 1280,
+            height: 800,
+            device_scale_factor: 1.0,
+        })),
+        headless: true,
+        binary_path: Arc::from(Path::new("/usr/bin/chromium")),
+        mouse: std::sync::Mutex::new(MouseState::default()),
+        browser_context_id: "bctx-1".to_string(),
+        raw_sessions: Mutex::new(HashMap::new()),
+        is_mobile: false,
+        user_agent: None,
+        http_credentials: None,
+        javascript_enabled: true,
+        screencast_task: Mutex::new(None),
+        handles: Mutex::new(CdpHandleRegistry::default()),
+    }
+}
+
+#[tokio::test]
+async fn focus_emulation_is_enabled_per_session_without_per_action_bring_to_front() {
+    let (conn, mut cmd_rx, msg_tx) = CdpConnection::spawn_mock_for_test();
+    type CommandLog = Arc<std::sync::Mutex<Vec<(Option<String>, String)>>>;
+    let seen_commands: CommandLog = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen_clone = Arc::clone(&seen_commands);
+
+    // 1x1 transparent PNG in base64 for `Page.captureScreenshot`.
+    const TINY_PNG_B64: &str =
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+
+    tokio::spawn(async move {
+        while let Some(cmd) = cmd_rx.recv().await {
+            let id = cmd["id"].as_u64().unwrap();
+            let sid = cmd["sessionId"].as_str().map(ToString::to_string);
+            let method = cmd["method"].as_str().unwrap_or_default().to_string();
+            seen_clone
+                .lock()
+                .unwrap()
+                .push((sid.clone(), method.clone()));
+            let result = match method.as_str() {
+                "Page.createIsolatedWorld" => json!({ "executionContextId": 99 }),
+                "Page.captureScreenshot" => json!({ "data": TINY_PNG_B64 }),
+                "DOM.resolveNode" => json!({ "object": { "objectId": "obj-node-1" } }),
+                "Runtime.callFunctionOn" => {
+                    let decl = cmd["params"]["functionDeclaration"].as_str().unwrap_or("");
+                    if decl.contains("isConnected") {
+                        json!({ "result": { "type": "boolean", "value": true } })
+                    } else {
+                        json!({
+                            "result": {
+                                "type": "object",
+                                "value": { "status": "ready", "x": 10.0, "y": 20.0 }
+                            }
+                        })
+                    }
+                }
+                _ => json!({}),
+            };
+            let _ = msg_tx.send(json!({ "id": id, "sessionId": sid, "result": result }));
+        }
+    });
+
+    prime_target_activity(&conn, "tab-a").await;
+    prime_target_activity(&conn, "tab-b").await;
+
+    let mut st_a = PageTelemetryState::new();
+    st_a.init_main_frame("target-a".into(), "tab-a".into());
+    let mut st_b = PageTelemetryState::new();
+    st_b.init_main_frame("target-b".into(), "tab-b".into());
+    let page_a = make_test_page(&conn, "target-a", "tab-a", Arc::new(Mutex::new(st_a)));
+    let page_b = make_test_page(&conn, "target-b", "tab-b", Arc::new(Mutex::new(st_b)));
+
+    // Interleave pointer, touch, wheel, actionability, screenshot, and lifecycle wakeups across both tabs.
+    page_a
+        .check_actionability(Some(42), None, None, None, false, 500)
+        .await
+        .unwrap();
+    page_b
+        .mouse_click(12.0, 24.0, MouseButton::Left, 1)
+        .await
+        .unwrap();
+    page_a.mouse_down(MouseButton::Left, 1).await.unwrap();
+    page_a.mouse_up(MouseButton::Left, 1).await.unwrap();
+    page_b.mouse_wheel(0.0, 120.0).await.unwrap();
+    page_a.touchscreen_tap(15.0, 30.0).await.unwrap();
+    page_b.capture_trace_jpeg(60).await.unwrap();
+    page_a
+        .capture_frame(CaptureOptions {
+            full_page: false,
+            omit_background: false,
+        })
+        .await
+        .unwrap();
+    page_b
+        .set_lifecycle_state(LifecycleState::Active)
+        .await
+        .unwrap();
+
+    {
+        let log = seen_commands.lock().unwrap();
+        assert!(
+            log.iter().any(|(s, m)| s.as_deref() == Some("tab-a")
+                && m == "Emulation.setFocusEmulationEnabled"),
+            "tab-a must receive Emulation.setFocusEmulationEnabled"
+        );
+        assert!(
+            log.iter().any(|(s, m)| s.as_deref() == Some("tab-b")
+                && m == "Emulation.setFocusEmulationEnabled"),
+            "tab-b must receive Emulation.setFocusEmulationEnabled"
+        );
+        assert!(
+            !log.iter().any(|(_, m)| m == "Page.bringToFront"),
+            "actions/screenshots must NEVER send Page.bringToFront in shared headless sessions: {log:?}"
+        );
+    }
+
+    // Explicit `page.bringToFront()` still dispatches `Page.bringToFront` on that session.
+    page_b.bring_to_front().await.unwrap();
+    {
+        let log = seen_commands.lock().unwrap();
+        let fronts: Vec<_> = log
+            .iter()
+            .filter(|(_, m)| m == "Page.bringToFront")
+            .collect();
+        assert_eq!(fronts.len(), 1);
+        assert_eq!(fronts[0].0.as_deref(), Some("tab-b"));
+    }
+}
+
+#[tokio::test]
+async fn oopif_attach_initializes_domains_and_routes_dialogs_and_intercepts_to_originating_session() {
+    let (conn, mut cmd_rx, msg_tx) = CdpConnection::spawn_mock_for_test();
+    let wire_log: Arc<std::sync::Mutex<Vec<Value>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let wire_clone = Arc::clone(&wire_log);
+    let msg_tx_responder = msg_tx.clone();
+
+    tokio::spawn(async move {
+        while let Some(cmd) = cmd_rx.recv().await {
+            let id = cmd["id"].as_u64().unwrap();
+            let sid = cmd["sessionId"].as_str().map(ToString::to_string);
+            wire_clone.lock().unwrap().push(cmd);
+            let _ = msg_tx_responder.send(json!({
+                "id": id,
+                "sessionId": sid,
+                "result": { "identifier": "script-1" }
+            }));
+        }
+    });
+
+    let dispatchers: TelemetryMap = Arc::new(RwLock::new(HashMap::new()));
+    let download_notify = Arc::new(Notify::new());
+    let shutting_down = Arc::new(AtomicBool::new(false));
+
+    let ctx_scripts = Arc::new(Mutex::new(vec!["window.__ctx_init = 1;".to_string()]));
+    let ctx_headers = Arc::new(Mutex::new(BTreeMap::from([(
+        "x-tenant".to_string(),
+        "acme".to_string(),
+    )])));
+    let ctx_offline = Arc::new(AtomicBool::new(true));
+
+    let mut st = PageTelemetryState::new();
+    st.init_main_frame("main-frame".into(), "main-sid".into());
+    st.context_init_scripts = Some(ctx_scripts);
+    st.page_init_scripts = vec!["window.__page_init = 2;".to_string()];
+    st.context_extra_headers = Some(ctx_headers);
+    st.context_offline = Some(ctx_offline);
+    st.user_agent = Some("PlayRightTestUA/1.0".to_string());
+    let telemetry = Arc::new(Mutex::new(st));
+    dispatchers
+        .write()
+        .await
+        .insert("main-sid".to_string(), Arc::clone(&telemetry));
+
+    let main_rx = conn.subscribe_session("main-sid");
+    spawn_cdp_session_event_router(
+        "main-sid".to_string(),
+        main_rx,
+        Arc::clone(&conn),
+        Arc::clone(&telemetry),
+        dispatchers.clone(),
+        Arc::clone(&download_notify),
+        Arc::clone(&shutting_down),
+    );
+
+    let page = make_test_page(&conn, "main-frame", "main-sid", Arc::clone(&telemetry));
+    page.set_fetch_patterns(vec!["*://*/api/*".to_string()])
+        .await
+        .unwrap();
+    page.set_dialog_interception(true).await.unwrap();
+
+    // 1. Attach an OOPIF (`type: "iframe"`, `waitingForDebugger: true`).
+    msg_tx
+        .send(json!({
+            "sessionId": "main-sid",
+            "method": "Target.attachedToTarget",
+            "params": {
+                "sessionId": "oopif-sid",
+                "targetInfo": {
+                    "type": "iframe",
+                    "targetId": "frame-oopif",
+                    "url": "https://sub.example.test/widget"
+                },
+                "waitingForDebugger": true
+            }
+        }))
+        .unwrap();
+
+    // Wait until `Runtime.runIfWaitingForDebugger` arrives on `oopif-sid`.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let done = wire_log.lock().unwrap().iter().any(|c| {
+            c["sessionId"].as_str() == Some("oopif-sid")
+                && c["method"].as_str() == Some("Runtime.runIfWaitingForDebugger")
+        });
+        if done {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for OOPIF initialization"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    {
+        let log = wire_log.lock().unwrap();
+        let oopif_cmds: Vec<&Value> = log
+            .iter()
+            .filter(|c| c["sessionId"].as_str() == Some("oopif-sid"))
+            .collect();
+        let methods: Vec<&str> = oopif_cmds
+            .iter()
+            .filter_map(|c| c["method"].as_str())
+            .collect();
+        let resume_pos = methods
+            .iter()
+            .position(|&m| m == "Runtime.runIfWaitingForDebugger")
+            .expect("runIfWaitingForDebugger sent");
+        for required in [
+            "Page.enable",
+            "Runtime.enable",
+            "Network.enable",
+            "DOM.enable",
+            "Emulation.setFocusEmulationEnabled",
+            "Page.addScriptToEvaluateOnNewDocument",
+            "Network.setExtraHTTPHeaders",
+            "Network.emulateNetworkConditions",
+            "Emulation.setUserAgentOverride",
+            "Fetch.enable",
+        ] {
+            let pos = methods
+                .iter()
+                .position(|&m| m == required)
+                .unwrap_or_else(|| panic!("missing {required} on OOPIF: {methods:?}"));
+            assert!(
+                pos < resume_pos,
+                "{required} (pos {pos}) must execute BEFORE Runtime.runIfWaitingForDebugger (pos {resume_pos})"
+            );
+        }
+        let new_doc_sources: Vec<&str> = oopif_cmds
+            .iter()
+            .filter(|c| c["method"].as_str() == Some("Page.addScriptToEvaluateOnNewDocument"))
+            .filter_map(|c| c["params"]["source"].as_str())
+            .collect();
+        assert!(new_doc_sources.iter().any(|s| s.contains("__ctx_init")));
+        assert!(new_doc_sources.iter().any(|s| s.contains("__page_init")));
+    }
+
+    // 2. Emit `Fetch.requestPaused` on BOTH `oopif-sid` and `main-sid` and verify resolutions
+    //    target their exact originating `cdp_session_id`.
+    msg_tx
+        .send(json!({
+            "sessionId": "oopif-sid",
+            "method": "Fetch.requestPaused",
+            "params": {
+                "requestId": "fetch-oopif-1",
+                "networkId": "net-oopif-1",
+                "resourceType": "Fetch",
+                "request": { "url": "https://sub.example.test/api/data", "method": "GET", "headers": {} }
+            }
+        }))
+        .unwrap();
+    msg_tx
+        .send(json!({
+            "sessionId": "main-sid",
+            "method": "Fetch.requestPaused",
+            "params": {
+                "requestId": "fetch-main-1",
+                "networkId": "net-main-1",
+                "resourceType": "Fetch",
+                "request": { "url": "https://main.example.test/api/root", "method": "GET", "headers": {} }
+            }
+        }))
+        .unwrap();
+
+    let p1 = page.poll_route_intercept(1000).await.unwrap().expect("intercept 1");
+    let p2 = page.poll_route_intercept(1000).await.unwrap().expect("intercept 2");
+    for p in [p1, p2] {
+        if p.intercept_id == "fetch-oopif-1" {
+            assert_eq!(p.frame_origin.as_deref(), Some("https://sub.example.test"));
+            page.resolve_route_intercept(
+                &p.intercept_id,
+                RouteResolution::Fulfill {
+                    status: 200,
+                    headers: BTreeMap::new(),
+                    body_base64: None,
+                },
+            )
+            .await
+            .unwrap();
+        } else {
+            assert_eq!(p.intercept_id, "fetch-main-1");
+            page.resolve_route_intercept(
+                &p.intercept_id,
+                RouteResolution::Abort { error_reason: None },
+            )
+            .await
+            .unwrap();
+        }
+    }
+
+    // 3. Emit queued `Page.javascriptDialogOpening` across `oopif-sid` AND `main-sid` simultaneously.
+    msg_tx
+        .send(json!({
+            "sessionId": "oopif-sid",
+            "method": "Page.javascriptDialogOpening",
+            "params": { "type": "confirm", "message": "oopif-confirm" }
+        }))
+        .unwrap();
+    msg_tx
+        .send(json!({
+            "sessionId": "main-sid",
+            "method": "Page.javascriptDialogOpening",
+            "params": { "type": "prompt", "message": "main-prompt", "defaultPrompt": "d" }
+        }))
+        .unwrap();
+
+    let d1 = page.poll_dialog(1000).await.unwrap().expect("dialog 1");
+    let d2 = page.poll_dialog(1000).await.unwrap().expect("dialog 2");
+    for d in [d1, d2] {
+        if d.message == "oopif-confirm" {
+            page.resolve_dialog(&d.dialog_id, true, None).await.unwrap();
+        } else {
+            assert_eq!(d.message, "main-prompt");
+            page.resolve_dialog(&d.dialog_id, true, Some("ok"))
+                .await
+                .unwrap();
+        }
+    }
+
+    {
+        let log = wire_log.lock().unwrap();
+        let fulfill = log
+            .iter()
+            .find(|c| c["method"].as_str() == Some("Fetch.fulfillRequest"))
+            .expect("Fetch.fulfillRequest sent");
+        assert_eq!(fulfill["sessionId"].as_str(), Some("oopif-sid"));
+        assert_eq!(fulfill["params"]["requestId"].as_str(), Some("fetch-oopif-1"));
+
+        let abort = log
+            .iter()
+            .find(|c| c["method"].as_str() == Some("Fetch.failRequest"))
+            .expect("Fetch.failRequest sent");
+        assert_eq!(abort["sessionId"].as_str(), Some("main-sid"));
+        assert_eq!(abort["params"]["requestId"].as_str(), Some("fetch-main-1"));
+
+        let dlg_calls: Vec<&Value> = log
+            .iter()
+            .filter(|c| c["method"].as_str() == Some("Page.handleJavaScriptDialog"))
+            .collect();
+        assert_eq!(dlg_calls.len(), 2);
+        assert!(dlg_calls.iter().any(|c| {
+            c["sessionId"].as_str() == Some("oopif-sid")
+                && c["params"]["accept"].as_bool() == Some(true)
+                && c["params"].get("promptText").is_none()
+        }));
+        assert!(dlg_calls.iter().any(|c| {
+            c["sessionId"].as_str() == Some("main-sid")
+                && c["params"]["promptText"].as_str() == Some("ok")
+        }));
+    }
+}
+
+#[tokio::test]
+async fn notify_poller_never_misses_wakeups_under_concurrent_races() {
+    let telemetry = state();
+    const TOTAL: u64 = 300;
+
+    let prod_tel = Arc::clone(&telemetry);
+    let producer = tokio::spawn(async move {
+        for i in 1..=TOTAL {
+            if i % 3 == 0 {
+                tokio::task::yield_now().await;
+            }
+            let mut g = prod_tel.lock().await;
+            g.dialog_queue.push_back(InterceptedDialogPayload {
+                dialog_id: format!("dlg-{i}"),
+                dialog_type: "alert".to_string(),
+                message: i.to_string(),
+                default_value: None,
+            });
+            g.dialog_notify.notify_one();
+        }
+    });
+
+    let cons1_tel = Arc::clone(&telemetry);
+    let cons1 = tokio::spawn(async move {
+        let mut got = Vec::new();
+        while let Some(item) = poll_telemetry_queue(
+            &cons1_tel,
+            150,
+            |g| g.dialog_queue.pop_front(),
+            |g| Arc::clone(&g.dialog_notify),
+        )
+        .await
+        {
+            got.push(item.message.parse::<u64>().unwrap());
+        }
+        got
+    });
+
+    let cons2_tel = Arc::clone(&telemetry);
+    let cons2 = tokio::spawn(async move {
+        let mut got = Vec::new();
+        while let Some(item) = poll_telemetry_queue(
+            &cons2_tel,
+            150,
+            |g| g.dialog_queue.pop_front(),
+            |g| Arc::clone(&g.dialog_notify),
+        )
+        .await
+        {
+            got.push(item.message.parse::<u64>().unwrap());
+        }
+        got
+    });
+
+    producer.await.unwrap();
+    let mut all = cons1.await.unwrap();
+    all.extend(cons2.await.unwrap());
+    all.sort_unstable();
+    let expected: Vec<u64> = (1..=TOTAL).collect();
+    assert_eq!(all, expected);
+}
+
+#[tokio::test]
+async fn event_driven_load_wait_and_about_blank_popup_settle_promptly_without_busy_polling() {
+    let (conn, mut cmd_rx, msg_tx) = CdpConnection::spawn_mock_for_test();
+    let ready_state = Arc::new(std::sync::Mutex::new("loading".to_string()));
+    let popup_url = Arc::new(std::sync::Mutex::new("about:blank".to_string()));
+    let eval_count = Arc::new(AtomicUsize::new(0));
+
+    let rs_clone = Arc::clone(&ready_state);
+    let pop_url_clone = Arc::clone(&popup_url);
+    let eval_cnt_clone = Arc::clone(&eval_count);
+    let msg_tx_resp = msg_tx.clone();
+
+    tokio::spawn(async move {
+        while let Some(cmd) = cmd_rx.recv().await {
+            let id = cmd["id"].as_u64().unwrap();
+            let sid = cmd["sessionId"].as_str().map(ToString::to_string);
+            let method = cmd["method"].as_str().unwrap_or_default();
+            let result = match method {
+                "Runtime.evaluate" => {
+                    let expr = cmd["params"]["expression"].as_str().unwrap_or("");
+                    if expr == "document.readyState" {
+                        eval_cnt_clone.fetch_add(1, Ordering::Relaxed);
+                        let cur = rs_clone.lock().unwrap().clone();
+                        json!({ "result": { "type": "string", "value": cur } })
+                    } else {
+                        let u = pop_url_clone.lock().unwrap().clone();
+                        json!({ "result": { "type": "object", "value": { "u": u, "r": "complete" } } })
+                    }
+                }
+                "Target.getTargetInfo" => {
+                    let u = pop_url_clone.lock().unwrap().clone();
+                    json!({ "targetInfo": { "url": u } })
+                }
+                _ => json!({}),
+            };
+            let _ = msg_tx_resp.send(json!({ "id": id, "sessionId": sid, "result": result }));
+        }
+    });
+
+    let mut st = PageTelemetryState::new();
+    st.init_main_frame("main-t".into(), "main-s".into());
+    let page = make_test_page(&conn, "main-t", "main-s", Arc::new(Mutex::new(st)));
+
+    // 1. `wait_load_event` waits passively for `Page.domContentEventFired` instead of 4ms polling.
+    let rs_flip = Arc::clone(&ready_state);
+    let tx_flip = msg_tx.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        *rs_flip.lock().unwrap() = "interactive".to_string();
+        let _ = tx_flip.send(json!({
+            "sessionId": "main-s",
+            "method": "Page.domContentEventFired",
+            "params": { "timestamp": 1.0 }
+        }));
+    });
+    page.wait_load_event(2000).await.unwrap();
+    let evals = eval_count.load(Ordering::Relaxed);
+    assert!(
+        evals <= 3,
+        "expected event-driven readyState checks (<=3), got {evals} busy-poll evaluations"
+    );
+
+    // 2. True `window.open('about:blank')` settles after the ~60ms grace window (well under 1.2s).
+    let dispatchers: TelemetryMap = Arc::new(RwLock::new(HashMap::new()));
+    let mut pop_st = PageTelemetryState::new();
+    pop_st.init_main_frame("pop-t".into(), "pop-s".into());
+    let pop_tel = Arc::new(Mutex::new(pop_st));
+    let events_tx = pop_tel.lock().await.events_tx.clone();
+    let child_ctx = ChromiumContext {
+        conn: Arc::clone(&conn),
+        browser_context_id: "bctx-1".to_string(),
+        target_id: "pop-t".to_string(),
+        cdp_session_id: "pop-s".to_string(),
+        telemetry: pop_tel,
+        events_tx,
+        page_dispatchers: dispatchers,
+        download_retry_notify: Arc::new(Notify::new()),
+        shutting_down: Arc::new(AtomicBool::new(false)),
+        viewport: Arc::new(Mutex::new(ViewportConfig {
+            width: 1280,
+            height: 800,
+            device_scale_factor: 1.0,
+        })),
+        owns_browser_context: false,
+        init_scripts: Arc::new(Mutex::new(Vec::new())),
+        extra_headers: Arc::new(Mutex::new(BTreeMap::new())),
+        known_targets: Arc::new(Mutex::new(HashSet::new())),
+        context_sessions: Arc::new(Mutex::new(HashSet::new())),
+        origin_seeds: Arc::new(Mutex::new(HashMap::new())),
+        target_create_lock: Arc::new(Mutex::new(())),
+        headless: true,
+        binary_path: Arc::from(Path::new("/usr/bin/chromium")),
+        permissions: Arc::new(Mutex::new(BTreeMap::new())),
+        ignore_https_errors: false,
+        offline: Arc::new(AtomicBool::new(false)),
+        geolocation: Arc::new(Mutex::new(None)),
+        is_mobile: false,
+        has_touch: false,
+        user_agent: None,
+        http_credentials: None,
+        javascript_enabled: true,
+    };
+
+    let t0 = tokio::time::Instant::now();
+    child_ctx
+        .settle_popup_initial_navigation(
+            &child_ctx,
+            "about:blank",
+            t0 + Duration::from_secs(5),
+        )
+        .await;
+    assert!(
+        t0.elapsed() < Duration::from_millis(350),
+        "about:blank popup must not stall 1,200ms (took {:?})",
+        t0.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn release_object_group_batches_ref_cleanup_and_extract_interactive_pipelines_describe_node() {
+    let (conn, mut cmd_rx, msg_tx) = CdpConnection::spawn_mock_for_test();
+    let wire_log: Arc<std::sync::Mutex<Vec<Value>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let max_inflight_describe = Arc::new(AtomicUsize::new(0));
+    let wire_clone = Arc::clone(&wire_log);
+    let max_describe_clone = Arc::clone(&max_inflight_describe);
+
+    tokio::spawn(async move {
+        let mut next_oid = 1u64;
+        while let Some(cmd) = cmd_rx.recv().await {
+            // If this is the first `DOM.describeNode` in a batch, pause briefly and drain all
+            // pipelined `DOM.describeNode` commands already queued on the pipe before replying!
+            if cmd["method"].as_str() == Some("DOM.describeNode") {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+                let mut batch = vec![cmd];
+                while let Ok(more) = cmd_rx.try_recv() {
+                    batch.push(more);
+                }
+                let describe_in_batch = batch
+                    .iter()
+                    .filter(|c| c["method"].as_str() == Some("DOM.describeNode"))
+                    .count();
+                max_describe_clone.fetch_max(describe_in_batch, Ordering::Relaxed);
+                for item in batch {
+                    let id = item["id"].as_u64().unwrap();
+                    let sid = item["sessionId"].as_str().map(ToString::to_string);
+                    let bnid = id as i64 + 100;
+                    wire_clone.lock().unwrap().push(item);
+                    let _ = msg_tx.send(json!({
+                        "id": id,
+                        "sessionId": sid,
+                        "result": { "node": { "backendNodeId": bnid } }
+                    }));
+                }
+                continue;
+            }
+
+            let id = cmd["id"].as_u64().unwrap();
+            let sid = cmd["sessionId"].as_str().map(ToString::to_string);
+            let method = cmd["method"].as_str().unwrap_or_default().to_string();
+            let return_by_val = cmd["params"]["returnByValue"].as_bool().unwrap_or(false);
+            let expr = cmd["params"]["expression"].as_str().unwrap_or("").to_string();
+            wire_clone.lock().unwrap().push(cmd);
+
+            let result = match method.as_str() {
+                "Page.createIsolatedWorld" => json!({ "executionContextId": 99 }),
+                "Runtime.evaluate" if !return_by_val => {
+                    let oid = format!("oid-{next_oid}");
+                    next_oid += 1;
+                    json!({ "result": { "type": "object", "subtype": "node", "description": "div", "objectId": oid } })
+                }
+                "Runtime.evaluate" => {
+                    if expr.contains("__pr_last_nodes") || expr.contains("extract") || expr.contains("maxBadges") || expr.len() > 64 {
+                        let elems: Vec<Value> = (0..10)
+                            .map(|i| {
+                                json!({
+                                    "role": "button",
+                                    "name": format!("Btn {i}"),
+                                    "value": null,
+                                    "placeholder": null,
+                                    "disabled": false,
+                                    "checked": null,
+                                    "x": 0.0,
+                                    "y": 0.0,
+                                    "width": 50.0,
+                                    "height": 20.0,
+                                    "fallback_css": format!("#b{i}"),
+                                    "backend_node_id": null
+                                })
+                            })
+                            .collect();
+                        json!({ "result": { "type": "object", "value": elems } })
+                    } else {
+                        json!({ "result": { "type": "undefined" } })
+                    }
+                }
+                "Runtime.callFunctionOn" if !return_by_val => {
+                    let oid = format!("oid-{next_oid}");
+                    next_oid += 1;
+                    json!({ "result": { "type": "object", "objectId": oid } })
+                }
+                "Runtime.getProperties" => {
+                    let props: Vec<Value> = (0..10)
+                        .map(|i| {
+                            json!({
+                                "name": i.to_string(),
+                                "enumerable": true,
+                                "value": { "type": "object", "subtype": "node", "objectId": format!("el-{i}") }
+                            })
+                        })
+                        .collect();
+                    json!({ "result": props })
+                }
+                _ => json!({}),
+            };
+            let _ = msg_tx.send(json!({ "id": id, "sessionId": sid, "result": result }));
+        }
+    });
+
+    let mut st = PageTelemetryState::new();
+    st.init_main_frame("main-t".into(), "main-s".into());
+    st.oopif_sessions
+        .insert("oopif-s".to_string(), "frame-sub".to_string());
+    st.frame_tree.insert(
+        "frame-sub".to_string(),
+        TrackedFrame {
+            frame_id: "frame-sub".to_string(),
+            parent_frame_id: Some("main-t".to_string()),
+            name: String::new(),
+            url: "https://sub.test/".to_string(),
+            cdp_session_id: "oopif-s".to_string(),
+            execution_context_id: Some(7),
+            loader_id: None,
+            attached_emitted: true,
+            order: 1,
+        },
+    );
+    let page = make_test_page(&conn, "main-t", "main-s", Arc::new(Mutex::new(st)));
+
+    // Allocate 20 handles on `main-s` and 10 handles on `oopif-s`.
+    let mut first_hid = String::new();
+    for i in 0..20 {
+        let v = page
+            .eval_handle("document.body", &[], false, false, None, Some(2000))
+            .await
+            .unwrap();
+        if i == 0 {
+            first_hid = v["handle_id"].as_str().unwrap().to_string();
+        }
+    }
+    page.call_on_handle(&first_hid, "function() { return this; }", &[], false, false, Some(2000))
+        .await
+        .unwrap();
+    for _ in 0..10 {
+        page.eval_handle("document.body", &[], false, false, Some("frame-sub"), Some(2000))
+            .await
+            .unwrap();
+    }
+
+    wire_log.lock().unwrap().clear();
+    page.release_all_handles().await;
+
+    {
+        let log = wire_log.lock().unwrap();
+        let individual_releases = log
+            .iter()
+            .filter(|c| c["method"].as_str() == Some("Runtime.releaseObject"))
+            .count();
+        assert_eq!(
+            individual_releases, 0,
+            "release_all_handles must not emit serial Runtime.releaseObject calls"
+        );
+        let group_releases: Vec<(&str, &str)> = log
+            .iter()
+            .filter(|c| c["method"].as_str() == Some("Runtime.releaseObjectGroup"))
+            .map(|c| {
+                (
+                    c["sessionId"].as_str().unwrap_or(""),
+                    c["params"]["objectGroup"].as_str().unwrap_or(""),
+                )
+            })
+            .collect();
+        assert_eq!(group_releases.len(), 2, "expected 1 releaseObjectGroup per session");
+        assert!(group_releases.contains(&("main-s", PLAYRIGHT_REFS_OBJECT_GROUP)));
+        assert!(group_releases.contains(&("oopif-s", PLAYRIGHT_REFS_OBJECT_GROUP)));
+    }
+
+    // Now verify `extract_interactive` pipelines all 10 `DOM.describeNode` calls in one burst
+    // and cleans up with 1 `Runtime.releaseObjectGroup` call.
+    wire_log.lock().unwrap().clear();
+    let extracted = page.extract_interactive(false, 20).await.unwrap();
+    assert_eq!(extracted.len(), 10);
+    assert!(extracted.iter().all(|e| e.backend_node_id.is_some()));
+    assert!(
+        max_inflight_describe.load(Ordering::Relaxed) >= 5,
+        "expected pipelined DOM.describeNode burst, max concurrent seen = {}",
+        max_inflight_describe.load(Ordering::Relaxed)
+    );
+    {
+        let log = wire_log.lock().unwrap();
+        assert_eq!(
+            log.iter()
+                .filter(|c| c["method"].as_str() == Some("Runtime.releaseObject"))
+                .count(),
+            0
+        );
+        let interactive_groups: Vec<&str> = log
+            .iter()
+            .filter(|c| c["method"].as_str() == Some("Runtime.releaseObjectGroup"))
+            .filter_map(|c| c["params"]["objectGroup"].as_str())
+            .collect();
+        assert_eq!(interactive_groups, vec![PLAYRIGHT_INTERACTIVE_OBJECT_GROUP]);
+    }
+
+    // Verify cached backend_node_id fast-path emits 0 CDP calls in `bind_last_nodes_backend_ids`.
+    wire_log.lock().unwrap().clear();
+    let mut already_bound = extracted;
+    crate::isolated_world::bind_last_nodes_backend_ids(
+        &conn,
+        &page.telemetry,
+        &page.cdp_session_id,
+        &page.target_id,
+        PLAYRIGHT_INTERACTIVE_OBJECT_GROUP,
+        &mut already_bound,
+    )
+    .await;
+    assert_eq!(
+        wire_log.lock().unwrap().len(),
+        0,
+        "cached backend_node_id elements must skip all DOM.describeNode CDP calls"
+    );
+}
+
+#[test]
+fn chain_has_enter_frame_detects_direct_and_nested_steps() {
+    let plain = LocatorChain {
+        steps: vec![LocatorStep::Css { selector: "#btn".into() }],
+    };
+    assert!(!chain_has_enter_frame(&plain));
+
+    let direct = LocatorChain {
+        steps: vec![
+            LocatorStep::Css { selector: "iframe".into() },
+            LocatorStep::EnterFrame,
+            LocatorStep::Css { selector: "button".into() },
+        ],
+    };
+    assert!(chain_has_enter_frame(&direct));
+
+    let nested = LocatorChain {
+        steps: vec![LocatorStep::Filter {
+            has_text: None,
+            has_not_text: None,
+            has: Some(Box::new(direct)),
+            has_not: None,
+        }],
+    };
+    assert!(chain_has_enter_frame(&nested));
+}

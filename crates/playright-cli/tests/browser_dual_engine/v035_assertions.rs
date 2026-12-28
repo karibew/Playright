@@ -33,7 +33,7 @@ fn new_env(name: &str) -> RunnerEnv {
         .iter()
         .map(|p| format!("    {{ name: '{p}', use: {{ engine: '{p}' }} }},\n"))
         .collect();
-    RunnerEnv::with_config(
+    RunnerEnv::with_shared_config(
         "pr-v035",
         name,
         &format!(
@@ -43,7 +43,6 @@ fn new_env(name: &str) -> RunnerEnv {
              projects: [\n{projects}  ],\n}});\n"
         ),
     )
-    .with_max_hot_tabs("4")
 }
 
 /// Shared helpers for the specs: `fails(p)` returns the failure message of an assertion, or

@@ -245,6 +245,112 @@ pub fn annotate_and_encode_png_frame(
     })
 }
 
+fn validate_rgba_slice(pixels: &[u8], width: u32, height: u32) -> Result<(), VisionError> {
+    if width == 0 || height == 0 {
+        return Err(VisionError::InvalidRawBuffer {
+            width,
+            height,
+            len: pixels.len(),
+        });
+    }
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4));
+    if expected != Some(pixels.len()) {
+        return Err(VisionError::InvalidRawBuffer {
+            width,
+            height,
+            len: pixels.len(),
+        });
+    }
+    Ok(())
+}
+
+/// Zero-copy entrypoint for borrowed `RGBA8` slices (e.g. locked POSIX SHM slots).
+/// Encodes directly from `pixels` with zero copies when `draw_som == false`, and performs a
+/// single copy into a mutable `RgbaImage` when `draw_som == true`.
+pub fn annotate_and_encode_webp_rgba_slice(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    css_w: u32,
+    css_h: u32,
+    elements: &[InteractiveElementRaw],
+    draw_som: bool,
+) -> Result<AnnotatedFrame, VisionError> {
+    validate_rgba_slice(pixels, width, height)?;
+    if !draw_som {
+        let webp_bytes = encode_rgba_slice_lossless_webp(pixels, width, height)?;
+        return Ok(AnnotatedFrame {
+            webp_bytes,
+            width,
+            height,
+        });
+    }
+    let img = rgba_image(pixels.to_vec(), width, height)?;
+    annotate_rgba_and_encode_webp(img, css_w, css_h, elements, true)
+}
+
+/// Zero-copy dual WebP entrypoint for borrowed `RGBA8` slices (e.g. locked POSIX SHM slots).
+/// Encodes the raw WebP directly from `pixels` in parallel with a single-copy SoM-annotated
+/// encode, saving a full 8-16 MB Retina pixel buffer allocation and copy.
+pub fn annotate_and_encode_dual_webp_rgba_slice(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    css_w: u32,
+    css_h: u32,
+    elements: &[InteractiveElementRaw],
+) -> Result<(AnnotatedFrame, AnnotatedFrame), VisionError> {
+    validate_rgba_slice(pixels, width, height)?;
+    let (raw, annotated) = std::thread::scope(|scope| {
+        let raw = scope.spawn(|| encode_rgba_slice_lossless_webp(pixels, width, height));
+        let annotated = rgba_image(pixels.to_vec(), width, height)
+            .and_then(|marked| annotate_rgba_and_encode_webp(marked, css_w, css_h, elements, true));
+        (
+            raw.join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+            annotated,
+        )
+    });
+    let raw = AnnotatedFrame {
+        webp_bytes: raw?,
+        width,
+        height,
+    };
+    Ok((raw, annotated?))
+}
+
+/// Zero-copy PNG entrypoint for borrowed `RGBA8` slices (e.g. locked POSIX SHM slots).
+/// Encodes directly from `pixels` with zero copies when `draw_som == false`.
+pub fn annotate_and_encode_png_rgba_slice(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    css_w: u32,
+    css_h: u32,
+    elements: &[InteractiveElementRaw],
+    draw_som: bool,
+) -> Result<EncodedScreenshot, VisionError> {
+    validate_rgba_slice(pixels, width, height)?;
+    if !draw_som {
+        let bytes = encode_rgba_to_png(width, height, pixels)?;
+        return Ok(EncodedScreenshot {
+            bytes,
+            width,
+            height,
+        });
+    }
+    let mut img = rgba_image(pixels.to_vec(), width, height)?;
+    draw_som_overlays(&mut img, css_w, css_h, elements);
+    let bytes = encode_rgba_to_png(width, height, img.as_raw())?;
+    Ok(EncodedScreenshot {
+        bytes,
+        width,
+        height,
+    })
+}
+
 /// Decodes the capture once and encodes it twice: untouched pixels, and with Set-of-Mark
 /// overlays. Returns `(raw, annotated)` without a second decode or browser capture. The two
 /// lossless encodes are most of a snap's time: they run side by side.
@@ -1660,5 +1766,49 @@ mod enclosing_rect_tests {
 
         let raw_png = annotate_and_encode_png_frame(&frame, &[], false).unwrap();
         assert_eq!(raw_png.bytes, png_bytes);
+    }
+
+    #[test]
+    fn borrowed_rgba_slice_encoders_produce_valid_webp_dual_and_png() {
+        let (w, h) = (16, 12);
+        let rgba = [40, 80, 120, 255].repeat((w * h) as usize);
+        let elements = vec![InteractiveElementRaw {
+            role: "button".to_string(),
+            name: "Save".to_string(),
+            value: None,
+            placeholder: None,
+            disabled: false,
+            checked: None,
+            x: 2.0,
+            y: 2.0,
+            width: 8.0,
+            height: 6.0,
+            fallback_css: "#save".to_string(),
+            backend_node_id: None,
+        }];
+
+        let raw_webp = annotate_and_encode_webp_rgba_slice(&rgba, w, h, w, h, &elements, false).unwrap();
+        assert_eq!((raw_webp.width, raw_webp.height), (w, h));
+        assert!(raw_webp.webp_bytes.starts_with(b"RIFF"));
+
+        let som_webp = annotate_and_encode_webp_rgba_slice(&rgba, w, h, w, h, &elements, true).unwrap();
+        assert_eq!((som_webp.width, som_webp.height), (w, h));
+        assert_ne!(raw_webp.webp_bytes, som_webp.webp_bytes);
+
+        let (dual_raw, dual_som) =
+            annotate_and_encode_dual_webp_rgba_slice(&rgba, w, h, w, h, &elements).unwrap();
+        assert_eq!(dual_raw.webp_bytes, raw_webp.webp_bytes);
+        assert_eq!(dual_som.webp_bytes, som_webp.webp_bytes);
+
+        let raw_png = annotate_and_encode_png_rgba_slice(&rgba, w, h, w, h, &elements, false).unwrap();
+        assert!(raw_png.bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+        let som_png = annotate_and_encode_png_rgba_slice(&rgba, w, h, w, h, &elements, true).unwrap();
+        assert!(som_png.bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert_ne!(raw_png.bytes, som_png.bytes);
+
+        // Invalid dimensions / slice length rejected.
+        assert!(annotate_and_encode_webp_rgba_slice(&rgba[..4], w, h, w, h, &[], false).is_err());
+        assert!(annotate_and_encode_dual_webp_rgba_slice(&rgba, 0, h, 0, h, &[]).is_err());
+        assert!(annotate_and_encode_png_rgba_slice(&rgba[..4], w, h, w, h, &[], false).is_err());
     }
 }

@@ -46,7 +46,7 @@ fn start_server() -> String {
 }
 
 fn new_env(name: &str, base: &str) -> RunnerEnv {
-    RunnerEnv::with_engines("pr-console", name, Some(base)).with_max_hot_tabs("4")
+    RunnerEnv::with_shared_engines("pr-console", name, Some(base))
 }
 
 const CONSOLE_ARGS_LOCATION_SPEC: &str = r#"

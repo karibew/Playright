@@ -1,0 +1,674 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>PlayRight — UI Mode</title>
+<style>
+  :root {
+    --bg: #060911;
+    --panel: #0b1120;
+    --panel2: #0f172a;
+    --border: #1e293b;
+    --text: #f8fafc;
+    --muted: #94a3b8;
+    --emerald: #10b981;
+    --blue: #3b82f6;
+    --amber: #f59e0b;
+    --red: #ef4444;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font-family: ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif;
+    min-height: 100vh;
+    display: flex;
+    flex-direction: column;
+  }
+  code, pre, .mono { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; }
+  header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 12px 18px;
+    border-bottom: 1px solid var(--border);
+    background: var(--panel);
+  }
+  .brand { display: flex; align-items: center; gap: 10px; font-weight: 800; font-size: 16px; }
+  .dot { width: 9px; height: 9px; border-radius: 99px; background: var(--emerald); }
+  .dot.running { background: var(--amber); box-shadow: 0 0 10px var(--amber); }
+  .actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+  button, input {
+    font: inherit;
+    color: var(--text);
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 6px 11px;
+    font-size: 13px;
+  }
+  button { cursor: pointer; background: var(--panel2); font-weight: 600; }
+  button:hover:not(:disabled) { border-color: var(--emerald); }
+  button:disabled { opacity: 0.45; cursor: not-allowed; }
+  button.primary { background: #064e3b; border-color: var(--emerald); color: #ecfdf5; }
+  button.accent { background: #1e3a8a; border-color: var(--blue); color: #dbeafe; }
+  button.danger { background: #450a0a; border-color: var(--red); color: #fecaca; }
+  .layout {
+    flex: 1;
+    display: grid;
+    grid-template-columns: 360px 1fr;
+    min-height: 0;
+  }
+  @media (max-width: 900px) { .layout { grid-template-columns: 1fr; } }
+  .sidebar {
+    border-right: 1px solid var(--border);
+    background: var(--panel);
+    display: flex;
+    flex-direction: column;
+    min-height: 0;
+  }
+  .filter-bar { padding: 10px 12px; border-bottom: 1px solid var(--border); display: flex; gap: 8px; }
+  .filter-bar input { flex: 1; min-width: 0; }
+  .stats-bar {
+    padding: 8px 12px;
+    border-bottom: 1px solid var(--border);
+    font-size: 12px;
+    color: var(--muted);
+    display: flex;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .test-list { flex: 1; overflow: auto; padding: 8px; }
+  .file-group { margin-bottom: 10px; }
+  .file-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 6px 8px;
+    border-radius: 6px;
+    background: var(--panel2);
+    font-size: 12px;
+    font-weight: 700;
+    color: #cbd5e1;
+  }
+  .test-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 6px 8px 6px 14px;
+    border-radius: 6px;
+    font-size: 12.5px;
+    cursor: pointer;
+    margin-top: 2px;
+  }
+  .test-row:hover { background: rgba(59,130,246,0.12); }
+  .test-row.selected { background: rgba(16,185,129,0.16); border: 1px solid rgba(16,185,129,0.35); }
+  .test-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .badge {
+    font-size: 10.5px;
+    font-weight: 700;
+    padding: 2px 6px;
+    border-radius: 999px;
+    text-transform: uppercase;
+  }
+  .st-passed { background: rgba(16,185,129,0.18); color: #34d399; }
+  .st-failed { background: rgba(239,68,68,0.18); color: #f87171; }
+  .st-skipped { background: rgba(148,163,184,0.18); color: #cbd5e1; }
+  .st-running { background: rgba(245,158,11,0.18); color: #fbbf24; }
+  .st-idle { background: rgba(30,41,59,0.7); color: #94a3b8; }
+  .detail {
+    padding: 18px 20px;
+    overflow: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 14px 16px;
+  }
+  .card h3 { margin: 0 0 10px; font-size: 13px; text-transform: uppercase; letter-spacing: .05em; color: var(--emerald); }
+  pre {
+    margin: 0;
+    padding: 10px 12px;
+    border-radius: 8px;
+    background: #04070d;
+    border: 1px solid var(--border);
+    color: #e2e8f0;
+    font-size: 12px;
+    white-space: pre-wrap;
+    word-break: break-word;
+    max-height: 340px;
+    overflow: auto;
+  }
+  .steps-list {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    max-height: 220px;
+    overflow: auto;
+  }
+  .step-row {
+    font-size: 12px;
+    padding: 5px 8px;
+    border-radius: 6px;
+    background: #04070d;
+    border: 1px solid var(--border);
+    color: #cbd5e1;
+    display: flex;
+    justify-content: space-between;
+    gap: 10px;
+  }
+  .err-box { border-color: rgba(239,68,68,0.45); color: #fecaca; }
+  .meta { font-size: 12.5px; color: var(--muted); display: flex; flex-wrap: wrap; gap: 12px; }
+  .mini-btn { padding: 2px 7px; font-size: 11px; }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <span class="dot" id="run-dot"></span>
+    <span>Play<span style="color:var(--emerald)">Right</span></span>
+    <span class="mono" style="font-size:12px;color:var(--muted);font-weight:500">UI Mode</span>
+    <span class="mono" id="phase-pill" style="font-size:11.5px;color:var(--amber)"></span>
+  </div>
+  <div class="actions">
+    <label style="display:flex;align-items:center;gap:5px;font-size:12.5px;color:var(--muted)">
+      <input type="checkbox" id="opt-headed" /> Headed
+    </label>
+    <label style="display:flex;align-items:center;gap:5px;font-size:12.5px;color:var(--muted)" title="Only run specs impacted by changed files">
+      <input type="checkbox" id="opt-impacted" /> Impacted
+    </label>
+    <label style="display:flex;align-items:center;gap:5px;font-size:12.5px;color:var(--muted)" title="Auto-run impacted specs on file save">
+      <input type="checkbox" id="opt-watch" /> Watch
+    </label>
+    <button class="primary" id="btn-run-all">Run All</button>
+    <button class="accent" id="btn-run-impacted">Run Impacted</button>
+    <button class="danger" id="btn-stop" disabled>Stop</button>
+    <button id="btn-reload">Reload Tests</button>
+  </div>
+</header>
+<div class="layout">
+  <aside class="sidebar">
+    <div class="filter-bar">
+      <input id="filter-input" placeholder="Filter tests by title or file..." />
+    </div>
+    <div class="stats-bar" id="stats-bar">Loading tests...</div>
+    <div class="test-list" id="test-list"></div>
+  </aside>
+  <main class="detail">
+    <div class="card" id="selected-card">
+      <h3>Test Details</h3>
+      <div class="meta" id="selected-meta">Select a test on the left or click Run All.</div>
+      <div id="selected-body" style="margin-top:10px"></div>
+    </div>
+    <div class="card">
+      <h3>Live Steps &amp; Browser Activity</h3>
+      <div class="meta" id="steps-meta" style="margin-bottom:8px">Waiting for active test steps…</div>
+      <div class="steps-list mono" id="live-steps-list"></div>
+    </div>
+    <div class="card">
+      <h3>Run Output &amp; Artifacts</h3>
+      <div class="meta" id="artifacts-meta" style="margin-bottom:8px"></div>
+      <pre id="run-output">No run executed yet.</pre>
+    </div>
+  </main>
+</div>
+<script>
+const state = {
+  tests: [],
+  resultsByKey: new Map(),
+  liveDoneKeys: new Set(),
+  steps: [],
+  selectedKey: null,
+  running: false,
+  activePid: null,
+  activeTarget: null,
+  phase: null,
+  watchEnabled: false,
+  cwd: '',
+  canonCwd: '',
+  liveOutput: '',
+  liveStats: null,
+  lastRun: null,
+  htmlReportAvailable: false,
+};
+
+function relFile(file) {
+  if (!file) return '';
+  if (state.cwd && file.startsWith(state.cwd + '/')) {
+    return file.slice(state.cwd.length + 1);
+  }
+  if (state.canonCwd && file.startsWith(state.canonCwd + '/')) {
+    return file.slice(state.canonCwd.length + 1);
+  }
+  return file;
+}
+
+function testKey(t) {
+  const title = Array.isArray(t.titlePath) ? t.titlePath.join(' › ') : (t.title || '');
+  return (t.projectName || '') + '::' + relFile(t.file || '') + '::' + title;
+}
+
+async function fetchTests() {
+  const res = await fetch('/api/tests');
+  const data = await res.json();
+  if (!res.ok) {
+    document.getElementById('stats-bar').textContent = 'Error loading tests: ' + (data.error || res.status);
+    return;
+  }
+  state.cwd = data.cwd || '';
+  state.canonCwd = data.canonCwd || state.cwd;
+  state.tests = Array.isArray(data.tests) ? data.tests : [];
+  renderList();
+}
+
+function applyStatusPayload(data) {
+  state.running = Boolean(data.running);
+  state.activePid = data.activePid || null;
+  state.activeTarget = data.activeTarget || null;
+  state.phase = data.phase || null;
+  state.watchEnabled = Boolean(data.watchEnabled);
+  state.htmlReportAvailable = Boolean(data.htmlReportAvailable);
+  state.lastRun = data.lastRun || null;
+  if (data.cwd) state.cwd = data.cwd;
+  if (data.canonCwd) state.canonCwd = data.canonCwd;
+  document.getElementById('opt-watch').checked = state.watchEnabled;
+
+  if (state.running) {
+    state.liveStats = data.liveStats || state.liveStats;
+    if (typeof data.liveOutput === 'string') {
+      state.liveOutput = data.liveOutput;
+    }
+    if (Array.isArray(data.liveSteps)) {
+      state.steps = data.liveSteps;
+    }
+    if (Array.isArray(data.liveTests)) {
+      for (const r of data.liveTests) {
+        const k = testKey(r);
+        state.liveDoneKeys.add(k);
+        state.resultsByKey.set(k, r);
+      }
+    }
+  } else {
+    state.liveDoneKeys.clear();
+    if (state.lastRun) {
+      if (Array.isArray(state.lastRun.tests)) {
+        for (const r of state.lastRun.tests) {
+          state.resultsByKey.set(testKey(r), r);
+        }
+      }
+      if (Array.isArray(state.lastRun.steps) && state.lastRun.steps.length > 0) {
+        state.steps = state.lastRun.steps;
+      }
+    }
+  }
+  renderAll();
+}
+
+function renderAll() {
+  const dot = document.getElementById('run-dot');
+  dot.className = state.running ? 'dot running' : 'dot';
+  document.getElementById('btn-run-all').disabled = state.running;
+  document.getElementById('btn-run-impacted').disabled = state.running;
+  const stopBtn = document.getElementById('btn-stop');
+  stopBtn.disabled = !state.running;
+  stopBtn.textContent = (state.running && state.activePid) ? ('Stop (PID ' + state.activePid + ')') : 'Stop';
+
+  const phasePill = document.getElementById('phase-pill');
+  phasePill.textContent = state.running
+    ? ('[' + (state.phase || 'running') + ']')
+    : (state.watchEnabled ? '[watching]' : '');
+
+  const artMeta = document.getElementById('artifacts-meta');
+  const parts = [];
+  if (state.running && state.liveStats) {
+    parts.push('Live run: ' + (state.liveStats.completed || 0) + ' completed');
+    parts.push('passed: ' + (state.liveStats.passed || 0));
+    parts.push('failed: ' + (state.liveStats.failed || 0));
+    parts.push('skipped: ' + (state.liveStats.skipped || 0));
+  } else if (state.lastRun) {
+    const st = state.lastRun.stats || {};
+    parts.push('Last run #' + state.lastRun.runId + ' (' + (state.lastRun.durationMs || 0) + 'ms)');
+    if (state.lastRun.impacted) parts.push('impacted');
+    if (typeof st.passed === 'number') parts.push('passed: ' + st.passed);
+    if (typeof st.failed === 'number') parts.push('failed: ' + st.failed);
+    if (typeof st.skipped === 'number') parts.push('skipped: ' + st.skipped);
+  }
+  parts.push(state.htmlReportAvailable ? 'HTML report ready: run `playright show-report`' : 'Live stream: connected');
+  artMeta.textContent = parts.join(' • ');
+
+  document.getElementById('run-output').textContent = state.running
+    ? (state.liveOutput || 'Starting test runner…')
+    : ((state.lastRun && state.lastRun.output) ? state.lastRun.output : 'No run executed yet.');
+
+  renderSteps();
+  renderList();
+  renderDetail();
+}
+
+function renderSteps() {
+  const meta = document.getElementById('steps-meta');
+  const container = document.getElementById('live-steps-list');
+  container.textContent = '';
+
+  if (!state.steps || state.steps.length === 0) {
+    meta.textContent = state.running ? 'Waiting for worker browser activity…' : 'No step telemetry captured yet.';
+    return;
+  }
+  meta.textContent = state.steps.length + ' step event(s)';
+  const recent = state.steps.slice(-40);
+  for (const s of recent) {
+    const row = document.createElement('div');
+    row.className = 'step-row';
+    const left = document.createElement('span');
+    left.textContent = s.detail || ('[' + (s.phase || 'step') + '] ' + (s.url || ''));
+    const right = document.createElement('span');
+    right.style.color = 'var(--muted)';
+    right.textContent = '+' + (s.elapsedMs || 0) + 'ms';
+    row.appendChild(left);
+    row.appendChild(right);
+    container.appendChild(row);
+  }
+}
+
+async function fetchStatus() {
+  const res = await fetch('/api/status');
+  const data = await res.json();
+  applyStatusPayload(data);
+}
+
+async function triggerRun(payload) {
+  const headed = document.getElementById('opt-headed').checked;
+  const impactedToggle = document.getElementById('opt-impacted').checked;
+  const impacted = typeof payload.impacted === 'boolean'
+    ? payload.impacted
+    : (impactedToggle && !payload.target);
+  const res = await fetch('/api/run', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ ...payload, headed, impacted }),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    document.getElementById('run-output').textContent = 'Run error: ' + (err.error || res.status);
+    return;
+  }
+  await fetchStatus();
+}
+
+async function stopRun() {
+  await fetch('/api/stop', { method: 'POST' });
+  await fetchStatus();
+}
+
+async function toggleWatch(enabled) {
+  const res = await fetch('/api/watch', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ enabled }),
+  });
+  if (res.ok) {
+    const data = await res.json();
+    state.watchEnabled = Boolean(data.watchEnabled);
+    renderAll();
+  }
+}
+
+function rowStatusFor(t, k) {
+  const r = state.resultsByKey.get(k);
+  if (state.running) {
+    if (state.liveDoneKeys.has(k) && r && r.status) {
+      return r.status;
+    }
+    if (state.activeTarget) {
+      const f = relFile(t.file || '');
+      const loc = t.line ? (f + ':' + t.line) : f;
+      if (state.activeTarget !== f && state.activeTarget !== loc) {
+        return r?.status || 'idle';
+      }
+    }
+    return 'running';
+  }
+  return r?.status || 'idle';
+}
+
+function renderList() {
+  const filter = (document.getElementById('filter-input').value || '').trim().toLowerCase();
+  const container = document.getElementById('test-list');
+  container.textContent = '';
+
+  const filtered = state.tests.filter((t) => {
+    if (!filter) return true;
+    const title = Array.isArray(t.titlePath) ? t.titlePath.join(' › ') : (t.title || '');
+    return title.toLowerCase().includes(filter) || relFile(t.file || '').toLowerCase().includes(filter);
+  });
+
+  let passed = 0, failed = 0, skipped = 0;
+  for (const t of filtered) {
+    const r = state.resultsByKey.get(testKey(t));
+    if (r?.status === 'passed') passed++;
+    else if (r?.status === 'failed') failed++;
+    else if (r?.status === 'skipped') skipped++;
+  }
+  document.getElementById('stats-bar').textContent =
+    filtered.length + ' test(s)' + (passed + failed + skipped > 0 ? ` — ${passed} passed, ${failed} failed, ${skipped} skipped` : '');
+
+  const byFile = new Map();
+  for (const t of filtered) {
+    const f = relFile(t.file || '');
+    if (!byFile.has(f)) byFile.set(f, []);
+    byFile.get(f).push(t);
+  }
+
+  for (const [file, items] of byFile.entries()) {
+    const group = document.createElement('div');
+    group.className = 'file-group';
+
+    const head = document.createElement('div');
+    head.className = 'file-head';
+    const fname = document.createElement('span');
+    fname.className = 'mono';
+    fname.textContent = file;
+    const runFileBtn = document.createElement('button');
+    runFileBtn.className = 'mini-btn';
+    runFileBtn.textContent = 'Run';
+    runFileBtn.disabled = state.running;
+    runFileBtn.addEventListener('click', () => triggerRun({ target: file, impacted: false }));
+    head.appendChild(fname);
+    head.appendChild(runFileBtn);
+    group.appendChild(head);
+
+    for (const t of items) {
+      const k = testKey(t);
+      const r = state.resultsByKey.get(k);
+      const st = rowStatusFor(t, k);
+      const row = document.createElement('div');
+      row.className = 'test-row' + (state.selectedKey === k ? ' selected' : '');
+      row.addEventListener('click', () => {
+        state.selectedKey = k;
+        renderList();
+        renderDetail();
+      });
+
+      const title = document.createElement('span');
+      title.className = 'test-title';
+      const label = Array.isArray(t.titlePath) ? t.titlePath.join(' › ') : (t.title || '');
+      title.textContent = t.projectName ? `[${t.projectName}] ${label}` : label;
+
+      const badge = document.createElement('span');
+      badge.className = 'badge st-' + st;
+      badge.textContent = (st !== 'running' && st !== 'idle' && r && typeof r.durationMs === 'number')
+        ? `${st} ${r.durationMs}ms`
+        : st;
+
+      const runOneBtn = document.createElement('button');
+      runOneBtn.className = 'mini-btn';
+      runOneBtn.textContent = '▶';
+      runOneBtn.title = 'Run this test';
+      runOneBtn.disabled = state.running;
+      runOneBtn.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        state.selectedKey = k;
+        const target = t.line ? `${file}:${t.line}` : file;
+        triggerRun({ target, project: t.projectName || undefined, impacted: false });
+      });
+
+      row.appendChild(title);
+      row.appendChild(badge);
+      row.appendChild(runOneBtn);
+      group.appendChild(row);
+    }
+
+    container.appendChild(group);
+  }
+}
+
+function renderDetail() {
+  const meta = document.getElementById('selected-meta');
+  const body = document.getElementById('selected-body');
+  body.textContent = '';
+
+  const t = state.tests.find((item) => testKey(item) === state.selectedKey);
+  if (!t) {
+    meta.textContent = 'Select a test on the left or click Run All.';
+    return;
+  }
+  const r = state.resultsByKey.get(state.selectedKey);
+  const title = Array.isArray(t.titlePath) ? t.titlePath.join(' › ') : (t.title || '');
+  const loc = `${relFile(t.file || '')}:${t.line || 1}`;
+  meta.textContent = `${title} • ${loc}` + (r ? ` • ${r.status} (${r.durationMs || 0}ms)` : ' • not run yet');
+
+  const errMsg = r && (r.error || r.errorMessage);
+  if (errMsg) {
+    const pre = document.createElement('pre');
+    pre.className = 'err-box';
+    pre.textContent = errMsg;
+    body.appendChild(pre);
+  }
+  if (r && Array.isArray(r.attachments) && r.attachments.length > 0) {
+    const list = document.createElement('div');
+    list.className = 'meta';
+    list.style.marginTop = '8px';
+    list.textContent = 'Attachments: ' + r.attachments.map((a) => `${a.name} (${a.path || a.contentType || ''})`).join(', ');
+    body.appendChild(list);
+  }
+}
+
+function connectEventStream() {
+  if (typeof EventSource === 'undefined') return;
+  const es = new EventSource('/api/events');
+  es.addEventListener('snapshot', (ev) => {
+    try { applyStatusPayload(JSON.parse(ev.data)); } catch (_) {}
+  });
+  es.addEventListener('run_started', (ev) => {
+    try {
+      const d = JSON.parse(ev.data);
+      state.running = true;
+      state.activePid = d.pid || null;
+      state.activeTarget = d.target || null;
+      state.phase = 'setup';
+      state.liveDoneKeys.clear();
+      state.steps = [];
+      state.liveOutput = '';
+      state.liveStats = { completed: 0, passed: 0, failed: 0, skipped: 0, elapsedMs: 0 };
+      renderAll();
+    } catch (_) {}
+  });
+  es.addEventListener('test_result', (ev) => {
+    try {
+      const d = JSON.parse(ev.data);
+      if (d.test) {
+        const k = testKey(d.test);
+        state.liveDoneKeys.add(k);
+        state.resultsByKey.set(k, d.test);
+      }
+      if (d.liveStats) state.liveStats = d.liveStats;
+      if (typeof d.line === 'string') {
+        state.liveOutput = state.liveOutput ? (state.liveOutput + '\n' + d.line) : d.line;
+      }
+      renderAll();
+    } catch (_) {}
+  });
+  es.addEventListener('step', (ev) => {
+    try {
+      const d = JSON.parse(ev.data);
+      if (d.phase) state.phase = d.phase;
+      if (d.step) {
+        state.steps.push(d.step);
+        if (state.steps.length > 256) state.steps.shift();
+      }
+      renderAll();
+    } catch (_) {}
+  });
+  es.addEventListener('log_line', (ev) => {
+    try {
+      const d = JSON.parse(ev.data);
+      if (typeof d.line === 'string') {
+        state.liveOutput = state.liveOutput ? (state.liveOutput + '\n' + d.line) : d.line;
+        document.getElementById('run-output').textContent = state.liveOutput;
+      }
+    } catch (_) {}
+  });
+  es.addEventListener('watch_triggered', (ev) => {
+    try {
+      const d = JSON.parse(ev.data);
+      if (d.banner) {
+        state.liveOutput = d.banner;
+        renderAll();
+      }
+    } catch (_) {}
+  });
+  es.addEventListener('watch_mode', (ev) => {
+    try {
+      const d = JSON.parse(ev.data);
+      state.watchEnabled = Boolean(d.watchEnabled);
+      document.getElementById('opt-watch').checked = state.watchEnabled;
+      renderAll();
+    } catch (_) {}
+  });
+  es.addEventListener('run_finished', (ev) => {
+    try {
+      const d = JSON.parse(ev.data);
+      state.running = false;
+      state.activePid = null;
+      state.phase = null;
+      state.liveDoneKeys.clear();
+      if (d.summary) {
+        state.lastRun = d.summary;
+        if (Array.isArray(d.summary.tests)) {
+          for (const r of d.summary.tests) {
+            state.resultsByKey.set(testKey(r), r);
+          }
+        }
+        if (Array.isArray(d.summary.steps) && d.summary.steps.length > 0) {
+          state.steps = d.summary.steps;
+        }
+      }
+      if (typeof d.htmlReportAvailable === 'boolean') {
+        state.htmlReportAvailable = d.htmlReportAvailable;
+      }
+      renderAll();
+    } catch (_) {}
+  });
+}
+
+document.getElementById('btn-run-all').addEventListener('click', () => triggerRun({}));
+document.getElementById('btn-run-impacted').addEventListener('click', () => triggerRun({ impacted: true }));
+document.getElementById('btn-stop').addEventListener('click', () => stopRun());
+document.getElementById('btn-reload').addEventListener('click', () => fetchTests());
+document.getElementById('opt-watch').addEventListener('change', (ev) => toggleWatch(ev.target.checked));
+document.getElementById('filter-input').addEventListener('input', () => renderList());
+
+fetchTests().then(fetchStatus).then(connectEventStream);
+</script>
+</body>
+</html>

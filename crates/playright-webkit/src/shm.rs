@@ -1,8 +1,9 @@
 use std::ffi::CString;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 
 use playright_engine::EngineError;
-use tokio::sync::{Mutex, MutexGuard};
+use tokio::sync::{Mutex, MutexGuard, OwnedMutexGuard};
 
 pub const SHM_SLOT_COUNT: usize = 4;
 pub const SHM_SLOT_BYTES: usize = 32 * 1024 * 1024;
@@ -38,7 +39,7 @@ impl Drop for MappedSlot {
 }
 
 pub struct ShmRingReader {
-    slots: [Mutex<Option<MappedSlot>>; SHM_SLOT_COUNT],
+    slots: [Arc<Mutex<Option<MappedSlot>>>; SHM_SLOT_COUNT],
     next_slot: AtomicUsize,
 }
 
@@ -52,10 +53,10 @@ impl ShmRingReader {
     pub fn new() -> Self {
         Self {
             slots: [
-                Mutex::new(None),
-                Mutex::new(None),
-                Mutex::new(None),
-                Mutex::new(None),
+                Arc::new(Mutex::new(None)),
+                Arc::new(Mutex::new(None)),
+                Arc::new(Mutex::new(None)),
+                Arc::new(Mutex::new(None)),
             ],
             next_slot: AtomicUsize::new(0),
         }
@@ -69,6 +70,14 @@ impl ShmRingReader {
     /// Acquires the exclusive lock for a specific SHM slot BEFORE requesting a write into it.
     pub async fn lock_slot(&self, slot_idx: usize) -> MutexGuard<'_, Option<MappedSlot>> {
         self.slots[slot_idx % SHM_SLOT_COUNT].lock().await
+    }
+
+    /// Acquires an owned (`'static + Send`) exclusive lock for a specific SHM slot so zero-copy
+    /// encoding can run on `tokio::task::spawn_blocking` while keeping the slot locked.
+    pub async fn lock_slot_owned(&self, slot_idx: usize) -> OwnedMutexGuard<Option<MappedSlot>> {
+        Arc::clone(&self.slots[slot_idx % SHM_SLOT_COUNT])
+            .lock_owned()
+            .await
     }
 
     fn ensure_mapped_slot<'a>(
@@ -269,6 +278,18 @@ mod tests {
         let slot_ref = guard.as_ref().unwrap();
         assert!(slot_ref.as_slice(0).is_err());
         assert!(slot_ref.as_slice(SHM_SLOT_BYTES + 1).is_err());
+
+        // Owned lock allows zero-copy borrowing inside `spawn_blocking`.
+        drop(guard);
+        let mut owned_guard = reader.lock_slot_owned(1).await;
+        let name_owned = name.clone();
+        let sum: u32 = tokio::task::spawn_blocking(move || {
+            let slice = ShmRingReader::borrow_locked_slot(&mut owned_guard, &name_owned, 8).unwrap();
+            slice.iter().map(|&b| u32::from(b)).sum()
+        })
+        .await
+        .unwrap();
+        assert_eq!(sum, b"RGBA1234".iter().map(|&b| u32::from(b)).sum::<u32>());
 
         unsafe {
             libc::munmap(writer_ptr, SHM_SLOT_BYTES);

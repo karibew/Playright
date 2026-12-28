@@ -13,7 +13,7 @@ struct RunnerEnv(common::RunnerEnv);
 
 impl RunnerEnv {
     fn new(name: &str) -> Self {
-        Self(common::RunnerEnv::new("pr-v038", name))
+        Self(common::RunnerEnv::with_shared_daemon("pr-v038", name))
     }
 
     fn write(&self, rel: &str, content: &str) {

@@ -467,7 +467,7 @@ fn start_server_with(state: &ServerState) -> String {
 }
 
 fn new_env(name: &str) -> RunnerEnv {
-    RunnerEnv::with_engines("pr-v035e", name, None).with_max_hot_tabs("4")
+    RunnerEnv::with_shared_engines("pr-v035e", name, None)
 }
 
 const MOUSE_SPEC: &str = r#"import { test, expect } from '@crewkit/playright';

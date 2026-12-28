@@ -1,0 +1,592 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>PlayRight Trace Viewer</title>
+<style>
+  :root {
+    --bg: #0d1117;
+    --panel: #161b22;
+    --border: #30363d;
+    --text: #e6edf3;
+    --muted: #8b949e;
+    --accent: #58a6ff;
+    --ok: #3fb950;
+    --err: #f85149;
+    --warn: #d29922;
+    --sel: #1f2937;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--text); font-family: var(--sans); font-size: 13px; height: 100vh; display: flex; flex-direction: column; overflow: hidden; }
+  header { display: flex; align-items: center; justify-content: space-between; padding: 10px 16px; background: var(--panel); border-bottom: 1px solid var(--border); gap: 12px; }
+  .title-wrap { display: flex; align-items: center; gap: 10px; min-width: 0; }
+  .badge { font-size: 11px; padding: 2px 8px; border-radius: 999px; background: #21262d; border: 1px solid var(--border); color: var(--muted); white-space: nowrap; }
+  .badge.err { color: var(--err); border-color: rgba(248,81,73,0.4); }
+  .title { font-weight: 600; font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .btn { background: #21262d; border: 1px solid var(--border); color: var(--text); border-radius: 6px; padding: 5px 10px; font-size: 12px; font-weight: 600; cursor: pointer; font-family: var(--sans); }
+  .btn:hover:not(:disabled) { border-color: var(--accent); }
+  .btn:disabled { opacity: 0.45; cursor: not-allowed; }
+  .btn-ai { background: rgba(63,185,80,0.16); border-color: var(--ok); color: var(--ok); }
+  .btn-ai:hover:not(:disabled) { background: rgba(63,185,80,0.26); }
+  .scrubber-bar { display: flex; align-items: center; gap: 10px; padding: 7px 16px; background: var(--panel); border-bottom: 1px solid var(--border); flex-wrap: wrap; }
+  .scrubber-controls { display: flex; align-items: center; gap: 6px; }
+  .scrubber-slider { flex: 1; min-width: 180px; accent-color: var(--accent); cursor: pointer; }
+  .scrubber-readout { font-family: var(--mono); font-size: 11.5px; color: var(--muted); white-space: nowrap; }
+  .speed-select { background: #21262d; border: 1px solid var(--border); color: var(--text); border-radius: 6px; padding: 4px 6px; font-size: 11.5px; font-family: var(--mono); }
+  .filmstrip { display: flex; gap: 8px; padding: 8px 16px; background: #0b0f14; border-bottom: 1px solid var(--border); overflow-x: auto; min-height: 76px; align-items: center; }
+  .thumb { flex: 0 0 auto; border: 2px solid transparent; border-radius: 4px; overflow: hidden; cursor: pointer; background: var(--panel); }
+  .thumb.active { border-color: var(--accent); }
+  .thumb img { display: block; height: 54px; width: auto; }
+  main { flex: 1; display: grid; grid-template-columns: 340px 1fr; min-height: 0; }
+  .actions-pane { border-right: 1px solid var(--border); overflow-y: auto; background: var(--panel); }
+  .action-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 7px 12px; border-bottom: 1px solid rgba(48,54,61,0.5); cursor: pointer; }
+  .action-row:hover { background: rgba(88,166,255,0.08); }
+  .action-row.selected { background: var(--sel); border-left: 3px solid var(--accent); }
+  .action-row.failed .action-name { color: var(--err); }
+  .action-name { font-family: var(--mono); font-size: 12px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .action-dur { font-family: var(--mono); font-size: 11px; color: var(--muted); flex-shrink: 0; }
+  .right-pane { display: flex; flex-direction: column; min-height: 0; }
+  .preview-pane { flex: 1; display: flex; align-items: center; justify-content: center; background: #090c10; overflow: auto; padding: 12px; min-height: 200px; }
+  .preview-stage { position: relative; display: inline-block; max-width: 100%; max-height: 100%; line-height: 0; }
+  .preview-stage img { display: block; max-width: 100%; max-height: calc(100vh - 430px); min-height: 120px; border: 1px solid var(--border); border-radius: 4px; }
+  .highlight-box { position: absolute; border: 2px solid #f59e0b; background: rgba(245,158,11,0.18); box-shadow: 0 0 0 1px rgba(0,0,0,0.55); pointer-events: none; border-radius: 2px; }
+  .highlight-label { position: absolute; left: 0; top: -20px; background: #f59e0b; color: #0d1117; font-family: var(--mono); font-size: 10.5px; font-weight: 700; padding: 1px 5px; border-radius: 3px; white-space: nowrap; max-width: 280px; overflow: hidden; text-overflow: ellipsis; line-height: 1.4; }
+  .inspector { height: 260px; border-top: 1px solid var(--border); display: flex; flex-direction: column; background: var(--panel); }
+  .tabs { display: flex; border-bottom: 1px solid var(--border); padding: 0 8px; gap: 4px; overflow-x: auto; }
+  .tab { background: none; border: none; color: var(--muted); padding: 8px 12px; cursor: pointer; font-size: 12px; border-bottom: 2px solid transparent; white-space: nowrap; }
+  .tab.active { color: var(--text); border-bottom-color: var(--accent); }
+  .tab-body { flex: 1; overflow: auto; padding: 10px 14px; font-family: var(--mono); font-size: 12px; }
+  .kv { margin-bottom: 6px; }
+  .kv-key { color: var(--muted); margin-right: 6px; }
+  pre { margin: 6px 0; padding: 8px; background: var(--bg); border: 1px solid var(--border); border-radius: 4px; overflow: auto; white-space: pre-wrap; word-break: break-word; }
+  .log-row, .net-row { padding: 4px 6px; border-bottom: 1px solid rgba(48,54,61,0.4); display: flex; gap: 10px; border-radius: 3px; }
+  .sync-current { background: rgba(88,166,255,0.12); border-left: 2px solid var(--accent); }
+  .lvl-error { color: var(--err); }
+  .lvl-warning, .lvl-warn { color: var(--warn); }
+  .empty { color: var(--muted); font-style: italic; }
+  .toast { position: fixed; bottom: 16px; right: 16px; background: var(--panel); border: 1px solid var(--ok); color: var(--text); padding: 8px 14px; border-radius: 8px; font-size: 12px; font-weight: 600; box-shadow: 0 6px 20px rgba(0,0,0,0.45); opacity: 0; pointer-events: none; transition: opacity 0.18s ease; z-index: 60; }
+  .toast.show { opacity: 1; }
+  .toast.err { border-color: var(--err); color: var(--err); }
+</style>
+</head>
+<body>
+<header>
+  <div class="title-wrap">
+    <span class="title" id="trace-title">PlayRight Trace Viewer</span>
+    <span class="badge" id="trace-browser"></span>
+    <span class="badge" id="trace-viewport"></span>
+  </div>
+  <div class="title-wrap">
+    <div class="title-wrap" id="trace-stats"></div>
+    <button class="btn btn-ai" id="btn-copy-ai" title="Copy redacted debug context for AI assistants">Copy Prompt for AI</button>
+  </div>
+</header>
+<div class="scrubber-bar" id="scrubber-bar">
+  <div class="scrubber-controls">
+    <button class="btn" id="btn-prev" title="Previous frame [Left Arrow]">Prev</button>
+    <button class="btn" id="btn-play" title="Play / Pause [Space]">Play</button>
+    <button class="btn" id="btn-next" title="Next frame [Right Arrow]">Next</button>
+    <select class="speed-select" id="play-speed" aria-label="Playback speed">
+      <option value="0.5">0.5x</option>
+      <option value="1" selected>1x</option>
+      <option value="2">2x</option>
+    </select>
+  </div>
+  <input type="range" class="scrubber-slider" id="timeline-slider" min="0" max="0" value="0" aria-label="Time-travel timeline scrubber" />
+  <span class="scrubber-readout" id="scrubber-readout">0 / 0</span>
+</div>
+<div class="filmstrip" id="filmstrip"></div>
+<main>
+  <section class="actions-pane" id="actions-list"></section>
+  <section class="right-pane">
+    <div class="preview-pane" id="preview-pane"></div>
+    <div class="inspector">
+      <div class="tabs" id="inspector-tabs"></div>
+      <div class="tab-body" id="inspector-body"></div>
+    </div>
+  </section>
+</main>
+<div class="toast" id="toast"></div>
+<script>
+const TRACE = __PLAYRIGHT_TRACE_JSON__;
+(function () {
+  const el = (tag, cls, text) => {
+    const node = document.createElement(tag);
+    if (cls) node.className = cls;
+    if (text !== undefined) node.textContent = text;
+    return node;
+  };
+  const clear = (node) => { while (node.firstChild) node.removeChild(node.firstChild); };
+
+  let toastTimer = null;
+  function showToast(msg, isErr) {
+    const t = document.getElementById('toast');
+    t.textContent = msg;
+    t.className = 'toast show' + (isErr ? ' err' : '');
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => { t.className = 'toast'; }, 2400);
+  }
+
+  document.getElementById('trace-title').textContent = TRACE.metadata.title || TRACE.fileName;
+  document.getElementById('trace-browser').textContent = TRACE.metadata.browserName || 'chromium';
+  const vpEl = document.getElementById('trace-viewport');
+  if (TRACE.metadata.viewport) {
+    vpEl.textContent = TRACE.metadata.viewport.width + 'x' + TRACE.metadata.viewport.height;
+  } else {
+    vpEl.style.display = 'none';
+  }
+
+  const stats = document.getElementById('trace-stats');
+  stats.appendChild(el('span', 'badge', TRACE.actions.length + ' actions'));
+  stats.appendChild(el('span', 'badge', TRACE.frames.length + ' frames'));
+  stats.appendChild(el('span', 'badge', TRACE.network.length + ' requests'));
+  stats.appendChild(el('span', 'badge', TRACE.console.length + ' console'));
+  if (TRACE.errors.length > 0) {
+    stats.appendChild(el('span', 'badge err', TRACE.errors.length + ' errors'));
+  }
+
+  let selectedActionIdx = TRACE.actions.length > 0 ? 0 : -1;
+  let selectedFrameIdx = TRACE.frames.length > 0 ? 0 : -1;
+  let activeTab = 'call';
+  let playing = false;
+  let playTimer = null;
+  let cachedPrompt = '';
+  let cachedPromptKey = '';
+
+  const baseTs = (function () {
+    const candidates = [];
+    if (TRACE.actions.length > 0) candidates.push(TRACE.actions[0].startTime);
+    if (TRACE.frames.length > 0) candidates.push(TRACE.frames[0].timestamp);
+    return candidates.length > 0 ? Math.min.apply(null, candidates) : 0;
+  })();
+
+  function activeTimestamp() {
+    if (selectedFrameIdx >= 0 && TRACE.frames[selectedFrameIdx]) {
+      return TRACE.frames[selectedFrameIdx].timestamp;
+    }
+    if (selectedActionIdx >= 0 && TRACE.actions[selectedActionIdx]) {
+      const a = TRACE.actions[selectedActionIdx];
+      return a.endTime || a.startTime;
+    }
+    return baseTs;
+  }
+
+  function nearestFrameForAction(act) {
+    if (TRACE.frames.length === 0 || !act) return -1;
+    if (act.callId) {
+      const byCall = TRACE.frames.findIndex((f) => f.callId === act.callId);
+      if (byCall >= 0) return byCall;
+    }
+    const ts = act.endTime || act.startTime;
+    let best = 0;
+    let bestDiff = Math.abs(TRACE.frames[0].timestamp - ts);
+    for (let i = 1; i < TRACE.frames.length; i++) {
+      const diff = Math.abs(TRACE.frames[i].timestamp - ts);
+      if (diff < bestDiff) {
+        best = i;
+        bestDiff = diff;
+      }
+    }
+    return best;
+  }
+
+  function nearestActionForFrame(frame) {
+    if (TRACE.actions.length === 0 || !frame) return -1;
+    if (frame.callId) {
+      const byCall = TRACE.actions.findIndex((a) => a.callId === frame.callId);
+      if (byCall >= 0) return byCall;
+    }
+    let best = 0;
+    let bestDiff = Math.abs((TRACE.actions[0].endTime || TRACE.actions[0].startTime) - frame.timestamp);
+    for (let i = 1; i < TRACE.actions.length; i++) {
+      const a = TRACE.actions[i];
+      const diff = Math.abs((a.endTime || a.startTime) - frame.timestamp);
+      if (diff < bestDiff) {
+        best = i;
+        bestDiff = diff;
+      }
+    }
+    return best;
+  }
+
+  function stepCount() {
+    return TRACE.frames.length > 0 ? TRACE.frames.length : TRACE.actions.length;
+  }
+
+  function currentStepIdx() {
+    return TRACE.frames.length > 0 ? selectedFrameIdx : selectedActionIdx;
+  }
+
+  function selectStep(idx) {
+    const total = stepCount();
+    if (total === 0) return;
+    const clamped = Math.max(0, Math.min(total - 1, idx));
+    if (TRACE.frames.length > 0) {
+      selectedFrameIdx = clamped;
+      const syncedAct = nearestActionForFrame(TRACE.frames[clamped]);
+      if (syncedAct >= 0) selectedActionIdx = syncedAct;
+    } else {
+      selectedActionIdx = clamped;
+    }
+    renderAll();
+  }
+
+  function stopPlayback() {
+    playing = false;
+    if (playTimer) {
+      clearInterval(playTimer);
+      playTimer = null;
+    }
+    const playBtn = document.getElementById('btn-play');
+    if (playBtn) playBtn.textContent = 'Play';
+  }
+
+  function togglePlayback() {
+    if (playing) {
+      stopPlayback();
+      return;
+    }
+    const total = stepCount();
+    if (total <= 1) return;
+    if (currentStepIdx() >= total - 1) selectStep(0);
+    playing = true;
+    document.getElementById('btn-play').textContent = 'Pause';
+    const speed = parseFloat(document.getElementById('play-speed').value) || 1;
+    const intervalMs = Math.max(120, Math.round(650 / speed));
+    playTimer = setInterval(() => {
+      const cur = currentStepIdx();
+      if (cur >= stepCount() - 1) {
+        stopPlayback();
+        return;
+      }
+      selectStep(cur + 1);
+    }, intervalMs);
+  }
+
+  function renderScrubber() {
+    const total = stepCount();
+    const cur = Math.max(0, currentStepIdx());
+    const slider = document.getElementById('timeline-slider');
+    slider.max = String(Math.max(0, total - 1));
+    slider.value = String(cur);
+    slider.disabled = total === 0;
+    document.getElementById('btn-prev').disabled = total === 0 || cur <= 0;
+    document.getElementById('btn-next').disabled = total === 0 || cur >= total - 1;
+    document.getElementById('btn-play').disabled = total <= 1;
+
+    const relMs = Math.max(0, Math.round(activeTimestamp() - baseTs));
+    const unit = TRACE.frames.length > 0 ? 'Frame' : 'Step';
+    document.getElementById('scrubber-readout').textContent =
+      total > 0 ? '+' + relMs + 'ms · ' + unit + ' ' + (cur + 1) + ' / ' + total : 'No timeline entries';
+  }
+
+  function renderFilmstrip() {
+    const strip = document.getElementById('filmstrip');
+    clear(strip);
+    if (TRACE.frames.length === 0) {
+      strip.appendChild(el('span', 'empty', 'No screenshots captured in this trace.'));
+      return;
+    }
+    TRACE.frames.forEach((f, idx) => {
+      const btn = el('div', 'thumb' + (idx === selectedFrameIdx ? ' active' : ''));
+      const img = document.createElement('img');
+      img.src = f.resourceUrl;
+      img.alt = 'Frame ' + (idx + 1);
+      btn.appendChild(img);
+      btn.addEventListener('click', () => {
+        stopPlayback();
+        selectStep(idx);
+      });
+      strip.appendChild(btn);
+    });
+    const activeThumb = strip.querySelector('.thumb.active');
+    if (activeThumb) activeThumb.scrollIntoView({ inline: 'nearest', block: 'nearest' });
+  }
+
+  function renderActions() {
+    const list = document.getElementById('actions-list');
+    clear(list);
+    if (TRACE.actions.length === 0) {
+      list.appendChild(el('div', 'action-row empty', 'No actions recorded.'));
+      return;
+    }
+    TRACE.actions.forEach((act, idx) => {
+      const cls = 'action-row' + (idx === selectedActionIdx ? ' selected' : '') + (act.error ? ' failed' : '');
+      const row = el('div', cls);
+      if (act.parentId) row.style.paddingLeft = '26px';
+      const targetText = act.locator || act.selector || (act.params && act.params.selector) || (act.params && act.params.url) || '';
+      const label = act.title ? act.title : act.apiName + (targetText ? ' ' + targetText : '');
+      row.appendChild(el('span', 'action-name', label));
+      row.appendChild(el('span', 'action-dur', Math.round(act.durationMs) + 'ms'));
+      row.addEventListener('click', () => {
+        stopPlayback();
+        selectedActionIdx = idx;
+        if (TRACE.frames.length > 0) {
+          selectedFrameIdx = nearestFrameForAction(act);
+        }
+        renderAll();
+      });
+      list.appendChild(row);
+    });
+    const selRow = list.querySelector('.action-row.selected');
+    if (selRow) selRow.scrollIntoView({ block: 'nearest' });
+  }
+
+  function renderPreview() {
+    const pane = document.getElementById('preview-pane');
+    clear(pane);
+    if (selectedFrameIdx >= 0 && TRACE.frames[selectedFrameIdx]) {
+      const frame = TRACE.frames[selectedFrameIdx];
+      const act = selectedActionIdx >= 0 ? TRACE.actions[selectedActionIdx] : null;
+      const stage = el('div', 'preview-stage');
+      const img = document.createElement('img');
+      img.src = frame.resourceUrl;
+      img.alt = 'Trace screenshot';
+      stage.appendChild(img);
+
+      const box = frame.box || (act && act.box) || null;
+      const vw = (TRACE.metadata.viewport && TRACE.metadata.viewport.width) || frame.width || 0;
+      const vh = (TRACE.metadata.viewport && TRACE.metadata.viewport.height) || frame.height || 0;
+      if (box && vw > 0 && vh > 0 && box.width > 0 && box.height > 0) {
+        const hl = el('div', 'highlight-box');
+        hl.style.left = ((box.x / vw) * 100) + '%';
+        hl.style.top = ((box.y / vh) * 100) + '%';
+        hl.style.width = ((box.width / vw) * 100) + '%';
+        hl.style.height = ((box.height / vh) * 100) + '%';
+        const lblText = (act && (act.locator || act.selector || act.apiName)) || 'target';
+        hl.appendChild(el('span', 'highlight-label', lblText));
+        stage.appendChild(hl);
+      }
+      pane.appendChild(stage);
+    } else {
+      pane.appendChild(el('span', 'empty', 'No preview frame available.'));
+    }
+  }
+
+  async function fetchAiPrompt() {
+    const key = String(selectedActionIdx) + ':' + String(selectedFrameIdx);
+    if (cachedPrompt && cachedPromptKey === key) return cachedPrompt;
+    const qs = [];
+    if (selectedActionIdx >= 0) qs.push('action=' + encodeURIComponent(String(selectedActionIdx)));
+    if (selectedFrameIdx >= 0) qs.push('frame=' + encodeURIComponent(String(selectedFrameIdx)));
+    const url = '/api/ai-prompt' + (qs.length ? '?' + qs.join('&') : '');
+    const res = await fetch(url, { cache: 'no-store' });
+    if (!res.ok) throw new Error('HTTP ' + res.status);
+    const data = await res.json();
+    cachedPrompt = data.markdown || '';
+    cachedPromptKey = key;
+    return cachedPrompt;
+  }
+
+  async function copyAiPrompt() {
+    try {
+      const md = await fetchAiPrompt();
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(md);
+        showToast('Copied redacted AI prompt to clipboard', false);
+      } else {
+        activeTab = 'ai';
+        renderTabs();
+        renderInspector();
+        showToast('Opened AI Prompt tab (clipboard unavailable)', false);
+      }
+    } catch (err) {
+      showToast('Failed to copy AI prompt: ' + String(err.message || err), true);
+    }
+  }
+
+  const TABS = [
+    { id: 'call', label: 'Call' },
+    { id: 'dom', label: 'DOM / ARIA' },
+    { id: 'console', label: 'Console (' + TRACE.console.length + ')' },
+    { id: 'network', label: 'Network (' + TRACE.network.length + ')' },
+    { id: 'snapshots', label: 'Snapshots (' + TRACE.snapshots.length + ')' },
+    { id: 'errors', label: 'Errors (' + TRACE.errors.length + ')' },
+    { id: 'ai', label: 'AI Prompt' },
+  ];
+
+  function renderTabs() {
+    const bar = document.getElementById('inspector-tabs');
+    clear(bar);
+    TABS.forEach((t) => {
+      const btn = el('button', 'tab' + (t.id === activeTab ? ' active' : ''), t.label);
+      btn.addEventListener('click', () => {
+        activeTab = t.id;
+        renderTabs();
+        renderInspector();
+      });
+      bar.appendChild(btn);
+    });
+  }
+
+  function renderInspector() {
+    const body = document.getElementById('inspector-body');
+    clear(body);
+    const ts = activeTimestamp();
+    if (activeTab === 'call') {
+      const act = TRACE.actions[selectedActionIdx];
+      if (!act) {
+        body.appendChild(el('div', 'empty', 'Select an action to inspect.'));
+        return;
+      }
+      const addKv = (k, v) => {
+        const d = el('div', 'kv');
+        d.appendChild(el('span', 'kv-key', k + ':'));
+        d.appendChild(el('span', '', v));
+        body.appendChild(d);
+      };
+      addKv('API', act.apiName);
+      addKv('Duration', Math.round(act.durationMs) + 'ms');
+      if (act.locator) addKv('Locator', act.locator);
+      if (act.selector) addKv('Selector', act.selector);
+      if (act.pageUrl) addKv('URL', act.pageUrl);
+      if (act.box) {
+        addKv(
+          'Box',
+          'x=' + Math.round(act.box.x) + ' y=' + Math.round(act.box.y) + ' w=' + Math.round(act.box.width) + ' h=' + Math.round(act.box.height)
+        );
+      }
+      if (act.params && Object.keys(act.params).length > 0) {
+        body.appendChild(el('div', 'kv-key', 'Parameters:'));
+        body.appendChild(el('pre', '', JSON.stringify(act.params, null, 2)));
+      }
+      if (act.error) {
+        body.appendChild(el('div', 'lvl-error', act.error.name + ': ' + act.error.message));
+        if (act.error.stack) body.appendChild(el('pre', 'lvl-error', act.error.stack));
+      }
+      if (act.stack && act.stack.length > 0) {
+        body.appendChild(el('div', 'kv-key', 'Call stack:'));
+        const txt = act.stack.map((f) => (f.function ? f.function + ' ' : '') + f.file + ':' + f.line + ':' + f.column).join('\n');
+        body.appendChild(el('pre', '', txt));
+      }
+    } else if (activeTab === 'dom') {
+      const act = TRACE.actions[selectedActionIdx];
+      const snap = act && act.callId ? TRACE.snapshots.find((s) => s.callId === act.callId) : null;
+      const domSnippet = (act && act.domSnippet) || (snap && snap.domSnippet) || null;
+      const ariaSnapshot = (act && act.ariaSnapshot) || (snap && snap.ariaSnapshot) || null;
+      if (!domSnippet && !ariaSnapshot) {
+        body.appendChild(el('div', 'empty', 'No DOM or ARIA snippet recorded for this step.'));
+        return;
+      }
+      if (domSnippet) {
+        body.appendChild(el('div', 'kv-key', 'DOM Snippet:'));
+        body.appendChild(el('pre', '', domSnippet));
+      }
+      if (ariaSnapshot) {
+        body.appendChild(el('div', 'kv-key', 'ARIA Snapshot:'));
+        body.appendChild(el('pre', '', ariaSnapshot));
+      }
+    } else if (activeTab === 'console') {
+      if (TRACE.console.length === 0) {
+        body.appendChild(el('div', 'empty', 'No console messages recorded.'));
+        return;
+      }
+      TRACE.console.forEach((c) => {
+        const near = Math.abs(c.time - ts) <= 1500;
+        const row = el('div', 'log-row lvl-' + c.messageType + (near ? ' sync-current' : ''));
+        row.appendChild(el('span', '', '[' + c.messageType + ']'));
+        row.appendChild(el('span', '', c.text));
+        body.appendChild(row);
+      });
+    } else if (activeTab === 'network') {
+      if (TRACE.network.length === 0) {
+        body.appendChild(el('div', 'empty', 'No network requests recorded.'));
+        return;
+      }
+      TRACE.network.forEach((n) => {
+        const near = Math.abs(n.monotonicTime - ts) <= 1500;
+        const row = el(
+          'div',
+          'net-row' + (n.status >= 400 || n.status < 0 ? ' lvl-error' : '') + (near ? ' sync-current' : '')
+        );
+        row.appendChild(el('span', '', n.method));
+        row.appendChild(el('span', '', n.failureText ? 'FAIL' : String(n.status)));
+        row.appendChild(el('span', '', n.url));
+        if (n.mimeType) row.appendChild(el('span', 'kv-key', n.mimeType));
+        body.appendChild(row);
+      });
+    } else if (activeTab === 'snapshots') {
+      if (TRACE.snapshots.length === 0) {
+        body.appendChild(el('div', 'empty', 'No DOM snapshots recorded.'));
+        return;
+      }
+      TRACE.snapshots.forEach((s) => {
+        const row = el('div', 'log-row');
+        row.appendChild(el('span', '', s.snapshotName));
+        row.appendChild(el('span', 'kv-key', s.frameUrl));
+        body.appendChild(row);
+      });
+    } else if (activeTab === 'errors') {
+      if (TRACE.errors.length === 0) {
+        body.appendChild(el('div', 'empty', 'No errors recorded.'));
+        return;
+      }
+      TRACE.errors.forEach((e) => {
+        body.appendChild(el('div', 'lvl-error', e.name + ': ' + e.message));
+        if (e.stack) body.appendChild(el('pre', 'lvl-error', e.stack));
+      });
+    } else if (activeTab === 'ai') {
+      const pre = el('pre', '', 'Loading redacted AI prompt...');
+      body.appendChild(pre);
+      fetchAiPrompt()
+        .then((md) => { pre.textContent = md; })
+        .catch((err) => { pre.textContent = 'Error loading AI prompt: ' + String(err.message || err); });
+    }
+  }
+
+  function renderAll() {
+    renderScrubber();
+    renderFilmstrip();
+    renderActions();
+    renderPreview();
+    renderTabs();
+    renderInspector();
+  }
+
+  document.getElementById('btn-prev').addEventListener('click', () => {
+    stopPlayback();
+    selectStep(currentStepIdx() - 1);
+  });
+  document.getElementById('btn-next').addEventListener('click', () => {
+    stopPlayback();
+    selectStep(currentStepIdx() + 1);
+  });
+  document.getElementById('btn-play').addEventListener('click', togglePlayback);
+  document.getElementById('play-speed').addEventListener('change', () => {
+    if (playing) {
+      stopPlayback();
+      togglePlayback();
+    }
+  });
+  document.getElementById('timeline-slider').addEventListener('input', (ev) => {
+    stopPlayback();
+    selectStep(Number(ev.target.value));
+  });
+  document.getElementById('btn-copy-ai').addEventListener('click', copyAiPrompt);
+
+  document.addEventListener('keydown', (ev) => {
+    if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
+    const tag = ev.target && ev.target.tagName ? ev.target.tagName.toLowerCase() : '';
+    if (tag === 'input' || tag === 'textarea' || tag === 'select') return;
+    if (ev.key === 'ArrowLeft') {
+      ev.preventDefault();
+      stopPlayback();
+      selectStep(currentStepIdx() - 1);
+    } else if (ev.key === 'ArrowRight') {
+      ev.preventDefault();
+      stopPlayback();
+      selectStep(currentStepIdx() + 1);
+    } else if (ev.key === ' ') {
+      ev.preventDefault();
+      togglePlayback();
+    }
+  });
+
+  renderAll();
+})();
+</script>
+</body>
+</html>

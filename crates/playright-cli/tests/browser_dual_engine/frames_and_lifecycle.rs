@@ -72,7 +72,7 @@ fn start_server(origin_label: &'static str) -> String {
 }
 
 fn new_env(name: &str, base: &str) -> RunnerEnv {
-    RunnerEnv::with_engines("pr-fr", name, Some(base))
+    RunnerEnv::with_shared_engines("pr-fr", name, Some(base))
 }
 
 #[test]

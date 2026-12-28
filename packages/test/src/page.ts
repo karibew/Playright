@@ -9,31 +9,60 @@ import {
   type APIRequestContextInit,
   type RequestCookieStore,
 } from './apiRequest.ts';
-import { CDPSessionImpl } from './cdpSession.ts';
-import { ClockImpl } from './clock.ts';
 import { DownloadFeed } from './download.ts';
-import { HarRecorder, HarRouter } from './har.ts';
-import { TracingImpl } from './tracing.ts';
+import type { HarRecorder } from './har.ts';
+import type { BrowserContextImpl } from './browserContext.ts';
 import {
   globToRegex,
   installSelectorShorthands,
   isPageBrand,
-  matchesStringOrRegexUrl,
   normalizeFnSource,
   PAGE_BRAND,
   PollingFeed,
   SimpleEventEmitter,
   type SelectorShorthandMethods,
 } from './utils.ts';
+import {
+  buildDocumentResponse,
+  buildNetworkResponse,
+  DEFAULT_ACTION_TIMEOUT_MS,
+  DEFAULT_NAVIGATION_TIMEOUT_MS,
+  dispatchRouteIntercept,
+  headerRecord,
+  isNavInterruptedError,
+  makeRequest,
+  matchesUrlPattern,
+  pageErrorFrom,
+  resolveInitScriptSource,
+  sameUrlMatcher,
+  toCdpFetchPattern,
+  viewportOf,
+  type InterceptPayload,
+  type RouteEntry,
+} from './networkTypes.ts';
+import {
+  DialogImpl,
+  FileChooserImpl,
+  JSHandleImpl,
+  VideoImpl,
+  WorkerImpl,
+} from './pageObjects.ts';
 export {
   APIRequestContextImpl,
   contextCookieStore,
   createStandaloneRequestContext,
+  DialogImpl,
+  FileChooserImpl,
   jarCookieStore,
+  JSHandleImpl,
   PAGE_BRAND,
+  VideoImpl,
+  viewportOf,
+  WorkerImpl,
   type APIRequestContextInit,
   type RequestCookieStore,
 };
+export { BrowserContextImpl } from './browserContext.ts';
 import {
   containsJSHandle,
   dollarEvalOnHost,
@@ -42,7 +71,6 @@ import {
   evalWithHandlesOnHost,
   queryHandleOnHost,
   queryHandlesOnHost,
-  RemoteJSHandleImpl,
   waitForSelectorOnHost,
   type HandleHost,
 } from './handles.ts';
@@ -68,38 +96,29 @@ import {
   LocatorImpl,
   type LocatorHandlerHooks,
 } from './locator.ts';
-import {
-  WS_ROUTE_BINDING_NAME,
-  WS_ROUTE_INIT_SCRIPT,
-  WsRouteManager,
-  type WsRouteEntry,
-} from './ws_route.ts';
+import type { WsRouteManager } from './ws_route.ts';
 import type {
-  AddCookieInput,
   AddLocatorHandlerOptions,
   AddScriptTagOptions,
   AddStyleTagOptions,
   APIRequestContext,
-  Clock,
-  Frame,
   AriaRole,
+  BinaryBuffer,
   BindingSource,
   BrowserContext,
   ByRoleOptions,
-  CDPSession,
-  Cookie,
+  Clock,
   ConsoleMessage,
   Dialog,
-  Download,
   DialogType,
+  Download,
   ElementHandle,
   EmulateMediaOptions,
-  EngineName,
   ExposeBindingOptions,
   FileChooser,
   ForceTimeoutOptions,
+  Frame,
   FrameLocator,
-  Geolocation,
   JSHandle,
   Keyboard,
   LoadState,
@@ -108,19 +127,13 @@ import type {
   Mouse,
   Page,
   PdfOptions,
-  RecordHarOptions,
   Request,
   Response,
   Route,
   RouteFromHAROptions,
-  RouteFulfillOptions,
   ScreenshotOptions,
-  BinaryBuffer,
-  StorageState,
-  StorageStateOptions,
   TimeoutOption,
   Touchscreen,
-  Tracing,
   Video,
   ViewportSize,
   WaitForEventOptions,
@@ -130,626 +143,8 @@ import type {
   Worker,
 } from './types.ts';
 
-/** Header helpers shared by requests and responses (names are case-insensitive). */
-function headerHelpers(headers: () => Record<string, string>) {
-  const array = () => {
-    const out: Array<{ name: string; value: string }> = [];
-    for (const [name, value] of Object.entries(headers())) {
-      // CDP joins multiple Set-Cookie response headers with '\n'; split them so
-      // `headerValues('set-cookie')` and `headersArray()` return each cookie separately (#204).
-      if (name.toLowerCase() === 'set-cookie' && value.includes('\n')) {
-        for (const part of value.split('\n')) {
-          if (part.length > 0) out.push({ name, value: part });
-        }
-      } else {
-        out.push({ name, value });
-      }
-    }
-    return out;
-  };
-  const values = (name: string) =>
-    array()
-      .filter((h) => h.name.toLowerCase() === name.toLowerCase())
-      .map((h) => h.value);
-  return {
-    allHeaders: async () =>
-      Object.fromEntries(Object.entries(headers()).map(([k, v]) => [k.toLowerCase(), v])),
-    headersArray: async () => array(),
-    headerValue: async (name: string) => {
-      const found = values(name);
-      if (!found.length) return null;
-      return found.join(name.toLowerCase() === 'set-cookie' ? '\n' : ', ');
-    },
-    headerValues: async (name: string) => values(name),
-  };
-}
-
-/** Headers reported by the engine (absent when it does not expose them). */
-function headerRecord(raw: unknown): Record<string, string> {
-  if (!raw || typeof raw !== 'object') return {};
-  return Object.fromEntries(
-    Object.entries(raw as Record<string, unknown>).map(([k, v]) => [k.toLowerCase(), String(v)])
-  );
-}
-
-/** A `Request` from its parts; `response()` defaults to `null`. */
-function makeRequest(parts: {
-  url: () => string;
-  method: () => string;
-  headers: () => Record<string, string>;
-  postData: () => string | null;
-  resourceType: () => string;
-  isNavigationRequest?: () => boolean;
-  response?: () => Promise<Response | null>;
-  failure?: () => { errorText: string } | null;
-}): Request {
-  return {
-    url: parts.url,
-    method: parts.method,
-    headers: parts.headers,
-    ...headerHelpers(parts.headers),
-    postData: parts.postData,
-    postDataJSON: () => {
-      const data = parts.postData();
-      if (data === null) return null;
-      try {
-        return JSON.parse(data);
-      } catch {
-        return Object.fromEntries(new URLSearchParams(data));
-      }
-    },
-    resourceType: parts.resourceType,
-    isNavigationRequest:
-      parts.isNavigationRequest ?? (() => parts.resourceType().toLowerCase() === 'document'),
-    response: parts.response ?? (async () => null),
-    failure: parts.failure ?? (() => null),
-  };
-}
-
-/** Playwright's `route.abort()` codes, as the engines name them. */
-const ABORT_REASONS: Record<string, string> = {
-  aborted: 'Aborted',
-  accessdenied: 'AccessDenied',
-  addressunreachable: 'AddressUnreachable',
-  blockedbyclient: 'BlockedByClient',
-  blockedbyresponse: 'BlockedByResponse',
-  connectionaborted: 'ConnectionAborted',
-  connectionclosed: 'ConnectionClosed',
-  connectionfailed: 'ConnectionFailed',
-  connectionrefused: 'ConnectionRefused',
-  connectionreset: 'ConnectionReset',
-  internetdisconnected: 'InternetDisconnected',
-  namenotresolved: 'NameNotResolved',
-  timedout: 'TimedOut',
-  failed: 'Failed',
-};
-
-function abortReason(errorCode: string | undefined): string {
-  const reason = ABORT_REASONS[(errorCode ?? 'failed').toLowerCase()];
-  if (!reason) throw new Error(`Invalid error code: ${errorCode}`);
-  return reason;
-}
-
-interface RouteEntry {
-  matcher: UrlMatcher;
-  cdpPattern: string;
-  handler: (route: Route, request: Request) => Promise<void> | void;
-}
-
-interface InterceptPayload {
-  intercept_id: string;
-  url: string;
-  method: string;
-  resource_type: string;
-  headers: Record<string, string>;
-  post_data?: string | null;
-}
-
-function matchesUrlPattern(url: string, pattern: UrlMatcher): boolean {
-  if (typeof pattern === 'function') return safeUrlPredicate(url, pattern);
-  return matchesStringOrRegexUrl(url, pattern);
-}
-
-/** A RegExp or a predicate intercepts everything; the handler chain filters in JS. */
-function toCdpFetchPattern(pattern: UrlMatcher): string {
-  if (typeof pattern !== 'string') return '*';
-  const normalized = pattern.replace(/\*\*\//g, '*');
-  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(normalized)) {
-    return normalized;
-  }
-  if (normalized.startsWith('/')) {
-    return `*://*${normalized}*`;
-  }
-  return `*${normalized}*`;
-}
-
-/** As Playwright's `unroute`: a RegExp by its source and flags, a glob or predicate by equality. */
-function sameUrlMatcher(a: UrlMatcher, b: UrlMatcher): boolean {
-  if (a instanceof RegExp && b instanceof RegExp) return a.source === b.source && a.flags === b.flags;
-  return a === b;
-}
-
-async function resolveInitScriptSource<Arg = unknown>(
-  script: ((arg: Arg) => unknown) | string | { path?: string; content?: string },
-  arg?: Arg
-): Promise<string> {
-  if (typeof script === 'function') {
-    return `(${normalizeFnSource(script.toString())})(${arg !== undefined ? serializeEvaluateArg(arg) : ''});`;
-  }
-  if (arg !== undefined) {
-    throw new Error('addInitScript only accepts an argument when script is a function');
-  }
-  if (typeof script === 'string') {
-    return script;
-  }
-  if (script && typeof script === 'object') {
-    if (typeof script.content === 'string') {
-      return script.content;
-    }
-    if (typeof script.path === 'string') {
-      return await fs.readFile(path.resolve(script.path), 'utf8');
-    }
-  }
-  throw new Error('addInitScript requires a function, string, or { path | content }');
-}
-
-function isNavInterruptedError(err: unknown): boolean {
-  if (!(err instanceof Error)) return false;
-  const msg = err.message;
-  return (
-    msg.includes('Execution context was destroyed') ||
-    msg.includes('Cannot find context') ||
-    msg.includes('Inspected target navigated or closed') ||
-    msg.includes('navigation committed during JS evaluation') ||
-    msg.includes('WebContent process terminated')
-  );
-}
-
-type EvaluateHost = {
-  evaluate<R, Arg = unknown>(
-    fn: ((arg: Arg) => R | Promise<R>) | string,
-    arg?: Arg
-  ): Promise<R>;
-};
-
-export class JSHandleImpl<T = unknown> extends RemoteJSHandleImpl<T> {
-  constructor(page: EvaluateHost, value: T, unserializable = false, preview?: string) {
-    super({
-      fallbackPage: page,
-      handleId: null,
-      localValue: value,
-      localUnserializable: unserializable,
-      preview,
-    });
-  }
-}
-
 export function isPageLike(val: unknown): val is PageImpl {
   return val instanceof PageImpl || isPageBrand(val);
-}
-
-export class DialogImpl implements Dialog {
-  private readonly controlClient: DaemonSocketClient;
-  private readonly sessionId: string;
-  private readonly dialogId: string;
-  private readonly dialogType: DialogType;
-  private readonly dialogMessage: string;
-  private readonly defaultVal: string;
-  private handled = false;
-  private pendingOp: Promise<void> | null = null;
-
-  constructor(
-    controlClient: DaemonSocketClient,
-    sessionId: string,
-    payload: {
-      dialog_id: string;
-      dialog_type: DialogType;
-      message: string;
-      default_value?: string | null;
-    }
-  ) {
-    this.controlClient = controlClient;
-    this.sessionId = sessionId;
-    this.dialogId = payload.dialog_id;
-    this.dialogType = payload.dialog_type;
-    this.dialogMessage = payload.message;
-    this.defaultVal = payload.default_value ?? '';
-  }
-
-  type(): DialogType {
-    return this.dialogType;
-  }
-
-  message(): string {
-    return this.dialogMessage;
-  }
-
-  defaultValue(): string {
-    return this.defaultVal;
-  }
-
-  isHandled(): boolean {
-    return this.handled;
-  }
-
-  async waitSettled(): Promise<void> {
-    if (this.pendingOp) {
-      try {
-        await this.pendingOp;
-      } catch {
-        // Ignore settlement errors
-      }
-    }
-  }
-
-  async accept(promptText?: string): Promise<void> {
-    if (this.handled) {
-      return await this.waitSettled();
-    }
-    this.handled = true;
-    const p = this.controlClient
-      .send(this.sessionId, 'resolve_dialog', {
-        dialog_id: this.dialogId,
-        accept: true,
-        prompt_text: promptText,
-      })
-      .then(() => undefined);
-    this.pendingOp = p;
-    await p;
-  }
-
-  async dismiss(): Promise<void> {
-    if (this.handled) {
-      return await this.waitSettled();
-    }
-    this.handled = true;
-    const p = this.controlClient
-      .send(this.sessionId, 'resolve_dialog', {
-        dialog_id: this.dialogId,
-        accept: false,
-      })
-      .then(() => undefined);
-    this.pendingOp = p;
-    await p;
-  }
-}
-
-function guessFileMimeType(name: string): string {
-  const ext = path.extname(name).toLowerCase();
-  switch (ext) {
-    case '.txt':
-      return 'text/plain';
-    case '.html':
-    case '.htm':
-      return 'text/html';
-    case '.css':
-      return 'text/css';
-    case '.js':
-    case '.mjs':
-      return 'application/javascript';
-    case '.json':
-      return 'application/json';
-    case '.png':
-      return 'image/png';
-    case '.jpg':
-    case '.jpeg':
-      return 'image/jpeg';
-    case '.gif':
-      return 'image/gif';
-    case '.svg':
-      return 'image/svg+xml';
-    case '.pdf':
-      return 'application/pdf';
-    case '.csv':
-      return 'text/csv';
-    case '.xml':
-      return 'application/xml';
-    default:
-      return 'application/octet-stream';
-  }
-}
-
-class FileChooserImpl implements FileChooser {
-  private readonly controlClient: DaemonSocketClient;
-  private readonly sessionId: string;
-  private readonly pageRef: PageImpl;
-  private readonly chooserId: string;
-  private readonly multiple: boolean;
-  private readonly selector: string | null;
-
-  constructor(
-    controlClient: DaemonSocketClient,
-    sessionId: string,
-    pageRef: PageImpl,
-    payload: {
-      chooser_id: string;
-      is_multiple: boolean;
-      selector?: string | null;
-    }
-  ) {
-    this.controlClient = controlClient;
-    this.sessionId = sessionId;
-    this.pageRef = pageRef;
-    this.chooserId = payload.chooser_id;
-    this.multiple = !!payload.is_multiple;
-    this.selector = payload.selector ?? null;
-  }
-
-  page(): Page {
-    return this.pageRef;
-  }
-
-  element(): Locator {
-    return this.selector
-      ? this.pageRef.locator(this.selector)
-      : this.pageRef.locator('input[type="file"]').first();
-  }
-
-  isMultiple(): boolean {
-    return this.multiple;
-  }
-
-  async setFiles(
-    files: string | FilePayload | Array<string | FilePayload>,
-    _options?: TimeoutOption
-  ): Promise<void> {
-    const list = Array.isArray(files) ? files : [files];
-    if (!this.multiple && list.length > 1) {
-      throw new Error('Non-multiple file input can only accept single file');
-    }
-    const hasPaths = list.some((f) => typeof f === 'string');
-    if (hasPaths && !list.every((f) => typeof f === 'string')) {
-      throw new Error('File paths cannot be mixed with buffers');
-    }
-    if (!hasPaths && list.length > 0) {
-      const payloads = (list as FilePayload[]).map((f) => {
-        if (!f || typeof f !== 'object' || typeof f.name !== 'string' || f.buffer === undefined) {
-          throw new Error('setFiles expects file paths or { name, mimeType, buffer } objects');
-        }
-        return {
-          name: f.name,
-          mime_type: f.mimeType || guessFileMimeType(f.name),
-          base64: Buffer.from(f.buffer).toString('base64'),
-        };
-      });
-      await this.controlClient.send(this.sessionId, 'resolve_file_chooser', {
-        chooser_id: this.chooserId,
-        files: [],
-        payloads,
-      });
-      return;
-    }
-    const resolvedPaths = (list as string[]).map((f) => {
-      if (typeof f !== 'string' || !f.trim()) {
-        throw new Error('setFiles requires non-empty file path string(s)');
-      }
-      return path.resolve(f);
-    });
-    await this.controlClient.send(this.sessionId, 'resolve_file_chooser', {
-      chooser_id: this.chooserId,
-      files: resolvedPaths,
-      payloads: [],
-    });
-  }
-}
-
-class WorkerImpl implements Worker {
-  readonly workerId: string;
-  private readonly workerUrl: string;
-  private readonly client: DaemonSocketClient;
-  private readonly sessionId: string;
-  private readonly defaultTimeout: () => number;
-  private readonly onListen?: () => void;
-  private closed = false;
-  private readonly emitter = new SimpleEventEmitter();
-
-  constructor(
-    client: DaemonSocketClient,
-    sessionId: string,
-    workerId: string,
-    url: string,
-    defaultTimeout: () => number,
-    onListen?: () => void
-  ) {
-    this.client = client;
-    this.sessionId = sessionId;
-    this.workerId = workerId;
-    this.workerUrl = url;
-    this.defaultTimeout = defaultTimeout;
-    this.onListen = onListen;
-  }
-
-  hasCloseListeners(): boolean {
-    return !this.closed && this.emitter.hasListeners('close');
-  }
-
-  url(): string {
-    return this.workerUrl;
-  }
-
-  async evaluate<R, Arg = unknown>(
-    pageFunction: ((arg: Arg) => R | Promise<R>) | string,
-    arg?: Arg
-  ): Promise<R> {
-    if (this.closed) {
-      throw new Error('worker.evaluate: Worker has been closed');
-    }
-    const wrapBox = typeof pageFunction === 'function';
-    const rawExpr =
-      typeof pageFunction === 'function'
-        ? `(${normalizeFnSource(pageFunction.toString())})(${arg !== undefined ? serializeEvaluateArg(arg) : ''})`
-        : arg !== undefined
-          ? `(${pageFunction})(${serializeEvaluateArg(arg)})`
-          : pageFunction;
-    const expression = wrapBox
-      ? `(async () => { const __v = await (${rawExpr}); return __v === undefined ? { __pr_undef: true } : { __pr_val: __v }; })()`
-      : rawExpr;
-    const resp = await this.client.send(this.sessionId, 'eval_in_worker', {
-      worker_id: this.workerId,
-      expression,
-      await_promise: true,
-    });
-    const rawPayload = resp.data?.payload;
-    if (wrapBox && rawPayload && typeof rawPayload === 'object') {
-      if ('__pr_undef' in (rawPayload as Record<string, unknown>)) {
-        return undefined as R;
-      }
-      if ('__pr_val' in (rawPayload as Record<string, unknown>)) {
-        return (rawPayload as { __pr_val: R }).__pr_val;
-      }
-    }
-    return rawPayload as R;
-  }
-
-  async evaluateHandle<R, Arg = unknown>(
-    pageFunction: ((arg: Arg) => R | Promise<R>) | string,
-    arg?: Arg
-  ): Promise<JSHandle<Awaited<R>>> {
-    const val = await this.evaluate<Awaited<R>, Arg>(pageFunction as any, arg);
-    return new JSHandleImpl<Awaited<R>>(this, val);
-  }
-
-  on(event: 'close', listener: (worker: Worker) => void | Promise<void>): this;
-  on(event: string, listener: (...args: unknown[]) => void): this;
-  on(event: string, listener: (...args: any[]) => unknown): this {
-    this.emitter.addEventListener(event, listener, false);
-    if (event === 'close' && !this.closed) this.onListen?.();
-    return this;
-  }
-
-  once(event: 'close', listener: (worker: Worker) => void | Promise<void>): this;
-  once(event: string, listener: (...args: unknown[]) => void): this;
-  once(event: string, listener: (...args: any[]) => unknown): this {
-    this.emitter.addEventListener(event, listener, true);
-    if (event === 'close' && !this.closed) this.onListen?.();
-    return this;
-  }
-
-  off(event: 'close', listener: (worker: Worker) => void | Promise<void>): this;
-  off(event: string, listener: (...args: unknown[]) => void): this;
-  off(event: string, listener: (...args: any[]) => unknown): this {
-    this.emitter.removeEventListener(event, listener);
-    return this;
-  }
-
-  waitForEvent(event: 'close', optionsOrPredicate?: WaitForEventOptions<Worker>): Promise<Worker>;
-  waitForEvent(event: string, optionsOrPredicate?: WaitForEventOptions<unknown>): Promise<unknown>;
-  async waitForEvent(
-    event: string,
-    optionsOrPredicate?: WaitForEventOptions<any>
-  ): Promise<any> {
-    if (event === 'close' && this.closed) {
-      return this;
-    }
-    const predicate =
-      typeof optionsOrPredicate === 'function'
-        ? optionsOrPredicate
-        : optionsOrPredicate?.predicate;
-    const rawTimeout =
-      typeof optionsOrPredicate === 'function' ? undefined : optionsOrPredicate?.timeout;
-    const timeout = rawTimeout ?? this.defaultTimeout();
-    return await raceTestAbort(
-      new Promise<unknown>((resolve, reject) => {
-        let settled = false;
-        const finish = (val: unknown) => {
-          if (settled) return;
-          settled = true;
-          if (timer) clearTimeout(timer);
-          this.off(event, handler);
-          resolve(val);
-        };
-        const fail = (err: unknown) => {
-          if (settled) return;
-          settled = true;
-          if (timer) clearTimeout(timer);
-          this.off(event, handler);
-          reject(err);
-        };
-        const handler = (...args: unknown[]) => {
-          const val = args.length <= 1 ? args[0] : args;
-          if (!predicate) {
-            finish(val);
-            return;
-          }
-          Promise.resolve(predicate(val))
-            .then((matched) => {
-              if (matched) finish(val);
-            })
-            .catch((err) => fail(err));
-        };
-        const timer =
-          timeout === 0
-            ? null
-            : setTimeout(() => {
-                fail(new Error(`worker.waitForEvent('${event}') timed out after ${timeout}ms`));
-              }, timeout);
-        this.on(event, handler);
-      })
-    );
-  }
-
-  markClosed(): void {
-    if (this.closed) return;
-    this.closed = true;
-    this.emitter.emitEvent('close', [this]);
-  }
-}
-
-export class VideoImpl implements Video {
-  private finalizedPath: string | null = null;
-  private deleted = false;
-  private resolveFinalized!: (p: string) => void;
-  private rejectFinalized!: (err: Error) => void;
-  private readonly finalizedPromise: Promise<string>;
-  readonly targetPath: string;
-
-  constructor(targetPath: string) {
-    this.targetPath = path.resolve(targetPath);
-    this.finalizedPromise = new Promise<string>((resolve, reject) => {
-      this.resolveFinalized = resolve;
-      this.rejectFinalized = reject;
-    });
-    this.finalizedPromise.catch(() => {});
-  }
-
-  markFinalized(actualPath: string): void {
-    if (this.finalizedPath !== null) return;
-    this.finalizedPath = path.resolve(actualPath);
-    this.resolveFinalized(this.finalizedPath);
-  }
-
-  markFailed(err: Error): void {
-    if (this.finalizedPath !== null) return;
-    this.rejectFinalized(err);
-  }
-
-  isFinalized(): boolean {
-    return this.finalizedPath !== null;
-  }
-
-  async path(): Promise<string> {
-    return this.finalizedPath ?? this.targetPath;
-  }
-
-  async saveAs(targetPath: string): Promise<void> {
-    const src = await this.finalizedPromise;
-    const dest = path.resolve(targetPath);
-    await fs.mkdir(path.dirname(dest), { recursive: true });
-    await fs.copyFile(src, dest);
-  }
-
-  async delete(): Promise<void> {
-    const src = await this.finalizedPromise;
-    if (this.deleted) return;
-    this.deleted = true;
-    try {
-      await fs.unlink(src);
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException)?.code !== 'ENOENT') {
-        throw err;
-      }
-    }
-  }
 }
 
 export interface PageInitOptions {
@@ -768,34 +163,6 @@ export interface PageInitOptions {
   /** Per-action slowMo delay in milliseconds (`launchOptions.slowMo`). */
   slowMo?: number;
 }
-
-/** The `{ width, height }` of a viewport the daemon reports, or `null` when there is none. */
-export function viewportOf(raw: unknown): ViewportSize | null {
-  const vp = raw as { width?: unknown; height?: unknown } | null | undefined;
-  return typeof vp?.width === 'number' && typeof vp.height === 'number'
-    ? { width: vp.width, height: vp.height }
-    : null;
-}
-
-/**
- * The engine reports an uncaught exception as its description: `"TypeError: boom\n    at …"`
- * for an Error, the thrown value otherwise. Rebuilds an Error whose `name` and `message` are
- * the page's own, as Playwright hands to `page.on('pageerror')`.
- */
-function pageErrorFrom(description: string): Error {
-  const body = description.replace(/^Uncaught (?:\(in promise\) )?/, '');
-  const lines = body.split('\n');
-  const stackStart = lines.findIndex((line, idx) => idx > 0 && /^\s+at\s/.test(line));
-  const messageBlock = stackStart > 0 ? lines.slice(0, stackStart).join('\n') : body;
-  const m = /^((?:[A-Za-z_$][\w$]*)?Error): ?([\s\S]*)$/.exec(messageBlock);
-  const err = new Error(m ? m[2] : messageBlock);
-  if (m) err.name = m[1];
-  err.stack = body;
-  return err;
-}
-
-const DEFAULT_ACTION_TIMEOUT_MS = 5000;
-const DEFAULT_NAVIGATION_TIMEOUT_MS = 15000;
 
 interface LocatorHandlerEntry {
   locator: LocatorImpl;
@@ -3168,92 +2535,17 @@ ${rawExpr}
 
   /** Response whose body is fetched from the browser on demand. */
   private makeNetworkResponse(reqUrl: string, status: number, kind: Record<string, unknown>): Response {
-    const requestId = typeof kind.request_id === 'string' ? kind.request_id : undefined;
-    const preview = kind.body_preview != null ? String(kind.body_preview) : undefined;
-    let cached: Promise<Uint8Array> | null = null;
-    const body = (): Promise<Uint8Array> => {
-      cached ??= (async () => {
-        if (requestId) {
-          const resp = await this.client.send(this.sessionId, 'response_body', {
-            request_id: requestId,
-          });
-          const payload = resp.data?.payload as { body?: string; base64?: boolean } | undefined;
-          return Buffer.from(payload?.body ?? '', payload?.base64 ? 'base64' : 'utf8');
-        }
-        if (preview !== undefined) return Buffer.from(preview, 'utf8');
-        throw new Error(
-          `Response body for ${reqUrl} is not available on this engine.`
-        );
-      })();
-      return cached;
-    };
-    const text = async () => Buffer.from(await body()).toString('utf8');
-    const resHeaders = headerRecord(kind.response_headers);
-    const method = String(kind.method ?? 'GET');
-    const resourceType =
-      typeof kind.resource_type === 'string' && kind.resource_type ? kind.resource_type : 'fetch';
-    let resObj: Response;
-    const request = makeRequest({
-      url: () => reqUrl,
-      method: () => method,
-      headers: () => headerRecord(kind.request_headers),
-      postData: () => (typeof kind.post_data === 'string' ? kind.post_data : null),
-      resourceType: () => resourceType,
-      response: async () => resObj,
-    });
-    resObj = {
-      url: () => reqUrl,
-      status: () => status,
-      statusText: () => String(kind.status_text ?? ''),
-      ok: () => status === 0 || (status >= 200 && status < 300),
-      headers: () => ({ ...resHeaders }),
-      ...headerHelpers(() => resHeaders),
-      request: () => request,
-      body,
-      text,
-      json: async () => JSON.parse(await text()),
-    };
-    return resObj;
+    return buildNetworkResponse(this.client, this.sessionId, reqUrl, status, kind);
   }
 
   /** Response describing the main document after a navigation, or `null` for non-HTTP documents. */
   private makeDocumentResponse(reported: number | undefined): Response | null {
-    const url = this.currentUrl;
-    // An HTTP document always has a response, also when the engine could not read its status
-    // in time: report 200 then, as before, rather than hand back `null`.
-    if (typeof reported !== 'number' && !/^https?:/i.test(url)) return null;
-    const status = typeof reported === 'number' ? reported : 200;
-    const text = () => this.content();
-    let docResponse: Response;
-    const request = makeRequest({
-      url: () => url,
-      method: () => 'GET',
-      headers: () => ({}),
-      postData: () => null,
-      resourceType: () => 'document',
-      response: async () => docResponse,
-    });
-    docResponse = {
-      url: () => url,
-      status: () => status,
-      statusText: () => '',
-      ok: () => status >= 200 && status < 300,
-      headers: () => ({}),
-      ...headerHelpers(() => ({})),
-      request: () => request,
-      body: async () => Buffer.from(await text(), 'utf8'),
-      text,
-      // A JSON document is shown by the browser inside its own markup: parse what it shows.
-      json: async () => {
-        const html = await text();
-        try {
-          return JSON.parse(html);
-        } catch {
-          return JSON.parse(await this.evaluate(() => document.documentElement.innerText));
-        }
-      },
-    };
-    return docResponse;
+    return buildDocumentResponse(
+      this.currentUrl,
+      reported,
+      () => this.content(),
+      () => this.evaluate(() => document.documentElement.innerText)
+    );
   }
 
   async waitForResponse(
@@ -3371,6 +2663,7 @@ ${rawExpr}
 
   async routeFromHAR(har: string, options?: RouteFromHAROptions): Promise<void> {
     const pattern = options?.url ?? '**/*';
+    const { HarRecorder, HarRouter } = await import('./har.ts');
     if (options?.update) {
       const recorder = HarRecorder.fromRouteUpdateOptions(
         har,
@@ -3385,8 +2678,9 @@ ${rawExpr}
     await this.route(pattern, (route, request) => router.handleRoute(route, request));
   }
 
-  private getOrCreateWsRouteManager(): WsRouteManager {
+  private async getOrCreateWsRouteManager(): Promise<WsRouteManager> {
     if (!this.wsRouteManager) {
+      const { WsRouteManager } = await import('./ws_route.ts');
       this.wsRouteManager = new WsRouteManager(
         () => this.browserContext?.wsRouteEntries() ?? [],
         matchesUrlPattern
@@ -3398,8 +2692,9 @@ ${rawExpr}
   async ensureWsRouteInstalled(skipInitScript = false): Promise<void> {
     if (this.wsRouteInstalled) return;
     this.wsRouteInstalled = true;
-    const manager = this.getOrCreateWsRouteManager();
     try {
+      const { WS_ROUTE_BINDING_NAME, WS_ROUTE_INIT_SCRIPT } = await import('./ws_route.ts');
+      const manager = await this.getOrCreateWsRouteManager();
       if (!this.hasExposedBinding(WS_ROUTE_BINDING_NAME)) {
         await this.registerExposedBinding(
           WS_ROUTE_BINDING_NAME,
@@ -3426,7 +2721,8 @@ ${rawExpr}
     if (typeof handler !== 'function') {
       throw new Error('page.routeWebSocket: handler must be a function');
     }
-    this.getOrCreateWsRouteManager().addPageRoute({ matcher: url, handler });
+    const manager = await this.getOrCreateWsRouteManager();
+    manager.addPageRoute({ matcher: url, handler });
     await this.ensureWsRouteInstalled(false);
   }
 
@@ -3481,189 +2777,16 @@ ${rawExpr}
         const payload = resp.data?.payload as InterceptPayload | null | undefined;
         if (!payload) continue;
 
-        let resolved = false;
-        // Overrides from `route.fallback()`, seen by the next handlers and applied on continue.
-        let overrides: { url?: string; method?: string; headers?: Record<string, string>; postData?: string | Uint8Array } = {};
-        // One handler step at a time: it ends when the handler fulfills, aborts, continues or
-        // falls back, also later than its return (a handler may answer from a timer).
-        let stepDone = false;
-        let settleStep: ((handled: boolean) => void) | null = null;
-        const markHandled = (done: boolean) => {
-          if (resolved || stepDone) throw new Error('Route is already handled!');
-          stepDone = true;
-          if (done) resolved = true;
-          settleStep?.(done);
-        };
-        const postDataText = () =>
-          overrides.postData !== undefined
-            ? typeof overrides.postData === 'string'
-              ? overrides.postData
-              : Buffer.from(overrides.postData).toString('utf8')
-            : (payload.post_data ?? null);
-        const reqObj: Request = makeRequest({
-          url: () => overrides.url ?? payload.url,
-          method: () => overrides.method ?? payload.method,
-          headers: () => overrides.headers ?? payload.headers ?? {},
-          postData: postDataText,
-          resourceType: () => payload.resource_type,
-        });
-
-        const routeObj: Route = {
-          request: () => reqObj,
-          fetch: async (opts) => {
-            // Not `context.request`: its cookie lookups go through this page's session, which
-            // is busy with the navigation waiting for this very request (a deadlock until the
-            // navigation gives up). Chromium hands the intercepted request with the cookies it
-            // sends; WebKit's interception does not see them, so they are read there. Cookies
-            // the response sets are stored once the handler is done.
-            const contextStore = contextCookieStore(this.browserContext);
-            const sentCookies = Object.keys(reqObj.headers()).some((k) => k.toLowerCase() === 'cookie');
-            const fetcher = new APIRequestContextImpl({
-              cookies: {
-                headerFor: async (url) => {
-                  if (
-                    sentCookies ||
-                    (this.browserContext.engineName !== 'webkit' &&
-                      this.browserContext.engineName !== 'ios-safari')
-                  ) {
-                    return undefined;
-                  }
-                  // Use a dedicated socket so cookie lookup never blocks behind an in-flight
-                  // `page.evaluate()` / navigation on `primaryPage.client`.
-                  const sock = new DaemonSocketClient(this.socketPath);
-                  try {
-                    const resp = await sock.send(this.sessionId, 'context_get_cookies', {
-                      urls: [url],
-                    });
-                    const list = (resp.data?.payload as Cookie[] | undefined) ?? [];
-                    const header = list.map((c) => `${c.name}=${c.value}`).join('; ');
-                    return header || undefined;
-                  } catch {
-                    return undefined;
-                  } finally {
-                    sock.close();
-                  }
-                },
-                store: async (url, setCookies) => {
-                  void contextStore.store(url, setCookies).catch(() => {});
-                },
-                storageState: (opts) => contextStore.storageState(opts),
-              },
-            });
-            return fetcher.fetch(opts?.url ?? reqObj.url(), {
-              method: opts?.method ?? reqObj.method(),
-              headers: opts?.headers ?? reqObj.headers(),
-              data: opts?.postData ?? reqObj.postData() ?? undefined,
-              maxRedirects: opts?.maxRedirects,
-              timeout: opts?.timeout,
-            });
+        dispatchRouteIntercept(
+          {
+            routeClient,
+            socketPath: this.socketPath,
+            sessionId: this.sessionId,
+            browserContext: this.browserContext,
+            handlerChain: (url) => this.handlerChain(url),
           },
-          fallback: async (opts) => {
-            if (resolved || stepDone) throw new Error('Route is already handled!');
-            overrides = { ...overrides, ...(opts ?? {}) };
-            markHandled(false);
-          },
-          fulfill: async (opts?: RouteFulfillOptions) => {
-            markHandled(true);
-            // `response` (from `route.fetch()`) supplies the status, headers and body that the
-            // options leave out, as in Playwright. Its body is already decoded and its length
-            // may change, so its own encoding and length headers are dropped.
-            const base = opts?.response;
-            const baseHeaders: Record<string, string> = {};
-            for (const [k, v] of Object.entries(base?.headers() ?? {})) {
-              if (/^(content-length|content-encoding|transfer-encoding)$/i.test(k)) continue;
-              baseHeaders[k.toLowerCase()] = v;
-            }
-            const headers: Record<string, string> = opts?.headers
-              ? Object.fromEntries(Object.entries(opts.headers).map(([k, v]) => [k.toLowerCase(), String(v)]))
-              : baseHeaders;
-            if (base && opts?.body === undefined && opts?.json === undefined) {
-              opts = { ...opts, body: new Uint8Array(await base.body()) };
-            }
-            let bodyBase64 = '';
-            if (opts?.contentType) headers['content-type'] = opts.contentType;
-            if (opts?.json !== undefined) {
-              const jsonText = JSON.stringify(opts.json);
-              if (!opts.contentType) headers['content-type'] = 'application/json';
-              bodyBase64 = Buffer.from(jsonText, 'utf8').toString('base64');
-            } else if (opts?.body !== undefined) {
-              bodyBase64 =
-                opts.body instanceof Uint8Array
-                  ? Buffer.from(opts.body).toString('base64')
-                  : Buffer.from(opts.body, 'utf8').toString('base64');
-            }
-            await routeClient.send(this.sessionId, 'resolve_route_intercept', {
-              intercept_id: payload.intercept_id,
-              resolution: {
-                resolution: 'fulfill',
-                status: opts?.status ?? base?.status() ?? 200,
-                headers,
-                body_base64: bodyBase64,
-              },
-            });
-          },
-          abort: async (errorCode?: string) => {
-            const reason = abortReason(errorCode);
-            markHandled(true);
-            await routeClient.send(this.sessionId, 'resolve_route_intercept', {
-              intercept_id: payload.intercept_id,
-              resolution: {
-                resolution: 'abort',
-                error_reason: reason,
-              },
-            });
-          },
-          continue: async (opts) => {
-            markHandled(true);
-            opts = { ...overrides, ...(opts ?? {}) };
-            const postDataBase64 =
-              opts?.postData !== undefined
-                ? opts.postData instanceof Uint8Array
-                  ? Buffer.from(opts.postData).toString('base64')
-                  : Buffer.from(opts.postData, 'utf8').toString('base64')
-                : undefined;
-            await routeClient.send(this.sessionId, 'resolve_route_intercept', {
-              intercept_id: payload.intercept_id,
-              resolution: {
-                resolution: 'continue',
-                url: opts?.url,
-                method: opts?.method,
-                headers: opts?.headers,
-                post_data_base64: postDataBase64,
-              },
-            });
-          },
-        };
-
-        void (async () => {
-          try {
-            // Page routes before context routes, the latest registered first; a handler that
-            // calls `route.fallback()` passes the request on to the next one, as in Playwright.
-            for (const entry of this.handlerChain(payload.url)) {
-              stepDone = false;
-              const handled = new Promise<boolean>((resolve) => {
-                settleStep = resolve;
-              });
-              await entry.handler(routeObj, reqObj);
-              if (await handled) break;
-            }
-            settleStep = null;
-            stepDone = false;
-            if (!resolved) {
-              await routeObj.continue();
-            }
-          } catch {
-            settleStep = null;
-            stepDone = false;
-            if (!resolved) {
-              try {
-                await routeObj.continue();
-              } catch {
-                // Ignore cleanup failure when session or socket is closing
-              }
-            }
-          }
-        })();
+          payload
+        );
       } catch {
         break;
       }
@@ -4519,916 +3642,6 @@ ${rawExpr}
 
 export interface PageImpl extends SelectorShorthandMethods {}
 
-const FORWARDED_PAGE_EVENTS = new Set([
-  'console',
-  'pageerror',
-  'dialog',
-  'request',
-  'response',
-  'requestfinished',
-  'requestfailed',
-]);
-
-export class BrowserContextImpl implements BrowserContext {
-  /** Set by the runner right after the context is created. */
-  request!: APIRequestContext;
-  private primaryPage: PageImpl;
-  private openPages: PageImpl[];
-  private recordedVideos: VideoImpl[] = [];
-  private readonly emitter = new SimpleEventEmitter();
-  private pageForwarders: Map<PageImpl, Map<string, (...args: any[]) => unknown>> = new Map();
-  /** `browser.newContext()`: the leased page is handed out by the first `newPage()`. */
-  private primaryDeferred = false;
-  private contextRoutes: RouteEntry[] = [];
-  private harRecorders: HarRecorder[] = [];
-  private contextWsRoutes: WsRouteEntry[] = [];
-  private contextWsInitScriptAdded = false;
-  private contextBindings: Map<
-    string,
-    {
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      callback: (source: BindingSource, ...args: any[]) => any;
-      needsHandle: boolean;
-    }
-  > = new Map();
-  private clockImpl: ClockImpl | null = null;
-  private tracingImpl: TracingImpl | null = null;
-  private defaultTimeoutOverride?: number;
-  private defaultNavigationTimeoutOverride?: number;
-  /** The engine this context runs on (`browserName`). */
-  engineName: EngineName = 'chromium';
-
-  setDefaultTimeout(timeout: number): void {
-    this.defaultTimeoutOverride = timeout;
-  }
-
-  setDefaultNavigationTimeout(timeout: number): void {
-    this.defaultNavigationTimeoutOverride = timeout;
-  }
-
-  getDefaultTimeoutOverride(): number | undefined {
-    return this.defaultTimeoutOverride;
-  }
-
-  getDefaultNavigationTimeoutOverride(): number | undefined {
-    return this.defaultNavigationTimeoutOverride;
-  }
-
-  get clock(): Clock {
-    if (!this.clockImpl) {
-      this.clockImpl = new ClockImpl({
-        addInitScript: (script) => this.addInitScript(script),
-        pages: () =>
-          this.openPages
-            .filter((p) => !p.isClosed())
-            .map((p) => ({ evaluate: (script: string) => p.evaluate(script) })),
-        browserName: () => this.engineName,
-      });
-    }
-    return this.clockImpl;
-  }
-
-  get tracing(): Tracing {
-    if (!this.tracingImpl) {
-      this.tracingImpl = new TracingImpl({
-        engineName: this.engineName,
-        pagesForTrace: () => this.openPages,
-        ownsTarget: (target: unknown) => {
-          if (target === this || target === this.request) return true;
-          if (target && typeof target === 'object') {
-            const sid = (target as { sessionId?: unknown }).sessionId;
-            if (typeof sid === 'string') {
-              return this.openPages.some((p) => p.sessionId === sid);
-            }
-            const pageFn = (target as { page?: unknown }).page;
-            if (typeof pageFn === 'function') {
-              const p = (pageFn as () => unknown).call(target);
-              return this.openPages.includes(p as PageImpl);
-            }
-          }
-          return false;
-        },
-        pageIdForTarget: (target: unknown) => {
-          if (target && typeof target === 'object') {
-            const sid = (target as { sessionId?: unknown }).sessionId;
-            if (typeof sid === 'string') return `page@${sid}`;
-            const pageFn = (target as { page?: unknown }).page;
-            if (typeof pageFn === 'function') {
-              const p = (pageFn as () => unknown).call(target) as PageImpl | undefined;
-              if (p && typeof p.sessionId === 'string') return `page@${p.sessionId}`;
-            }
-          }
-          return undefined;
-        },
-        subscribeTraceEvents: (handlers) => {
-          this.on('console', handlers.onConsole);
-          this.on('pageerror', handlers.onPageError);
-          this.on('response', handlers.onResponse);
-          this.on('requestfailed', handlers.onRequestFailed);
-          return () => {
-            this.off('console', handlers.onConsole);
-            this.off('pageerror', handlers.onPageError);
-            this.off('response', handlers.onResponse);
-            this.off('requestfailed', handlers.onRequestFailed);
-          };
-        },
-      });
-    }
-    return this.tracingImpl;
-  }
-
-  /** Internal: whether `context.tracing` is currently recording. */
-  isTracingActive(): boolean {
-    return this.tracingImpl?.isActive() ?? false;
-  }
-  private closeHook: (() => Promise<void>) | null = null;
-  private closed = false;
-  private knownServiceWorkers: Map<string, WorkerImpl> = new Map();
-  private readonly serviceWorkerFeed: PollingFeed;
-
-  routeEntries(): RouteEntry[] {
-    return this.contextRoutes;
-  }
-
-  wsRouteEntries(): WsRouteEntry[] {
-    return this.contextWsRoutes;
-  }
-
-  /** Routes every page of the context, also pages opened later (as Playwright's `context.route`). */
-  async route(
-    url: UrlMatcher,
-    handler: (route: Route, request: Request) => Promise<void> | void
-  ): Promise<void> {
-    this.contextRoutes.push({ matcher: url, cdpPattern: toCdpFetchPattern(url), handler });
-    await this.syncPageRoutes();
-  }
-
-  /** Serves matching requests from a HAR archive, or records live traffic when `options.update` is true. */
-  async routeFromHAR(har: string, options?: RouteFromHAROptions): Promise<void> {
-    const pattern = options?.url ?? '**/*';
-    if (options?.update) {
-      const recorder = HarRecorder.fromRouteUpdateOptions(har, options, this.engineName);
-      this.harRecorders.push(recorder);
-      await this.route(pattern, (route, request) => recorder.handleUpdateRoute(route, request));
-      return;
-    }
-    const router = await HarRouter.create(har, options);
-    await this.route(pattern, (route, request) => router.handleRoute(route, request));
-  }
-
-  /** Internal: starts HAR recording for `recordHar` context / `use.recordHar` options. */
-  startHarRecording(options: RecordHarOptions, baseDir?: string): void {
-    const recorder = HarRecorder.fromRecordHarOptions(options, baseDir, this.engineName);
-    this.harRecorders.push(recorder);
-    this.on('response', (res) => recorder.recordResponseEvent(res));
-  }
-
-  /** Intercepts WebSocket connections across every page in this context, pages opened later included. */
-  async routeWebSocket(
-    url: UrlMatcher,
-    handler: (ws: WebSocketRoute) => Promise<void> | void
-  ): Promise<void> {
-    if (typeof handler !== 'function') {
-      throw new Error('browserContext.routeWebSocket: handler must be a function');
-    }
-    this.contextWsRoutes.push({ matcher: url, handler });
-    if (!this.contextWsInitScriptAdded) {
-      this.contextWsInitScriptAdded = true;
-      await this.addInitScript(WS_ROUTE_INIT_SCRIPT);
-    }
-    for (const p of this.openPages) {
-      if (!p.isClosed()) {
-        await p.ensureWsRouteInstalled(true);
-      }
-    }
-  }
-
-  async unroute(
-    url: UrlMatcher,
-    handler?: (route: Route, request: Request) => Promise<void> | void
-  ): Promise<void> {
-    this.contextRoutes = this.contextRoutes.filter(
-      (r) => !sameUrlMatcher(r.matcher, url) || (handler !== undefined && r.handler !== handler)
-    );
-    await this.syncPageRoutes();
-  }
-
-  async unrouteAll(): Promise<void> {
-    this.contextRoutes = [];
-    await this.syncPageRoutes();
-  }
-
-  private async syncPageRoutes(): Promise<void> {
-    for (const p of this.openPages) {
-      if (!p.isClosed()) await p.syncFetchPatterns();
-    }
-  }
-
-  /** For a context made by `browser.newContext()`: no page until `newPage()`. */
-  deferPrimaryPage(): void {
-    this.primaryDeferred = true;
-  }
-
-  onClose(hook: () => Promise<void>): void {
-    this.closeHook = hook;
-  }
-
-  isClosed(): boolean {
-    return this.closed;
-  }
-
-  constructor(page: PageImpl) {
-    this.primaryPage = page;
-    this.openPages = [page];
-    const primaryVideo = page.videoHandle();
-    if (primaryVideo) {
-      this.recordedVideos.push(primaryVideo);
-    }
-    if (page.initOptions.actionTimeout !== undefined) {
-      this.defaultTimeoutOverride = page.initOptions.actionTimeout;
-    }
-    if (page.initOptions.navigationTimeout !== undefined) {
-      this.defaultNavigationTimeoutOverride = page.initOptions.navigationTimeout;
-    }
-    this.serviceWorkerFeed = new PollingFeed({
-      socketPath: page.socketPath,
-      isClosed: () => this.closed || this.primaryPage.isClosed(),
-      onPoll: async (feed) => {
-        const resp = await feed.send(this.primaryPage.sessionId, 'list_service_workers');
-        this.reconcileServiceWorkers(resp.data?.payload);
-      },
-    });
-    page.setBrowserContext(this);
-  }
-
-  videos(): VideoImpl[] {
-    return [...this.recordedVideos];
-  }
-
-  /** `viewport` is the one the daemon reported for the child session. */
-  async attachChildSession(
-    sessionId: string,
-    viewport: ViewportSize | null,
-    opener: PageImpl | null = null,
-    videoPath: string | null = null
-  ): Promise<PageImpl> {
-    const existing = this.openPages.find((p) => p.sessionId === sessionId);
-    if (existing) {
-      return existing;
-    }
-    const childClient = new DaemonSocketClient(this.primaryPage.socketPath);
-    const child = new PageImpl(childClient, this.primaryPage.socketPath, sessionId, {
-      ...this.primaryPage.initOptions,
-      ownsClient: true,
-      isPrimary: false,
-      viewport,
-      opener,
-      videoPath,
-    });
-    const childVideo = child.videoHandle();
-    if (childVideo) {
-      this.recordedVideos.push(childVideo);
-    }
-    child.setBrowserContext(this);
-    this.openPages.push(child);
-    try {
-      const resp = await child.client.send(child.sessionId, 'locator_query', {
-        query: { query: 'page_url' },
-      });
-      if (resp.data?.payload) {
-        child.setKnownUrl(String(resp.data.payload));
-      }
-    } catch {
-      // Best-effort initial URL sync for freshly spawned popup/tab
-    }
-    if (this.contextRoutes.length > 0) await child.syncFetchPatterns();
-    if (this.contextWsRoutes.length > 0) await child.ensureWsRouteInstalled(true);
-    for (const [name, entry] of this.contextBindings) {
-      await child.registerExposedBinding(name, entry.callback, entry.needsHandle, true);
-    }
-    this.attachAllForwardersToPage(child, true);
-    // Resolve one-shot page waiters before starting a poll that could claim a later popup.
-    this.emit('page', child);
-    if (this.hasPageWaiters()) {
-      child.ensurePopupLoop();
-    }
-    return child;
-  }
-
-  private hasListeners(event: string): boolean {
-    return this.emitter.hasListeners(event);
-  }
-
-  private activePages(): PageImpl[] {
-    return this.openPages.filter(
-      (p) => !p.isClosed() && !(this.primaryDeferred && p === this.primaryPage)
-    );
-  }
-
-  private attachForwarder(page: PageImpl, event: string, fromStart: boolean): void {
-    if (!FORWARDED_PAGE_EVENTS.has(event) || page.isClosed()) return;
-    let byEvent = this.pageForwarders.get(page);
-    if (!byEvent) {
-      byEvent = new Map();
-      this.pageForwarders.set(page, byEvent);
-    }
-    if (byEvent.has(event)) return;
-    const fwd =
-      event === 'dialog'
-        ? (dialog: Dialog) => this.emitAsync('dialog', dialog)
-        : (...args: unknown[]) => this.emit(event, ...args);
-    byEvent.set(event, fwd);
-    page.attachContextForwarder(event, fwd, fromStart);
-  }
-
-  private attachAllForwardersToPage(page: PageImpl, fromStart: boolean): void {
-    for (const event of FORWARDED_PAGE_EVENTS) {
-      if (this.hasListeners(event)) {
-        this.attachForwarder(page, event, fromStart);
-      }
-    }
-  }
-
-  private detachForwarderFromAllPages(event: string): void {
-    for (const [page, byEvent] of this.pageForwarders) {
-      const fwd = byEvent.get(event);
-      if (fwd) {
-        byEvent.delete(event);
-        page.off(event, fwd);
-      }
-      if (byEvent.size === 0) {
-        this.pageForwarders.delete(page);
-      }
-    }
-  }
-
-  private detachAllForwardersFromPage(page: PageImpl): void {
-    const byEvent = this.pageForwarders.get(page);
-    if (!byEvent) return;
-    for (const [event, fwd] of byEvent) {
-      page.off(event, fwd);
-    }
-    this.pageForwarders.delete(page);
-  }
-
-  private emit(event: string, ...args: unknown[]): void {
-    this.emitter.emitEvent(event, args, (ev) => {
-      if (FORWARDED_PAGE_EVENTS.has(ev) && !this.hasListeners(ev)) {
-        this.detachForwarderFromAllPages(ev);
-      }
-    });
-  }
-
-  private async emitAsync(event: string, ...args: unknown[]): Promise<void> {
-    await this.emitter.emitEventAsync(event, args, (ev) => {
-      if (FORWARDED_PAGE_EVENTS.has(ev) && !this.hasListeners(ev)) {
-        this.detachForwarderFromAllPages(ev);
-      }
-    });
-  }
-
-  hasPageWaiters(): boolean {
-    return this.hasListeners('page');
-  }
-
-  unregisterPage(page: PageImpl): void {
-    this.detachAllForwardersFromPage(page);
-    this.openPages = this.openPages.filter((p) => p !== page);
-  }
-
-  async newPage(): Promise<Page> {
-    if (this.primaryDeferred) {
-      this.primaryDeferred = false;
-      this.attachAllForwardersToPage(this.primaryPage, false);
-      this.emit('page', this.primaryPage);
-      if (this.hasPageWaiters()) {
-        this.primaryPage.ensurePopupLoop();
-      }
-      return this.primaryPage;
-    }
-    const resp = await this.primaryPage.client.send(
-      this.primaryPage.sessionId,
-      'context_new_page'
-    );
-    const payload = resp.data?.payload as
-      | { session_id?: string; viewport?: unknown; video_path?: string | null }
-      | undefined;
-    if (!payload?.session_id) {
-      throw new Error('context_new_page did not return a child session_id');
-    }
-    return await this.attachChildSession(
-      payload.session_id,
-      viewportOf(payload.viewport),
-      null,
-      payload.video_path ?? null
-    );
-  }
-
-  pages(): Page[] {
-    return this.activePages();
-  }
-
-  serviceWorkers(): Worker[] {
-    if (!this.closed) {
-      void this.syncServiceWorkers();
-    }
-    return [...this.knownServiceWorkers.values()];
-  }
-
-  private ensureServiceWorkerFeed(): void {
-    this.serviceWorkerFeed.ensure(true);
-  }
-
-  private stopServiceWorkerFeed(): void {
-    this.serviceWorkerFeed.stop();
-  }
-
-  async syncServiceWorkers(): Promise<void> {
-    if (this.closed || this.primaryPage.isClosed()) return;
-    const sock = this.serviceWorkerFeed.client ?? this.primaryPage.client;
-    try {
-      const resp = await sock.send(this.primaryPage.sessionId, 'list_service_workers');
-      this.reconcileServiceWorkers(resp.data?.payload);
-    } catch {
-      // Best-effort service worker sync
-    }
-  }
-
-  private flushServiceWorkers(): Promise<void> {
-    return this.serviceWorkerFeed.flush();
-  }
-
-  private reconcileServiceWorkers(raw: unknown): void {
-    if (!Array.isArray(raw)) return;
-    const liveIds = new Set<string>();
-    const newlyAdded: WorkerImpl[] = [];
-    for (const item of raw as Array<{ worker_id?: string; url?: string }>) {
-      if (!item || typeof item.worker_id !== 'string' || !item.worker_id) continue;
-      liveIds.add(item.worker_id);
-      if (!this.knownServiceWorkers.has(item.worker_id)) {
-        const w = new WorkerImpl(
-          this.primaryPage.client,
-          this.primaryPage.sessionId,
-          item.worker_id,
-          typeof item.url === 'string' ? item.url : '',
-          () => this.defaultTimeoutOverride ?? DEFAULT_ACTION_TIMEOUT_MS
-        );
-        this.knownServiceWorkers.set(item.worker_id, w);
-        newlyAdded.push(w);
-      }
-    }
-    for (const [id, worker] of [...this.knownServiceWorkers.entries()]) {
-      if (!liveIds.has(id)) {
-        this.knownServiceWorkers.delete(id);
-        worker.markClosed();
-      }
-    }
-    for (const w of newlyAdded) {
-      this.emit('serviceworker', w);
-    }
-  }
-
-  on(event: 'page', listener: (page: Page) => void | Promise<void>): this;
-  on(event: 'serviceworker', listener: (worker: Worker) => void | Promise<void>): this;
-  on(event: 'close', listener: (context: BrowserContext) => void | Promise<void>): this;
-  on(event: 'console', listener: (message: ConsoleMessage) => void | Promise<void>): this;
-  on(event: 'pageerror', listener: (error: Error) => void | Promise<void>): this;
-  on(event: 'dialog', listener: (dialog: Dialog) => void | Promise<void>): this;
-  on(event: 'request', listener: (request: Request) => void | Promise<void>): this;
-  on(event: 'response', listener: (response: Response) => void | Promise<void>): this;
-  on(event: 'requestfinished', listener: (request: Request) => void | Promise<void>): this;
-  on(event: 'requestfailed', listener: (request: Request) => void | Promise<void>): this;
-  on(event: string, listener: (...args: unknown[]) => void): this;
-  on(event: string, listener: (...args: any[]) => unknown): this {
-    this.emitter.addEventListener(event, listener, false);
-    if (event === 'page') {
-      for (const p of this.activePages()) {
-        p.ensurePopupLoop();
-      }
-    } else if (event === 'serviceworker') {
-      this.ensureServiceWorkerFeed();
-    } else if (FORWARDED_PAGE_EVENTS.has(event)) {
-      for (const p of this.activePages()) {
-        this.attachForwarder(p, event, false);
-      }
-    }
-    return this;
-  }
-
-  once(event: 'page', listener: (page: Page) => void | Promise<void>): this;
-  once(event: 'serviceworker', listener: (worker: Worker) => void | Promise<void>): this;
-  once(event: 'close', listener: (context: BrowserContext) => void | Promise<void>): this;
-  once(event: 'console', listener: (message: ConsoleMessage) => void | Promise<void>): this;
-  once(event: 'pageerror', listener: (error: Error) => void | Promise<void>): this;
-  once(event: 'dialog', listener: (dialog: Dialog) => void | Promise<void>): this;
-  once(event: 'request', listener: (request: Request) => void | Promise<void>): this;
-  once(event: 'response', listener: (response: Response) => void | Promise<void>): this;
-  once(event: 'requestfinished', listener: (request: Request) => void | Promise<void>): this;
-  once(event: 'requestfailed', listener: (request: Request) => void | Promise<void>): this;
-  once(event: string, listener: (...args: unknown[]) => void): this;
-  once(event: string, listener: (...args: any[]) => unknown): this {
-    this.emitter.addEventListener(event, listener, true);
-    if (event === 'page') {
-      for (const p of this.activePages()) {
-        p.ensurePopupLoop();
-      }
-    } else if (event === 'serviceworker') {
-      this.ensureServiceWorkerFeed();
-    } else if (FORWARDED_PAGE_EVENTS.has(event)) {
-      for (const p of this.activePages()) {
-        this.attachForwarder(p, event, false);
-      }
-    }
-    return this;
-  }
-
-  off(event: 'page', listener: (page: Page) => void | Promise<void>): this;
-  off(event: 'serviceworker', listener: (worker: Worker) => void | Promise<void>): this;
-  off(event: 'close', listener: (context: BrowserContext) => void | Promise<void>): this;
-  off(event: 'console', listener: (message: ConsoleMessage) => void | Promise<void>): this;
-  off(event: 'pageerror', listener: (error: Error) => void | Promise<void>): this;
-  off(event: 'dialog', listener: (dialog: Dialog) => void | Promise<void>): this;
-  off(event: 'request', listener: (request: Request) => void | Promise<void>): this;
-  off(event: 'response', listener: (response: Response) => void | Promise<void>): this;
-  off(event: 'requestfinished', listener: (request: Request) => void | Promise<void>): this;
-  off(event: 'requestfailed', listener: (request: Request) => void | Promise<void>): this;
-  off(event: string, listener: (...args: unknown[]) => void): this;
-  off(event: string, listener: (...args: any[]) => unknown): this {
-    this.emitter.removeEventListener(event, listener);
-    if (event === 'serviceworker' && !this.hasListeners('serviceworker')) {
-      this.stopServiceWorkerFeed();
-    }
-    if (FORWARDED_PAGE_EVENTS.has(event) && !this.hasListeners(event)) {
-      this.detachForwarderFromAllPages(event);
-    }
-    return this;
-  }
-
-  addListener(event: 'page', listener: (page: Page) => void | Promise<void>): this;
-  addListener(event: 'serviceworker', listener: (worker: Worker) => void | Promise<void>): this;
-  addListener(event: 'close', listener: (context: BrowserContext) => void | Promise<void>): this;
-  addListener(event: 'console', listener: (message: ConsoleMessage) => void | Promise<void>): this;
-  addListener(event: 'pageerror', listener: (error: Error) => void | Promise<void>): this;
-  addListener(event: 'dialog', listener: (dialog: Dialog) => void | Promise<void>): this;
-  addListener(event: 'request', listener: (request: Request) => void | Promise<void>): this;
-  addListener(event: 'response', listener: (response: Response) => void | Promise<void>): this;
-  addListener(event: 'requestfinished', listener: (request: Request) => void | Promise<void>): this;
-  addListener(event: 'requestfailed', listener: (request: Request) => void | Promise<void>): this;
-  addListener(event: string, listener: (...args: unknown[]) => void): this;
-  addListener(event: string, listener: (...args: any[]) => unknown): this {
-    return this.on(event, listener);
-  }
-
-  removeListener(event: 'page', listener: (page: Page) => void | Promise<void>): this;
-  removeListener(event: 'serviceworker', listener: (worker: Worker) => void | Promise<void>): this;
-  removeListener(event: 'close', listener: (context: BrowserContext) => void | Promise<void>): this;
-  removeListener(event: 'console', listener: (message: ConsoleMessage) => void | Promise<void>): this;
-  removeListener(event: 'pageerror', listener: (error: Error) => void | Promise<void>): this;
-  removeListener(event: 'dialog', listener: (dialog: Dialog) => void | Promise<void>): this;
-  removeListener(event: 'request', listener: (request: Request) => void | Promise<void>): this;
-  removeListener(event: 'response', listener: (response: Response) => void | Promise<void>): this;
-  removeListener(event: 'requestfinished', listener: (request: Request) => void | Promise<void>): this;
-  removeListener(event: 'requestfailed', listener: (request: Request) => void | Promise<void>): this;
-  removeListener(event: string, listener: (...args: unknown[]) => void): this;
-  removeListener(event: string, listener: (...args: any[]) => unknown): this {
-    return this.off(event, listener);
-  }
-
-  removeAllListeners(event?: string): this {
-    if (event === undefined) {
-      this.emitter.clearAll();
-      this.stopServiceWorkerFeed();
-      for (const forwarded of FORWARDED_PAGE_EVENTS) {
-        this.detachForwarderFromAllPages(forwarded);
-      }
-    } else {
-      this.emitter.removeAllEventListeners(event);
-      if (event === 'serviceworker') {
-        this.stopServiceWorkerFeed();
-      }
-      if (FORWARDED_PAGE_EVENTS.has(event)) {
-        this.detachForwarderFromAllPages(event);
-      }
-    }
-    return this;
-  }
-
-  waitForEvent(event: 'page', optionsOrPredicate?: WaitForEventOptions<Page>): Promise<Page>;
-  waitForEvent(
-    event: 'serviceworker',
-    optionsOrPredicate?: WaitForEventOptions<Worker>
-  ): Promise<Worker>;
-  waitForEvent(event: 'close', optionsOrPredicate?: WaitForEventOptions<BrowserContext>): Promise<BrowserContext>;
-  waitForEvent(event: 'console', optionsOrPredicate?: WaitForEventOptions<ConsoleMessage>): Promise<ConsoleMessage>;
-  waitForEvent(event: 'pageerror', optionsOrPredicate?: WaitForEventOptions<Error>): Promise<Error>;
-  waitForEvent(event: 'dialog', optionsOrPredicate?: WaitForEventOptions<Dialog>): Promise<Dialog>;
-  waitForEvent(event: 'request', optionsOrPredicate?: WaitForEventOptions<Request>): Promise<Request>;
-  waitForEvent(event: 'response', optionsOrPredicate?: WaitForEventOptions<Response>): Promise<Response>;
-  waitForEvent(event: 'requestfinished', optionsOrPredicate?: WaitForEventOptions<Request>): Promise<Request>;
-  waitForEvent(event: 'requestfailed', optionsOrPredicate?: WaitForEventOptions<Request>): Promise<Request>;
-  waitForEvent(event: string, optionsOrPredicate?: WaitForEventOptions<unknown>): Promise<unknown>;
-  async waitForEvent(
-    event: string,
-    optionsOrPredicate?: WaitForEventOptions<any>
-  ): Promise<any> {
-    const predicate =
-      typeof optionsOrPredicate === 'function'
-        ? optionsOrPredicate
-        : optionsOrPredicate?.predicate;
-    const rawTimeout =
-      typeof optionsOrPredicate === 'function' ? undefined : optionsOrPredicate?.timeout;
-    const timeout = rawTimeout ?? this.defaultTimeoutOverride ?? DEFAULT_ACTION_TIMEOUT_MS;
-    return await raceTestAbort(
-      new Promise<unknown>((resolve, reject) => {
-        let settled = false;
-        const finish = (val: unknown) => {
-          if (settled) return;
-          settled = true;
-          if (timer) clearTimeout(timer);
-          this.off(event, handler);
-          resolve(val);
-        };
-        const fail = (err: unknown) => {
-          if (settled) return;
-          settled = true;
-          if (timer) clearTimeout(timer);
-          this.off(event, handler);
-          reject(err);
-        };
-        const handler = (...args: unknown[]) => {
-          const val = args.length <= 1 ? args[0] : args;
-          if (!predicate) {
-            finish(val);
-            return;
-          }
-          Promise.resolve(predicate(val))
-            .then((matched) => {
-              if (matched) finish(val);
-            })
-            .catch((err) => fail(err));
-        };
-        const timer =
-          timeout === 0
-            ? null
-            : setTimeout(() => {
-                fail(new Error(`context.waitForEvent('${event}') timed out after ${timeout}ms`));
-              }, timeout);
-        this.on(event, handler);
-      })
-    );
-  }
-
-  private normalizeCookies(raw: unknown): Cookie[] {
-    if (!Array.isArray(raw)) return [];
-    return raw.map((c) => {
-      const rec = c as Partial<Cookie>;
-      return {
-        name: String(rec.name ?? ''),
-        value: String(rec.value ?? ''),
-        domain: String(rec.domain ?? ''),
-        path: String(rec.path ?? '/'),
-        expires: typeof rec.expires === 'number' ? rec.expires : -1,
-        httpOnly: !!rec.httpOnly,
-        secure: !!rec.secure,
-        sameSite:
-          rec.sameSite === 'Strict' || rec.sameSite === 'Lax' || rec.sameSite === 'None'
-            ? rec.sameSite
-            : 'Lax',
-      };
-    });
-  }
-
-  async cookies(urls?: string | string[]): Promise<Cookie[]> {
-    const urlList = urls === undefined ? [] : Array.isArray(urls) ? urls : [urls];
-    const resp = await this.primaryPage.client.send(
-      this.primaryPage.sessionId,
-      'context_get_cookies',
-      { urls: urlList }
-    );
-    return this.normalizeCookies(resp.data?.payload);
-  }
-
-  async addCookies(cookies: AddCookieInput[]): Promise<void> {
-    await this.primaryPage.client.send(this.primaryPage.sessionId, 'context_add_cookies', {
-      cookies,
-    });
-  }
-
-  async clearCookies(): Promise<void> {
-    await this.primaryPage.client.send(this.primaryPage.sessionId, 'context_clear_cookies');
-  }
-
-  async grantPermissions(permissions: string[], options?: { origin?: string }): Promise<void> {
-    await this.primaryPage.client.send(this.primaryPage.sessionId, 'context_grant_permissions', {
-      permissions,
-      origin: options?.origin ?? null,
-    });
-  }
-
-  async clearPermissions(): Promise<void> {
-    await this.primaryPage.client.send(this.primaryPage.sessionId, 'context_clear_permissions');
-  }
-
-  async setOffline(offline: boolean): Promise<void> {
-    await this.primaryPage.client.send(this.primaryPage.sessionId, 'context_set_offline', {
-      offline: Boolean(offline),
-    });
-  }
-
-  async setGeolocation(geolocation: Geolocation | null): Promise<void> {
-    await this.primaryPage.client.send(this.primaryPage.sessionId, 'context_set_geolocation', {
-      geolocation:
-        geolocation === null
-          ? null
-          : {
-              latitude: geolocation.latitude,
-              longitude: geolocation.longitude,
-              ...(geolocation.accuracy !== undefined ? { accuracy: geolocation.accuracy } : {}),
-            },
-    });
-  }
-
-  async setExtraHTTPHeaders(headers: Record<string, string>): Promise<void> {
-    const copy: Record<string, string> = { ...headers };
-    await this.primaryPage.client.send(this.primaryPage.sessionId, 'context_set_extra_headers', {
-      headers: copy,
-    });
-    if (this.request instanceof APIRequestContextImpl) {
-      this.request.setExtraHTTPHeaders(copy);
-    }
-  }
-
-  async addInitScript<Arg = unknown>(
-    script: ((arg: Arg) => unknown) | string | { path?: string; content?: string },
-    arg?: Arg
-  ): Promise<void> {
-    const resolved = await resolveInitScriptSource(script, arg);
-    await this.primaryPage.client.send(
-      this.primaryPage.sessionId,
-      'context_add_init_script',
-      {
-        script: resolved,
-        page_only: false,
-      }
-    );
-  }
-
-  hasExposedBinding(name: string): boolean {
-    return this.contextBindings.has(name);
-  }
-
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  async exposeFunction(name: string, callback: (...args: any[]) => any): Promise<void> {
-    if (typeof callback !== 'function') {
-      throw new Error('browserContext.exposeFunction: callback must be a function');
-    }
-    await this.exposeBinding(name, (_source, ...args) => callback(...args));
-  }
-
-  async exposeBinding(
-    name: string,
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    callback: (source: BindingSource, ...args: any[]) => any,
-    options?: ExposeBindingOptions
-  ): Promise<void> {
-    if (!name || typeof name !== 'string') {
-      throw new Error('browserContext.exposeBinding: name must be a non-empty string');
-    }
-    if (typeof callback !== 'function') {
-      throw new Error('browserContext.exposeBinding: callback must be a function');
-    }
-    if (this.contextBindings.has(name)) {
-      throw new Error(`Function "${name}" has been already registered`);
-    }
-    for (const p of this.openPages) {
-      if (!p.isClosed() && p.hasExposedBinding(name)) {
-        throw new Error(`Function "${name}" has been already registered in one of the pages`);
-      }
-    }
-    const needsHandle = !!options?.handle;
-    this.contextBindings.set(name, { callback, needsHandle });
-    const registeredPages: PageImpl[] = [];
-    try {
-      for (const p of this.openPages) {
-        if (!p.isClosed()) {
-          await p.registerExposedBinding(name, callback, needsHandle, true);
-          registeredPages.push(p);
-        }
-      }
-    } catch (err) {
-      this.contextBindings.delete(name);
-      for (const p of registeredPages) {
-        p.unregisterExposedBindingLocal(name);
-      }
-      throw err;
-    }
-  }
-
-  async storageState(options?: StorageStateOptions): Promise<StorageState> {
-    const resp = await this.primaryPage.client.send(
-      this.primaryPage.sessionId,
-      'context_storage_state',
-      { indexed_db: !!options?.indexedDB }
-    );
-    const raw = (resp.data?.payload ?? {}) as {
-      cookies?: unknown;
-      origins?: StorageState['origins'];
-    };
-    const state: StorageState = {
-      cookies: this.normalizeCookies(raw.cookies),
-      origins: Array.isArray(raw.origins) ? raw.origins : [],
-    };
-    if (options?.path) {
-      await fs.mkdir(path.dirname(options.path), { recursive: true });
-      await fs.writeFile(options.path, JSON.stringify(state, null, 2), { mode: 0o600 });
-      try {
-        await fs.chmod(options.path, 0o600);
-      } catch {
-        // Best-effort on platforms/filesystems without POSIX chmod.
-      }
-    }
-    return state;
-  }
-
-  async newCDPSession(page: Page): Promise<CDPSession> {
-    if (!(page instanceof PageImpl) || !this.openPages.includes(page)) {
-      throw new Error('browserContext.newCDPSession: page must be a page of this context');
-    }
-    if (page.isClosed()) {
-      throw new Error('browserContext.newCDPSession: the page has been closed');
-    }
-    return CDPSessionImpl.attach({
-      client: page.client,
-      socketPath: page.socketPath,
-      sessionId: page.sessionId,
-    });
-  }
-
-  async close(): Promise<void> {
-    if (this.closed) return;
-    let harFlushError: unknown = null;
-    if (this.harRecorders.length > 0) {
-      for (const p of this.openPages) {
-        if (!p.isClosed()) {
-          await p.flushNetworkNow().catch(() => undefined);
-        }
-      }
-      const recorders = this.harRecorders.splice(0);
-      for (const recorder of recorders) {
-        try {
-          await recorder.flush();
-        } catch (err) {
-          if (harFlushError === null) harFlushError = err;
-        }
-      }
-    }
-    for (const p of this.openPages) {
-      if (!p.isClosed()) {
-        try {
-          await p.flushHarRecorders();
-        } catch (err) {
-          if (harFlushError === null) harFlushError = err;
-        }
-      }
-    }
-    this.closed = true;
-    this.tracingImpl?.dispose();
-    this.stopServiceWorkerFeed();
-    for (const sw of this.knownServiceWorkers.values()) {
-      sw.markClosed();
-    }
-    this.knownServiceWorkers.clear();
-    for (const forwarded of FORWARDED_PAGE_EVENTS) {
-      this.detachForwarderFromAllPages(forwarded);
-    }
-    this.contextWsRoutes = [];
-    const children = this.openPages.filter((p) => p !== this.primaryPage);
-    for (const child of children) {
-      await child.close();
-    }
-    await this.primaryPage.cleanup();
-    this.primaryPage.markClosed();
-    if (this.closeHook) {
-      const hook = this.closeHook;
-      this.closeHook = null;
-      await hook();
-    }
-    this.emit('close', this);
-    this.emitter.clearAll();
-    if (harFlushError !== null) {
-      throw harFlushError;
-    }
-  }
-}
-
-function safeUrlPredicate(url: string, predicate: (url: URL) => boolean): boolean {
-  try {
-    return predicate(new URL(url));
-  } catch {
-    return false;
-  }
-}
-
 installSelectorShorthands(PageImpl.prototype);
 
 // A test timeout names the call it interrupted (`page.goto`, `apiRequestContext.get`…). The
@@ -5464,18 +3677,4 @@ instrumentApi(PageImpl.prototype, 'page', undefined, [
   'captureTraceScreenshot',
   'captureTraceHtml',
   'flushTelemetryForTrace',
-]);
-instrumentApi(BrowserContextImpl.prototype, 'browserContext', undefined, [
-  'attachChildSession',
-  'syncPageRoutes',
-  'syncServiceWorkers',
-  'flushServiceWorkers',
-  'videos',
-  'startHarRecording',
-  'isTracingActive',
-]);
-instrumentApi(VideoImpl.prototype, 'video', undefined, [
-  'markFinalized',
-  'markFailed',
-  'isFinalized',
 ]);

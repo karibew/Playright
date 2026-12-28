@@ -108,6 +108,26 @@ pub(crate) enum ParsedRequestHead {
     },
 }
 
+fn parse_headers<'a>(
+    lines: impl Iterator<Item = &'a str>,
+) -> Result<HashMap<String, String>, &'static str> {
+    let mut headers = HashMap::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            let key = k.trim().to_ascii_lowercase();
+            let val = v.trim().to_string();
+            if key == "host" && headers.contains_key("host") {
+                return Err("duplicate Host header");
+            }
+            if key == "content-length" && headers.contains_key("content-length") {
+                return Err("duplicate Content-Length header");
+            }
+            headers.insert(key, val);
+        }
+    }
+    Ok(headers)
+}
+
 /// Reads an HTTP/1.1 request line and headers (no body) bounded by `max_header_bytes`.
 pub(crate) async fn read_http_request_head(
     stream: &mut TcpStream,
@@ -145,12 +165,9 @@ pub(crate) async fn read_http_request_head(
     if !version.starts_with("HTTP/") || parts.next().is_some() {
         return Ok(ParsedRequestHead::BadRequest);
     }
-    let mut headers = HashMap::new();
-    for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
-        }
-    }
+    let Ok(headers) = parse_headers(lines) else {
+        return Ok(ParsedRequestHead::BadRequest);
+    };
     Ok(ParsedRequestHead::Valid {
         method: method.to_string(),
         target: target.to_string(),
@@ -205,12 +222,10 @@ pub(crate) async fn read_http_request(
         return Ok(ReadReqOutcome::BadRequest("missing HTTP target"));
     };
 
-    let mut headers: HashMap<String, String> = HashMap::new();
-    for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
-        }
-    }
+    let headers = match parse_headers(lines) {
+        Ok(h) => h,
+        Err(msg) => return Ok(ReadReqOutcome::BadRequest(msg)),
+    };
 
     let content_len: usize = match headers.get("content-length") {
         Some(raw) => match raw.parse::<usize>() {
@@ -370,4 +385,80 @@ pub(crate) async fn write_json_resp(
         &bytes,
     )
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+
+    #[test]
+    fn parse_headers_rejects_duplicate_host_and_content_length() {
+        assert!(parse_headers(["Host: 127.0.0.1:8080", "HOST: evil.test"].into_iter()).is_err());
+        assert!(parse_headers(["Content-Length: 5", "content-length: 10"].into_iter()).is_err());
+        // HTTP/1.0 loopback without Host stays allowed.
+        let ok = parse_headers(["User-Agent: test"].into_iter()).unwrap();
+        assert!(is_allowed_host_header(&ok, "127.0.0.1", 8080));
+        // Single Host + Content-Length stays allowed.
+        let ok2 = parse_headers(["Host: 127.0.0.1:8080", "Content-Length: 4"].into_iter()).unwrap();
+        assert_eq!(ok2.get("host").map(String::as_str), Some("127.0.0.1:8080"));
+        assert_eq!(ok2.get("content-length").map(String::as_str), Some("4"));
+    }
+
+    async fn roundtrip_head(raw: &'static [u8]) -> ParsedRequestHead {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = tokio::spawn(async move {
+            let mut s = TcpStream::connect(addr).await.unwrap();
+            s.write_all(raw).await.unwrap();
+            s.shutdown().await.unwrap();
+        });
+        let (mut server, _) = listener.accept().await.unwrap();
+        let res = read_http_request_head(&mut server, 8192).await.unwrap();
+        client.await.unwrap();
+        res
+    }
+
+    async fn roundtrip_req(raw: &'static [u8]) -> ReadReqOutcome {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = tokio::spawn(async move {
+            let mut s = TcpStream::connect(addr).await.unwrap();
+            s.write_all(raw).await.unwrap();
+            s.shutdown().await.unwrap();
+        });
+        let (mut server, _) = listener.accept().await.unwrap();
+        let res = read_http_request(&mut server, 8192, 8192, true).await.unwrap();
+        client.await.unwrap();
+        res
+    }
+
+    #[tokio::test]
+    async fn duplicate_host_and_content_length_return_bad_request() {
+        assert!(matches!(
+            roundtrip_head(b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nHost: evil.test\r\n\r\n").await,
+            ParsedRequestHead::BadRequest
+        ));
+        assert!(matches!(
+            roundtrip_head(b"GET / HTTP/1.1\r\nContent-Length: 0\r\nContent-Length: 0\r\n\r\n")
+                .await,
+            ParsedRequestHead::BadRequest
+        ));
+        assert!(matches!(
+            roundtrip_req(b"POST / HTTP/1.1\r\nHost: 127.0.0.1\r\nHOST: evil.test\r\n\r\n").await,
+            ReadReqOutcome::BadRequest(_)
+        ));
+        assert!(matches!(
+            roundtrip_req(
+                b"POST / HTTP/1.1\r\nContent-Length: 2\r\ncontent-length: 3\r\n\r\nhi"
+            )
+            .await,
+            ReadReqOutcome::BadRequest(_)
+        ));
+        // HTTP/1.0 without Host remains valid.
+        assert!(matches!(
+            roundtrip_head(b"GET / HTTP/1.0\r\n\r\n").await,
+            ParsedRequestHead::Valid { .. }
+        ));
+    }
 }

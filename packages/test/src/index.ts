@@ -1,4 +1,16 @@
-import type { APIRequest, PlayRightConfig, PlayRightUseOptions } from './types.ts';
+import type {
+  AccessibilityAuditOptions,
+  AccessibilityAuditResult,
+  APIRequest,
+  Locator,
+  Page,
+  PerformanceBudget,
+  PerformanceBudgetResult,
+  PlayRightConfig,
+  PlayRightUseOptions,
+  SecurityAuditOptions,
+  SecurityAuditResult,
+} from './types.ts';
 import { createStandaloneRequestContext } from './apiRequest.ts';
 
 export const request: APIRequest = {
@@ -58,11 +70,29 @@ export default test;
 export type { TestType } from './runner.ts';
 export { selectors } from './selectors.ts';
 export type { Selectors } from './selectors.ts';
-export {
-  runAccessibilityAudit,
-  runPerformanceBudget,
-  runSecurityAudit,
-} from './audits/index.ts';
+export async function runAccessibilityAudit(
+  target: Page | Locator,
+  options?: AccessibilityAuditOptions
+): Promise<AccessibilityAuditResult> {
+  const { runAccessibilityAudit: run } = await import('./audits/a11y.ts');
+  return run(target, options);
+}
+
+export async function runPerformanceBudget(
+  page: Page,
+  budget: PerformanceBudget
+): Promise<PerformanceBudgetResult> {
+  const { runPerformanceBudget: run } = await import('./audits/perf.ts');
+  return run(page, budget);
+}
+
+export async function runSecurityAudit(
+  page: Page,
+  options?: SecurityAuditOptions
+): Promise<SecurityAuditResult> {
+  const { runSecurityAudit: run } = await import('./audits/security.ts');
+  return run(page, options);
+}
 export type {
   A11yImpact,
   A11yStandard,

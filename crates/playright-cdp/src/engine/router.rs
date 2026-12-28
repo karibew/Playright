@@ -1,0 +1,1718 @@
+use base64::Engine as _;
+
+use super::*;
+
+pub(super) fn merge_cdp_frame_tree(guard: &mut PageTelemetryState, node: &Value, cdp_session_id: &str) {
+    if let Some(frame_obj) = node.get("frame") {
+        if let Some(frame_id) = frame_obj["id"].as_str() {
+            let parent_id = frame_obj["parentId"].as_str().map(ToString::to_string);
+            let name = frame_obj["name"].as_str().unwrap_or("").to_string();
+            let base_url = frame_obj["url"].as_str().unwrap_or("");
+            let fragment = frame_obj["urlFragment"].as_str().unwrap_or("");
+            let full_url = if fragment.is_empty() {
+                base_url.to_string()
+            } else {
+                format!("{base_url}{fragment}")
+            };
+            guard.frames.insert(frame_id.to_string());
+            let owned_by_oopif = guard
+                .oopif_sessions
+                .iter()
+                .find(|(_, root_fid)| root_fid.as_str() == frame_id)
+                .map(|(sid, _)| sid.clone());
+            let effective_sid = owned_by_oopif.unwrap_or_else(|| cdp_session_id.to_string());
+            let loader_id = frame_obj["loaderId"].as_str().map(ToString::to_string);
+            if let Some(existing) = guard.frame_tree.get_mut(frame_id) {
+                if parent_id.is_some() {
+                    existing.parent_frame_id = parent_id;
+                }
+                if !name.is_empty() || existing.name.is_empty() {
+                    existing.name = name;
+                }
+                if !full_url.is_empty() {
+                    existing.url = full_url;
+                }
+                if loader_id.is_some() {
+                    existing.loader_id = loader_id;
+                }
+                existing.cdp_session_id = effective_sid;
+            } else {
+                let order = guard.next_frame_order();
+                guard.frame_tree.insert(
+                    frame_id.to_string(),
+                    TrackedFrame {
+                        frame_id: frame_id.to_string(),
+                        parent_frame_id: parent_id,
+                        name,
+                        url: full_url,
+                        cdp_session_id: effective_sid,
+                        execution_context_id: None,
+                        loader_id,
+                        attached_emitted: true,
+                        order,
+                    },
+                );
+            }
+        }
+    }
+    if let Some(children) = node["childFrames"].as_array() {
+        for child in children {
+            merge_cdp_frame_tree(guard, child, cdp_session_id);
+        }
+    }
+}
+
+/// `Network.getRequestPostData`, bounded: the body of a request too large to be inlined.
+pub(super) async fn fetch_request_post_data(conn: &CdpConnection, sid: &str, req_id: &str) -> Option<String> {
+    match tokio::time::timeout(
+        Duration::from_millis(300),
+        conn.call(Some(sid), "Network.getRequestPostData", Some(json!({ "requestId": req_id }))),
+    )
+    .await
+    {
+        Ok(Ok(v)) => v["postData"].as_str().map(cap_post_data),
+        _ => None,
+    }
+}
+
+pub(super) type DownloadOwners = HashMap<String, (Arc<Mutex<PageTelemetryState>>, String, String)>;
+
+/// A `Browser.downloadWillBegin` (`begin`) or `Browser.downloadProgress` for its owner page.
+/// `false`: nobody owns it yet (a progress is non-final or for a known download otherwise).
+pub(super) async fn route_download_event(
+    dispatchers: &TelemetryMap,
+    downloads: &mut DownloadOwners,
+    begin: bool,
+    params: &Value,
+) -> bool {
+    if begin {
+        return route_download_begin(dispatchers, downloads, params).await;
+    }
+    let guid = params["guid"].as_str().unwrap_or_default();
+    let state = params["state"].as_str().unwrap_or_default();
+    if state == "inProgress" || guid.is_empty() {
+        return true;
+    }
+    let Some((st, url, name)) = downloads.remove(guid) else {
+        return false;
+    };
+    let guard = st.lock().await;
+    let (state, path, error) = if state == "completed" {
+        let p = download_dir(&guard.browser_context_id).join(guid);
+        ("completed", Some(p.to_string_lossy().to_string()), None)
+    } else {
+        ("canceled", None, Some("canceled".to_string()))
+    };
+    let _ = guard.events_tx.send(EngineRawEvent::Telemetry(TelemetryEventKind::Download {
+        download_id: guid.to_string(),
+        url,
+        suggested_filename: name,
+        state: state.to_string(),
+        path,
+        error,
+    }));
+    true
+}
+
+/// Retries the queued download events in arrival order (a begin before its progress); an event
+/// still unowned after 10 s is dropped.
+pub(super) async fn retry_unrouted_downloads(
+    dispatchers: &TelemetryMap,
+    downloads: &mut DownloadOwners,
+    queue: &mut VecDeque<(std::time::Instant, bool, Value)>,
+) {
+    let waiting = std::mem::take(queue);
+    for (at, begin, params) in waiting {
+        if at.elapsed() > Duration::from_secs(10) {
+            continue;
+        }
+        if !route_download_event(dispatchers, downloads, begin, &params).await {
+            queue.push_back((at, begin, params));
+        }
+    }
+}
+
+/// Hands a `Browser.downloadWillBegin` to the page owning its frame (true), or reports that no
+/// page does (yet).
+pub(super) async fn route_download_begin(
+    dispatchers: &TelemetryMap,
+    downloads: &mut DownloadOwners,
+    params: &Value,
+) -> bool {
+    let frame_id = params["frameId"].as_str().unwrap_or_default();
+    let guid = params["guid"].as_str().unwrap_or_default().to_string();
+    if guid.is_empty() {
+        return true;
+    }
+    let url = params["url"].as_str().unwrap_or_default().to_string();
+    let name = params["suggestedFilename"].as_str().unwrap_or("download").to_string();
+    let mut owner = None;
+    for st in dispatchers.read().await.values() {
+        if st.lock().await.frames.contains(frame_id) {
+            owner = Some(st.clone());
+            break;
+        }
+    }
+    let Some(st) = owner else {
+        return false;
+    };
+    let _ = st.lock().await.events_tx.send(EngineRawEvent::Telemetry(TelemetryEventKind::Download {
+        download_id: guid.clone(),
+        url: url.clone(),
+        suggested_filename: name.clone(),
+        state: "started".to_string(),
+        path: None,
+        error: None,
+    }));
+    downloads.insert(guid, (st, url, name));
+    true
+}
+
+pub(super) fn extract_cdp_console_location(params: &Value) -> Option<ConsoleLocation> {
+    let frame = params["stackTrace"]["callFrames"]
+        .as_array()
+        .and_then(|frames| frames.first())?;
+    Some(ConsoleLocation {
+        url: frame["url"]
+            .as_str()
+            .unwrap_or_default()
+            .chars()
+            .take(4096)
+            .collect(),
+        line_number: frame["lineNumber"].as_u64().unwrap_or(0) as u32,
+        column_number: frame["columnNumber"].as_u64().unwrap_or(0) as u32,
+    })
+}
+
+pub(super) async fn cdp_browser_event_router(
+    mut rx: mpsc::UnboundedReceiver<CdpEvent>,
+    dispatchers: TelemetryMap,
+    download_retry_notify: Arc<Notify>,
+    shutting_down: Arc<AtomicBool>,
+) {
+    // guid -> (page that started the download, url, suggested filename)
+    let mut downloads: DownloadOwners = HashMap::new();
+    // Download events (`true`: willBegin, `false`: a terminal progress) whose frame or download
+    // no page owns yet, retried when a frame attaches and on a short tick.
+    let mut unrouted_downloads: VecDeque<(std::time::Instant, bool, Value)> = VecDeque::new();
+    loop {
+        if unrouted_downloads.is_empty() {
+            let Some(ev) = rx.recv().await else {
+                break;
+            };
+            if shutting_down.load(Ordering::Relaxed) {
+                break;
+            }
+            if matches!(
+                ev.method.as_str(),
+                "Browser.downloadWillBegin" | "Browser.downloadProgress"
+            ) {
+                let begin = ev.method == "Browser.downloadWillBegin";
+                if !route_download_event(&dispatchers, &mut downloads, begin, &ev.params).await {
+                    if unrouted_downloads.len() >= 32 {
+                        unrouted_downloads.pop_front();
+                    }
+                    unrouted_downloads.push_back((
+                        std::time::Instant::now(),
+                        begin,
+                        ev.params,
+                    ));
+                }
+            }
+        } else {
+            let notified = download_retry_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            tokio::select! {
+                maybe_ev = rx.recv() => {
+                    let Some(ev) = maybe_ev else {
+                        break;
+                    };
+                    if shutting_down.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    if matches!(
+                        ev.method.as_str(),
+                        "Browser.downloadWillBegin" | "Browser.downloadProgress"
+                    ) {
+                        let begin = ev.method == "Browser.downloadWillBegin";
+                        if !route_download_event(&dispatchers, &mut downloads, begin, &ev.params).await {
+                            if unrouted_downloads.len() >= 32 {
+                                unrouted_downloads.pop_front();
+                            }
+                            unrouted_downloads.push_back((
+                                std::time::Instant::now(),
+                                begin,
+                                ev.params,
+                            ));
+                        }
+                    }
+                }
+                _ = notified => {
+                    retry_unrouted_downloads(&dispatchers, &mut downloads, &mut unrouted_downloads).await;
+                }
+                _ = tokio::time::sleep(Duration::from_millis(250)) => {
+                    retry_unrouted_downloads(&dispatchers, &mut downloads, &mut unrouted_downloads).await;
+                }
+            }
+        }
+    }
+}
+
+pub(super) struct OopifInitSnapshot {
+    pub(super) js_enabled: bool,
+    pub(super) exposed_names: Vec<String>,
+    pub(super) active_fetch_params: Option<Value>,
+    pub(super) intercept_file_chooser: bool,
+    pub(super) has_touch: bool,
+    pub(super) ignore_https_errors: bool,
+    pub(super) user_agent: Option<String>,
+    pub(super) worker_ua_override: Option<Value>,
+    pub(super) worker_locale: Option<String>,
+    pub(super) worker_timezone: Option<String>,
+    pub(super) media_params: Option<Value>,
+    pub(super) page_init_scripts: Vec<String>,
+    pub(super) context_init_scripts: Option<Arc<Mutex<Vec<String>>>>,
+    pub(super) context_extra_headers: Option<Arc<Mutex<BTreeMap<String, String>>>>,
+    pub(super) context_offline: Option<Arc<AtomicBool>>,
+    pub(super) context_geolocation: Option<Arc<Mutex<Option<GeolocationSpec>>>>,
+    pub(super) origin_seeds: Option<OriginSeedMap>,
+    pub(super) http_credentials: Option<HttpCredentialsSpec>,
+}
+
+pub(super) async fn initialize_oopif_session(
+    conn_f: Arc<CdpConnection>,
+    fsid: String,
+    waiting: bool,
+    snap: OopifInitSnapshot,
+) {
+    let short = Duration::from_millis(1500);
+    let (_, _, _, _, _, _, auto_attach_res) = tokio::join!(
+        conn_f.call_with_timeout(Some(&fsid), "Page.enable", None, short),
+        conn_f.call_with_timeout(Some(&fsid), "Runtime.enable", None, short),
+        conn_f.call_with_timeout(Some(&fsid), "Network.enable", None, short),
+        conn_f.call_with_timeout(Some(&fsid), "DOM.enable", None, short),
+        crate::isolated_world::register_target_bootstraps(&conn_f, &fsid),
+        conn_f.call_with_timeout(
+            Some(&fsid),
+            "Emulation.setFocusEmulationEnabled",
+            Some(json!({ "enabled": true })),
+            short,
+        ),
+        conn_f.call_with_timeout(
+            Some(&fsid),
+            "Target.setAutoAttach",
+            Some(json!({
+                "autoAttach": true,
+                "waitForDebuggerOnStart": true,
+                "flatten": true,
+                "filter": [
+                    { "type": "worker", "exclude": false },
+                    { "type": "iframe", "exclude": false },
+                    { "exclude": true }
+                ]
+            })),
+            short,
+        ),
+    );
+    if auto_attach_res.is_err() {
+        let _ = conn_f
+            .call_with_timeout(
+                Some(&fsid),
+                "Target.setAutoAttach",
+                Some(json!({
+                    "autoAttach": true,
+                    "waitForDebuggerOnStart": false,
+                    "flatten": true
+                })),
+                short,
+            )
+            .await;
+    }
+
+    if let Some(ctx_scripts_arc) = snap.context_init_scripts {
+        let scripts = ctx_scripts_arc.lock().await.clone();
+        for sc in scripts {
+            let _ = conn_f
+                .call_with_timeout(
+                    Some(&fsid),
+                    "Page.addScriptToEvaluateOnNewDocument",
+                    Some(json!({ "source": sc })),
+                    short,
+                )
+                .await;
+        }
+    }
+    for sc in snap.page_init_scripts {
+        let _ = conn_f
+            .call_with_timeout(
+                Some(&fsid),
+                "Page.addScriptToEvaluateOnNewDocument",
+                Some(json!({ "source": sc })),
+                short,
+            )
+            .await;
+    }
+    if let Some(seeds_arc) = snap.origin_seeds {
+        let pending_seeds: Vec<(String, String)> = seeds_arc
+            .lock()
+            .await
+            .iter()
+            .map(|(origin, entry)| (origin.clone(), entry.script.clone()))
+            .collect();
+        for (origin, sc) in pending_seeds {
+            if let Ok(res) = conn_f
+                .call_with_timeout(
+                    Some(&fsid),
+                    "Page.addScriptToEvaluateOnNewDocument",
+                    Some(json!({ "source": sc })),
+                    short,
+                )
+                .await
+            {
+                if let Some(id) = res["identifier"].as_str() {
+                    if let Some(entry) = seeds_arc.lock().await.get_mut(&origin) {
+                        entry.registered.push((fsid.clone(), id.to_string()));
+                    } else {
+                        let _ = conn_f
+                            .call_with_timeout(
+                                Some(&fsid),
+                                "Page.removeScriptToEvaluateOnNewDocument",
+                                Some(json!({ "identifier": id })),
+                                short,
+                            )
+                            .await;
+                    }
+                }
+            }
+        }
+    }
+
+    let raw_headers = match snap.context_extra_headers {
+        Some(arc) => arc.lock().await.clone(),
+        None => BTreeMap::new(),
+    };
+    let effective_headers =
+        merge_always_auth_headers(&raw_headers, snap.http_credentials.as_ref());
+    if !effective_headers.is_empty() {
+        let _ = conn_f
+            .call_with_timeout(
+                Some(&fsid),
+                "Network.setExtraHTTPHeaders",
+                Some(json!({ "headers": effective_headers })),
+                short,
+            )
+            .await;
+    }
+    if snap
+        .context_offline
+        .as_ref()
+        .is_some_and(|o| o.load(Ordering::Relaxed))
+    {
+        let _ = conn_f
+            .call_with_timeout(
+                Some(&fsid),
+                "Network.emulateNetworkConditions",
+                Some(json!({
+                    "offline": true,
+                    "latency": 0,
+                    "downloadThroughput": -1,
+                    "uploadThroughput": -1,
+                })),
+                short,
+            )
+            .await;
+    }
+    if let Some(geo_arc) = snap.context_geolocation {
+        if let Some(geo) = geo_arc.lock().await.clone() {
+            let _ = conn_f
+                .call_with_timeout(
+                    Some(&fsid),
+                    "Emulation.setGeolocationOverride",
+                    Some(json!({
+                        "latitude": geo.latitude,
+                        "longitude": geo.longitude,
+                        "accuracy": geo.accuracy.unwrap_or(0.0),
+                    })),
+                    short,
+                )
+                .await;
+        }
+    }
+    if snap.has_touch {
+        let _ = conn_f
+            .call_with_timeout(
+                Some(&fsid),
+                "Emulation.setTouchEmulationEnabled",
+                Some(json!({ "enabled": true, "maxTouchPoints": 1 })),
+                short,
+            )
+            .await;
+    }
+    if let Some(loc) = snap.worker_locale {
+        let _ = conn_f
+            .call_with_timeout(
+                Some(&fsid),
+                "Emulation.setLocaleOverride",
+                Some(json!({ "locale": loc })),
+                short,
+            )
+            .await;
+    }
+    if let Some(ua_params) = snap.worker_ua_override {
+        let _ = conn_f
+            .call_with_timeout(
+                Some(&fsid),
+                "Emulation.setUserAgentOverride",
+                Some(ua_params),
+                short,
+            )
+            .await;
+    } else if let Some(ua) = snap.user_agent {
+        let _ = conn_f
+            .call_with_timeout(
+                Some(&fsid),
+                "Emulation.setUserAgentOverride",
+                Some(json!({ "userAgent": ua })),
+                short,
+            )
+            .await;
+    }
+    if let Some(tz) = snap.worker_timezone {
+        let _ = conn_f
+            .call_with_timeout(
+                Some(&fsid),
+                "Emulation.setTimezoneOverride",
+                Some(json!({ "timezoneId": tz })),
+                short,
+            )
+            .await;
+    }
+    if let Some(media_params) = snap.media_params {
+        let _ = conn_f
+            .call_with_timeout(
+                Some(&fsid),
+                "Emulation.setEmulatedMedia",
+                Some(media_params),
+                short,
+            )
+            .await;
+    }
+    if snap.ignore_https_errors {
+        let _ = conn_f
+            .call_with_timeout(
+                Some(&fsid),
+                "Security.setIgnoreCertificateErrors",
+                Some(json!({ "ignore": true })),
+                short,
+            )
+            .await;
+    }
+    if !snap.js_enabled {
+        let _ = conn_f
+            .call_with_timeout(
+                Some(&fsid),
+                "Emulation.setScriptExecutionDisabled",
+                Some(json!({ "value": true })),
+                short,
+            )
+            .await;
+    }
+    if snap.intercept_file_chooser {
+        let _ = conn_f
+            .call_with_timeout(
+                Some(&fsid),
+                "Page.setInterceptFileChooserDialog",
+                Some(json!({ "enabled": true })),
+                short,
+            )
+            .await;
+    }
+    if let Some(fetch_params) = snap.active_fetch_params {
+        let _ = conn_f
+            .call_with_timeout(Some(&fsid), "Fetch.enable", Some(fetch_params), short)
+            .await;
+    }
+    if !snap.exposed_names.is_empty() {
+        let _ = conn_f
+            .call_with_timeout(
+                Some(&fsid),
+                "Runtime.addBinding",
+                Some(json!({ "name": CDP_INTERNAL_BINDING_NAME })),
+                short,
+            )
+            .await;
+        for bname in &snap.exposed_names {
+            let wrapper_js = cdp_expose_binding_wrapper_js(bname);
+            let _ = conn_f
+                .call_with_timeout(
+                    Some(&fsid),
+                    "Page.addScriptToEvaluateOnNewDocument",
+                    Some(json!({ "source": wrapper_js })),
+                    short,
+                )
+                .await;
+            let _ = conn_f
+                .call_with_timeout(
+                    Some(&fsid),
+                    "Runtime.evaluate",
+                    Some(json!({
+                        "expression": wrapper_js,
+                        "returnByValue": true,
+                    })),
+                    short,
+                )
+                .await;
+        }
+    }
+    if waiting {
+        let _ = conn_f
+            .call_with_timeout(
+                Some(&fsid),
+                "Runtime.runIfWaitingForDebugger",
+                None,
+                short,
+            )
+            .await;
+    }
+}
+
+pub(super) fn spawn_cdp_session_event_router(
+    sid: String,
+    rx: mpsc::UnboundedReceiver<CdpEvent>,
+    conn: Arc<CdpConnection>,
+    state_arc: Arc<Mutex<PageTelemetryState>>,
+    dispatchers: TelemetryMap,
+    download_retry_notify: Arc<Notify>,
+    shutting_down: Arc<AtomicBool>,
+) {
+    let fut: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> =
+        Box::pin(cdp_session_event_router(
+            sid,
+            rx,
+            conn,
+            state_arc,
+            dispatchers,
+            download_retry_notify,
+            shutting_down,
+        ));
+    tokio::spawn(fut);
+}
+
+pub(super) async fn cdp_session_event_router(
+    sid: String,
+    mut rx: mpsc::UnboundedReceiver<CdpEvent>,
+    conn: Arc<CdpConnection>,
+    state_arc: Arc<Mutex<PageTelemetryState>>,
+    dispatchers: TelemetryMap,
+    download_retry_notify: Arc<Notify>,
+    shutting_down: Arc<AtomicBool>,
+) {
+    while let Some(ev) = rx.recv().await {
+        if shutting_down.load(Ordering::Relaxed) {
+            break;
+        }
+        if ev.session_id.as_deref() != Some(sid.as_str()) {
+            if ev.method == "Target.detachedFromTarget"
+                && ev.params["sessionId"].as_str() == Some(sid.as_str())
+            {
+                break;
+            }
+            continue;
+        }
+
+        match ev.method.as_str() {
+            "Page.frameNavigated" => {
+                if let (Some(frame), Some(loader)) =
+                    (ev.params["frame"]["id"].as_str(), ev.params["frame"]["loaderId"].as_str())
+                {
+                    let mut guard = state_arc.lock().await;
+                    let main_frame = ev.params["frame"]["parentId"].is_null()
+                        && (guard.main_cdp_session_id.is_empty()
+                            || sid == guard.main_cdp_session_id);
+                    guard.forget_requests_of_gone_documents(frame, Some(loader), main_frame);
+                    guard.isolated_worlds.on_frame_navigated(&sid, frame);
+                }
+            }
+            "Page.frameDetached" if ev.params["reason"].as_str() == Some("remove") => {
+                if let Some(frame) = ev.params["frameId"].as_str() {
+                    state_arc.lock().await.forget_requests_of_gone_documents(frame, None, false);
+                }
+            }
+            _ => {}
+        }
+        match ev.method.as_str() {
+            "Network.requestWillBeSent" => {
+                let req_id = ev.params["requestId"].as_str().unwrap_or_default().to_string();
+                let url = ev.params["request"]["url"].as_str().unwrap_or_default().to_string();
+                let method = ev.params["request"]["method"].as_str().unwrap_or("GET").to_string();
+                let resource_type = ev.params["type"].as_str().unwrap_or("Other").to_string();
+                let mut request_headers = cap_headers(&ev.params["request"]["headers"]);
+                let post_data = ev.params["request"]["postData"].as_str().map(cap_post_data);
+                let has_post_data = post_data.is_some() || ev.params["request"]["hasPostData"].as_bool().unwrap_or(false);
+                let frame_id = ev.params["frameId"].as_str().unwrap_or_default().to_string();
+                let loader_id = ev.params["loaderId"].as_str().unwrap_or_default().to_string();
+                if !req_id.is_empty() {
+                    let mut guard = state_arc.lock().await;
+                    if let Some(extra) = guard.early_request_headers.remove(&req_id) {
+                        request_headers.extend(extra);
+                    }
+                    let rewritten_url =
+                        guard.take_early_rewrite(&req_id, !ev.params["redirectResponse"].is_null());
+                    let emit_url = rewritten_url.as_ref().unwrap_or(&url).clone();
+                    let _ = guard.events_tx.send(EngineRawEvent::Telemetry(
+                        TelemetryEventKind::RequestStarted {
+                            method: method.clone(),
+                            url: emit_url,
+                            request_id: Some(req_id.clone()),
+                            resource_type: Some(resource_type.to_ascii_lowercase()),
+                            detail: NetworkDetail {
+                                request_headers: request_headers.clone(),
+                                post_data: post_data.clone(),
+                                ..NetworkDetail::default()
+                            },
+                        },
+                    ));
+                    // A redirect re-uses the request id: the new hop replaces the old one.
+                    guard.in_flight.insert(
+                        req_id,
+                        TrackedRequest {
+                            method,
+                            url,
+                            resource_type,
+                            failed_status: None,
+                            request_headers,
+                            post_data,
+                            has_post_data,
+                            frame_id,
+                            loader_id,
+                            rewritten_url,
+                        },
+                    );
+                }
+            }
+            "Network.requestWillBeSentExtraInfo" => {
+                // The headers actually sent: cookies, extra headers and `route.continue` edits.
+                let req_id = ev.params["requestId"].as_str().unwrap_or_default().to_string();
+                if req_id.is_empty() {
+                    continue;
+                }
+                let headers = cap_headers(&ev.params["headers"]);
+                let mut guard = state_arc.lock().await;
+                if let Some(req) = guard.in_flight.get_mut(&req_id) {
+                    req.request_headers.extend(headers);
+                } else {
+                    guard.stash_early_headers(req_id, headers);
+                }
+            }
+            "Network.responseReceived" => {
+                let req_id = ev.params["requestId"].as_str().unwrap_or_default().to_string();
+                let status = ev.params["response"]["status"].as_u64().unwrap_or(0) as u16;
+                let response_headers = cap_headers(&ev.params["response"]["headers"]);
+                let status_text = ev.params["response"]["statusText"].as_str().map(ToString::to_string);
+                // A body too large to be inlined in `requestWillBeSent` is fetched on demand,
+                // off the router loop (it would otherwise stall every other event for up to the
+                // timeout): errors fetch it when they finish, the others in a task.
+                let mut guard = state_arc.lock().await;
+                let (method, request_headers, post_data, has_post_data, rewritten_url) = match guard.in_flight.get(&req_id) {
+                    Some(r) => (r.method.clone(), r.request_headers.clone(), r.post_data.clone(), r.has_post_data, r.rewritten_url.clone()),
+                    None => ("GET".to_string(), BTreeMap::new(), None, false, None),
+                };
+                let url = rewritten_url
+                    .unwrap_or_else(|| ev.params["response"]["url"].as_str().unwrap_or_default().to_string());
+                // Only a request that carries a body (not a GET/OPTIONS ...) has one to fetch.
+                let needs_post_data = post_data.is_none() && has_post_data;
+                let detail = NetworkDetail {
+                    request_headers,
+                    response_headers,
+                    status_text,
+                    post_data,
+                    frame_origin: None,
+                };
+                if status >= 400 {
+                    if let Some(req) = guard.in_flight.get_mut(&req_id) {
+                        req.failed_status = Some(status);
+                    }
+                    guard
+                        .pending_error_bodies
+                        .insert(req_id, (method, url, status, detail));
+                } else if needs_post_data {
+                    drop(guard);
+                    let (conn_clone, sid_clone, state_clone) = (conn.clone(), sid.clone(), state_arc.clone());
+                    tokio::spawn(async move {
+                        let mut detail = detail;
+                        detail.post_data = fetch_request_post_data(&conn_clone, &sid_clone, &req_id).await;
+                        let guard = state_clone.lock().await;
+                        let _ = guard.events_tx.send(EngineRawEvent::Telemetry(TelemetryEventKind::HttpRequest {
+                            method,
+                            url,
+                            status,
+                            request_id: (!req_id.is_empty()).then_some(req_id),
+                            detail,
+                        }));
+                    });
+                } else {
+                    let _ = guard.events_tx.send(EngineRawEvent::Telemetry(
+                        TelemetryEventKind::HttpRequest {
+                            method,
+                            url,
+                            status,
+                            request_id: (!req_id.is_empty()).then_some(req_id),
+                            detail,
+                        },
+                    ));
+                }
+            }
+            "Network.loadingFinished" => {
+                let req_id = ev.params["requestId"].as_str().unwrap_or_default().to_string();
+                let fetch_post;
+                let maybe_err = {
+                    let mut guard = state_arc.lock().await;
+                    let err_info = guard.pending_error_bodies.remove(&req_id);
+                    fetch_post = err_info.is_some()
+                        && guard.in_flight.get(&req_id).is_some_and(|r| r.has_post_data);
+                    guard.early_request_headers.remove(&req_id);
+                    guard.early_rewrites.remove(&req_id);
+                    guard.attempted_auth_requests.remove(&req_id);
+                    if err_info.is_none() {
+                        guard.in_flight.remove(&req_id);
+                    }
+                    err_info
+                };
+                if let Some((method, url, status, mut detail)) = maybe_err {
+                    let conn_clone = conn.clone();
+                    let sid_clone = sid.clone();
+                    let state_clone = state_arc.clone();
+                    tokio::spawn(async move {
+                        if detail.post_data.is_none() && fetch_post {
+                            detail.post_data = fetch_request_post_data(&conn_clone, &sid_clone, &req_id).await;
+                        }
+                        let body_preview = match tokio::time::timeout(
+                            Duration::from_millis(500),
+                            conn_clone.call(
+                                Some(&sid_clone),
+                                "Network.getResponseBody",
+                                Some(json!({ "requestId": req_id })),
+                            ),
+                        )
+                        .await
+                        {
+                            Ok(Ok(v)) => {
+                                if v["base64Encoded"].as_bool().unwrap_or(false) {
+                                    v["body"].as_str().and_then(|s| {
+                                        base64::engine::general_purpose::STANDARD
+                                            .decode(s)
+                                            .ok()
+                                            .map(|raw| {
+                                                String::from_utf8_lossy(&raw)
+                                                    .chars()
+                                                    .take(512)
+                                                    .collect::<String>()
+                                            })
+                                    })
+                                } else {
+                                    v["body"]
+                                        .as_str()
+                                        .map(|s| s.chars().take(512).collect::<String>())
+                                }
+                            }
+                            _ => None,
+                        };
+                        let mut guard = state_clone.lock().await;
+                        let _ = guard.events_tx.send(EngineRawEvent::Telemetry(
+                            TelemetryEventKind::HttpFailure {
+                                method,
+                                url,
+                                status,
+                                body_preview,
+                                request_id: Some(req_id.clone()),
+                                detail,
+                            },
+                        ));
+                        guard.in_flight.remove(&req_id);
+                    });
+                }
+            }
+            "Network.loadingFailed" => {
+                let req_id = ev.params["requestId"].as_str().unwrap_or_default().to_string();
+                let error_text = ev.params["errorText"]
+                    .as_str()
+                    .unwrap_or("net::ERR_FAILED")
+                    .to_string();
+                let mut guard = state_arc.lock().await;
+                let removed = guard.in_flight.remove(&req_id);
+                guard.early_request_headers.remove(&req_id);
+                guard.early_rewrites.remove(&req_id);
+                guard.attempted_auth_requests.remove(&req_id);
+                let maybe_err = guard.pending_error_bodies.remove(&req_id);
+                if let Some((method, url, status, detail)) = maybe_err {
+                    let _ = guard.events_tx.send(EngineRawEvent::Telemetry(
+                        TelemetryEventKind::HttpFailure {
+                            method,
+                            url,
+                            status,
+                            body_preview: None,
+                            request_id: None,
+                            detail,
+                        },
+                    ));
+                } else if let Some(req) = removed {
+                    if !ev.params["canceled"].as_bool().unwrap_or(false) {
+                        let _ = guard.events_tx.send(EngineRawEvent::Telemetry(
+                            TelemetryEventKind::RequestFailed {
+                                method: req.method,
+                                url: req.rewritten_url.unwrap_or(req.url),
+                                error_text,
+                                request_id: (!req_id.is_empty()).then_some(req_id),
+                                detail: NetworkDetail {
+                                    request_headers: req.request_headers,
+                                    post_data: req.post_data,
+                                    ..NetworkDetail::default()
+                                },
+                            },
+                        ));
+                    }
+                }
+            }
+            "Runtime.consoleAPICalled" => {
+                let level = ev.params["type"].as_str().unwrap_or("log").to_string();
+                let raw_args = ev.params["args"].as_array();
+                let args_txt = raw_args
+                    .map(|arr| {
+                        arr.iter()
+                            .map(|a| {
+                                a["value"]
+                                    .as_str()
+                                    .map(ToString::to_string)
+                                    .unwrap_or_else(|| {
+                                        a["description"]
+                                            .as_str()
+                                            .map(ToString::to_string)
+                                            .unwrap_or_else(|| a["value"].to_string())
+                                    })
+                            })
+                            .collect::<Vec<_>>()
+                            .join(" ")
+                    })
+                    .unwrap_or_default();
+                let frame_origin = {
+                    let guard = state_arc.lock().await;
+                    if !guard.main_cdp_session_id.is_empty() && sid != guard.main_cdp_session_id {
+                        guard
+                            .oopif_sessions
+                            .get(&sid)
+                            .and_then(|fid| guard.frame_tree.get(fid))
+                            .and_then(|f| extract_url_origin(&f.url))
+                    } else {
+                        None
+                    }
+                };
+                let location = extract_cdp_console_location(&ev.params);
+                let all_raw_vec: Vec<Value> = raw_args.cloned().unwrap_or_default();
+                if crate::isolated_world::console_args_have_object_ids(&all_raw_vec) {
+                    let conn_c = Arc::clone(&conn);
+                    let sid_c = sid.clone();
+                    let state_c = Arc::clone(&state_arc);
+                    tokio::spawn(async move {
+                        let args = crate::isolated_world::extract_and_release_console_batch(
+                            &conn_c,
+                            &sid_c,
+                            &all_raw_vec,
+                        )
+                        .await;
+                        let kind = match level.as_str() {
+                            "error" => TelemetryEventKind::ConsoleError {
+                                message: args_txt,
+                                frame_origin,
+                                args,
+                                location,
+                            },
+                            "warning" => TelemetryEventKind::ConsoleWarn {
+                                message: args_txt,
+                                frame_origin,
+                                args,
+                                location,
+                            },
+                            _ => TelemetryEventKind::ConsoleInfo {
+                                level,
+                                message: args_txt,
+                                frame_origin,
+                                args,
+                                location,
+                            },
+                        };
+                        let _ = state_c
+                            .lock()
+                            .await
+                            .events_tx
+                            .send(EngineRawEvent::Telemetry(kind));
+                    });
+                } else {
+                    let args = crate::isolated_world::extract_and_release_console_batch(
+                        &conn,
+                        &sid,
+                        &all_raw_vec,
+                    )
+                    .await;
+                    let kind = match level.as_str() {
+                        "error" => TelemetryEventKind::ConsoleError {
+                            message: args_txt,
+                            frame_origin,
+                            args,
+                            location,
+                        },
+                        "warning" => TelemetryEventKind::ConsoleWarn {
+                            message: args_txt,
+                            frame_origin,
+                            args,
+                            location,
+                        },
+                        _ => TelemetryEventKind::ConsoleInfo {
+                            level,
+                            message: args_txt,
+                            frame_origin,
+                            args,
+                            location,
+                        },
+                    };
+                    let _ = state_arc
+                        .lock()
+                        .await
+                        .events_tx
+                        .send(EngineRawEvent::Telemetry(kind));
+                }
+            }
+            "Runtime.exceptionThrown" => {
+                if let Some(oid) = ev.params["exceptionDetails"]["exception"]["objectId"].as_str() {
+                    crate::isolated_world::spawn_release_object_ids(
+                        &conn,
+                        &sid,
+                        vec![oid.to_string()],
+                    );
+                }
+                let desc = ev.params["exceptionDetails"]["exception"]["description"]
+                    .as_str()
+                    .or_else(|| ev.params["exceptionDetails"]["text"].as_str())
+                    .unwrap_or("Uncaught exception")
+                    .chars()
+                    .take(4096)
+                    .collect::<String>();
+                let _ = state_arc.lock().await.events_tx.send(EngineRawEvent::Telemetry(
+                    TelemetryEventKind::UncaughtError { message: desc, frame_origin: None },
+                ));
+            }
+            "Page.javascriptDialogOpening" => {
+                let dialog_type = ev.params["type"].as_str().unwrap_or("alert").to_string();
+                let accept = matches!(dialog_type.as_str(), "alert" | "beforeunload");
+                let message = ev.params["message"].as_str().unwrap_or_default().to_string();
+                let default_prompt = ev.params["defaultPrompt"].as_str().map(ToString::to_string);
+                let intercepted = {
+                    let mut guard = state_arc.lock().await;
+                    let _ = guard.events_tx.send(EngineRawEvent::Telemetry(
+                        TelemetryEventKind::Dialog {
+                            dialog_type: dialog_type.clone(),
+                            message: message.clone(),
+                        },
+                    ));
+                    if guard.intercept_dialogs {
+                        let did = format!("cdp-dlg-{}", guard.next_dialog_id);
+                        guard.next_dialog_id += 1;
+                        guard.pending_dialogs.push_back((did.clone(), sid.clone()));
+                        guard.dialog_queue.push_back(InterceptedDialogPayload {
+                            dialog_id: did,
+                            dialog_type,
+                            message,
+                            default_value: default_prompt,
+                        });
+                        guard.dialog_notify.notify_one();
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if !intercepted {
+                    let conn_clone = conn.clone();
+                    let sid_clone = sid.clone();
+                    tokio::spawn(async move {
+                        let _ = conn_clone
+                            .call(
+                                Some(&sid_clone),
+                                "Page.handleJavaScriptDialog",
+                                Some(json!({ "accept": accept })),
+                            )
+                            .await;
+                    });
+                }
+            }
+            "Page.javascriptDialogClosed" => {
+                let mut guard = state_arc.lock().await;
+                if let Some(pos) = guard.pending_dialogs.iter().position(|(_, s)| s == &sid) {
+                    guard.pending_dialogs.remove(pos);
+                }
+            }
+            "Page.fileChooserOpened" => {
+                let mode = ev.params["mode"].as_str().unwrap_or("selectSingle");
+                let is_multiple = mode == "selectMultiple";
+                let backend_node_id = ev.params["backendNodeId"].as_i64();
+                let mut guard = state_arc.lock().await;
+                if guard.intercept_file_chooser {
+                    let cid = format!("cdp-fc-{}", guard.next_file_chooser_id);
+                    guard.next_file_chooser_id += 1;
+                    while guard.file_choosers.len() >= 64 {
+                        match guard.file_chooser_order.pop_front() {
+                            Some(oldest) => {
+                                guard.file_choosers.remove(&oldest);
+                            }
+                            None => break,
+                        }
+                    }
+                    guard.file_chooser_order.push_back(cid.clone());
+                    guard
+                        .file_choosers
+                        .insert(cid.clone(), (sid.clone(), backend_node_id));
+                    guard.file_chooser_queue.push_back(InterceptedFileChooserPayload {
+                        chooser_id: cid,
+                        is_multiple,
+                        backend_node_id,
+                        selector: None,
+                    });
+                    guard.file_chooser_notify.notify_one();
+                }
+            }
+            "Runtime.bindingCalled"
+                if ev.params["name"].as_str() == Some(CDP_INTERNAL_BINDING_NAME) =>
+            {
+                if let Some(payload_str) = ev.params["payload"].as_str() {
+                    if let Ok(parsed) = serde_json::from_str::<Value>(payload_str) {
+                        let binding_name =
+                            parsed["name"].as_str().unwrap_or_default().to_string();
+                        let page_seq = parsed["seq"].as_u64().unwrap_or(0);
+                        let exec_ctx_id =
+                            ev.params["executionContextId"].as_i64().unwrap_or(0);
+                        let args = parsed["args"].as_array().cloned().unwrap_or_default();
+                        let is_main_frame = parsed["isMainFrame"].as_bool().unwrap_or(true);
+                        let frame_url = parsed["frameUrl"].as_str().map(ToString::to_string);
+                        let frame_name = parsed["frameName"].as_str().map(ToString::to_string);
+                        let mut guard = state_arc.lock().await;
+                        if guard.exposed_bindings.contains(&binding_name) {
+                            let cid = format!("cdp-bind-{}", guard.next_binding_call_id);
+                            guard.next_binding_call_id += 1;
+                            while let Some(front) = guard.pending_binding_order.front() {
+                                if !guard.pending_bindings.contains_key(front) {
+                                    guard.pending_binding_order.pop_front();
+                                } else {
+                                    break;
+                                }
+                            }
+                            while guard.pending_bindings.len() >= 1024 {
+                                match guard.pending_binding_order.pop_front() {
+                                    Some(oldest) => {
+                                        guard.pending_bindings.remove(&oldest);
+                                    }
+                                    None => break,
+                                }
+                            }
+                            if guard.pending_binding_order.len() > 2048 {
+                                let live: HashSet<String> =
+                                    guard.pending_bindings.keys().cloned().collect();
+                                guard.pending_binding_order.retain(|k| live.contains(k));
+                            }
+                            guard.pending_binding_order.push_back(cid.clone());
+                            guard
+                                .pending_bindings
+                                .insert(cid.clone(), (sid.clone(), exec_ctx_id, page_seq));
+                            guard.binding_queue.push_back(ExposedBindingCallPayload {
+                                call_id: cid,
+                                name: binding_name,
+                                args,
+                                is_main_frame,
+                                frame_url,
+                                frame_name,
+                            });
+                            guard.binding_notify.notify_one();
+                        }
+                    }
+                }
+            }
+            "Target.attachedToTarget"
+                if ev.params["targetInfo"]["type"].as_str() == Some("worker") =>
+            {
+                if let Some(worker_sid) = ev.params["sessionId"].as_str() {
+                    let url = ev.params["targetInfo"]["url"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string();
+                    let waiting = ev.params["waitingForDebugger"].as_bool().unwrap_or(false);
+                    let (ua_ov, loc_ov, tz_ov) = {
+                        let mut guard = state_arc.lock().await;
+                        if !waiting && !guard.workers.iter().any(|w| w.worker_id == worker_sid) {
+                            guard.workers.push(WorkerTargetInfo {
+                                worker_id: worker_sid.to_string(),
+                                url: url.clone(),
+                            });
+                        }
+                        (
+                            guard.worker_ua_override.clone(),
+                            guard.worker_locale.clone(),
+                            guard.worker_timezone.clone(),
+                        )
+                    };
+                    if waiting || ua_ov.is_some() || loc_ov.is_some() || tz_ov.is_some() {
+                        let conn_w = Arc::clone(&conn);
+                        let state_w = Arc::clone(&state_arc);
+                        let wsid = worker_sid.to_string();
+                        tokio::spawn(async move {
+                            let short = Duration::from_millis(1500);
+                            if let Some(loc) = loc_ov {
+                                let _ = conn_w
+                                    .call_with_timeout(
+                                        Some(&wsid),
+                                        "Emulation.setLocaleOverride",
+                                        Some(json!({ "locale": loc })),
+                                        short,
+                                    )
+                                    .await;
+                            }
+                            if let Some(ua) = ua_ov {
+                                let _ = conn_w
+                                    .call_with_timeout(
+                                        Some(&wsid),
+                                        "Emulation.setUserAgentOverride",
+                                        Some(ua),
+                                        short,
+                                    )
+                                    .await;
+                            }
+                            if let Some(tz) = tz_ov {
+                                let _ = conn_w
+                                    .call_with_timeout(
+                                        Some(&wsid),
+                                        "Emulation.setTimezoneOverride",
+                                        Some(json!({ "timezoneId": tz })),
+                                        short,
+                                    )
+                                    .await;
+                            }
+                            if waiting {
+                                let _ = conn_w
+                                    .call_with_timeout(
+                                        Some(&wsid),
+                                        "Runtime.runIfWaitingForDebugger",
+                                        None,
+                                        short,
+                                    )
+                                    .await;
+                                let mut guard = state_w.lock().await;
+                                if !guard.workers.iter().any(|w| w.worker_id == wsid) {
+                                    guard.workers.push(WorkerTargetInfo {
+                                        worker_id: wsid,
+                                        url,
+                                    });
+                                }
+                            }
+                        });
+                    }
+                }
+            }
+            "Target.attachedToTarget"
+                if ev.params["targetInfo"]["type"].as_str() == Some("iframe") =>
+            {
+                if let (Some(iframe_sid), Some(target_id)) = (
+                    ev.params["sessionId"].as_str(),
+                    ev.params["targetInfo"]["targetId"].as_str(),
+                ) {
+                    let url = ev.params["targetInfo"]["url"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string();
+                    let waiting = ev.params["waitingForDebugger"].as_bool().unwrap_or(false);
+                    dispatchers
+                        .write()
+                        .await
+                        .insert(iframe_sid.to_string(), Arc::clone(&state_arc));
+                    // Subscribe in the per-session demux *before* enabling domains or resuming
+                    // `waitingForDebugger` (draining any early events pre-buffered by `transport`).
+                    let iframe_rx = conn.subscribe_session(iframe_sid);
+                    spawn_cdp_session_event_router(
+                        iframe_sid.to_string(),
+                        iframe_rx,
+                        Arc::clone(&conn),
+                        Arc::clone(&state_arc),
+                        dispatchers.clone(),
+                        Arc::clone(&download_retry_notify),
+                        Arc::clone(&shutting_down),
+                    );
+                    let init_snap = {
+                        let mut guard = state_arc.lock().await;
+                        guard
+                            .oopif_sessions
+                            .insert(iframe_sid.to_string(), target_id.to_string());
+                        guard.frames.insert(target_id.to_string());
+                        if let Some(existing) = guard.frame_tree.get_mut(target_id) {
+                            existing.cdp_session_id = iframe_sid.to_string();
+                            existing.execution_context_id = None;
+                            if !url.is_empty() {
+                                existing.url = url;
+                            }
+                        } else {
+                            let order = guard.next_frame_order();
+                            let parent_id = if guard.main_frame_id.is_empty() {
+                                None
+                            } else {
+                                Some(guard.main_frame_id.clone())
+                            };
+                            guard.frame_tree.insert(
+                                target_id.to_string(),
+                                TrackedFrame {
+                                    frame_id: target_id.to_string(),
+                                    parent_frame_id: parent_id.clone(),
+                                    name: String::new(),
+                                    url: url.clone(),
+                                    cdp_session_id: iframe_sid.to_string(),
+                                    execution_context_id: None,
+                                    loader_id: None,
+                                    attached_emitted: true,
+                                    order,
+                                },
+                            );
+                            let _ = guard.events_tx.send(EngineRawEvent::Telemetry(
+                                TelemetryEventKind::FrameAttached {
+                                    frame_id: target_id.to_string(),
+                                    parent_frame_id: parent_id,
+                                    name: String::new(),
+                                    url,
+                                },
+                            ));
+                        }
+                        OopifInitSnapshot {
+                            js_enabled: guard.javascript_enabled,
+                            exposed_names: guard.exposed_bindings.iter().cloned().collect(),
+                            active_fetch_params: guard.active_fetch_params.clone(),
+                            intercept_file_chooser: guard.intercept_file_chooser,
+                            has_touch: guard.has_touch,
+                            ignore_https_errors: guard.ignore_https_errors,
+                            user_agent: guard.user_agent.clone(),
+                            worker_ua_override: guard.worker_ua_override.clone(),
+                            worker_locale: guard.worker_locale.clone(),
+                            worker_timezone: guard.worker_timezone.clone(),
+                            media_params: guard
+                                .media_emulation
+                                .is_active()
+                                .then(|| guard.media_emulation.cdp_params()),
+                            page_init_scripts: guard.page_init_scripts.clone(),
+                            context_init_scripts: guard.context_init_scripts.clone(),
+                            context_extra_headers: guard.context_extra_headers.clone(),
+                            context_offline: guard.context_offline.clone(),
+                            context_geolocation: guard.context_geolocation.clone(),
+                            origin_seeds: guard.origin_seeds.clone(),
+                            http_credentials: guard.http_credentials.clone(),
+                        }
+                    };
+                    download_retry_notify.notify_one();
+                    tokio::spawn(initialize_oopif_session(
+                        Arc::clone(&conn),
+                        iframe_sid.to_string(),
+                        waiting,
+                        init_snap,
+                    ));
+                }
+            }
+            "Target.detachedFromTarget" => {
+                if let Some(detached_sid) = ev.params["sessionId"].as_str() {
+                    let was_oopif = {
+                        let mut guard = state_arc.lock().await;
+                        guard.workers.retain(|w| w.worker_id != detached_sid);
+                        guard.isolated_worlds.on_session_detached(detached_sid);
+                        guard.pending_dialogs.retain(|(_, s)| s != detached_sid);
+                        guard.intercept_sessions.retain(|_, s| s != detached_sid);
+                        guard.oopif_sessions.remove(detached_sid).is_some()
+                    };
+                    if was_oopif {
+                        dispatchers.write().await.remove(detached_sid);
+                    }
+                    conn.remove_session(detached_sid);
+                }
+            }
+            "Runtime.executionContextCreated" => {
+                let ctx = &ev.params["context"];
+                let is_default = ctx["auxData"]["isDefault"].as_bool().unwrap_or(false);
+                if is_default {
+                    if let (Some(ctx_id), Some(frame_id)) =
+                        (ctx["id"].as_i64(), ctx["auxData"]["frameId"].as_str())
+                    {
+                        let mut guard = state_arc.lock().await;
+                        if let Some(f) = guard.frame_tree.get_mut(frame_id) {
+                            f.execution_context_id = Some(ctx_id);
+                            f.cdp_session_id = sid.clone();
+                        }
+                    }
+                } else {
+                    state_arc
+                        .lock()
+                        .await
+                        .isolated_worlds
+                        .on_context_created(&sid, ctx);
+                }
+            }
+            "Runtime.executionContextDestroyed" => {
+                if let Some(ctx_id) = ev.params["executionContextId"].as_i64() {
+                    let mut guard = state_arc.lock().await;
+                    guard.isolated_worlds.on_context_destroyed(&sid, ctx_id);
+                    for f in guard.frame_tree.values_mut() {
+                        if f.cdp_session_id == sid && f.execution_context_id == Some(ctx_id) {
+                            f.execution_context_id = None;
+                        }
+                    }
+                }
+            }
+            "Runtime.executionContextsCleared" => {
+                let mut guard = state_arc.lock().await;
+                guard.isolated_worlds.on_contexts_cleared(&sid);
+                for f in guard.frame_tree.values_mut() {
+                    if f.cdp_session_id == sid {
+                        f.execution_context_id = None;
+                    }
+                }
+            }
+            "Page.frameAttached" => {
+                if let Some(id) = ev.params["frameId"].as_str() {
+                    let parent_id = ev.params["parentFrameId"].as_str().map(ToString::to_string);
+                    let mut guard = state_arc.lock().await;
+                    guard.frames.insert(id.to_string());
+                    if let Some(existing) = guard.frame_tree.get_mut(id) {
+                        if parent_id.is_some() {
+                            existing.parent_frame_id = parent_id.clone();
+                        }
+                        if !existing.attached_emitted {
+                            existing.attached_emitted = true;
+                            let emit_parent = existing.parent_frame_id.clone();
+                            let emit_name = existing.name.clone();
+                            let emit_url = existing.url.clone();
+                            let _ = guard.events_tx.send(EngineRawEvent::Telemetry(
+                                TelemetryEventKind::FrameAttached {
+                                    frame_id: id.to_string(),
+                                    parent_frame_id: emit_parent,
+                                    name: emit_name,
+                                    url: emit_url,
+                                },
+                            ));
+                        }
+                    } else {
+                        let order = guard.next_frame_order();
+                        guard.frame_tree.insert(
+                            id.to_string(),
+                            TrackedFrame {
+                                frame_id: id.to_string(),
+                                parent_frame_id: parent_id.clone(),
+                                name: String::new(),
+                                url: String::new(),
+                                cdp_session_id: sid.clone(),
+                                execution_context_id: None,
+                                loader_id: None,
+                                attached_emitted: true,
+                                order,
+                            },
+                        );
+                        let _ = guard.events_tx.send(EngineRawEvent::Telemetry(
+                            TelemetryEventKind::FrameAttached {
+                                frame_id: id.to_string(),
+                                parent_frame_id: parent_id,
+                                name: String::new(),
+                                url: String::new(),
+                            },
+                        ));
+                    }
+                }
+                download_retry_notify.notify_one();
+            }
+            // A swap (cross-process navigation) keeps the frame: only a removal prunes it.
+            "Page.frameDetached" if ev.params["reason"].as_str() == Some("remove") => {
+                if let Some(id) = ev.params["frameId"].as_str() {
+                    let mut guard = state_arc.lock().await;
+                    let removed = guard.remove_frame_subtree(id);
+                    for fid in removed {
+                        let _ = guard.events_tx.send(EngineRawEvent::Telemetry(
+                            TelemetryEventKind::FrameDetached { frame_id: fid },
+                        ));
+                    }
+                }
+            }
+            "Page.frameNavigated" => {
+                // The requests of the documents this one replaced were forgotten above
+                // (`forget_requests_of_gone_documents`).
+                let frame_obj = &ev.params["frame"];
+                if let (Some(frame_id), Some(base_url)) =
+                    (frame_obj["id"].as_str(), frame_obj["url"].as_str())
+                {
+                    let fragment = frame_obj["urlFragment"].as_str().unwrap_or("");
+                    let full_url = if fragment.is_empty() {
+                        base_url.to_string()
+                    } else {
+                        format!("{base_url}{fragment}")
+                    };
+                    let parent_id_raw = frame_obj["parentId"].as_str().map(ToString::to_string);
+                    let name = frame_obj["name"].as_str().unwrap_or("").to_string();
+                    let loader_id = frame_obj["loaderId"].as_str().map(ToString::to_string);
+
+                    let (is_main, seeds_arc_opt) = {
+                        let mut guard = state_arc.lock().await;
+                        let is_main = parent_id_raw.is_none()
+                            && (guard.main_cdp_session_id.is_empty()
+                                || sid == guard.main_cdp_session_id);
+                        guard.frames.insert(frame_id.to_string());
+                        let effective_parent = if let Some(existing) = guard.frame_tree.get_mut(frame_id) {
+                            if is_main {
+                                existing.parent_frame_id = None;
+                            } else if parent_id_raw.is_some() {
+                                existing.parent_frame_id = parent_id_raw.clone();
+                            }
+                            existing.name = name.clone();
+                            existing.url = full_url.clone();
+                            if loader_id.is_some() {
+                                existing.loader_id = loader_id;
+                            }
+                            existing.cdp_session_id = sid.clone();
+                            existing.parent_frame_id.clone()
+                        } else {
+                            let order = guard.next_frame_order();
+                            guard.frame_tree.insert(
+                                frame_id.to_string(),
+                                TrackedFrame {
+                                    frame_id: frame_id.to_string(),
+                                    parent_frame_id: parent_id_raw.clone(),
+                                    name: name.clone(),
+                                    url: full_url.clone(),
+                                    cdp_session_id: sid.clone(),
+                                    execution_context_id: None,
+                                    loader_id,
+                                    attached_emitted: true,
+                                    order,
+                                },
+                            );
+                            parent_id_raw.clone()
+                        };
+                        let _ = guard.events_tx.send(EngineRawEvent::Telemetry(
+                            TelemetryEventKind::FrameNavigated {
+                                frame_id: frame_id.to_string(),
+                                parent_frame_id: effective_parent,
+                                name,
+                                url: full_url.clone(),
+                            },
+                        ));
+                        if is_main {
+                            let s = guard.origin_seeds.clone();
+                            let _ = guard.events_tx.send(EngineRawEvent::FrameNavigated {
+                                url: full_url.clone(),
+                            });
+                            (true, s)
+                        } else {
+                            (false, None)
+                        }
+                    };
+                    if is_main {
+                        let origin_opt = extract_url_origin(&full_url);
+                        if let (Some(seeds_arc), Some(origin)) = (seeds_arc_opt, origin_opt) {
+                            if let Some(entry) = seeds_arc.lock().await.remove(&origin) {
+                                let conn_clone = conn.clone();
+                                tokio::spawn(async move {
+                                    for (target_sid, script_id) in entry.registered {
+                                        let _ = conn_clone
+                                            .call(
+                                                Some(&target_sid),
+                                                "Page.removeScriptToEvaluateOnNewDocument",
+                                                Some(json!({ "identifier": script_id })),
+                                            )
+                                            .await;
+                                    }
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            "Page.navigatedWithinDocument" => {
+                if let (Some(frame_id), Some(url)) =
+                    (ev.params["frameId"].as_str(), ev.params["url"].as_str())
+                {
+                    let mut guard = state_arc.lock().await;
+                    let (parent_id, name) = if let Some(existing) = guard.frame_tree.get_mut(frame_id) {
+                        existing.url = url.to_string();
+                        (existing.parent_frame_id.clone(), existing.name.clone())
+                    } else {
+                        (None, String::new())
+                    };
+                    let _ = guard.events_tx.send(EngineRawEvent::Telemetry(
+                        TelemetryEventKind::FrameNavigated {
+                            frame_id: frame_id.to_string(),
+                            parent_frame_id: parent_id,
+                            name,
+                            url: url.to_string(),
+                        },
+                    ));
+                }
+            }
+            "Target.targetCrashed" => {
+                let reason = ev.params["status"].as_str().unwrap_or("crashed").to_string();
+                let _ = state_arc
+                    .lock()
+                    .await
+                    .events_tx
+                    .send(EngineRawEvent::TargetCrashed { reason });
+            }
+            "Fetch.requestPaused" => {
+                let intercept_id = ev.params["requestId"].as_str().unwrap_or_default().to_string();
+                let url = ev.params["request"]["url"].as_str().unwrap_or_default().to_string();
+                let method = ev.params["request"]["method"].as_str().unwrap_or("GET").to_string();
+                let resource_type = ev.params["resourceType"].as_str().unwrap_or("Other").to_string();
+                let post_data = ev.params["request"]["postData"].as_str().map(ToString::to_string);
+                let mut headers = BTreeMap::new();
+                if let Some(obj) = ev.params["request"]["headers"].as_object() {
+                    for (k, v) in obj {
+                        if let Some(vs) = v.as_str() {
+                            headers.insert(k.clone(), vs.to_string());
+                        }
+                    }
+                }
+                if !intercept_id.is_empty() {
+                    let mut guard = state_arc.lock().await;
+                    let mut injected_auth = false;
+                    if let Some(ref creds) = guard.http_credentials {
+                        if creds.send.as_deref() == Some("always")
+                            && creds
+                                .origin
+                                .as_deref()
+                                .is_none_or(|o| origins_match(o, &url))
+                            && !headers.keys().any(|k| k.eq_ignore_ascii_case("authorization"))
+                        {
+                            headers.insert(
+                                "Authorization".to_string(),
+                                basic_auth_header(&creds.username, &creds.password),
+                            );
+                            injected_auth = true;
+                        }
+                    }
+                    // Internal pause for origin-scoped `httpCredentials: { send: 'always' }`
+                    // when no user route handlers are active.
+                    if !guard.has_user_routes {
+                        drop(guard);
+                        let mut params = json!({ "requestId": intercept_id });
+                        if injected_auth {
+                            let cdp_headers: Vec<Value> = headers
+                                .into_iter()
+                                .map(|(name, value)| json!({ "name": name, "value": value }))
+                                .collect();
+                            params["headers"] = json!(cdp_headers);
+                        }
+                        let conn_clone = Arc::clone(&conn);
+                        let sid_clone = sid.clone();
+                        tokio::spawn(async move {
+                            let _ = conn_clone
+                                .call(
+                                    Some(&sid_clone),
+                                    "Fetch.continueRequest",
+                                    Some(params),
+                                )
+                                .await;
+                        });
+                    } else {
+                        if injected_auth {
+                            guard
+                                .pending_auth_intercept_headers
+                                .insert(intercept_id.clone(), headers.clone());
+                        }
+                        let frame_origin = if !guard.main_cdp_session_id.is_empty()
+                            && sid != guard.main_cdp_session_id
+                        {
+                            guard
+                                .oopif_sessions
+                                .get(&sid)
+                                .and_then(|fid| guard.frame_tree.get(fid))
+                                .and_then(|f| extract_url_origin(&f.url))
+                        } else {
+                            None
+                        };
+                        let payload = InterceptedRequestPayload {
+                            intercept_id,
+                            url,
+                            method,
+                            resource_type,
+                            headers,
+                            post_data,
+                            frame_origin,
+                        };
+                        guard
+                            .intercept_sessions
+                            .insert(payload.intercept_id.clone(), sid.clone());
+                        if let Some(network_id) = ev.params["networkId"].as_str() {
+                            guard
+                                .intercept_network_ids
+                                .insert(payload.intercept_id.clone(), network_id.to_string());
+                        }
+                        guard.intercept_queue.push_back(payload);
+                        guard.intercept_notify.notify_one();
+                    }
+                }
+            }
+            "Fetch.authRequired" => {
+                let request_id = ev.params["requestId"].as_str().unwrap_or_default().to_string();
+                if !request_id.is_empty() {
+                    let challenge_origin = ev.params["authChallenge"]["origin"]
+                        .as_str()
+                        .unwrap_or_default();
+                    let response = {
+                        let mut guard = state_arc.lock().await;
+                        let st = &mut *guard;
+                        let creds_match = st.http_credentials.as_ref().and_then(|creds| {
+                            let origin_ok = match creds.origin.as_deref() {
+                                None => true,
+                                Some(expected) => origins_match(expected, challenge_origin),
+                            };
+                            if !origin_ok || st.attempted_auth_requests.contains(&request_id) {
+                                return None;
+                            }
+                            while st.attempted_auth_requests.len() >= EARLY_HEADERS_MAX {
+                                match st.attempted_auth_order.pop_front() {
+                                    Some(old) => {
+                                        st.attempted_auth_requests.remove(&old);
+                                    }
+                                    None => break,
+                                }
+                            }
+                            st.attempted_auth_requests.insert(request_id.clone());
+                            st.attempted_auth_order.push_back(request_id.clone());
+                            if st.attempted_auth_order.len() > EARLY_HEADERS_MAX * 4 {
+                                let live = &st.attempted_auth_requests;
+                                st.attempted_auth_order.retain(|k| live.contains(k));
+                            }
+                            Some((creds.username.clone(), creds.password.clone()))
+                        });
+                        match creds_match {
+                            Some((username, password)) => json!({
+                                "response": "ProvideCredentials",
+                                "username": username,
+                                "password": password,
+                            }),
+                            None => json!({ "response": "CancelAuth" }),
+                        }
+                    };
+                    let conn_clone = Arc::clone(&conn);
+                    let sid_clone = sid.clone();
+                    tokio::spawn(async move {
+                        let _ = conn_clone
+                            .call(
+                                Some(&sid_clone),
+                                "Fetch.continueWithAuth",
+                                Some(json!({
+                                    "requestId": request_id,
+                                    "authChallengeResponse": response,
+                                })),
+                            )
+                            .await;
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+}
+

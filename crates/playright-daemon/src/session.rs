@@ -4,7 +4,6 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock as StdRwLock};
 use std::time::{Duration, Instant};
 
-use globset::Glob;
 use playright_cdp::{
     build_hibernation_init_script, build_hibernation_restore_dom_js,
     discover_chrome_binary_for_mode, resolve_channel_binary, ChromiumEngine, ChromiumLaunchConfig,
@@ -12,9 +11,10 @@ use playright_cdp::{
 };
 use playright_engine::process_mem::single_process_rss_bytes;
 use playright_engine::{
-    ActionPointResult, BrowserEngine, CaptureOptions, ContextOptions, CookieRecord, EngineContext,
-    EngineError, EnginePage, EngineRawEvent, HibernatedTabState, InteractiveElementRaw,
-    LifecycleState, OriginStorageSnapshot, ScrollSnapshot,
+    ActionPointResult, BorrowedRgbaFrame, BrowserEngine, CaptureOptions, ContextOptions,
+    CookieRecord, EngineContext, EngineError, EnginePage, EngineRawEvent, GlobMatcher,
+    HibernatedTabState, InteractiveElementRaw, LifecycleState, OriginStorageSnapshot,
+    ScrollSnapshot,
 };
 use playright_protocol::{
     BatchStep, ContextCapsule, DaemonLaunchInfo, DaemonStatus, DiffEnginesOpts, ElementLayoutDrift,
@@ -1974,7 +1974,14 @@ impl DaemonState {
 
             // Chromium WebP fast-path: when `--no-som` WebP is requested, let Chromium encode
             // WebP directly in CDP instead of PNG -> base64 -> decode -> lossless WebP re-encode.
-            let direct_webp = if raw_only && !out_is_png {
+            struct EncodedCapsuleFrame {
+                primary_bytes: Vec<u8>,
+                width: u32,
+                height: u32,
+                companion: Option<playright_vision::AnnotatedFrame>,
+                is_webp: bool,
+            }
+            let mut pre_encoded: Option<EncodedCapsuleFrame> = if raw_only && !out_is_png {
                 live.page
                     .capture_frame_webp(
                         CaptureOptions {
@@ -1986,11 +1993,110 @@ impl DaemonState {
                     .await
                     .ok()
                     .flatten()
+                    .map(|(webp_bytes, w, h)| EncodedCapsuleFrame {
+                        primary_bytes: webp_bytes,
+                        width: w,
+                        height: h,
+                        companion: None,
+                        is_webp: true,
+                    })
             } else {
                 None
             };
 
-            let raw_frame = if direct_webp.is_none() {
+            // WebKit zero-copy SHM fast-path: lock the POSIX SHM slot directly on a blocking
+            // thread and feed `&[u8]` straight into `playright_vision` without an 8–16 MB copy.
+            if pre_encoded.is_none() {
+                let elements_for_zc = if !raw_only || want_companion {
+                    entry.last_elements.clone()
+                } else {
+                    Vec::new()
+                };
+                let zc_slot: Arc<std::sync::Mutex<Option<EncodedCapsuleFrame>>> =
+                    Arc::new(std::sync::Mutex::new(None));
+                let zc_out = Arc::clone(&zc_slot);
+                let used_zero_copy = live
+                    .page
+                    .capture_rgba_zero_copy(
+                        CaptureOptions {
+                            full_page,
+                            ..Default::default()
+                        },
+                        Box::new(move |frame: BorrowedRgbaFrame<'_>| {
+                            let vision_err = |e: playright_vision::VisionError| {
+                                EngineError::coded(
+                                    ErrorCode::EngineUnavailable,
+                                    e.to_string(),
+                                    false,
+                                )
+                            };
+                            let encoded = if out_is_png {
+                                let enc = playright_vision::annotate_and_encode_png_rgba_slice(
+                                    frame.pixels,
+                                    frame.width,
+                                    frame.height,
+                                    frame.css_width,
+                                    frame.css_height,
+                                    &elements_for_zc,
+                                    !raw_only,
+                                )
+                                .map_err(vision_err)?;
+                                EncodedCapsuleFrame {
+                                    primary_bytes: enc.bytes,
+                                    width: enc.width,
+                                    height: enc.height,
+                                    companion: None,
+                                    is_webp: false,
+                                }
+                            } else if want_companion {
+                                let (raw, som) =
+                                    playright_vision::annotate_and_encode_dual_webp_rgba_slice(
+                                        frame.pixels,
+                                        frame.width,
+                                        frame.height,
+                                        frame.css_width,
+                                        frame.css_height,
+                                        &elements_for_zc,
+                                    )
+                                    .map_err(vision_err)?;
+                                EncodedCapsuleFrame {
+                                    primary_bytes: som.webp_bytes,
+                                    width: som.width,
+                                    height: som.height,
+                                    companion: Some(raw),
+                                    is_webp: true,
+                                }
+                            } else {
+                                let single = playright_vision::annotate_and_encode_webp_rgba_slice(
+                                    frame.pixels,
+                                    frame.width,
+                                    frame.height,
+                                    frame.css_width,
+                                    frame.css_height,
+                                    &elements_for_zc,
+                                    !raw_only,
+                                )
+                                .map_err(vision_err)?;
+                                EncodedCapsuleFrame {
+                                    primary_bytes: single.webp_bytes,
+                                    width: single.width,
+                                    height: single.height,
+                                    companion: None,
+                                    is_webp: true,
+                                }
+                            };
+                            *zc_out.lock().unwrap_or_else(|e| e.into_inner()) = Some(encoded);
+                            Ok(())
+                        }),
+                    )
+                    .await
+                    .map_err(CodedAppError::from_engine)?;
+                if used_zero_copy {
+                    pre_encoded = zc_slot.lock().unwrap_or_else(|e| e.into_inner()).take();
+                }
+            }
+
+            let raw_frame = if pre_encoded.is_none() {
                 Some(
                     live.page
                         .capture_frame(CaptureOptions {
@@ -2008,7 +2114,7 @@ impl DaemonState {
             let frame_counter = entry.frame_counter;
             let session_id_owned = entry.session_id.clone();
             let paths_clone = self.paths.clone();
-            let elements_owned = if direct_webp.is_none() && (!raw_only || want_companion) {
+            let elements_owned = if pre_encoded.is_none() && (!raw_only || want_companion) {
                 entry.last_elements.clone()
             } else {
                 Vec::new()
@@ -2025,8 +2131,14 @@ impl DaemonState {
                         CodedAppError::simple(ErrorCode::EngineUnavailable, e.to_string(), false)
                     };
                     let (primary_bytes, width, height, companion, is_webp) =
-                        if let Some((webp_bytes, w, h)) = direct_webp {
-                            (webp_bytes, w, h, None, true)
+                        if let Some(encoded) = pre_encoded {
+                            (
+                                encoded.primary_bytes,
+                                encoded.width,
+                                encoded.height,
+                                encoded.companion,
+                                encoded.is_webp,
+                            )
                         } else {
                             let raw_frame = raw_frame.expect("captured frame");
                             if out_is_png {
@@ -2046,8 +2158,8 @@ impl DaemonState {
                                     .map_err(vision_err)?;
                                 (som.webp_bytes, som.width, som.height, Some(raw), true)
                             } else {
-                                let single = playright_vision::annotate_and_encode_webp_frame(
-                                    &raw_frame,
+                                let single = playright_vision::annotate_and_encode_webp_frame_owned(
+                                    raw_frame,
                                     &elements_owned,
                                     !raw_only,
                                 )
@@ -2337,7 +2449,7 @@ impl DaemonState {
         }
 
         let glob_matcher = url_glob
-            .map(|pat| Glob::new(pat).map(|g| g.compile_matcher()))
+            .map(GlobMatcher::new)
             .transpose()
             .map_err(|e| CodedAppError::simple(ErrorCode::InvalidRequest, format!("invalid --url glob: {e}"), false))?;
 

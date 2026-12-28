@@ -11,8 +11,7 @@ import {
   contextCookieStore,
   jarCookieStore,
 } from './apiRequest.ts';
-import { resolveAuditConfig, runConfiguredAudits } from './audits/index.ts';
-import { MockVaultSession, resolveMockConfig } from './mock-vault.ts';
+import type { MockVaultSession } from './mock-vault.ts';
 import { getActiveExpectContext, setActiveExpectContext } from './expect.ts';
 import {
   abortRunningTest,
@@ -29,7 +28,8 @@ import {
 import { CookieJar, type StorageStateLike } from './cookieJar.ts';
 import { BrowserCDPSessionImpl } from './cdpSession.ts';
 import { warmEngine } from './warmup.ts';
-import { BrowserContextImpl, PageImpl, viewportOf } from './page.ts';
+import { BrowserContextImpl } from './browserContext.ts';
+import { PageImpl, viewportOf } from './page.ts';
 import {
   fixtureParamNames,
   resetRegistry,
@@ -480,7 +480,7 @@ async function leaseBrowserContext(
     cookies: contextCookieStore(context),
   });
   if (useOpts.recordHar) {
-    context.startHarRecording(useOpts.recordHar, configDir);
+    await context.startHarRecording(useOpts.recordHar, configDir);
   }
   try {
     const rawState = await loadStorageState(useOpts.storageState as string | StorageStateLike | undefined, configDir);
@@ -2747,20 +2747,26 @@ async function executeJob(
                   context = leased.context;
                   page = leased.page;
                   mainContext = leased.context;
-                  const mockCfg = resolveMockConfig(
-                    ctxUse.mock,
-                    process.env.PLAYRIGHT_MOCK,
-                    process.env.PLAYRIGHT_MOCK_DIR
-                  );
-                  if (mockCfg) {
-                    const relSpec = path.relative(process.cwd(), absFile).replace(/\\/g, '/');
-                    const vaultTestId = `${relSpec}::${t.titlePath.join(' › ')}`;
-                    mockVaultSession = await MockVaultSession.attach(
-                      leased.context,
-                      vaultTestId,
-                      process.cwd(),
-                      mockCfg
+                  if (
+                    ctxUse.mock !== undefined ||
+                    (process.env.PLAYRIGHT_MOCK && process.env.PLAYRIGHT_MOCK.trim())
+                  ) {
+                    const { MockVaultSession, resolveMockConfig } = await import('./mock-vault.ts');
+                    const mockCfg = resolveMockConfig(
+                      ctxUse.mock,
+                      process.env.PLAYRIGHT_MOCK,
+                      process.env.PLAYRIGHT_MOCK_DIR
                     );
+                    if (mockCfg) {
+                      const relSpec = path.relative(process.cwd(), absFile).replace(/\\/g, '/');
+                      const vaultTestId = `${relSpec}::${t.titlePath.join(' › ')}`;
+                      mockVaultSession = await MockVaultSession.attach(
+                        leased.context,
+                        vaultTestId,
+                        process.cwd(),
+                        mockCfg
+                      );
+                    }
                   }
                   if (shouldRecordTrace(effectiveTraceCfg.mode, attempt)) {
                     await leased.context.tracing.start({
@@ -2835,8 +2841,11 @@ async function executeJob(
               if (
                 !skippedDynamic &&
                 failedErr === null &&
-                expectCtx.softErrors.length === 0
+                expectCtx.softErrors.length === 0 &&
+                (effectiveUse.audit !== undefined ||
+                  Boolean(process.env.PLAYRIGHT_AUDIT && process.env.PLAYRIGHT_AUDIT.trim()))
               ) {
+                const { resolveAuditConfig, runConfiguredAudits } = await import('./audits/index.ts');
                 let auditCfg: ReturnType<typeof resolveAuditConfig>;
                 try {
                   auditCfg = resolveAuditConfig(

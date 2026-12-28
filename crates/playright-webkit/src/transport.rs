@@ -277,8 +277,9 @@ impl WebKitTransport {
         });
 
         let playright_bootstrap_js = format!(
-            "{}\n;\n{}",
+            "{}\n;\n{}\n;\n{}",
             playright_engine::dom_js::PLAYRIGHT_WORLD_BOOTSTRAP_JS,
+            playright_engine::dom_js::dom_helpers_install_js(),
             playright_engine::locator_js::LOCATOR_RUNTIME_INSTALL_JS
         );
         let _ = transport

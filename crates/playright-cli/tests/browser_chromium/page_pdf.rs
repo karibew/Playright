@@ -29,7 +29,7 @@ fn start_server() -> String {
 }
 
 fn new_env(name: &str, base: &str) -> RunnerEnv {
-    RunnerEnv::with_engines("pr-pdf", name, Some(base))
+    RunnerEnv::with_shared_engines("pr-pdf", name, Some(base))
 }
 
 const PDF_SPEC: &str = r#"import fs from 'node:fs';

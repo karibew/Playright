@@ -1,6 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { isTestAbortedError, PlayRightRpcError, type DaemonSocketClient } from './ipc.ts';
+import { abortableDelay, isTestAbortedError, PlayRightRpcError, type DaemonSocketClient } from './ipc.ts';
 import { instrumentApi } from './apiCall.ts';
 import { getTestIdAttribute } from './selectors.ts';
 import {
@@ -1013,7 +1013,7 @@ export class LocatorImpl implements Locator {
           `locator.elementHandle: Timeout ${timeoutMs}ms exceeded waiting for ${this.describe()}`
         );
       }
-      await new Promise((r) => setTimeout(r, 25));
+      await abortableDelay(Number.isFinite(deadline) ? Math.min(25, Math.max(1, deadline - Date.now())) : 25);
     }
   }
 

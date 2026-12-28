@@ -39,7 +39,7 @@ fn new_env(name: &str, base: &str, extra_use: &str) -> RunnerEnv {
         .iter()
         .map(|p| format!("    {{ name: '{p}', use: {{ engine: '{p}' }} }},\n"))
         .collect();
-    RunnerEnv::with_config(
+    RunnerEnv::with_shared_config(
         "pr-video",
         name,
         &format!(

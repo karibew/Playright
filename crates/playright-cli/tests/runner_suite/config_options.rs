@@ -9,9 +9,7 @@ use std::process::Command as StdCommand;
 use crate::common::RunnerEnv;
 
 fn new_env(name: &str) -> RunnerEnv {
-    RunnerEnv::new("c71", name)
-        .with_max_hot_tabs("4")
-        .without_env("CI")
+    RunnerEnv::with_shared_daemon("c71", name).without_env("CI")
 }
 
 fn git(dir: &Path, args: &[&str]) {

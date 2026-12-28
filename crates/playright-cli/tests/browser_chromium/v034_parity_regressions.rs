@@ -46,7 +46,7 @@ fn start_server() -> String {
 }
 
 fn new_env(name: &str) -> RunnerEnv {
-    RunnerEnv::new("pr-v034", name).with_max_hot_tabs("4")
+    RunnerEnv::with_shared_daemon("pr-v034", name)
 }
 
 const LOCATOR_SPEC: &str = r#"import { test, expect } from '@crewkit/playright';

@@ -275,6 +275,10 @@ fn start_server_with(typed_done: Arc<AtomicBool>) -> String {
 }
 
 fn new_env(name: &str) -> RunnerEnv {
+    RunnerEnv::with_shared_daemon("pr-v033r", name).without_env("PLAYRIGHT_SECRET")
+}
+
+fn new_env_isolated(name: &str) -> RunnerEnv {
     RunnerEnv::new("pr-v033r", name)
         .with_max_hot_tabs("4")
         .without_env("PLAYRIGHT_SECRET")
@@ -1099,7 +1103,7 @@ test('unrelated locator', async ({{ page }}) => {{
 #[test]
 fn test_export_test_never_writes_secrets_and_the_spec_runs_from_env() {
     let base = start_server();
-    let env = new_env("secrets");
+    let env = new_env_isolated("secrets");
     let json_ok = |args: &[&str]| {
         let mut full = vec!["--json"];
         full.extend_from_slice(args);
@@ -1311,7 +1315,7 @@ fn test_export_test_never_writes_secrets_and_the_spec_runs_from_env() {
 #[test]
 fn test_export_test_keeps_closed_hosts_frames_and_chords_out_of_the_spec() {
     let base = start_server();
-    let env = new_env("secrets2");
+    let env = new_env_isolated("secrets2");
     let run_engine = |engine: &str| {
         let session = format!("sec2-{engine}");
         let json_ok = |args: &[&str]| {
@@ -1451,7 +1455,7 @@ fn test_headed_recorder_script_never_keeps_secret_values() {
         "{script}\n;(() => {{\n  const setEl = (el, v) => {{ el.focus(); el.value = v; el.dispatchEvent(new Event('input', {{ bubbles: true }})); el.dispatchEvent(new Event('change', {{ bubbles: true }})); }};\n  const set = (sel, v) => setEl(document.querySelector(sel), v);\n  const sr = document.querySelector('#shadow-login').shadowRoot;\n  set('#user', 'demo@example.test');\n  document.querySelector('#f1').type = 'text';\n  set('#f1', 'revealed-S3cret!');\n  set('#pw', 'hunter2-S3cret!');\n  document.querySelector('#pw').type = 'text';\n  set('#pw', 'hunter2-S3cret!!');\n  setEl(sr.querySelector('#spw'), 'shadow-S3cret!');\n  sr.querySelector('#sf1').type = 'text';\n  setEl(sr.querySelector('#sf1'), 'srevealed-S3cret!');\n  setEl(sr.querySelector('.anon-wrap input'), 'sanon-S3cret!');\n  document.querySelector('#mount-dyn-shadow').click();\n  setEl(document.querySelector('#dyn-shadow-mount').shadowRoot.querySelector('#dyn-spw'), 'dyn-S3cret!');\n  set('input[name=cvv]', '737-S3cret');\n  set('input[name=newPassword]', 'camel-S3cret!');\n  set('#f2', 'multi-S3cret!');\n  set('#f3', '2031');\n  set('#f4', 'teal');\n  const note = document.querySelector('#secret-note');\n  note.innerHTML = '<button type=\"button\">child-S3cret!</button>';\n  note.querySelector('button').click();\n  return JSON.stringify(window.__prDrainRecEvents());\n}})()"
     );
     let base = start_server();
-    let env = new_env("recorder");
+    let env = new_env_isolated("recorder");
     let run = |engine: &str| {
         let session = format!("rec-{engine}");
         let opened = env.run(&["--session", &session, "--engine", engine, "open", &format!("{base}/login")]);
@@ -1479,7 +1483,7 @@ fn test_record_command_writes_a_spec_without_secret_values() {
     use std::process::Stdio;
     let typed_done = Arc::new(AtomicBool::new(false));
     let base = start_server_with(Arc::clone(&typed_done));
-    let env = new_env("record");
+    let env = new_env_isolated("record");
     let mut cmd = env.command(&[
         "record",
         &format!("{base}/login-typed"),
@@ -1534,7 +1538,7 @@ fn test_record_command_writes_a_spec_without_secret_values() {
 fn test_hibernation_drops_secret_drafts_and_restores_plain_ones() {
     let base = start_server();
     let check = |engine: &str| {
-        let env = new_env(&format!("hib-{engine}"));
+        let env = new_env_isolated(&format!("hib-{engine}"));
         let run = |args: &[&str]| {
             let mut full = vec!["--session", "h", "--engine", engine];
             full.extend_from_slice(args);

@@ -56,6 +56,27 @@
   // ---- CSSOM @media rule rewriting -----------------------------------------------------
   const origMediaText = new WeakMap();
   const observedLinks = new WeakSet();
+  const trackedShadows = [];
+  const seenShadows = new WeakSet();
+
+  const trackShadowRoot = (sr) => {
+    if (!sr || seenShadows.has(sr)) return;
+    seenShadows.add(sr);
+    if (typeof WeakRef === 'function') {
+      trackedShadows.push(new WeakRef(sr));
+    }
+    syncRoot(sr);
+  };
+
+  // Track dynamically attached open shadow roots without walking the full DOM.
+  if (typeof Element === 'function' && Element.prototype && typeof Element.prototype.attachShadow === 'function') {
+    const origAttachShadow = Element.prototype.attachShadow;
+    def(Element.prototype, 'attachShadow', named('attachShadow', function attachShadow(init) {
+      const sr = origAttachShadow.call(this, init);
+      if (sr) trackShadowRoot(sr);
+      return sr;
+    }));
+  }
 
   const syncRuleList = (rules) => {
     if (!rules) return;
@@ -99,18 +120,30 @@
     } catch (_) {}
   };
 
+  const observeLink = (el) => {
+    if (!el || el.tagName !== 'LINK' || observedLinks.has(el)) return;
+    observedLinks.add(el);
+    el.addEventListener('load', syncAllStylesheets, { passive: true });
+  };
+
   const syncAllStylesheets = () => {
     if (typeof G.document === 'undefined' || !G.document) return;
     syncRoot(G.document);
     try {
-      const all = G.document.querySelectorAll ? G.document.querySelectorAll('*') : [];
-      for (let i = 0; i < all.length; i++) {
-        const el = all[i];
-        if (el.tagName === 'LINK' && !observedLinks.has(el)) {
-          observedLinks.add(el);
-          el.addEventListener('load', syncAllStylesheets, { passive: true });
+      const links = G.document.querySelectorAll
+        ? G.document.querySelectorAll('link[rel~="stylesheet" i], style')
+        : [];
+      for (let i = 0; i < links.length; i++) {
+        const el = links[i];
+        if (el.tagName === 'LINK') observeLink(el);
+      }
+      for (let i = trackedShadows.length - 1; i >= 0; i--) {
+        const sr = trackedShadows[i].deref();
+        if (!sr || (sr.host && !sr.host.isConnected)) {
+          trackedShadows.splice(i, 1);
+          continue;
         }
-        if (el.shadowRoot) syncRoot(el.shadowRoot);
+        syncRoot(sr);
       }
     } catch (_) {}
   };
@@ -191,9 +224,13 @@
           for (const rec of records) {
             if (rec.type === 'childList') {
               for (const n of rec.addedNodes) {
-                if (n && n.nodeType === 1 && (n.tagName === 'STYLE' || n.tagName === 'LINK' || (n.querySelector && n.querySelector('style,link')))) {
+                if (!n || n.nodeType !== 1) continue;
+                if (n.shadowRoot) trackShadowRoot(n.shadowRoot);
+                if (n.tagName === 'STYLE' || n.tagName === 'LINK') {
+                  if (n.tagName === 'LINK') observeLink(n);
                   needsSync = true;
-                  break;
+                } else if (n.querySelector && n.querySelector('style,link[rel~="stylesheet" i]')) {
+                  needsSync = true;
                 }
               }
             } else if (rec.target && rec.target.parentNode && rec.target.parentNode.tagName === 'STYLE') {

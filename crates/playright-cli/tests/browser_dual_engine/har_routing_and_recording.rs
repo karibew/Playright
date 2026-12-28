@@ -130,7 +130,7 @@ fn start_server() -> String {
 }
 
 fn new_env(name: &str, base: &str) -> RunnerEnv {
-    RunnerEnv::with_engines("pr-har", name, Some(base)).with_max_hot_tabs("4")
+    RunnerEnv::with_shared_engines("pr-har", name, Some(base))
 }
 
 const HAR_REPLAY_SPEC: &str = r##"import fs from 'node:fs';

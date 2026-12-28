@@ -185,10 +185,7 @@ fn start_server() -> String {
     format!("http://{addr}")
 }
 
-/// A project with a Chromium and a WebKit project sharing `use` (`baseURL`, a header and a
-/// `storageState` holding one cookie for the server).
-fn new_env(name: &str, base: &str) -> RunnerEnv {
-    let env = RunnerEnv::new("pr-v035r", name).with_env("PLAYRIGHT_MAX_WORKERS", "2");
+fn init_v035_project(env: RunnerEnv, base: &str) -> RunnerEnv {
     env.write(
         "state.json",
         &serde_json::json!({
@@ -214,6 +211,19 @@ fn new_env(name: &str, base: &str) -> RunnerEnv {
         ),
     );
     env
+}
+
+/// A project with a Chromium and a WebKit project sharing `use` (`baseURL`, a header and a
+/// `storageState` holding one cookie for the server).
+fn new_env(name: &str, base: &str) -> RunnerEnv {
+    init_v035_project(RunnerEnv::with_shared_daemon("pr-v035r", name), base)
+}
+
+fn new_env_isolated(name: &str, base: &str) -> RunnerEnv {
+    init_v035_project(
+        RunnerEnv::new("pr-v035r", name).with_env("PLAYRIGHT_MAX_WORKERS", "2"),
+        base,
+    )
 }
 
 /// Each title has the given status on every engine, and nothing else ran.
@@ -753,7 +763,7 @@ test('records its worker indexes', async ({}, testInfo) => {
 #[test]
 fn test_v035_worker_indexes() {
     let base = start_server();
-    let env = new_env("indexes", &base);
+    let env = new_env_isolated("indexes", &base);
     env.write("tests/a.spec.ts", INDEX_SPEC);
     env.write("tests/b.spec.ts", INDEX_SPEC);
     let report = env.test_json(&["--workers", "2"]);
@@ -909,7 +919,7 @@ test('the daemon default viewport', async ({ page }) => {
 #[test]
 fn test_v035_viewport_size_daemon_default() {
     let base = start_server();
-    let env = new_env("vp-dflt", &base);
+    let env = new_env_isolated("vp-dflt", &base);
     std::fs::write(
         env.runtime_dir.join("config.toml"),
         "[engines.chromium]\ndefault_viewport = { width = 1024, height = 640 }\n",

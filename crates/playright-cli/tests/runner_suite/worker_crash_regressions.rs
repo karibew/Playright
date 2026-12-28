@@ -10,7 +10,7 @@ use serde_json::Value;
 use crate::common::{find_test as find, RunnerEnv};
 
 fn new_env(name: &str) -> RunnerEnv {
-    RunnerEnv::with_single_engine("pr-crash", name, "chromium", None)
+    RunnerEnv::with_shared_single_engine("pr-crash", name, "chromium", None)
 }
 
 fn assert_stats(report: &Value, passed: u64, failed: u64, skipped: u64) {

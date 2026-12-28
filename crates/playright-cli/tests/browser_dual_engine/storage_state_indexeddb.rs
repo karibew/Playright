@@ -26,7 +26,7 @@ fn start_server() -> String {
 }
 
 fn new_env(name: &str, base: &str) -> RunnerEnv {
-    RunnerEnv::with_engines("pr-idb", name, Some(base))
+    RunnerEnv::with_shared_engines("pr-idb", name, Some(base))
 }
 
 const INDEXEDDB_SPEC: &str = r#"import fs from 'node:fs';

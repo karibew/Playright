@@ -8,7 +8,6 @@ repository.workspace = true
 [dependencies]
 async-trait = { workspace = true }
 base64 = { workspace = true }
-globset = { workspace = true }
 libc = { workspace = true }
 playright-engine = { path = "../playright-engine" }
 playright-protocol = { path = "../playright-protocol" }

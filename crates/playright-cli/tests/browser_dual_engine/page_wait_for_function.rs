@@ -57,7 +57,7 @@ fn start_server() -> String {
 }
 
 fn new_env(name: &str, base: &str) -> RunnerEnv {
-    RunnerEnv::with_engines("pr-waitfn", name, Some(base))
+    RunnerEnv::with_shared_engines("pr-waitfn", name, Some(base))
 }
 
 const WAIT_FN_SPEC: &str = r#"import { test, expect } from '@crewkit/playright';

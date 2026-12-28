@@ -101,7 +101,7 @@ fn start_server() -> String {
 }
 
 fn new_env(name: &str) -> RunnerEnv {
-    RunnerEnv::with_engines("pr-57", name, None).with_max_hot_tabs("4")
+    RunnerEnv::with_shared_engines("pr-57", name, None)
 }
 
 const PRELUDE: &str = r#"import { test, expect } from '@crewkit/playright';

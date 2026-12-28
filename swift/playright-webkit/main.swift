@@ -344,7 +344,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
 
     private struct PendingEval {
         let workItem: DispatchWorkItem
-        let completion: (Result<String, Error>) -> Void
+        let completion: (Result<Any, Error>) -> Void
     }
 
     private weak var server: WebKitServer?
@@ -3263,7 +3263,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
             || msg.contains("Unexpected EOF")
     }
 
-    private func completePendingEval(id: UInt64, result: Result<String, Error>) {
+    private func completePendingEval(id: UInt64, result: Result<Any, Error>) {
         guard let entry = pendingEvals.removeValue(forKey: id) else { return }
         entry.workItem.cancel()
         entry.completion(result)
@@ -3288,7 +3288,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
         return ns.domain == WKError.errorDomain && ns.code == WKError.Code.javaScriptResultTypeIsUnsupported.rawValue
     }
 
-    func evalScript(_ script: String, awaitPromise: Bool, worldName: String, frame: WKFrameInfo? = nil, timeoutMs: Int = 20000, completion: @escaping (Result<String, Error>) -> Void) {
+    func evalScript(_ script: String, awaitPromise: Bool, worldName: String, frame: WKFrameInfo? = nil, timeoutMs: Int = 20000, completion: @escaping (Result<Any, Error>) -> Void) {
         let evalId = nextEvalId
         nextEvalId += 1
         let item = DispatchWorkItem { [weak self] in
@@ -3298,7 +3298,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
         pendingEvals[evalId] = PendingEval(workItem: item, completion: completion)
         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(max(250, timeoutMs)), execute: item)
 
-        let finish: (Result<String, Error>) -> Void = { [weak self] res in
+        let finish: (Result<Any, Error>) -> Void = { [weak self] res in
             self?.completePendingEval(id: evalId, result: res)
         }
 
@@ -3307,9 +3307,9 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
             webView.evaluateJavaScript(script, in: frame, in: world) { res in
                 switch res {
                 case .success(let val):
-                    finish(.success(serializeAnyToJson(val)))
+                    finish(.success(sanitizeForJson(val)))
                 case .failure(let err):
-                    if Self.isUnsupportedResultType(err) { finish(.success(serializeAnyToJson(nil))) }
+                    if Self.isUnsupportedResultType(err) { finish(.success(NSNull())) }
                     else { finish(.failure(self.formatJsError(err))) }
                 }
             }
@@ -3320,18 +3320,18 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
         webView.callAsyncJavaScript(wrapped, arguments: [:], in: frame, in: world) { res in
             switch res {
             case .success(let val):
-                finish(.success(serializeAnyToJson(val)))
+                finish(.success(sanitizeForJson(val)))
             case .failure(let err):
                 if Self.isUnsupportedResultType(err) {
-                    finish(.success(serializeAnyToJson(nil)))
+                    finish(.success(NSNull()))
                 } else if self.isJsSyntaxError(err) {
                     guard self.pendingEvals[evalId] != nil else { return }
                     self.webView.callAsyncJavaScript(script, arguments: [:], in: frame, in: world) { res2 in
                         switch res2 {
                         case .success(let val2):
-                            finish(.success(serializeAnyToJson(val2)))
+                            finish(.success(sanitizeForJson(val2)))
                         case .failure(let err2):
-                            if Self.isUnsupportedResultType(err2) { finish(.success(serializeAnyToJson(nil))) }
+                            if Self.isUnsupportedResultType(err2) { finish(.success(NSNull())) }
                             else { finish(.failure(self.formatJsError(err2))) }
                         }
                     }
@@ -4219,24 +4219,6 @@ private func sanitizeForJson(_ value: Any?) -> Any {
     return String(describing: val)
 }
 
-private func serializeAnyToJson(_ value: Any?) -> String {
-    let clean = sanitizeForJson(value)
-    if clean is NSNull { return "null" }
-    if let arr = clean as? [Any] ?? (clean as? [String: Any]).map({ [$0] }) {
-        if let d = try? JSONSerialization.data(withJSONObject: clean),
-           let s = String(data: d, encoding: .utf8) {
-            return s
-        }
-        _ = arr
-    }
-    if let d = try? JSONSerialization.data(withJSONObject: [clean]),
-       let wrapped = String(data: d, encoding: .utf8),
-       wrapped.count >= 2 {
-        return String(wrapped.dropFirst().dropLast())
-    }
-    return "null"
-}
-
 private func encodeJsonString(_ value: Any) -> String? {
     guard let data = try? JSONSerialization.data(withJSONObject: value) else { return nil }
     return String(data: data, encoding: .utf8)
@@ -4511,6 +4493,13 @@ final class WebKitServer {
 
     func sendOk(id: UInt64, result: Any, to conn: ClientConnection) {
         let msg: [String: Any] = ["id": id, "ok": true, "result": sanitizeForJson(result)]
+        if let data = try? JSONSerialization.data(withJSONObject: msg) {
+            conn.sendFrame(data)
+        }
+    }
+
+    func sendOkPreSanitized(id: UInt64, result: Any, to conn: ClientConnection) {
+        let msg: [String: Any] = ["id": id, "ok": true, "result": result]
         if let data = try? JSONSerialization.data(withJSONObject: msg) {
             conn.sendFrame(data)
         }
@@ -5019,8 +5008,8 @@ final class WebKitServer {
             let run = {
                 page.evalScript(script, awaitPromise: awaitPromise, worldName: world, timeoutMs: timeoutMs) { res in
                     switch res {
-                    case .success(let jsonStr):
-                        self.sendOk(id: reqId, result: ["value_json": jsonStr], to: clientFd)
+                    case .success(let val):
+                        self.sendOkPreSanitized(id: reqId, result: ["value": val], to: clientFd)
                     case .failure(let err):
                         self.sendErr(id: reqId, message: err.localizedDescription, to: clientFd)
                     }
@@ -5054,8 +5043,8 @@ final class WebKitServer {
             }
             page.evalScript(script, awaitPromise: awaitPromise, worldName: "page", frame: targetFrameInfo, timeoutMs: timeoutMs) { res in
                 switch res {
-                case .success(let jsonStr):
-                    self.sendOk(id: reqId, result: ["value_json": jsonStr], to: clientFd)
+                case .success(let val):
+                    self.sendOkPreSanitized(id: reqId, result: ["value": val], to: clientFd)
                 case .failure(let err):
                     self.sendErr(id: reqId, message: err.localizedDescription, to: clientFd)
                 }
@@ -5132,12 +5121,12 @@ final class WebKitServer {
                 }
                 page.evalScript(self.settleProbeJs, awaitPromise: false, worldName: "playright", timeoutMs: 300) { res in
                     switch res {
-                    case .success(let jsonStr):
-                        self.sendOk(id: reqId, result: ["pending": pending, "timing_json": jsonStr], to: clientFd)
+                    case .success(let val):
+                        self.sendOkPreSanitized(id: reqId, result: ["pending": pending, "timing": val], to: clientFd)
                     case .failure:
                         // The page did not answer: the Rust side reports it not settled (after the
                         // user's ignore patterns, which must not hide it) and retries.
-                        self.sendOk(id: reqId, result: ["pending": pending, "probe_failed": true, "timing_json": "{\"last\":0,\"now\":0,\"anims\":0}"], to: clientFd)
+                        self.sendOkPreSanitized(id: reqId, result: ["pending": pending, "probe_failed": true, "timing": ["last": 0, "now": 0, "anims": 0]], to: clientFd)
                     }
                 }
             }

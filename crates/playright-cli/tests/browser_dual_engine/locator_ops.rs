@@ -48,7 +48,7 @@ fn start_server() -> String {
 }
 
 fn new_env(name: &str, base: &str) -> RunnerEnv {
-    RunnerEnv::with_engines("pr-loc-ops", name, Some(base))
+    RunnerEnv::with_shared_engines("pr-loc-ops", name, Some(base))
 }
 
 #[test]

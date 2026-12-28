@@ -7,7 +7,7 @@ use serde_json::Value;
 use crate::common::RunnerEnv;
 
 fn new_env(name: &str) -> RunnerEnv {
-    RunnerEnv::new("pr-fdiag", name).with_max_hot_tabs("4")
+    RunnerEnv::with_shared_daemon("pr-fdiag", name)
 }
 
 fn write_sample_suite(env: &RunnerEnv) {

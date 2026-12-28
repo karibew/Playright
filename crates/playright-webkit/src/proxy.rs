@@ -4,8 +4,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
-use globset::GlobSet;
-use playright_engine::{EngineError, EngineRawEvent};
+use playright_engine::{EngineError, EngineRawEvent, GlobSetMatcher};
 use playright_protocol::{
     ErrorCode, HttpCredentialsSpec, InterceptedRequestPayload, NetworkDetail, RouteResolution,
     TelemetryEventKind,
@@ -412,7 +411,7 @@ impl ContextProxy {
         st.body_cache.get(request_id)
     }
 
-    pub async fn in_flight_descriptions(&self, ignore: &GlobSet) -> Vec<String> {
+    pub async fn in_flight_descriptions(&self, ignore: &GlobSetMatcher) -> Vec<String> {
         let st = self.state.lock().await;
         let now = Instant::now();
         st.in_flight

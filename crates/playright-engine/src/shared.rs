@@ -136,7 +136,432 @@ impl MediaEmulationState {
     }
 }
 
-/// Thread-safe single-entry cache for compiled settle ignore-pattern matchers (`GlobSet`),
+/// Error returned when a glob pattern has invalid syntax.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GlobError(pub String);
+
+impl std::fmt::Display for GlobError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for GlobError {}
+
+const MAX_GLOB_BRACE_EXPANSIONS: usize = 256;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum GlobToken {
+    Literal(char),
+    AnyChar,
+    AnySeq,
+    /// Matches `/` or `/.../` (zero or more path segments for `/**/`).
+    SlashStarSlash,
+    /// Matches empty or `.../` (leading `**/`).
+    LeadingStarSlash,
+    /// Matches empty or `/...` (trailing `/**`).
+    TrailingSlashStar,
+    Class {
+        negated: bool,
+        ranges: Vec<(char, char)>,
+    },
+}
+
+/// Zero-dependency linear-time glob matcher compatible with default `globset::Glob`
+/// semantics (`*`, `**`, `/**/`, `?`, `[abc]`/`[!abc]`/`[^abc]`/`[a-z]`, `{a,b}`, `\` escapes).
+#[derive(Debug, Clone)]
+pub struct GlobMatcher {
+    variants: Vec<Vec<GlobToken>>,
+}
+
+impl GlobMatcher {
+    pub fn new(pattern: &str) -> Result<Self, GlobError> {
+        let expanded = expand_glob_braces(pattern)?;
+        let mut variants = Vec::with_capacity(expanded.len());
+        for pat in expanded {
+            variants.push(compile_glob_tokens(&pat)?);
+        }
+        Ok(Self { variants })
+    }
+
+    pub fn is_match(&self, text: &str) -> bool {
+        let chars: Vec<char> = text.chars().collect();
+        self.variants
+            .iter()
+            .any(|tokens| match_glob_tokens(tokens, &chars))
+    }
+}
+
+/// Zero-dependency collection of compiled [`GlobMatcher`] patterns matching if any pattern matches.
+#[derive(Debug, Clone, Default)]
+pub struct GlobSetMatcher {
+    matchers: Vec<GlobMatcher>,
+}
+
+impl GlobSetMatcher {
+    pub fn empty() -> Self {
+        Self {
+            matchers: Vec::new(),
+        }
+    }
+
+    pub fn from_patterns<S: AsRef<str>>(patterns: &[S]) -> Result<Self, GlobError> {
+        let mut matchers = Vec::with_capacity(patterns.len());
+        for pat in patterns {
+            matchers.push(GlobMatcher::new(pat.as_ref())?);
+        }
+        Ok(Self { matchers })
+    }
+
+    /// Compiles valid patterns and silently skips malformed patterns (matching settle ignore lists).
+    pub fn from_patterns_lossy<S: AsRef<str>>(patterns: &[S]) -> Self {
+        let matchers = patterns
+            .iter()
+            .filter_map(|pat| GlobMatcher::new(pat.as_ref()).ok())
+            .collect();
+        Self { matchers }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.matchers.is_empty()
+    }
+
+    pub fn is_match(&self, text: &str) -> bool {
+        if self.matchers.is_empty() {
+            return false;
+        }
+        let chars: Vec<char> = text.chars().collect();
+        self.matchers.iter().any(|m| {
+            m.variants
+                .iter()
+                .any(|tokens| match_glob_tokens(tokens, &chars))
+        })
+    }
+}
+
+fn expand_glob_braces(pattern: &str) -> Result<Vec<String>, GlobError> {
+    // Find the first unescaped `{` (not inside `[...]`) and validate balanced braces.
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut in_class = false;
+    let mut escaped = false;
+    let mut open_idx: Option<usize> = None;
+    let mut depth = 0usize;
+    let mut close_idx: Option<usize> = None;
+    let mut commas: Vec<usize> = Vec::new();
+
+    for (i, &ch) in chars.iter().enumerate() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if ch == '\\' {
+            escaped = true;
+            continue;
+        }
+        if in_class {
+            if ch == ']' {
+                in_class = false;
+            }
+            continue;
+        }
+        match ch {
+            '[' => in_class = true,
+            '{' => {
+                if depth == 0 {
+                    open_idx = Some(i);
+                    commas.clear();
+                }
+                depth += 1;
+            }
+            ',' if depth == 1 => {
+                commas.push(i);
+            }
+            '}' => {
+                if depth == 0 {
+                    return Err(GlobError(format!("unmatched '}}' in glob pattern `{pattern}`")));
+                }
+                depth -= 1;
+                if depth == 0 {
+                    close_idx = Some(i);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if depth > 0 {
+        return Err(GlobError(format!("unclosed '{{' in glob pattern `{pattern}`")));
+    }
+
+    let (Some(start), Some(end)) = (open_idx, close_idx) else {
+        return Ok(vec![pattern.to_string()]);
+    };
+
+    let prefix: String = chars[..start].iter().collect();
+    let suffix: String = chars[end + 1..].iter().collect();
+    let suffix_variants = expand_glob_braces(&suffix)?;
+
+    let mut alt_parts: Vec<String> = Vec::new();
+    let mut seg_start = start + 1;
+    for comma in commas {
+        alt_parts.push(chars[seg_start..comma].iter().collect());
+        seg_start = comma + 1;
+    }
+    alt_parts.push(chars[seg_start..end].iter().collect());
+
+    let mut out = Vec::new();
+    for part in alt_parts {
+        let part_variants = expand_glob_braces(&part)?;
+        for pv in &part_variants {
+            for sv in &suffix_variants {
+                if out.len() >= MAX_GLOB_BRACE_EXPANSIONS {
+                    return Err(GlobError(format!(
+                        "glob pattern `{pattern}` exceeds maximum brace expansions ({MAX_GLOB_BRACE_EXPANSIONS})"
+                    )));
+                }
+                let mut combined = String::with_capacity(prefix.len() + pv.len() + sv.len());
+                combined.push_str(&prefix);
+                combined.push_str(pv);
+                combined.push_str(sv);
+                out.push(combined);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn compile_glob_tokens(pattern: &str) -> Result<Vec<GlobToken>, GlobError> {
+    let chars: Vec<char> = pattern.chars().collect();
+    let len = chars.len();
+    let mut tokens: Vec<GlobToken> = Vec::new();
+    let mut i = 0;
+
+    while i < len {
+        match chars[i] {
+            '\\' => {
+                if i + 1 >= len {
+                    return Err(GlobError(format!(
+                        "trailing escape '\\' in glob pattern `{pattern}`"
+                    )));
+                }
+                tokens.push(GlobToken::Literal(chars[i + 1]));
+                i += 2;
+            }
+            '?' => {
+                tokens.push(GlobToken::AnyChar);
+                i += 1;
+            }
+            '/' if i + 3 < len
+                && chars[i + 1] == '*'
+                && chars[i + 2] == '*'
+                && chars[i + 3] == '/' =>
+            {
+                let mut next = i + 4;
+                // Collapse repeated `/**/**/` into a single `/**/`.
+                while next + 2 < len
+                    && chars[next] == '*'
+                    && chars[next + 1] == '*'
+                    && chars[next + 2] == '/'
+                {
+                    next += 3;
+                }
+                tokens.push(GlobToken::SlashStarSlash);
+                i = next;
+            }
+            '/' if i + 3 == len && chars[i + 1] == '*' && chars[i + 2] == '*' => {
+                tokens.push(GlobToken::TrailingSlashStar);
+                i = len;
+            }
+            '*' => {
+                if i == 0 && i + 2 < len && chars[i + 1] == '*' && chars[i + 2] == '/' {
+                    let mut next = i + 3;
+                    while next + 2 < len
+                        && chars[next] == '*'
+                        && chars[next + 1] == '*'
+                        && chars[next + 2] == '/'
+                    {
+                        next += 3;
+                    }
+                    tokens.push(GlobToken::LeadingStarSlash);
+                    i = next;
+                } else {
+                    while i < len && chars[i] == '*' {
+                        i += 1;
+                    }
+                    if !matches!(tokens.last(), Some(GlobToken::AnySeq)) {
+                        tokens.push(GlobToken::AnySeq);
+                    }
+                }
+            }
+            '[' => {
+                i += 1;
+                if i >= len {
+                    return Err(GlobError(format!(
+                        "unclosed character class '[' in glob pattern `{pattern}`"
+                    )));
+                }
+                let negated = if chars[i] == '!' || chars[i] == '^' {
+                    i += 1;
+                    true
+                } else {
+                    false
+                };
+                let mut ranges: Vec<(char, char)> = Vec::new();
+                let mut closed = false;
+                let mut first = true;
+                while i < len {
+                    if chars[i] == ']' && !first {
+                        closed = true;
+                        i += 1;
+                        break;
+                    }
+                    first = false;
+                    let start_c = if chars[i] == '\\' {
+                        if i + 1 >= len {
+                            return Err(GlobError(format!(
+                                "unclosed character class '[' in glob pattern `{pattern}`"
+                            )));
+                        }
+                        let c = chars[i + 1];
+                        i += 2;
+                        c
+                    } else {
+                        let c = chars[i];
+                        i += 1;
+                        c
+                    };
+                    if i + 1 < len && chars[i] == '-' && chars[i + 1] != ']' {
+                        i += 1;
+                        let end_c = if chars[i] == '\\' {
+                            if i + 1 >= len {
+                                return Err(GlobError(format!(
+                                    "unclosed character class '[' in glob pattern `{pattern}`"
+                                )));
+                            }
+                            let c = chars[i + 1];
+                            i += 2;
+                            c
+                        } else {
+                            let c = chars[i];
+                            i += 1;
+                            c
+                        };
+                        if start_c > end_c {
+                            return Err(GlobError(format!(
+                                "invalid character range '{start_c}-{end_c}' in glob pattern `{pattern}`"
+                            )));
+                        }
+                        ranges.push((start_c, end_c));
+                    } else {
+                        ranges.push((start_c, start_c));
+                    }
+                }
+                if !closed {
+                    return Err(GlobError(format!(
+                        "unclosed character class '[' in glob pattern `{pattern}`"
+                    )));
+                }
+                tokens.push(GlobToken::Class { negated, ranges });
+            }
+            c => {
+                tokens.push(GlobToken::Literal(c));
+                i += 1;
+            }
+        }
+    }
+
+    Ok(tokens)
+}
+
+fn match_glob_tokens(tokens: &[GlobToken], chars: &[char]) -> bool {
+    let n = chars.len();
+    let mut dp = vec![false; n + 1];
+    let mut next = vec![false; n + 1];
+    dp[0] = true;
+
+    for token in tokens {
+        next.fill(false);
+        match token {
+            GlobToken::Literal(expected) => {
+                for j in 0..n {
+                    if dp[j] && chars[j] == *expected {
+                        next[j + 1] = true;
+                    }
+                }
+            }
+            GlobToken::AnyChar => {
+                for j in 0..n {
+                    if dp[j] {
+                        next[j + 1] = true;
+                    }
+                }
+            }
+            GlobToken::Class { negated, ranges } => {
+                for j in 0..n {
+                    if dp[j] {
+                        let in_range = ranges
+                            .iter()
+                            .any(|&(lo, hi)| chars[j] >= lo && chars[j] <= hi);
+                        if in_range != *negated {
+                            next[j + 1] = true;
+                        }
+                    }
+                }
+            }
+            GlobToken::AnySeq => {
+                let mut seen = false;
+                for j in 0..=n {
+                    if dp[j] {
+                        seen = true;
+                    }
+                    if seen {
+                        next[j] = true;
+                    }
+                }
+            }
+            GlobToken::LeadingStarSlash => {
+                let mut seen = false;
+                for j in 0..=n {
+                    if dp[j] {
+                        next[j] = true;
+                        seen = true;
+                    }
+                    if seen && j < n && chars[j] == '/' {
+                        next[j + 1] = true;
+                    }
+                }
+            }
+            GlobToken::SlashStarSlash => {
+                let mut seen_slash = false;
+                for j in 0..n {
+                    if dp[j] && chars[j] == '/' {
+                        next[j + 1] = true;
+                        seen_slash = true;
+                    } else if seen_slash && chars[j] == '/' {
+                        next[j + 1] = true;
+                    }
+                }
+            }
+            GlobToken::TrailingSlashStar => {
+                let mut seen_slash = false;
+                for j in 0..=n {
+                    if dp[j] || seen_slash {
+                        next[j] = true;
+                    }
+                    if j < n && dp[j] && chars[j] == '/' {
+                        seen_slash = true;
+                    }
+                }
+            }
+        }
+        std::mem::swap(&mut dp, &mut next);
+    }
+
+    dp[n]
+}
+
+/// Thread-safe single-entry cache for compiled settle ignore-pattern matchers (`GlobSetMatcher`),
 /// eliminating per-tick recompilation when `ignore_patterns` is unchanged across settle ticks.
 pub struct CachedPatternMatcher<T> {
     inner: Mutex<Option<(Vec<String>, T)>>,
@@ -776,5 +1201,65 @@ mod tests {
         assert_eq!(st.media, None);
         assert_eq!(st.color_scheme.as_deref(), Some("dark"));
         assert!(!st.has_css_feature_overrides());
+    }
+
+    #[test]
+    fn glob_matcher_supports_wildcards_doublestar_classes_braces_and_validation() {
+        let m = GlobMatcher::new("*://sentry.io/*").unwrap();
+        assert!(m.is_match("https://sentry.io/api/123/envelope/"));
+        assert!(!m.is_match("https://example.com/api"));
+
+        let dstar = GlobMatcher::new("a/**/b").unwrap();
+        assert!(dstar.is_match("a/b"));
+        assert!(dstar.is_match("a/x/b"));
+        assert!(dstar.is_match("a/x/y/b"));
+        assert!(!dstar.is_match("ab"));
+        assert!(!dstar.is_match("ax/b"));
+
+        let lead = GlobMatcher::new("**/dashboard").unwrap();
+        assert!(lead.is_match("dashboard"));
+        assert!(lead.is_match("/dashboard"));
+        assert!(lead.is_match("https://app.test/org/dashboard"));
+        assert!(!lead.is_match("https://app.test/my-dashboard"));
+
+        let trail = GlobMatcher::new("/api/**").unwrap();
+        assert!(trail.is_match("/api"));
+        assert!(trail.is_match("/api/"));
+        assert!(trail.is_match("/api/v1/users"));
+        assert!(!trail.is_match("/apiv1"));
+
+        let braces = GlobMatcher::new("https://example.com/{login,auth/{ok,done}}?x=?").unwrap();
+        assert!(braces.is_match("https://example.com/login?x=1"));
+        assert!(braces.is_match("https://example.com/auth/ok?x=a"));
+        assert!(braces.is_match("https://example.com/auth/done?x=9"));
+        assert!(!braces.is_match("https://example.com/auth/fail?x=1"));
+        assert!(!braces.is_match("https://example.com/login?x=12"));
+
+        let cls = GlobMatcher::new("item-[0-9][!a-z]").unwrap();
+        assert!(cls.is_match("item-4X"));
+        assert!(!cls.is_match("item-4a"));
+        assert!(!cls.is_match("item-aX"));
+
+        let escaped = GlobMatcher::new(r"a\*b\?c").unwrap();
+        assert!(escaped.is_match("a*b?c"));
+        assert!(!escaped.is_match("axbyc"));
+
+        // Invalid syntax returns Err.
+        assert!(GlobMatcher::new("[unclosed").is_err());
+        assert!(GlobMatcher::new("[z-a]").is_err());
+        assert!(GlobMatcher::new("{unclosed").is_err());
+        assert!(GlobMatcher::new("extra}").is_err());
+        assert!(GlobMatcher::new("trailing\\").is_err());
+
+        // Set matcher & lossy set matcher.
+        let set = GlobSetMatcher::from_patterns(&["/a/*", "/b/**"]).unwrap();
+        assert!(set.is_match("/a/1"));
+        assert!(set.is_match("/b"));
+        assert!(set.is_match("/b/c/d"));
+        assert!(!set.is_match("/c/1"));
+
+        let lossy = GlobSetMatcher::from_patterns_lossy(&["[bad", "**/ok"]);
+        assert!(lossy.is_match("https://x.test/ok"));
+        assert!(!lossy.is_match("https://x.test/no"));
     }
 }

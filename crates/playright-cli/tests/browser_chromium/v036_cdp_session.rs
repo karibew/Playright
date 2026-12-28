@@ -21,7 +21,7 @@ fn start_server() -> String {
 }
 
 fn new_env(name: &str, base: &str) -> RunnerEnv {
-    RunnerEnv::with_engines("pr-v036cdp", name, Some(base))
+    RunnerEnv::with_shared_engines("pr-v036cdp", name, Some(base))
 }
 
 const CDP_SPEC: &str = r#"import { test, expect } from '@crewkit/playright';

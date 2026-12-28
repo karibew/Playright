@@ -1991,7 +1991,7 @@ function __prAriaRender(root) {
 }
 
 /// Version tag stamped on `globalThis.__prLocatorRuntime.v`.
-pub const LOCATOR_RUNTIME_VERSION: u32 = 1;
+pub const LOCATOR_RUNTIME_VERSION: u32 = 2;
 
 /// Sentinel returned by compact per-step locator scripts when `globalThis.__prLocatorRuntime`
 /// is missing or from an older version (e.g. after `document.open()` or before `NewDocument`
@@ -2080,7 +2080,7 @@ macro_rules! extract_resilient_selector_body_js {
 /// installation whenever a step script returns [`LOCATOR_RUNTIME_SENTINEL`].
 pub const LOCATOR_RUNTIME_INSTALL_JS: &str = concat!(
     r#"(() => {
-  if (globalThis.__prLocatorRuntime && globalThis.__prLocatorRuntime.v === 1) return true;
+  if (globalThis.__prLocatorRuntime && globalThis.__prLocatorRuntime.v === 2) return true;
 "#,
     locator_runtime_core_js!(),
     aria_snapshot_js!(),
@@ -2803,9 +2803,59 @@ pub const LOCATOR_RUNTIME_INSTALL_JS: &str = concat!(
     r#"
   }
 
+  function __prRtQueryChainFirst(CHAIN) {
+    const matched = __prEvalChain([document.documentElement], CHAIN);
+    return matched.length > 0 ? matched[0] : null;
+  }
+
+  function __prRtQueryChainAll(CHAIN) {
+    return __prEvalChain([document.documentElement], CHAIN);
+  }
+
+  async function __prRtWaitForEvaluateTarget(CHAIN, TIMEOUT_MS) {
+    const checkOnce = () => {
+      const matched = __prEvalChain([document.documentElement], CHAIN);
+      if (matched.length === 0) return { not_found: true };
+      if (matched.length > 1) return { strict_violation: true, count: matched.length, previews: matched.slice(0, 3).map(__prDescribeEl) };
+      window.__pr_eval_target = matched[0];
+      return { ok: true };
+    };
+    const immediate = checkOnce();
+    if (immediate.ok || TIMEOUT_MS <= 0) return immediate;
+    return await new Promise((resolve) => {
+      let done = false;
+      let last = immediate;
+      const finish = (v) => {
+        if (done) return;
+        done = true;
+        deepObs.disconnect();
+        clearInterval(iv);
+        clearTimeout(tm);
+        resolve(v);
+      };
+      const check = () => {
+        if (done) return;
+        try {
+          const res = checkOnce();
+          last = res;
+          if (res.ok) finish(res);
+        } catch (_) {}
+      };
+      const deepObs = __prObserveDeepDom(check);
+      const iv = setInterval(() => { deepObs.rescan(); check(); }, 60);
+      const tm = setTimeout(() => finish(last.strict_violation ? last : { not_found: true }), TIMEOUT_MS);
+    });
+  }
+
+  function __prRtCollectEvaluateAllTargets(CHAIN) {
+    const matched = __prEvalChain([document.documentElement], CHAIN);
+    window.__pr_eval_targets = matched;
+    return { count: matched.length };
+  }
+
   Object.defineProperty(globalThis, '__prLocatorRuntime', {
     value: Object.freeze({
-      v: 1,
+      v: 2,
       resolveStrict: __prRtResolveStrict,
       queryLocator: __prRtQueryLocator,
       assertLocator: __prRtAssertLocator,
@@ -2815,6 +2865,10 @@ pub const LOCATOR_RUNTIME_INSTALL_JS: &str = concat!(
       allBoundingBoxes: __prRtAllBoundingBoxes,
       highlightLocator: __prRtHighlightLocator,
       extractResilientSelector: __prRtExtractResilientSelector,
+      queryChainFirst: __prRtQueryChainFirst,
+      queryChainAll: __prRtQueryChainAll,
+      waitForEvaluateTarget: __prRtWaitForEvaluateTarget,
+      collectEvaluateAllTargets: __prRtCollectEvaluateAllTargets,
     }),
     configurable: true,
     enumerable: false,
@@ -3026,6 +3080,51 @@ pub fn extract_resilient_selector_fn_js() -> &'static str {
         )
     });
     JS.as_str()
+}
+
+/// Compact `Runtime.callFunctionOn` stub for `extractResilientSelector` in the `"playright"`
+/// isolated world (~180 bytes instead of 65 KB), returning `LOCATOR_RUNTIME_SENTINEL` if not installed.
+pub const EXTRACT_RESILIENT_SELECTOR_STUB_FN_JS: &str = r#"function(fallbackCss) {
+  const rt = globalThis.__prLocatorRuntime;
+  if (!rt || rt.v !== 2 || typeof rt.extractResilientSelector !== 'function') return "__PR_NEEDS_RUNTIME__";
+  return rt.extractResilientSelector(this, fallbackCss);
+}"#;
+
+/// Compact `"playright"`-world stub returning the first DOM Element matching `chain` (or `null`),
+/// or `LOCATOR_RUNTIME_SENTINEL` if the runtime is not yet installed.
+pub fn build_query_chain_first_stub_js(chain: &LocatorChain) -> String {
+    let chain_json = json!(chain);
+    format!(
+        "(() => {{ const rt = globalThis.__prLocatorRuntime; return (!rt || rt.v !== {LOCATOR_RUNTIME_VERSION}) ? \"{LOCATOR_RUNTIME_SENTINEL}\" : rt.queryChainFirst({chain_json}); }})()"
+    )
+}
+
+/// Compact `"playright"`-world stub returning all DOM Elements matching `chain` as a JS Array,
+/// or `LOCATOR_RUNTIME_SENTINEL` if the runtime is not yet installed.
+pub fn build_query_chain_all_stub_js(chain: &LocatorChain) -> String {
+    let chain_json = json!(chain);
+    format!(
+        "(() => {{ const rt = globalThis.__prLocatorRuntime; return (!rt || rt.v !== {LOCATOR_RUNTIME_VERSION}) ? \"{LOCATOR_RUNTIME_SENTINEL}\" : rt.queryChainAll({chain_json}); }})()"
+    )
+}
+
+/// Compact `"playright"`-world stub that waits up to `timeout_ms` for a strict single element
+/// matching `chain`, storing it on `window.__pr_eval_target` so CDP can bridge it to the main
+/// world without transmitting 65 KB of locator runtime JS.
+pub fn build_wait_for_evaluate_target_stub_js(chain: &LocatorChain, timeout_ms: u64) -> String {
+    let chain_json = json!(chain);
+    format!(
+        "(() => {{ const rt = globalThis.__prLocatorRuntime; return (!rt || rt.v !== {LOCATOR_RUNTIME_VERSION}) ? \"{LOCATOR_RUNTIME_SENTINEL}\" : rt.waitForEvaluateTarget({chain_json}, {timeout_ms}); }})()"
+    )
+}
+
+/// Compact `"playright"`-world stub that evaluates `chain` and stores all matching elements on
+/// `window.__pr_eval_targets`, returning `{ count }`.
+pub fn build_collect_evaluate_all_targets_stub_js(chain: &LocatorChain) -> String {
+    let chain_json = json!(chain);
+    format!(
+        "(() => {{ const rt = globalThis.__prLocatorRuntime; return (!rt || rt.v !== {LOCATOR_RUNTIME_VERSION}) ? \"{LOCATOR_RUNTIME_SENTINEL}\" : rt.collectEvaluateAllTargets({chain_json}); }})()"
+    )
 }
 
 /// Evaluates `chain` and returns the first matching DOM Element (or `null`), as a live DOM node
@@ -3457,5 +3556,23 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
         assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "OK");
+    }
+
+    #[test]
+    fn handle_and_evaluate_stubs_are_compact() {
+        let chain = LocatorChain {
+            steps: vec![LocatorStep::Css { selector: "#target".into() }],
+        };
+        let q1 = build_query_chain_first_stub_js(&chain);
+        let qa = build_query_chain_all_stub_js(&chain);
+        let we = build_wait_for_evaluate_target_stub_js(&chain, 5000);
+        let ce = build_collect_evaluate_all_targets_stub_js(&chain);
+        assert!(q1.len() < 260, "q1 len {}", q1.len());
+        assert!(qa.len() < 260, "qa len {}", qa.len());
+        assert!(we.len() < 280, "we len {}", we.len());
+        assert!(ce.len() < 280, "ce len {}", ce.len());
+        assert!(EXTRACT_RESILIENT_SELECTOR_STUB_FN_JS.len() < 260);
+        assert!(q1.contains(LOCATOR_RUNTIME_SENTINEL));
+        assert!(we.contains(LOCATOR_RUNTIME_SENTINEL));
     }
 }

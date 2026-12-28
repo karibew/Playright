@@ -2169,10 +2169,28 @@ pub async fn run_test_command(paths: &RuntimePaths, mut opts: TestCmdOpts) -> an
     let (runtime_bin, is_bun) = detect_js_runtime()?;
 
     let config_path = find_config_path(&cwd, opts.config.as_deref())?;
-    let cfg_meta = if let Some(ref cp) = config_path {
-        load_config_metadata(&runtime_bin, is_bun, cp, &node_modules_root, &pkg_dir).await?
+    let (cfg_meta, prematched_projects) = if let Some(ref cp) = config_path {
+        let config_dir_hint = cp.parent().unwrap_or(&cwd);
+        let extra_targets = if opts.targets.is_empty() {
+            Vec::new()
+        } else {
+            discover_specs(&cwd, config_dir_hint, &opts.targets, None, true)
+                .map(|(files, _)| files)
+                .unwrap_or_default()
+        };
+        load_config_and_match_metadata(
+            paths,
+            &runtime_bin,
+            is_bun,
+            cp,
+            &node_modules_root,
+            &pkg_dir,
+            &cwd,
+            &extra_targets,
+        )
+        .await?
     } else {
-        LoadedConfigMeta::default()
+        (LoadedConfigMeta::default(), None)
     };
 
     let cfg_shard = match cfg_meta.shard.as_ref() {
@@ -2418,13 +2436,28 @@ pub async fn run_test_command(paths: &RuntimePaths, mut opts: TestCmdOpts) -> an
         None => Vec::new(),
     };
     let project_files: Option<HashMap<String, Vec<String>>> = match config_path.as_deref() {
-        Some(cp) if cfg_meta.has_matchers => match match_project_files(paths, &launcher, cp, &spec_files).await {
-            Ok(v) => Some(v),
-            Err(err) => {
-                shutdown_servers(managed_servers).await;
-                return Err(err);
+        Some(cp) if cfg_meta.has_matchers => {
+            let pre_res = match prematched_projects.as_ref() {
+                Some(pre) => match resolve_prematched_files(pre, &spec_files, cp) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        shutdown_servers(managed_servers).await;
+                        return Err(err);
+                    }
+                },
+                None => None,
+            };
+            match pre_res {
+                Some(v) => Some(v),
+                None => match match_project_files(paths, &launcher, cp, &spec_files).await {
+                    Ok(v) => Some(v),
+                    Err(err) => {
+                        shutdown_servers(managed_servers).await;
+                        return Err(err);
+                    }
+                },
             }
-        },
+        }
         _ => None,
     };
     // File targets, `file:line`, `--grep`, `--grep-invert`, `--last-failed`, `--only-changed`,
@@ -2456,13 +2489,28 @@ pub async fn run_test_command(paths: &RuntimePaths, mut opts: TestCmdOpts) -> an
             }
         };
         let matched = match config_path.as_deref() {
-            Some(cp) if cfg_meta.has_matchers => match match_project_files(paths, &launcher, cp, &all).await {
-                Ok(v) => Some(v),
-                Err(err) => {
-                    shutdown_servers(managed_servers).await;
-                    return Err(err);
+            Some(cp) if cfg_meta.has_matchers => {
+                let pre_res = match prematched_projects.as_ref() {
+                    Some(pre) => match resolve_prematched_files(pre, &all, cp) {
+                        Ok(v) => v,
+                        Err(err) => {
+                            shutdown_servers(managed_servers).await;
+                            return Err(err);
+                        }
+                    },
+                    None => None,
+                };
+                match pre_res {
+                    Some(v) => Some(v),
+                    None => match match_project_files(paths, &launcher, cp, &all).await {
+                        Ok(v) => Some(v),
+                        Err(err) => {
+                            shutdown_servers(managed_servers).await;
+                            return Err(err);
+                        }
+                    },
                 }
-            },
+            }
             _ => None,
         };
         (all, matched)
@@ -5673,6 +5721,317 @@ fn find_config_path(cwd: &Path, explicit: Option<&str>) -> anyhow::Result<Option
     Ok(None)
 }
 
+struct PreMatchedProjectFiles {
+    candidates: HashSet<String>,
+    matched: HashMap<String, Vec<String>>,
+    error: Option<String>,
+}
+
+fn resolve_prematched_files(
+    pre: &PreMatchedProjectFiles,
+    spec_files: &[PathBuf],
+    config_path: &Path,
+) -> anyhow::Result<Option<HashMap<String, Vec<String>>>> {
+    if let Some(ref err) = pre.error {
+        anyhow::bail!(
+            "could not apply testMatch/testIgnore from {}: {}",
+            config_path.display(),
+            err
+        );
+    }
+    let wanted: Vec<String> = spec_files
+        .iter()
+        .map(|p| p.to_string_lossy().to_string())
+        .collect();
+    if !wanted.iter().all(|f| pre.candidates.contains(f)) {
+        return Ok(None);
+    }
+    let mut out = HashMap::with_capacity(pre.matched.len());
+    for (proj, files) in &pre.matched {
+        let matched_set: HashSet<&str> = files.iter().map(String::as_str).collect();
+        let filtered: Vec<String> = wanted
+            .iter()
+            .filter(|f| matched_set.contains(f.as_str()))
+            .cloned()
+            .collect();
+        out.insert(proj.clone(), filtered);
+    }
+    Ok(Some(out))
+}
+
+/// Shared JS glob/RegExp project matcher snippet used by both the consolidated
+/// `load_config_and_match_metadata` loader and the `match_project_files` fallback.
+const PROJECT_MATCHER_JS: &str = r#"
+const POSIX = { alpha: 'a-zA-Z', digit: '0-9', alnum: 'a-zA-Z0-9', upper: 'A-Z', lower: 'a-z', space: '\\s', punct: '!-\\/:-@\\[-`{-~', word: '\\w', xdigit: '0-9a-fA-F' };
+const globToRegExp = (raw) => {
+  let glob = raw.replace(/^\.\//, '');
+  let anchored = false;
+  if (glob.startsWith('/') || glob.startsWith('../')) {
+    const segs = path.resolve(configDir, glob).split(path.sep).join('/').split('/');
+    let i = 0;
+    while (i < segs.length && !/[*?[\]{}()!@+\\]/.test(segs[i])) i++;
+    let head = segs.slice(0, i).join('/') || '/';
+    try { head = fs.realpathSync(head).split(path.sep).join('/'); } catch {}
+    glob = [head, ...segs.slice(i)].join('/');
+    anchored = true;
+  }
+  let out = '';
+  let braces = 0;
+  const groups = [];
+  for (let i = 0; i < glob.length; i++) {
+    const c = glob[i];
+    const n = glob[i + 1];
+    if (c === '\\' && n !== undefined) {
+      out += /[.*+?^$()|{}\\[\]\/-]/.test(n) ? '\\' + n : n;
+      i++;
+    } else if ('@?*+'.includes(c) && n === '(') {
+      groups.push(c === '@' ? ')' : c === '?' ? ')?' : c === '*' ? ')*' : ')+');
+      out += '(?:';
+      i++;
+    } else if (c === '!' && n === '(') {
+      throw new Error('negated extglob "!(...)" is not supported in testMatch/testIgnore: ' + raw);
+    } else if (c === ')' && groups.length) out += groups.pop();
+    else if (c === '|' && groups.length) out += '|';
+    else if (c === '*' && n === '*') {
+      if (glob[i + 2] === '/') { out += '(?:.*/)?'; i += 2; } else { out += '.*'; i += 1; }
+    } else if (c === '*') out += '[^/]*';
+    else if (c === '?') out += '[^/]';
+    else if (c === '[') {
+      let j = i + 1;
+      const negated = glob[j] === '!' || glob[j] === '^';
+      if (negated) j++;
+      const first = j;
+      let end = -1;
+      for (; j < glob.length; j++) {
+        if (glob[j] === '\\') { j++; continue; }
+        if (glob[j] === '[' && glob[j + 1] === ':') { const close = glob.indexOf(':]', j + 2); if (close > 0) { j = close + 1; continue; } }
+        if (glob[j] === ']' && j > first) { end = j; break; }
+      }
+      if (end < 0) out += '\\[';
+      else {
+        const body = glob.slice(first, end);
+        let cls = '';
+        for (let k = 0; k < body.length; k++) {
+          const ch = body[k];
+          if (ch === '[' && body[k + 1] === ':') {
+            const close = body.indexOf(':]', k + 2);
+            if (close > 0) {
+              const name = body.slice(k + 2, close);
+              if (!(name in POSIX)) throw new Error('unknown character class "[:' + name + ':]" in testMatch/testIgnore: ' + raw);
+              cls += POSIX[name];
+              k = close + 1;
+              continue;
+            }
+          }
+          if (ch === '\\') {
+            const next = body[++k];
+            cls += next === undefined ? '\\\\' : ('\\]^-['.includes(next) ? '\\' + next : next);
+          } else if (ch === ']' || ch === '^' || ch === '[') cls += '\\' + ch;
+          else cls += ch;
+        }
+        out += (negated ? '(?!/)[^' : '[') + cls + ']';
+        i = end;
+      }
+    } else if (c === '{') { braces++; out += '(?:'; }
+    else if (c === '}' && braces) { braces--; out += ')'; }
+    else if (c === ',' && braces) out += '|';
+    else out += /[.+^$()|{}\\\]]/.test(c) ? '\\' + c : c;
+  }
+  if (braces || groups.length) {
+    throw new Error('unbalanced "' + (braces ? '{' : '(') + '" in testMatch/testIgnore glob: ' + raw);
+  }
+  return new RegExp((anchored ? '^' : '^(?:.*/)?') + out + '$');
+};
+const list = (v) => (v === undefined || v === null ? null : (Array.isArray(v) ? v : [v]).map((p) => (p instanceof RegExp ? new RegExp(p.source, p.flags.replace(/[gy]/g, '')) : globToRegExp(String(p)))));
+const DEFAULT = /\.(spec|test)\.[cm]?[jt]sx?$/;
+const selectFiles = (files, project) => {
+  const match = list(project?.testMatch) ?? list(cfg.testMatch);
+  const ignore = list(project?.testIgnore) ?? list(cfg.testIgnore) ?? [];
+  return files.filter((raw) => {
+    const f = raw.split('\\').join('/');
+    if (ignore.some((re) => re.test(f))) return false;
+    return match ? match.some((re) => re.test(f)) : DEFAULT.test(f);
+  });
+};
+"#;
+
+/// Loads config metadata AND (when the config declares `testMatch`/`testIgnore`) pre-matches
+/// all candidate project files in a single JS runtime invocation, avoiding a second cold-start.
+#[allow(clippy::too_many_arguments)]
+async fn load_config_and_match_metadata(
+    paths: &RuntimePaths,
+    runtime_bin: &str,
+    is_bun: bool,
+    config_path: &Path,
+    node_modules_root: &Path,
+    pkg_dir: &Path,
+    cwd: &Path,
+    extra_targets: &[PathBuf],
+) -> anyhow::Result<(LoadedConfigMeta, Option<PreMatchedProjectFiles>)> {
+    let mut cmd = TokioCommand::new(runtime_bin);
+    cmd.env("NODE_PATH", build_node_path_env(node_modules_root));
+    if is_bun {
+        cmd.arg("--no-install");
+        if let Some(preload) = bun_preload_path(node_modules_root) {
+            cmd.arg("--preload").arg(preload);
+        }
+    } else {
+        let pkg_index = resolve_index_entrypoint(pkg_dir, false);
+        cmd.arg(build_node_register_hooks_import_arg(&pkg_index, None));
+    }
+
+    let extra_files: Vec<String> = extra_targets
+        .iter()
+        .map(|f| f.to_string_lossy().to_string())
+        .collect();
+    let input_file = std::env::temp_dir().join(format!(
+        "playright-cfg-{}-{}.json",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    retention::write(
+        paths,
+        Kind::Temp,
+        &input_file,
+        &serde_json::to_vec(&serde_json::json!({
+            "configPath": config_path.to_string_lossy(),
+            "cwd": cwd.to_string_lossy(),
+            "extraFiles": extra_files,
+        }))?,
+    )?;
+
+    let script = format!(
+        r#"
+import {{ pathToFileURL }} from 'node:url';
+import fs from 'node:fs';
+import path from 'node:path';
+const input = JSON.parse(fs.readFileSync(process.env.PLAYRIGHT_CONFIG_INPUT_FILE, 'utf8'));
+const m = await import(pathToFileURL(input.configPath).href);
+const cfg = {{ ...(m.default ?? m) }};
+const has = (o) => !!o && (o.testMatch !== undefined || o.testIgnore !== undefined);
+cfg.__hasMatchers = has(cfg) || (cfg.projects ?? []).some(has);
+const hasGrep = (o) => !!o && (o.grep !== undefined || o.grepInvert !== undefined);
+cfg.__hasProjectGrep = (cfg.projects ?? []).some(hasGrep);
+console.log('__PR_CONFIG__:' + JSON.stringify(cfg));
+if (cfg.__hasMatchers) {{
+  const configDir = path.dirname(input.configPath);
+  const cwd = input.cwd;
+  {PROJECT_MATCHER_JS}
+  const SKIP_DIRS = new Set(['node_modules', '.git', 'target', 'dist', '.playright', '__screenshots__', 'test-results']);
+  const SRC_EXTS = ['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs'];
+  const isSource = (n) => !n.endsWith('.d.ts') && SRC_EXTS.some((e) => n.endsWith(e));
+  const seen = new Set();
+  const candidates = [];
+  const walk = (dir) => {{
+    let entries;
+    try {{ entries = fs.readdirSync(dir, {{ withFileTypes: true }}); }} catch {{ return; }}
+    for (const ent of entries) {{
+      if (SKIP_DIRS.has(ent.name)) continue;
+      const p = path.join(dir, ent.name);
+      let isDir = ent.isDirectory();
+      if (ent.isSymbolicLink()) {{
+        try {{ isDir = fs.statSync(p).isDirectory(); }} catch {{ continue; }}
+      }}
+      if (isDir) walk(p);
+      else if (isSource(ent.name)) {{
+        let canon = p;
+        try {{ canon = fs.realpathSync(p); }} catch {{}}
+        if (!seen.has(canon)) {{ seen.add(canon); candidates.push(canon); }}
+      }}
+    }}
+  }};
+  const baseDir = typeof cfg.testDir === 'string' && cfg.testDir
+    ? (path.isAbsolute(cfg.testDir) ? cfg.testDir : path.join(configDir, cfg.testDir))
+    : fs.existsSync(path.join(configDir, 'tests')) ? path.join(configDir, 'tests')
+    : fs.existsSync(path.join(configDir, 'e2e')) ? path.join(configDir, 'e2e')
+    : fs.existsSync(path.join(cwd, 'tests')) ? path.join(cwd, 'tests')
+    : fs.existsSync(path.join(cwd, 'e2e')) ? path.join(cwd, 'e2e')
+    : configDir;
+  walk(baseDir);
+  for (const f of input.extraFiles ?? []) {{
+    if (!seen.has(f)) {{ seen.add(f); candidates.push(f); }}
+  }}
+  candidates.sort();
+  try {{
+    const matched = {{ '': selectFiles(candidates, null) }};
+    for (const p of cfg.projects ?? []) matched[p.name] = selectFiles(candidates, p);
+    console.log('__PR_MATCH__:' + JSON.stringify({{ candidates, matched }}));
+  }} catch (err) {{
+    console.log('__PR_MATCH_ERR__:' + JSON.stringify(String(err?.message ?? err)));
+  }}
+}}
+"#
+    );
+    cmd.env("PLAYRIGHT_CONFIG_INPUT_FILE", &input_file);
+    cmd.args(["-e", &script]);
+    let out = cmd.output().await;
+    retention::discard(paths, &input_file, Kind::Temp);
+    let out = out?;
+    if !out.status.success() {
+        anyhow::bail!(
+            "failed to load {}: {}",
+            config_path.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let stdout_str = String::from_utf8_lossy(&out.stdout);
+    let json_line = stdout_str
+        .lines()
+        .rev()
+        .find_map(|l| l.trim().strip_prefix("__PR_CONFIG__:"))
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "config loader did not emit __PR_CONFIG__ marker for {}",
+                config_path.display()
+            )
+        })?;
+    let meta: LoadedConfigMeta = serde_json::from_str(json_line).map_err(|e| {
+        anyhow::anyhow!("invalid config JSON in {}: {e}", config_path.display())
+    })?;
+
+    let prematched = if meta.has_matchers {
+        if let Some(err_json) = stdout_str
+            .lines()
+            .rev()
+            .find_map(|l| l.trim().strip_prefix("__PR_MATCH_ERR__:"))
+        {
+            let err_msg: String =
+                serde_json::from_str(err_json).unwrap_or_else(|_| err_json.to_string());
+            Some(PreMatchedProjectFiles {
+                candidates: HashSet::new(),
+                matched: HashMap::new(),
+                error: Some(err_msg),
+            })
+        } else if let Some(match_json) = stdout_str
+            .lines()
+            .rev()
+            .find_map(|l| l.trim().strip_prefix("__PR_MATCH__:"))
+        {
+            #[derive(Deserialize)]
+            struct RawPreMatch {
+                candidates: Vec<String>,
+                matched: HashMap<String, Vec<String>>,
+            }
+            serde_json::from_str::<RawPreMatch>(match_json).ok().map(|raw| {
+                PreMatchedProjectFiles {
+                    candidates: raw.candidates.into_iter().collect(),
+                    matched: raw.matched,
+                    error: None,
+                }
+            })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    Ok((meta, prematched))
+}
+
 async fn load_config_metadata(
     runtime_bin: &str,
     is_bun: bool,
@@ -5840,117 +6199,21 @@ async fn match_project_files(
     config_path: &Path,
     candidates: &[PathBuf],
 ) -> anyhow::Result<HashMap<String, Vec<String>>> {
-    const SCRIPT: &str = r#"
-import { pathToFileURL } from 'node:url';
+    let script = format!(
+        r#"
+import {{ pathToFileURL }} from 'node:url';
 import fs from 'node:fs';
 import path from 'node:path';
 const input = JSON.parse(fs.readFileSync(process.env.PLAYRIGHT_MATCH_INPUT_FILE, 'utf8'));
 const m = await import(pathToFileURL(input.configPath).href);
 const cfg = m.default ?? m;
 const configDir = path.dirname(input.configPath);
-const POSIX = { alpha: 'a-zA-Z', digit: '0-9', alnum: 'a-zA-Z0-9', upper: 'A-Z', lower: 'a-z', space: '\\s', punct: '!-\\/:-@\\[-`{-~', word: '\\w', xdigit: '0-9a-fA-F' };
-const globToRegExp = (raw) => {
-  let glob = raw.replace(/^\.\//, '');
-  // A glob that points outside the config folder, or is absolute, is matched from the root.
-  let anchored = false;
-  if (glob.startsWith('/') || glob.startsWith('../')) {
-    const segs = path.resolve(configDir, glob).split(path.sep).join('/').split('/');
-    let i = 0;
-    while (i < segs.length && !/[*?[\]{}()!@+\\]/.test(segs[i])) i++;
-    let head = segs.slice(0, i).join('/') || '/';
-    try { head = fs.realpathSync(head).split(path.sep).join('/'); } catch {}
-    glob = [head, ...segs.slice(i)].join('/');
-    anchored = true;
-  }
-  let out = '';
-  let braces = 0;
-  const groups = [];
-  for (let i = 0; i < glob.length; i++) {
-    const c = glob[i];
-    const n = glob[i + 1];
-    if (c === '\\' && n !== undefined) {
-      // Escaped character: taken literally.
-      out += /[.*+?^$()|{}\\[\]\/-]/.test(n) ? '\\' + n : n;
-      i++;
-    } else if ('@?*+'.includes(c) && n === '(') {
-      // extglob: @(a|b) ?(a) *(a) +(a)
-      groups.push(c === '@' ? ')' : c === '?' ? ')?' : c === '*' ? ')*' : ')+');
-      out += '(?:';
-      i++;
-    } else if (c === '!' && n === '(') {
-      throw new Error('negated extglob "!(...)" is not supported in testMatch/testIgnore: ' + raw);
-    } else if (c === ')' && groups.length) out += groups.pop();
-    else if (c === '|' && groups.length) out += '|';
-    else if (c === '*' && n === '*') {
-      if (glob[i + 2] === '/') { out += '(?:.*/)?'; i += 2; } else { out += '.*'; i += 1; }
-    } else if (c === '*') out += '[^/]*';
-    else if (c === '?') out += '[^/]';
-    else if (c === '[') {
-      // `[!...]` / `[^...]` negate. The class ends at the first `]` that is neither its first
-      // member, nor escaped, nor part of a POSIX class like [:alpha:].
-      let j = i + 1;
-      const negated = glob[j] === '!' || glob[j] === '^';
-      if (negated) j++;
-      const first = j;
-      let end = -1;
-      for (; j < glob.length; j++) {
-        if (glob[j] === '\\') { j++; continue; }
-        if (glob[j] === '[' && glob[j + 1] === ':') { const close = glob.indexOf(':]', j + 2); if (close > 0) { j = close + 1; continue; } }
-        if (glob[j] === ']' && j > first) { end = j; break; }
-      }
-      if (end < 0) out += '\\[';
-      else {
-        const body = glob.slice(first, end);
-        let cls = '';
-        for (let k = 0; k < body.length; k++) {
-          const ch = body[k];
-          if (ch === '[' && body[k + 1] === ':') {
-            const close = body.indexOf(':]', k + 2);
-            if (close > 0) {
-              const name = body.slice(k + 2, close);
-              if (!(name in POSIX)) throw new Error('unknown character class "[:' + name + ':]" in testMatch/testIgnore: ' + raw);
-              cls += POSIX[name];
-              k = close + 1;
-              continue;
-            }
-          }
-          if (ch === '\\') {
-            // `\x` is x itself, never a RegExp shorthand; a dangling backslash is a literal one.
-            const next = body[++k];
-            cls += next === undefined ? '\\\\' : ('\\]^-['.includes(next) ? '\\' + next : next);
-          } else if (ch === ']' || ch === '^' || ch === '[') cls += '\\' + ch;
-          else cls += ch;
-        }
-        // A negated class never matches a path separator.
-        out += (negated ? '(?!/)[^' : '[') + cls + ']';
-        i = end;
-      }
-    } else if (c === '{') { braces++; out += '(?:'; }
-    else if (c === '}' && braces) { braces--; out += ')'; }
-    else if (c === ',' && braces) out += '|';
-    else out += /[.+^$()|{}\\\]]/.test(c) ? '\\' + c : c;
-  }
-  if (braces || groups.length) {
-    throw new Error('unbalanced "' + (braces ? '{' : '(') + '" in testMatch/testIgnore glob: ' + raw);
-  }
-  return new RegExp((anchored ? '^' : '^(?:.*/)?') + out + '$');
-};
-const list = (v) => (v === undefined || v === null ? null : (Array.isArray(v) ? v : [v]).map((p) => (p instanceof RegExp ? new RegExp(p.source, p.flags.replace(/[gy]/g, '')) : globToRegExp(String(p)))));
-const DEFAULT = /\.(spec|test)\.[cm]?[jt]sx?$/;
-const select = (project) => {
-  const match = list(project?.testMatch) ?? list(cfg.testMatch);
-  // As in Playwright, a project's testIgnore replaces the config's.
-  const ignore = list(project?.testIgnore) ?? list(cfg.testIgnore) ?? [];
-  return input.files.filter((raw) => {
-    const f = raw.split('\\').join('/');
-    if (ignore.some((re) => re.test(f))) return false;
-    return match ? match.some((re) => re.test(f)) : DEFAULT.test(f);
-  });
-};
-const result = { '': select(null) };
-for (const p of cfg.projects ?? []) result[p.name] = select(p);
+{PROJECT_MATCHER_JS}
+const result = {{ '': selectFiles(input.files, null) }};
+for (const p of cfg.projects ?? []) result[p.name] = selectFiles(input.files, p);
 console.log('__PR_MATCH__:' + JSON.stringify(result));
-"#;
+"#
+    );
     let files: Vec<String> = candidates.iter().map(|f| f.to_string_lossy().to_string()).collect();
     // The file list can be large: hand it over in a file, not in the environment.
     // Created exclusively and private to the user: the script imports the config path it names.
@@ -5968,7 +6231,7 @@ console.log('__PR_MATCH__:' + JSON.stringify(result));
     )?;
     let mut cmd = launcher.command();
     cmd.env("PLAYRIGHT_MATCH_INPUT_FILE", &input_file);
-    cmd.args(["-e", SCRIPT]);
+    cmd.args(["-e", &script]);
     let out = cmd.output().await;
     retention::discard(paths, &input_file, Kind::Temp);
     let out = out?;
@@ -8127,5 +8390,40 @@ mod tests {
         let durations = load_prior_file_durations(&dir);
         assert_eq!(durations.get("tests/slow.spec.ts"), Some(&4200));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_prematched_files_filters_subset_and_falls_back_on_unknown_file() {
+        let mut matched = HashMap::new();
+        matched.insert(
+            "app".to_string(),
+            vec!["/a/b.spec.ts".to_string(), "/a/a.spec.ts".to_string()],
+        );
+        let pre = PreMatchedProjectFiles {
+            candidates: ["/a/a.spec.ts", "/a/b.spec.ts", "/a/c.spec.ts"]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+            matched,
+            error: None,
+        };
+        let cfg = Path::new("/a/playright.config.ts");
+
+        // Subset preserves requested spec order.
+        let subset = vec![PathBuf::from("/a/a.spec.ts"), PathBuf::from("/a/c.spec.ts")];
+        let got = resolve_prematched_files(&pre, &subset, cfg).unwrap().unwrap();
+        assert_eq!(got.get("app").unwrap(), &vec!["/a/a.spec.ts".to_string()]);
+
+        // Unknown file triggers fallback (`Ok(None)`).
+        let with_new = vec![PathBuf::from("/a/a.spec.ts"), PathBuf::from("/a/new.spec.ts")];
+        assert!(resolve_prematched_files(&pre, &with_new, cfg).unwrap().is_none());
+
+        // Matcher error propagates cleanly.
+        let pre_err = PreMatchedProjectFiles {
+            candidates: HashSet::new(),
+            matched: HashMap::new(),
+            error: Some("unbalanced '{'".to_string()),
+        };
+        assert!(resolve_prematched_files(&pre_err, &subset, cfg).is_err());
     }
 }

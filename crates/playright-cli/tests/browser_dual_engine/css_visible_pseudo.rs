@@ -32,7 +32,7 @@ fn start_server() -> String {
 }
 
 fn new_env(name: &str) -> RunnerEnv {
-    RunnerEnv::with_engines("pr-cssvis", name, None).with_max_hot_tabs("4")
+    RunnerEnv::with_shared_engines("pr-cssvis", name, None)
 }
 
 const VISIBLE_SPEC: &str = r#"import { test, expect } from '@crewkit/playright';

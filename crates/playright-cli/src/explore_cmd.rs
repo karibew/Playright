@@ -16,8 +16,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 static TMP_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 use anyhow::{Context, Result};
-use globset::{Glob, GlobSet, GlobSetBuilder};
 use playright_daemon::config::RuntimePaths;
+use playright_engine::GlobSetMatcher;
 use playright_protocol::{
     Command, EngineKind, EvalOpts, OpenOpts, ResponsePayload, ResponseStatus, SnapOpts,
     TelemetryEventKind,
@@ -446,15 +446,13 @@ pub fn redact_embedded_urls(text: &str) -> String {
     playright_daemon::redact::redact_url_secrets_with_placeholder(text, "<redacted>", true)
 }
 
-fn build_globset(patterns: &[String]) -> Result<Option<GlobSet>> {
+fn build_globset(patterns: &[String]) -> Result<Option<GlobSetMatcher>> {
     if patterns.is_empty() {
         return Ok(None);
     }
-    let mut b = GlobSetBuilder::new();
-    for p in patterns {
-        b.add(Glob::new(p).with_context(|| format!("invalid glob pattern `{p}`"))?);
-    }
-    Ok(Some(b.build()?))
+    let set = GlobSetMatcher::from_patterns(patterns)
+        .with_context(|| format!("invalid glob pattern in {patterns:?}"))?;
+    Ok(Some(set))
 }
 
 fn html_escape(s: &str) -> String {
