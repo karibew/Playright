@@ -598,6 +598,7 @@ function makeBrowser(args: {
   };
   browserCdpSessions?: BrowserCDPSessionImpl[];
   browserTracingState?: { active: boolean };
+  engineError?: Error | null;
   ensureWarmed?: (targetEngine?: EngineName) => Promise<void>;
   onVisitedRoutes?: (routes: string[]) => void;
 }): Browser {
@@ -607,6 +608,9 @@ function makeBrowser(args: {
   const browser: Browser = {
     newContext: async (o: NewContextOptions = {}) => {
       assertSupportedOptions('browser.newContext', o);
+      if (args.engineError && !o.engine && o.defaultBrowserType === undefined) {
+        throw args.engineError;
+      }
       const contextEngine = resolveContextEngine(args.engine, o);
       if (args.ensureWarmed) await args.ensureWarmed(contextEngine);
       const ctxOpts: PlayRightUseOptions = { ...args.baseUse() };
@@ -698,6 +702,7 @@ function makeBrowser(args: {
       return emitter.listenerCount(event);
     },
     newBrowserCDPSession: async (): Promise<CDPSession> => {
+      if (args.engineError) throw args.engineError;
       if (args.ensureWarmed) await args.ensureWarmed();
       const session = await BrowserCDPSessionImpl.attach({
         client: args.client,
@@ -708,6 +713,7 @@ function makeBrowser(args: {
       return session;
     },
     startTracing: async (page?: Page, options?: BrowserTracingOptions): Promise<void> => {
+      if (args.engineError) throw args.engineError;
       if (args.ensureWarmed) await args.ensureWarmed();
       // Support both standard `startTracing(page?, options?)` and `startTracing(options)` if someone omits `page`.
       let opts = options;
@@ -1480,8 +1486,15 @@ function selectTests(
     }
     const fullTitle = t.titlePath.join(' ');
     const haystack = t.tags.length > 0 ? `${fullTitle} ${t.tags.join(' ')}` : fullTitle;
-    const matchesPattern = (re: RegExp) =>
-      re.test(fullTitle) || (t.tags.length > 0 && re.test(haystack));
+    const matchesPattern = (re: RegExp) => {
+      re.lastIndex = 0;
+      if (re.test(fullTitle)) return true;
+      if (t.tags.length > 0) {
+        re.lastIndex = 0;
+        return re.test(haystack);
+      }
+      return false;
+    };
     if (grepList.length > 0 && !grepList.some(matchesPattern)) return false;
     if (grepInvertList.length > 0 && grepInvertList.some(matchesPattern)) return false;
     if (lineFiltersList !== null) {
@@ -1637,12 +1650,13 @@ function createScopedResources(args: {
   client: DaemonSocketClient;
   socketPath: string;
   engine: EngineName;
+  engineError?: Error | null;
   configDir: string;
   use: PlayRightUseOptions;
   runtime: WorkerRuntime;
   warmupTimeoutMs: number;
 }): ScopedResources {
-  const { client, socketPath, engine, configDir, use, runtime, warmupTimeoutMs } = args;
+  const { client, socketPath, engine, engineError, configDir, use, runtime, warmupTimeoutMs } = args;
   const requests: APIRequestContextImpl[] = [];
   const newContext = async (o: APIRequestNewContextOptions = {}) => {
     const jar = new CookieJar();
@@ -1674,6 +1688,7 @@ function createScopedResources(args: {
     extraContexts: contexts,
     browserCdpSessions: sessions,
     browserTracingState: tracing,
+    engineError,
     ensureWarmed: (targetEngine = engine) =>
       ensureEngineWarmed(runtime, socketPath, targetEngine, warmupTimeoutMs),
   });
@@ -2009,15 +2024,17 @@ async function executeJob(
       ...matrixUse,
     };
     let fileEngine: EngineName = 'chromium';
+    let fileEngineErr: Error | null = null;
     try {
       fileEngine = resolveEngine(job.engineOverride ?? job.matrixCell?.engine, fileUse);
-    } catch {
-      fileEngine = 'chromium';
+    } catch (err) {
+      fileEngineErr = err instanceof Error ? err : new Error(String(err));
     }
     const hookResources = createScopedResources({
       client,
       socketPath: job.socketPath,
       engine: fileEngine,
+      engineError: fileEngineErr,
       configDir: fileConfigDir,
       use: fileUse,
       runtime,
@@ -2170,8 +2187,14 @@ async function executeJob(
               }
             }
           }
-          if (needsBrowser && !getCachedBrowserVersion(fileEngine)) {
-            await ensureEngineWarmed(runtime, job.socketPath, fileEngine, hookTimeoutMs);
+          if (needsBrowser) {
+            const hookEngine = resolveEngine(
+              job.engineOverride ?? job.matrixCell?.engine,
+              hookUse
+            );
+            if (!getCachedBrowserVersion(hookEngine)) {
+              await ensureEngineWarmed(runtime, job.socketPath, hookEngine, hookTimeoutMs);
+            }
           }
           if (!hookRequest && needsRequest) {
             hookRequest = await hookResources.builtins.playwright.request.newContext();
@@ -2340,8 +2363,8 @@ async function executeJob(
           const maxAttempts =
             1 +
             (t.retries ??
-              job.projectRetries ??
               job.retries ??
+              job.projectRetries ??
               activeProjectCfg?.retries ??
               config.retries ??
               0);

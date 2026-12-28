@@ -326,6 +326,13 @@ export const devices: Record<string, PlayRightUseOptions> = new Proxy(DEVICE_PRE
   get(target, prop) {
     if (typeof prop !== 'string') return undefined;
     if (prop === 'then' || prop === '__esModule') return undefined;
+    if (Object.prototype.hasOwnProperty.call(target, prop)) {
+      const preset = target[prop];
+      return {
+        ...preset,
+        ...(preset.viewport ? { viewport: { ...preset.viewport } } : {}),
+      };
+    }
     if (prop in target) return target[prop];
     const isApple = /safari|iphone|ipad/i.test(prop);
     const isFirefox = /firefox/i.test(prop);

@@ -194,6 +194,11 @@ describe('Track 2 SDK: realistic devices presets and defaultBrowserType handling
       );
     }
 
+    // Mutating a returned preset must NOT mutate the shared singleton.
+    const copy = devices['Pixel 5'];
+    if (copy.viewport) copy.viewport.width = 9999;
+    assert.equal(devices['Pixel 5'].viewport?.width, 393);
+
     // Unknown options must STILL be rejected by optionGuard.
     assert.throws(
       () => assertSupportedOptions('browser.newContext', { ...devices['Pixel 5'], bogusFlag: true }),
@@ -319,6 +324,47 @@ test('fails cleanly with UnsupportedByEngine', async ({ page }) => {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('rejects beforeAll({ browser }) under projectUse defaultBrowserType: firefox without leasing chromium', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pr-t2-ff-hook-'));
+    const sockPath = path.join(tmpDir, 'd.sock');
+    const daemon = await startMockDaemon(sockPath);
+
+    try {
+      const indexUrl = JSON.stringify(pathToFileURL(distIndexJs).href);
+      const specFile = path.join(tmpDir, 'firefox-hook.spec.mjs');
+      fs.writeFileSync(
+        specFile,
+        `import { test } from ${indexUrl};
+test.beforeAll(async ({ browser }) => {
+  const ctx = await browser.newContext();
+  await ctx.close();
+});
+test('should fail in beforeAll with UnsupportedByEngine', () => {});
+`,
+        'utf8'
+      );
+
+      const res = await runWorker({
+        socketPath: sockPath,
+        specFiles: [specFile],
+        projectUse: { defaultBrowserType: 'firefox' },
+        resultsDir: path.join(tmpDir, 'out'),
+        retries: 0,
+        updateSnapshots: false,
+      });
+
+      assert.equal(res.status, 0, res.stderr);
+      const results = parseTestResults(res.stdout);
+      assert.equal(results.length, 1);
+      assert.equal(results[0].status, 'failed');
+      assert.match(String(results[0].errorMessage), /UnsupportedByEngine/);
+      assert.equal(daemon.leaseRequests.length, 0, 'beforeAll must not warm or lease chromium for firefox');
+    } finally {
+      await daemon.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('Track 2 SDK: tag grep/grepInvert, per-project retries/timeout, array globalHooks', () => {
@@ -391,6 +437,33 @@ test('checkout flow', { tag: ['@regression', '@slow'] }, () => {
       assert.deepEqual(
         anchorResults.map((r) => r.title),
         ['plain login']
+      );
+
+      // 4. Stateful /g RegExp in config.grep must not skip alternating tests via lastIndex.
+      const gConfigPath = path.join(tmpDir, 'grep-g.config.mjs');
+      fs.writeFileSync(gConfigPath, 'export default { grep: /@smoke/g };\n', 'utf8');
+      const gSpecFile = path.join(tmpDir, 'tags-g.spec.mjs');
+      fs.writeFileSync(
+        gSpecFile,
+        `import { test } from ${indexUrl};
+test('first test', { tag: '@smoke' }, () => {});
+test('second test', { tag: '@smoke' }, () => {});
+`,
+        'utf8'
+      );
+      const gRes = await runWorker({
+        socketPath: sockPath,
+        configPath: gConfigPath,
+        specFiles: [gSpecFile],
+        resultsDir: path.join(tmpDir, 'out-g'),
+        retries: 0,
+        updateSnapshots: false,
+      });
+      assert.equal(gRes.status, 0, gRes.stderr);
+      const gResults = parseTestResults(gRes.stdout);
+      assert.deepEqual(
+        gResults.map((r) => r.title),
+        ['first test', 'second test']
       );
     } finally {
       await daemon.close();
