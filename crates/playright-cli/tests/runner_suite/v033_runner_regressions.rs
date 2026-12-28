@@ -1863,7 +1863,12 @@ fn test_machine_reporters_write_to_their_output_file() {
     let raw = std::fs::read_to_string(env.project_dir.join("reports/crash-results.json"))
         .unwrap_or_else(|e| panic!("no JSON report file ({e}):\n{text}"));
     let report: Value = serde_json::from_str(&raw).unwrap();
-    assert_passed(&report, "first case");
+    assert_eq!(report["stats"]["expected"], 1, "{report}");
+    assert_eq!(
+        report["suites"][0]["specs"][0]["title"].as_str(),
+        Some("first case"),
+        "{report}"
+    );
     let xml = std::fs::read_to_string(env.project_dir.join("junit.xml"))
         .unwrap_or_else(|e| panic!("no JUnit report file ({e}):\n{text}"));
     assert!(xml.contains("<testsuite tests=\"1\""), "{xml}");
@@ -1879,9 +1884,15 @@ fn test_machine_reporters_write_to_their_output_file() {
     assert!(!String::from_utf8_lossy(&out.stdout).contains("\"stats\""), "{text}");
     let raw = std::fs::read_to_string(env.project_dir.join("from-env.json"))
         .unwrap_or_else(|e| panic!("no JSON report file from the env var ({e}):\n{text}"));
-    assert_passed(&serde_json::from_str(&raw).unwrap(), "first case");
+    let env_report: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(env_report["stats"]["expected"], 1, "{env_report}");
+    assert_eq!(
+        env_report["suites"][0]["specs"][0]["title"].as_str(),
+        Some("first case"),
+        "{env_report}"
+    );
 
-    // With neither, the report still goes to stdout.
+    // With neither, the report still goes to stdout (PlayRight `--json` legacy schema).
     let report = env.test_json(&[]);
     assert_passed(&report, "first case");
 

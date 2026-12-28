@@ -155,6 +155,10 @@ pub fn test_id_for(cwd: &Path, r: &TestResultEvent) -> String {
     format!("[{scope}] {rel_str}::{title}")
 }
 
+fn is_real_dir(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+}
+
 pub fn history_path_for(cwd: &Path) -> PathBuf {
     if let Ok(env_path) = std::env::var("PLAYRIGHT_HISTORY_PATH") {
         let trimmed = env_path.trim();
@@ -162,12 +166,19 @@ pub fn history_path_for(cwd: &Path) -> PathBuf {
             return PathBuf::from(trimmed);
         }
     }
-    let legacy = cwd.join(".playright").join("history.jsonl");
-    if legacy.exists() {
+    let legacy_dir = cwd.join(".playright");
+    let legacy = legacy_dir.join("history.jsonl");
+    if is_real_dir(&legacy_dir) && legacy.is_file() {
         return legacy;
     }
+    if let Some(custom_out) = crate::util::detect_configured_output_dir(cwd) {
+        let in_custom = custom_out.join(".playright").join("history.jsonl");
+        if in_custom.is_file() {
+            return in_custom;
+        }
+    }
     let in_results = cwd.join("test-results").join(".playright").join("history.jsonl");
-    if in_results.exists() {
+    if in_results.is_file() {
         return in_results;
     }
     legacy
@@ -181,7 +192,7 @@ pub fn history_path_for_output(cwd: &Path, results_dir: &Path) -> PathBuf {
         }
     }
     let legacy_dir = cwd.join(".playright");
-    if legacy_dir.exists() {
+    if is_real_dir(&legacy_dir) {
         return legacy_dir.join("history.jsonl");
     }
     results_dir.join(".playright").join("history.jsonl")

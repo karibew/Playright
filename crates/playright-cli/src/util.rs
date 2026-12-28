@@ -61,10 +61,106 @@ impl Drop for FileLockGuard {
     }
 }
 
+/// Walks existing ancestor directories of `dir` and rejects any symlink component
+/// (allowing standard OS root symlinks such as `/tmp`, `/var`, `/etc` on macOS).
+pub(crate) fn ensure_no_symlink_ancestors(dir: &Path) -> Result<()> {
+    let mut cur = Some(dir);
+    while let Some(p) = cur {
+        if p.as_os_str().is_empty() || p == Path::new("/") || p == Path::new(".") {
+            break;
+        }
+        match fs::symlink_metadata(p) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    let is_os_root_link = p == Path::new("/tmp")
+                        || p == Path::new("/var")
+                        || p == Path::new("/etc");
+                    if !is_os_root_link {
+                        bail!(
+                            "refusing to write through symlinked ancestor directory `{}`",
+                            p.display()
+                        );
+                    }
+                } else if !meta.is_dir() {
+                    bail!("ancestor path `{}` is not a directory", p.display());
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e).with_context(|| format!("failed to stat {}", p.display())),
+        }
+        cur = p.parent();
+    }
+    Ok(())
+}
+
+/// Best-effort lookup of a custom `outputDir` configured in a root Playwright/PlayRight config
+/// (used by standalone commands such as `playright flakes` and `--impacted` lookup).
+pub(crate) fn detect_configured_output_dir(cwd: &Path) -> Option<std::path::PathBuf> {
+    const CONFIG_NAMES: &[&str] = &[
+        "playright.config.ts",
+        "playright.config.mjs",
+        "playright.config.js",
+        "playright.config.cjs",
+        "playwright.config.ts",
+        "playwright.config.mjs",
+        "playwright.config.js",
+        "playwright.config.cjs",
+    ];
+    let canon_cwd = fs::canonicalize(cwd).ok()?;
+    for name in CONFIG_NAMES {
+        let cfg = cwd.join(name);
+        let Ok(meta) = fs::symlink_metadata(&cfg) else {
+            continue;
+        };
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(&cfg) else {
+            continue;
+        };
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("//") || trimmed.starts_with('*') {
+                continue;
+            }
+            let Some(pos) = trimmed.find("outputDir") else {
+                continue;
+            };
+            let rest = trimmed[pos + "outputDir".len()..].trim_start();
+            let Some(rest) = rest.strip_prefix(':') else {
+                continue;
+            };
+            let rest = rest.trim_start();
+            let Some(quote) = rest.chars().next().filter(|c| *c == '\'' || *c == '"') else {
+                continue;
+            };
+            let inner = &rest[quote.len_utf8()..];
+            let Some(end) = inner.find(quote) else {
+                continue;
+            };
+            let rel = inner[..end].trim();
+            if rel.is_empty() {
+                continue;
+            }
+            let candidate = cwd.join(rel);
+            if ensure_no_symlink_ancestors(&candidate).is_err() {
+                continue;
+            }
+            if let Ok(canon) = fs::canonicalize(&candidate) {
+                if canon.starts_with(&canon_cwd) {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Acquires an exclusive sibling `.lock` file (`0600`, `O_NOFOLLOW`) beside `target`.
 pub(crate) fn acquire_sibling_lock(target: &Path) -> Result<FileLockGuard> {
     if let Some(parent) = target.parent() {
         if !parent.as_os_str().is_empty() {
+            ensure_no_symlink_ancestors(parent)?;
             fs::create_dir_all(parent)
                 .with_context(|| format!("failed to create directory {}", parent.display()))?;
         }
@@ -140,18 +236,13 @@ pub(crate) fn write_atomic(path: &Path, contents: &[u8]) -> Result<()> {
 }
 
 /// Atomically writes an artifact file with owner-only `0600` permissions (`ADR-006`),
-/// rejecting symlinks on both the parent directory and target path.
+/// rejecting symlinks on any ancestor directory as well as the target path.
 pub(crate) fn write_atomic_0600(path: &Path, contents: &[u8]) -> Result<()> {
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
-    if fs::symlink_metadata(parent).is_ok_and(|m| m.file_type().is_symlink()) {
-        bail!(
-            "refusing to write artifact through symlink directory `{}`",
-            parent.display()
-        );
-    }
+    ensure_no_symlink_ancestors(parent)?;
     fs::create_dir_all(parent)?;
     if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
         bail!("refusing to write artifact to symlink `{}`", path.display());
@@ -218,5 +309,34 @@ mod tests {
             .collect();
         assert!(leftovers.is_empty());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_atomic_0600_and_lock_reject_symlink_ancestor() {
+        use std::os::unix::fs::symlink;
+        let base = std::env::temp_dir().join(format!("pr-util-sym-{}", std::process::id()));
+        let outside = base.join("outside");
+        let workspace = base.join("workspace");
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&outside).unwrap();
+        fs::create_dir_all(&workspace).unwrap();
+        let link = workspace.join("test-results");
+        symlink(&outside, &link).unwrap();
+
+        let target = link.join(".playright").join("history.jsonl");
+        assert!(
+            acquire_sibling_lock(&target).is_err(),
+            "acquire_sibling_lock must reject symlinked grandparent directory"
+        );
+        assert!(
+            write_atomic_0600(&target, b"{\"ok\":true}\n").is_err(),
+            "write_atomic_0600 must reject symlinked grandparent directory"
+        );
+        assert!(
+            !outside.join(".playright").exists(),
+            "symlink target outside workspace must remain untouched"
+        );
+        let _ = fs::remove_dir_all(&base);
     }
 }

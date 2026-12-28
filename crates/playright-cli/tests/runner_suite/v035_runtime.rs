@@ -968,7 +968,7 @@ fn test_v035_github_reporter_annotations() {
             .expect("failed to execute playright")
     };
     let expected = "::error file=crash-specs/b.spec.ts,line=8,col=13,\
-                    title=[chromium] › crash-specs/b.spec.ts%3A7 › b2 fails::";
+                    title=crash-specs/b.spec.ts%3A7 › b2 fails::";
 
     let out = run(&["test", "--config", "annotations.config.ts"]);
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -1000,9 +1000,9 @@ fn test_v035_github_reporter_annotations() {
         "{}",
         RunnerEnv::text(&out)
     );
-    let start = stdout.find("{\n  \"stats\"").expect("JSON report on stdout");
+    let start = stdout.find("{\n  \"config\"").expect("Playwright JSON report on stdout");
     let report: Value = serde_json::from_str(&stdout[start..]).expect("valid JSON report");
-    assert_eq!(report["stats"]["failed"], 1);
+    assert_eq!(report["stats"]["unexpected"], 1);
 }
 
 #[test]

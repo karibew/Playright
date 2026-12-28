@@ -81,12 +81,22 @@ pub fn impact_map_path_for(cwd: &Path, override_path: Option<&Path>) -> PathBuf 
             return if p.is_absolute() { p } else { cwd.join(p) };
         }
     }
-    let legacy = cwd.join(".playright").join("impact-map.json");
-    if legacy.exists() {
+    let legacy_dir = cwd.join(".playright");
+    let legacy = legacy_dir.join("impact-map.json");
+    if fs::symlink_metadata(&legacy_dir)
+        .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+        && legacy.is_file()
+    {
         return legacy;
     }
+    if let Some(custom_out) = crate::util::detect_configured_output_dir(cwd) {
+        let in_custom = custom_out.join(".playright").join("impact-map.json");
+        if in_custom.is_file() {
+            return in_custom;
+        }
+    }
     let in_results = cwd.join("test-results").join(".playright").join("impact-map.json");
-    if in_results.exists() {
+    if in_results.is_file() {
         return in_results;
     }
     legacy
@@ -112,7 +122,9 @@ pub fn impact_map_path_for_output(
         }
     }
     let legacy_dir = cwd.join(".playright");
-    if legacy_dir.exists() {
+    if fs::symlink_metadata(&legacy_dir)
+        .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+    {
         return legacy_dir.join("impact-map.json");
     }
     results_dir.join(".playright").join("impact-map.json")

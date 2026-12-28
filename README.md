@@ -211,7 +211,7 @@ All test runs using one daemon share a worker limit. The default is the smaller 
 
 ### JavaScript worker runtime (`PLAYRIGHT_JS_RUNTIME`)
 
-Test workers automatically prefer **Bun** when available on `PATH` and fall back to **Node.js** (`>= 22.18.0`). Set `PLAYRIGHT_JS_RUNTIME=node` (or `PLAYRIGHT_JS_RUNTIME=bun`, or an explicit binary path) to force a specific runtime. When Bun is selected, `--conditions=...` flags from `NODE_OPTIONS` (such as `NODE_OPTIONS=--conditions=react-server`) are forwarded automatically; when Node.js is selected, full TypeScript syntax (including parameter properties and JSX) is transpiled on demand when native type-stripping is not enough.
+Test workers automatically prefer **Bun** when available on `PATH` and fall back to **Node.js** (`>= 22.18.0`). Set `PLAYRIGHT_JS_RUNTIME=node` (or `PLAYRIGHT_JS_RUNTIME=bun`, or an explicit binary path) to force a specific runtime. When Bun is selected, `--conditions=...` flags from `NODE_OPTIONS` (such as `NODE_OPTIONS=--conditions=react-server`) are forwarded automatically; when Node.js is selected, native type-stripping is used on the fast path, constructor parameter properties are desugared automatically when needed, and full TypeScript emit syntax (`enum`, `namespace`, `.tsx`) delegates to the project's `typescript` package when installed.
 
 ### Sharing a local web server
 

@@ -736,24 +736,38 @@ export class BrowserContextImpl implements BrowserContext {
   }
 
   async setStorageState(storageState: string | StorageState): Promise<void> {
-    const resolved: StorageState =
+    const raw: unknown =
       typeof storageState === 'string'
-        ? (JSON.parse(await fs.readFile(storageState, 'utf8')) as StorageState)
+        ? JSON.parse(await fs.readFile(storageState, 'utf8'))
         : storageState;
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+      throw new Error('browserContext.setStorageState: expected a StorageState object or path to a JSON file');
+    }
+    const resolved = raw as StorageState;
+    // Clear existing cookies first so switching identities never leaks prior session credentials.
+    await this.clearCookies();
     if (Array.isArray(resolved.cookies) && resolved.cookies.length > 0) {
       await this.addCookies(resolved.cookies);
     }
     if (Array.isArray(resolved.origins) && resolved.origins.length > 0) {
-      const seeds = resolved.origins
-        .filter((o) => o && typeof o.origin === 'string' && Array.isArray(o.localStorage))
+      const origins = resolved.origins
+        .filter((o) => {
+          if (!o || typeof o.origin !== 'string') return false;
+          const hasLs = Array.isArray(o.localStorage) && o.localStorage.length > 0;
+          const hasIdb = Array.isArray(o.indexedDB) && o.indexedDB.length > 0;
+          return hasLs || hasIdb;
+        })
         .map((o) => ({
           origin: o.origin,
-          local_storage: o.localStorage.map((kv) => [kv.name, kv.value] as [string, string]),
+          localStorage: Array.isArray(o.localStorage) ? o.localStorage : [],
+          ...(Array.isArray(o.indexedDB) && o.indexedDB.length > 0 ? { indexedDB: o.indexedDB } : {}),
         }));
-      if (seeds.length > 0) {
-        await this.primaryPage.client.send(this.primaryPage.sessionId, 'context_seed_storage', {
-          origins: seeds,
-        });
+      if (origins.length > 0) {
+        await this.primaryPage.client.send(
+          this.primaryPage.sessionId,
+          'context_seed_storage_origins',
+          { origins }
+        );
       }
     }
   }

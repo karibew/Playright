@@ -2536,7 +2536,9 @@ ${rawExpr}
     const method = String(kind.method ?? 'GET');
     const reqHeaders = headerRecord(kind.request_headers);
     const resourceType =
-      typeof kind.resource_type === 'string' && kind.resource_type ? kind.resource_type : 'fetch';
+      typeof kind.resource_type === 'string' && kind.resource_type
+        ? kind.resource_type.toLowerCase()
+        : 'fetch';
     const prev = redirectedFromId ? (this.requestsById.get(redirectedFromId) ?? null) : null;
     let responsePromise: Promise<Response | null> | null = null;
     const req = makeRequest({
@@ -2636,12 +2638,21 @@ ${rawExpr}
 
   /** Response describing the main document after a navigation, or `null` for non-HTTP documents. */
   private makeDocumentResponse(reported: number | undefined): Response | null {
+    // Prefer the tracked document request in `requestsById` so `goto().request()` preserves
+    // `===` identity with `route.request()`, `page.on('request')`, and CDP timing metadata.
+    let existingReq: ManagedRequest | undefined;
+    for (const req of this.requestsById.values()) {
+      if (req.url() === this.currentUrl && req.resourceType().toLowerCase() === 'document') {
+        existingReq = req;
+      }
+    }
     return buildDocumentResponse(
       this.currentUrl,
       reported,
       () => this.content(),
       () => this.evaluate(() => document.documentElement.innerText),
-      () => this.mainFrame()
+      () => this.mainFrame(),
+      existingReq
     );
   }
 
@@ -2656,7 +2667,7 @@ ${rawExpr}
       const resp = await this.client.send(this.sessionId, 'get_network', {
         errors_only: false,
         clear: false,
-        limit: 200,
+        limit: 1000,
         since_seq: startSeq,
         include_started: true,
       });
@@ -2704,7 +2715,7 @@ ${rawExpr}
       const resp = await this.client.send(this.sessionId, 'get_network', {
         errors_only: false,
         clear: false,
-        limit: 200,
+        limit: 1000,
         since_seq: startSeq,
         include_started: true,
       });

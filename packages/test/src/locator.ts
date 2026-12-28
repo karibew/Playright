@@ -5,7 +5,7 @@ import {
   isPlayRightRpcError,
   isTestAbortedError,
   PlayRightRpcError,
-  TimeoutError,
+  PlayRightTimeoutError,
   type DaemonSocketClient,
 } from './ipc.ts';
 import { instrumentApi } from './apiCall.ts';
@@ -1429,9 +1429,15 @@ export class LocatorImpl implements Locator {
       })
       .catch((err) => {
         if (err instanceof PlayRightRpcError && err.code === 'ASSERTION_FAILED') {
-          const te = new TimeoutError(
-            `locator.waitFor: Timeout ${timeout}ms exceeded waiting for ${this.describe()} to be ${state}`
-          );
+          const te = new PlayRightTimeoutError({
+            code: err.code,
+            message: `locator.waitFor: Timeout ${timeout}ms exceeded waiting for ${this.describe()} to be ${state}`,
+            expected: err.expected,
+            actual: err.actual,
+            snapshot_path: err.snapshotPath,
+            near_matches: err.nearMatches,
+            retryable: false,
+          });
           return this.noteFailure(te);
         }
         return this.noteFailure(err);

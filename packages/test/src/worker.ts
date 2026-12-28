@@ -2025,6 +2025,7 @@ async function executeJob(
           // Resolve any custom fixtures & option fixtures requested by `beforeAll`/`afterAll` (#218).
           const layers: Array<{ name: string; def: RegisteredFixture }> = [];
           let needsRequest = wanted === null || wanted.includes('request');
+          let needsBrowser = wanted === null || wanted.includes('browser');
           if (customDefs && Object.keys(customDefs).length > 0) {
             // Seed option fixtures (`isOption: true`) from `hookUse` or option defaults.
             for (const [name, def] of Object.entries(customDefs)) {
@@ -2046,6 +2047,7 @@ async function executeJob(
               for (let layer: RegisteredFixture | undefined = customDefs[name]; layer; layer = layer.parent) {
                 const deps = layer.deps ?? runnable;
                 if (layer.deps === null || deps.includes('request')) needsRequest = true;
+                if (layer.deps === null || deps.includes('browser')) needsBrowser = true;
                 for (const dep of deps) {
                   if (dep !== name) visit(dep);
                 }
@@ -2076,6 +2078,9 @@ async function executeJob(
                 }
               }
             }
+          }
+          if (needsBrowser && !getCachedBrowserVersion(engine)) {
+            await ensureEngineWarmed(runtime, job.socketPath, engine, hookTimeoutMs);
           }
           if (!hookRequest && needsRequest) {
             hookRequest = await hookResources.builtins.playwright.request.newContext();
@@ -2969,6 +2974,7 @@ async function executeJob(
                   {
                     capture_failure_snap: failureSomPath,
                     failed: !skippedDynamic && !!failedErr,
+                    ...(!skippedDynamic && !!failedErr ? { flight_output_dir: outputDir } : {}),
                     attempt,
                     title: t.titlePath.join(' › '),
                     ...(failMsgForRelease ? { failure_message: failMsgForRelease } : {}),

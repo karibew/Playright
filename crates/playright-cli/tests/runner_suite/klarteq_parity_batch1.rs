@@ -374,4 +374,267 @@ fn klarteq_migrate_report_discovers_all_configs_and_scopes_to_test_dir() {
         "expected only e2e/login.spec.ts, ignoring src/*.test.ts: {report}"
     );
     assert_eq!(report["summary"]["estimatedTests"].as_u64(), Some(1));
+
+    // Also verify `testDir: '.'` does not scan `src/app.ts` as a Helper, and a monorepo sub-config
+    // without an explicit `testDir` retains its own specs.
+    let env2 = RunnerEnv::with_shared_daemon("pr-klarteq", "mig2");
+    let w2 = &env2.project_dir;
+    std::fs::create_dir_all(w2.join("src")).unwrap();
+    std::fs::create_dir_all(w2.join("apps/web")).unwrap();
+    std::fs::write(
+        w2.join("playwright.config.ts"),
+        "import { defineConfig } from '@playwright/test';\nexport default defineConfig({ testDir: '.' });\n",
+    )
+    .unwrap();
+    std::fs::write(
+        w2.join("src/app.ts"),
+        "export const answer = 42;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        w2.join("apps/web/playwright.config.ts"),
+        "import { defineConfig } from '@playwright/test';\nexport default defineConfig({});\n",
+    )
+    .unwrap();
+    std::fs::write(
+        w2.join("apps/web/home.spec.ts"),
+        "import { test } from '@playwright/test';\ntest('home', async () => {});\n",
+    )
+    .unwrap();
+    let out2 = Command::new(playright_bin())
+        .current_dir(w2)
+        .args(["migrate", "--report", "--json"])
+        .output()
+        .expect("run migrate --report on testDir '.'");
+    assert!(out2.status.success(), "{}", String::from_utf8_lossy(&out2.stderr));
+    let rep2: serde_json::Value = serde_json::from_slice(&out2.stdout).expect("valid JSON");
+    assert_eq!(rep2["summary"]["specFiles"].as_u64(), Some(1), "{rep2}");
+    assert_eq!(rep2["summary"]["helperFiles"].as_u64(), Some(0), "src/app.ts must not be counted as helper: {rep2}");
+}
+
+#[test]
+fn klarteq_review_regressions_set_storage_state_route_fallback_node_desugar_and_multiproject_json() {
+    let env = RunnerEnv::with_shared_daemon("pr-klarteq", "revreg");
+    let (port, stop) = spawn_parity_server();
+    let base_url = format!("http://127.0.0.1:{port}");
+    let work = &env.project_dir;
+
+    std::fs::write(
+        work.join("playwright.config.ts"),
+        format!(
+            "import {{ defineConfig }} from '@crewkit/playright';\n\
+             export default defineConfig({{\n\
+               testDir: '.',\n\
+               workers: 1,\n\
+               retries: 0,\n\
+               use: {{ baseURL: '{base_url}', screenshot: 'off' }},\n\
+             }});\n"
+        ),
+    )
+    .unwrap();
+
+    // Multi-class TS parameter properties + nested `super(String(code))` + callback param type
+    // + literal comment that must never be turned into live code.
+    std::fs::write(
+        work.join("desugar.spec.ts"),
+        r#"import { test, expect } from '@crewkit/playright';
+import helper from './cjs-helper.cts';
+
+/*__PR_ASSIGN__:throw new Error("comment-injected");*/
+class Box {
+  constructor(public x: number, public cb: (n: number) => number) {}
+}
+class CodedError extends Error {
+  constructor(public readonly code: number) {
+    super(String(code));
+  }
+}
+
+test('Node TS desugarer handles multi-class, nested super, callbacks, and .cts', async () => {
+  const b = new Box(21, (n) => n * 2);
+  expect(b.x).toBe(21);
+  expect(b.cb(b.x)).toBe(42);
+  const err = new CodedError(503);
+  expect(err.code).toBe(503);
+  expect(err.message).toBe('503');
+  expect(helper.value).toBe('cjs-ok');
+});
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        work.join("cjs-helper.cts"),
+        "const val: { value: string } = { value: 'cjs-ok' };\nmodule.exports = val;\n",
+    )
+    .unwrap();
+
+    // Run under Node explicitly to exercise `NODE_REGISTER_HOOKS` & `desugarTsFallback`.
+    let out_node = Command::new(playright_bin())
+        .current_dir(work)
+        .env("PLAYRIGHT_RUNTIME_DIR", &env.runtime_dir)
+        .env("PLAYRIGHT_TEST_PKG_DIR", sdk_dir())
+        .env("PLAYRIGHT_JS_RUNTIME", "node")
+        .args(["test", "desugar.spec.ts"])
+        .output()
+        .expect("run desugar.spec.ts under Node");
+    let text_node = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out_node.stdout),
+        String::from_utf8_lossy(&out_node.stderr)
+    );
+    assert!(out_node.status.success(), "desugar.spec.ts failed under Node:\n{text_node}");
+
+    // Browser regressions: setStorageState clears old cookies + seeds localStorage,
+    // route.fallback overrides preserve Request identity & propagate headers,
+    // timing().startTime is Unix epoch ms, and failure-capsule writes with screenshot:'off'
+    // preferring teardown error over an earlier caught RPC timeout.
+    std::fs::write(
+        work.join("browser-reg.spec.ts"),
+        format!(
+            r#"import {{ test, expect }} from '@crewkit/playright';
+
+test('setStorageState clears old cookies and seeds origins localStorage', async ({{ context, page }}) => {{
+  await context.addCookies([{{ name: 'old_admin', value: 'secret', url: '{base_url}' }}]);
+  expect((await context.cookies()).some((c) => c.name === 'old_admin')).toBe(true);
+
+  await context.setStorageState({{
+    cookies: [{{ name: 'new_user', value: 'u2', url: '{base_url}' }}],
+    origins: [{{ origin: '{base_url}', localStorage: [{{ name: 'role', value: 'viewer' }}] }}],
+  }});
+
+  const cookies = await context.cookies();
+  expect(cookies.some((c) => c.name === 'old_admin')).toBe(false);
+  expect(cookies.some((c) => c.name === 'new_user' && c.value === 'u2')).toBe(true);
+
+  await page.goto('/');
+  const storedRole = await page.evaluate(() => localStorage.getItem('role'));
+  expect(storedRole).toBe('viewer');
+}});
+
+test('route.fallback overrides update downstream route.request() with === identity and epoch startTime', async ({{ page }}) => {{
+  const seen: any[] = [];
+  page.on('request', (req) => {{
+    if (req.url().includes('/ok')) seen.push(req);
+  }});
+  let downstreamHeader: string | undefined;
+  let routedReq: any;
+  await page.route('**/ok', async (route) => {{
+    downstreamHeader = route.request().headers()['x-pr-override'];
+    routedReq = route.request();
+    await route.continue();
+  }});
+  await page.route('**/ok', async (route) => {{
+    await route.fallback({{
+      headers: {{ ...route.request().headers(), 'x-pr-override': 'yes-42' }},
+    }});
+  }});
+  const resp = await page.goto('/ok');
+  expect(resp?.status()).toBe(200);
+  expect(downstreamHeader).toBe('yes-42');
+  expect(routedReq).toBe(resp!.request());
+  await expect.poll(() => seen.length).toBeGreaterThan(0);
+  expect(seen[0]).toBe(routedReq);
+  const startTime = resp!.request().timing().startTime;
+  expect(startTime).toBeGreaterThan(1_700_000_000_000);
+}});
+
+const teardownTest = test.extend<{{ f: string }}>({{
+  f: async ({{ page }}, use) => {{
+    await page.goto('/');
+    await use('ok');
+    throw new Error('real-teardown-error-99');
+  }},
+}});
+
+teardownTest('capsule with screenshot off prefers teardown failure over caught RPC error', async ({{ page, f }}) => {{
+  expect(f).toBe('ok');
+  await page.locator('#definitely-missing').click({{ timeout: 150 }}).catch(() => {{}});
+}});
+"#
+        ),
+    )
+    .unwrap();
+
+    let out_br = Command::new(playright_bin())
+        .current_dir(work)
+        .env("PLAYRIGHT_RUNTIME_DIR", &env.runtime_dir)
+        .env("PLAYRIGHT_TEST_PKG_DIR", sdk_dir())
+        .args(["test", "browser-reg.spec.ts"])
+        .output()
+        .expect("run browser-reg.spec.ts");
+    let text_br = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out_br.stdout),
+        String::from_utf8_lossy(&out_br.stderr)
+    );
+    assert!(
+        text_br.contains("2 passed") && text_br.contains("1 failed"),
+        "expected 2 passed + 1 intentional teardown failure:\n{text_br}"
+    );
+    let mut cap_found = None;
+    if let Ok(entries) = std::fs::read_dir(work.join("test-results")) {
+        for e in entries.flatten() {
+            let p = e.path().join("failure-capsule.json");
+            if p.is_file() {
+                cap_found = Some(p);
+                break;
+            }
+        }
+    }
+    let cap_path = cap_found.expect("failure-capsule.json must still be written when screenshot:'off'");
+    let cap: serde_json::Value = serde_json::from_slice(&std::fs::read(&cap_path).unwrap()).unwrap();
+    assert!(
+        cap["failure"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("real-teardown-error-99"),
+        "capsule must report teardown error, not stale caught RPC error: {cap}"
+    );
+
+    // Multi-project Playwright JSON grouping: 1 spec with 2 project entries in `spec.tests[]`.
+    std::fs::write(
+        work.join("multi.config.ts"),
+        "import { defineConfig } from '@crewkit/playright';\n\
+         export default defineConfig({\n\
+           testDir: '.',\n\
+           workers: 1,\n\
+           reporter: [['json', { outputFile: 'multi-report.json' }]],\n\
+           projects: [\n\
+             { name: 'proj-a' },\n\
+             { name: 'proj-b' },\n\
+           ],\n\
+         });\n",
+    )
+    .unwrap();
+    std::fs::write(
+        work.join("multi.spec.ts"),
+        "import { test, expect } from '@crewkit/playright';\ntest('shared spec', async () => { expect(1).toBe(1); });\n",
+    )
+    .unwrap();
+    let out_mp = Command::new(playright_bin())
+        .current_dir(work)
+        .env("PLAYRIGHT_RUNTIME_DIR", &env.runtime_dir)
+        .env("PLAYRIGHT_TEST_PKG_DIR", sdk_dir())
+        .args(["test", "--config", "multi.config.ts", "multi.spec.ts"])
+        .output()
+        .expect("run multi.config.ts");
+    assert!(
+        out_mp.status.success(),
+        "multi.config.ts failed:\n{}\n{}",
+        String::from_utf8_lossy(&out_mp.stdout),
+        String::from_utf8_lossy(&out_mp.stderr)
+    );
+    let mp_json: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(work.join("multi-report.json")).unwrap()).unwrap();
+    let specs = mp_json["suites"][0]["specs"].as_array().expect("specs array");
+    assert_eq!(specs.len(), 1, "multi-project spec must be grouped into 1 spec: {mp_json}");
+    let tests = specs[0]["tests"].as_array().expect("tests array");
+    assert_eq!(tests.len(), 2, "expected 2 project entries in spec.tests: {mp_json}");
+    let proj_names: Vec<&str> = tests
+        .iter()
+        .filter_map(|t| t["projectName"].as_str())
+        .collect();
+    assert!(proj_names.contains(&"proj-a") && proj_names.contains(&"proj-b"), "{mp_json}");
+
+    stop.store(true, Ordering::Relaxed);
 }

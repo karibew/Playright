@@ -1972,10 +1972,6 @@ export interface CDPSession {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   removeListener(event: string, listener: (params: any) => void): this;
   removeAllListeners(event?: string): this;
-  listenerCount(event: string): number;
-  backgroundPages(): Page[];
-  setStorageState(storageState: string | StorageState): Promise<void>;
-  browser(): Browser | null;
   /** Detaches the session; later `send` calls reject. */
   detach(): Promise<void>;
 }

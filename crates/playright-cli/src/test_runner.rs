@@ -1450,15 +1450,18 @@ struct JsLauncher {
 }
 
 fn extract_node_options_conditions(extra_env: &HashMap<String, String>) -> Vec<String> {
-    let mut combined = String::new();
-    if let Ok(v) = std::env::var("NODE_OPTIONS") {
-        combined.push_str(&v);
-        combined.push(' ');
+    let raw = extra_env
+        .get("NODE_OPTIONS")
+        .cloned()
+        .or_else(|| std::env::var("NODE_OPTIONS").ok())
+        .unwrap_or_default();
+    let tokens: Vec<&str> = raw.split_whitespace().collect();
+    fn strip_quotes(s: &str) -> &str {
+        s.strip_prefix('"')
+            .and_then(|v| v.strip_suffix('"'))
+            .or_else(|| s.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')))
+            .unwrap_or(s)
     }
-    if let Some(v) = extra_env.get("NODE_OPTIONS") {
-        combined.push_str(v);
-    }
-    let tokens: Vec<&str> = combined.split_whitespace().collect();
     let mut out = Vec::new();
     let mut i = 0;
     while i < tokens.len() {
@@ -1467,11 +1470,12 @@ fn extract_node_options_conditions(extra_env: &HashMap<String, String>) -> Vec<S
             .strip_prefix("--conditions=")
             .or_else(|| tok.strip_prefix("-C="))
         {
+            let val = strip_quotes(val);
             if !val.is_empty() && !out.iter().any(|c| c == val) {
                 out.push(val.to_string());
             }
         } else if (tok == "--conditions" || tok == "-C") && i + 1 < tokens.len() {
-            let val = tokens[i + 1];
+            let val = strip_quotes(tokens[i + 1]);
             if !val.is_empty() && !out.iter().any(|c| c == val) {
                 out.push(val.to_string());
             }
@@ -3444,33 +3448,183 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 const TARGET_URL = pathToFileURL(__PR_INDEX_JSON__).href;
 const TSCONFIG_PATH = __PR_TSCONFIG_JSON__;
 const PR_SPECS = new Set(['@crewkit/playright', '@crewkit/playright/test', '@playright/test', '@playright/test/test', '@playwright/test', '@playwright/test/test']);
-function desugarTsFallback(src) {
-  // Desugar TypeScript constructor parameter properties (`constructor(public readonly x: T)`)
-  // for runtimes (e.g. Node 26+) where `stripTypeScriptTypes` only supports `mode: 'strip'`.
-  let out = src.replace(
-    /constructor\s*\(([^)]*)\)\s*\{/g,
-    (match, params) => {
-      const paramProps = [];
-      const cleaned = params
-        .split(',')
-        .map((part) => {
-          const m = part.match(/^(\s*)(?:(?:public|private|protected|override|readonly)\s+)+([A-Za-z_$][\w$]*)([\s\S]*)$/);
-          if (!m) return part;
-          paramProps.push(m[2]);
-          return m[1] + m[2] + m[3];
-        })
-        .join(',');
-      if (paramProps.length === 0) return match;
-      const assigns = paramProps.map((n) => `this.${n} = ${n};`).join(' ');
-      return `constructor(${cleaned}) { /*__PR_ASSIGN__:${assigns}*/`;
+function skipJsCommentOrString(src, i) {
+  const ch = src[i];
+  const next = src[i + 1];
+  if (ch === '/' && next === '/') {
+    let j = i + 2;
+    while (j < src.length && src[j] !== '\n') j++;
+    return j;
+  }
+  if (ch === '/' && next === '*') {
+    let j = i + 2;
+    while (j + 1 < src.length && !(src[j] === '*' && src[j + 1] === '/')) j++;
+    return Math.min(src.length, j + 2);
+  }
+  if (ch === '\'' || ch === '"') {
+    let j = i + 1;
+    while (j < src.length) {
+      if (src[j] === '\\') { j += 2; continue; }
+      if (src[j] === ch) return j + 1;
+      j++;
     }
-  );
-  // Place parameter property assignments after `super(...)` when present, else at start of body.
-  out = out.replace(
-    /\/\*__PR_ASSIGN__:([^*]*)\*\/([\s\S]*?)(super\s*\([^)]*\)\s*;?)/g,
-    '$2$3 $1'
-  );
-  out = out.replace(/\/\*__PR_ASSIGN__:([^*]*)\*\//g, '$1');
+    return src.length;
+  }
+  if (ch === '`') {
+    let j = i + 1;
+    while (j < src.length) {
+      if (src[j] === '\\') { j += 2; continue; }
+      if (src[j] === '`') return j + 1;
+      if (src[j] === '$' && src[j + 1] === '{') {
+        j += 2;
+        let depth = 1;
+        while (j < src.length && depth > 0) {
+          const nj = skipJsCommentOrString(src, j);
+          if (nj > j) { j = nj; continue; }
+          if (src[j] === '{') depth++;
+          else if (src[j] === '}') depth--;
+          j++;
+        }
+        continue;
+      }
+      j++;
+    }
+    return src.length;
+  }
+  return i;
+}
+function isIdentChar(ch) {
+  return !!ch && /[A-Za-z0-9_$]/.test(ch);
+}
+function findMatchingDelim(src, openIdx, openCh, closeCh) {
+  let depth = 0;
+  let i = openIdx;
+  while (i < src.length) {
+    const ni = skipJsCommentOrString(src, i);
+    if (ni > i) { i = ni; continue; }
+    if (src[i] === openCh) depth++;
+    else if (src[i] === closeCh) {
+      depth--;
+      if (depth === 0) return i;
+    }
+    i++;
+  }
+  return -1;
+}
+function splitTopLevelParams(params) {
+  const parts = [];
+  let start = 0;
+  let p = 0, b = 0, k = 0, a = 0;
+  let i = 0;
+  while (i < params.length) {
+    const ni = skipJsCommentOrString(params, i);
+    if (ni > i) { i = ni; continue; }
+    const ch = params[i];
+    if (ch === '(') p++;
+    else if (ch === ')') p = Math.max(0, p - 1);
+    else if (ch === '{') b++;
+    else if (ch === '}') b = Math.max(0, b - 1);
+    else if (ch === '[') k++;
+    else if (ch === ']') k = Math.max(0, k - 1);
+    else if (ch === '<') a++;
+    else if (ch === '>' && params[i - 1] !== '=') a = Math.max(0, a - 1);
+    else if (ch === ',' && p === 0 && b === 0 && k === 0 && a === 0) {
+      parts.push(params.slice(start, i));
+      start = i + 1;
+    }
+    i++;
+  }
+  parts.push(params.slice(start));
+  return parts;
+}
+function findTopLevelSuperCallEnd(body) {
+  let depth = 0;
+  let i = 0;
+  while (i < body.length) {
+    const ni = skipJsCommentOrString(body, i);
+    if (ni > i) { i = ni; continue; }
+    const ch = body[i];
+    if (ch === '{') { depth++; i++; continue; }
+    if (ch === '}') { depth = Math.max(0, depth - 1); i++; continue; }
+    if (
+      depth === 0 &&
+      body.startsWith('super', i) &&
+      !isIdentChar(body[i - 1]) &&
+      body[i - 1] !== '.' &&
+      !isIdentChar(body[i + 5])
+    ) {
+      let j = i + 5;
+      while (j < body.length && /\s/.test(body[j])) j++;
+      if (body[j] === '(') {
+        const closeParen = findMatchingDelim(body, j, '(', ')');
+        if (closeParen !== -1) {
+          let end = closeParen + 1;
+          while (end < body.length && (body[end] === ' ' || body[end] === '\t')) end++;
+          if (body[end] === ';') end++;
+          return end;
+        }
+      }
+    }
+    i++;
+  }
+  return -1;
+}
+function desugarTsFallback(src) {
+  // Lexer-aware desugaring of TypeScript constructor parameter properties
+  // (`constructor(public readonly x: T)`) for runtimes (e.g. Node 26+) where
+  // `stripTypeScriptTypes` only supports `mode: 'strip'`.
+  let out = '';
+  let lastEmit = 0;
+  let i = 0;
+  while (i < src.length) {
+    const ni = skipJsCommentOrString(src, i);
+    if (ni > i) { i = ni; continue; }
+    if (
+      src.startsWith('constructor', i) &&
+      !isIdentChar(src[i - 1]) &&
+      src[i - 1] !== '.' &&
+      !isIdentChar(src[i + 11])
+    ) {
+      let j = i + 11;
+      while (j < src.length && /\s/.test(src[j])) j++;
+      if (src[j] === '(') {
+        const closeParen = findMatchingDelim(src, j, '(', ')');
+        if (closeParen !== -1) {
+          let k = closeParen + 1;
+          while (k < src.length && /\s/.test(src[k])) k++;
+          if (src[k] === '{') {
+            const closeBrace = findMatchingDelim(src, k, '{', '}');
+            if (closeBrace !== -1) {
+              const rawParams = src.slice(j + 1, closeParen);
+              const paramProps = [];
+              const cleaned = splitTopLevelParams(rawParams)
+                .map((part) => {
+                  const m = part.match(/^(\s*)(?:(?:public|private|protected|override|readonly)\s+)+([A-Za-z_$][\w$]*)([\s\S]*)$/);
+                  if (!m) return part;
+                  paramProps.push(m[2]);
+                  return m[1] + m[2] + m[3];
+                })
+                .join(',');
+              if (paramProps.length > 0) {
+                const body = src.slice(k + 1, closeBrace);
+                const assigns = paramProps.map((n) => `this.${n} = ${n};`).join(' ');
+                const superEnd = findTopLevelSuperCallEnd(body);
+                const patchedBody = superEnd !== -1
+                  ? `${body.slice(0, superEnd)} ${assigns}${body.slice(superEnd)}`
+                  : ` ${assigns}${body}`;
+                out += src.slice(lastEmit, j + 1) + cleaned + src.slice(closeParen, k + 1) + patchedBody + '}';
+                lastEmit = closeBrace + 1;
+                i = closeBrace + 1;
+                continue;
+              }
+            }
+          }
+        }
+      }
+    }
+    i++;
+  }
+  out += src.slice(lastEmit);
   return stripTypeScriptTypes(out, { mode: 'strip' });
 }
 let cachedTsTranspiler = undefined;
@@ -3481,14 +3635,15 @@ function getProjectTsTranspiler(filePath) {
       const req = createRequire(base);
       const ts = req('typescript');
       if (ts && typeof ts.transpileModule === 'function') {
-        cachedTsTranspiler = (code, fp) => ts.transpileModule(code, {
+        cachedTsTranspiler = (code, fp, isCjs) => ts.transpileModule(code, {
           fileName: fp,
           compilerOptions: {
             target: ts.ScriptTarget?.ES2022 ?? 9,
-            module: ts.ModuleKind?.ESNext ?? 99,
+            module: isCjs ? (ts.ModuleKind?.CommonJS ?? 1) : (ts.ModuleKind?.ESNext ?? 99),
             jsx: fp.endsWith('.tsx') ? (ts.JsxEmit?.ReactJSX ?? 4) : (ts.JsxEmit?.Preserve ?? 1),
             sourceMap: false,
-            inlineSourceMap: false,
+            inlineSourceMap: true,
+            inlineSources: true,
           },
         }).outputText;
         return cachedTsTranspiler;
@@ -3498,17 +3653,15 @@ function getProjectTsTranspiler(filePath) {
   cachedTsTranspiler = null;
   return null;
 }
-function transformFullTypeScript(source, filePath) {
-  try {
-    return stripTypeScriptTypes(source, { mode: 'transform', sourceUrl: filePath });
-  } catch (err) {
-    if (err && err.code !== 'ERR_INVALID_ARG_VALUE') {
-      // Fall through to project transpiler or desugarer if Node's transform rejected JSX/etc.
-    }
+function transformFullTypeScript(source, filePath, isCjs) {
+  if (!filePath.endsWith('.tsx')) {
+    try {
+      return stripTypeScriptTypes(source, { mode: 'transform', sourceUrl: filePath });
+    } catch {}
   }
   const tsTranspile = getProjectTsTranspiler(filePath);
   if (tsTranspile) {
-    return tsTranspile(source, filePath);
+    return tsTranspile(source, filePath, isCjs);
   }
   return desugarTsFallback(source);
 }
@@ -3732,17 +3885,25 @@ registerHooks({
       const pathname = new URL(url).pathname;
       if (/\.(?:ts|tsx|mts|cts)$/.test(pathname)) {
         const filePath = fileURLToPath(url);
-        const raw = fs.readFileSync(filePath, 'utf8');
-        const format = pathname.endsWith('.cts') ? 'commonjs' : 'module';
         if (pathname.endsWith('.tsx')) {
-          return { format, source: transformFullTypeScript(raw, filePath), shortCircuit: true };
+          const raw = fs.readFileSync(filePath, 'utf8');
+          return { format: 'module', source: transformFullTypeScript(raw, filePath, false), shortCircuit: true };
         }
         try {
-          const stripped = stripTypeScriptTypes(raw, { mode: 'strip', sourceUrl: filePath });
-          return { format, source: stripped, shortCircuit: true };
+          return next(url, ctx);
         } catch (err) {
           if (err && err.code === 'ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX') {
-            return { format, source: transformFullTypeScript(raw, filePath), shortCircuit: true };
+            const raw = fs.readFileSync(filePath, 'utf8');
+            const isCjs =
+              pathname.endsWith('.cts') ||
+              (!pathname.endsWith('.mts') &&
+                /\b(?:module\.exports|exports\.[A-Za-z_$]|export\s*=)/.test(raw) &&
+                !/^\s*(?:import|export\s+(?:default|const|let|var|function|class|async|type|interface|\{|\*))/m.test(raw));
+            return {
+              format: isCjs ? 'commonjs' : 'module',
+              source: transformFullTypeScript(raw, filePath, isCjs),
+              shortCircuit: true,
+            };
           }
           throw err;
         }
@@ -6574,7 +6735,7 @@ fn discover_specs(
                     files.push(canon);
                 }
             } else {
-                // Playwright-compatible substring / regex matching against discovered specs
+                // Playwright-compatible substring / glob matching against discovered specs
                 // (e.g. `playright test gaps` or `playright test gaps:2`).
                 let candidates = all_discovered.get_or_insert_with(|| {
                     let mut all = Vec::new();
@@ -7403,7 +7564,9 @@ fn render_report(
                 for r in &flaky_results {
                     forward_line(machine_stdout, &format!("    {}", format_test_title(r, list_base)));
                     if let Some(ref diag) = r.diagnosis {
-                        forward_line(machine_stdout, &format!("      {}", diag.compact_line()));
+                        if diag.category != crate::flake_diagnosis::FlakeCategory::Unknown {
+                            forward_line(machine_stdout, &format!("      {}", diag.compact_line()));
+                        }
                     }
                 }
             }
@@ -7505,14 +7668,19 @@ fn render_report(
         }
         "agent" => {
             for r in results {
+                let proj = if r.project_name.is_empty() {
+                    String::new()
+                } else {
+                    format!(" [{}]", r.project_name)
+                };
                 if r.status == "passed" {
                     println!(
-                        "PASS  {}:{} > {}{} [{}] ({}ms){}",
+                        "PASS  {}:{} > {}{}{} ({}ms){}",
                         r.file,
                         r.line,
                         r.titlePath_str(),
                         r.repeat_suffix(),
-                        r.project_name,
+                        proj,
                         r.duration_ms,
                         if r.retry > 0 {
                             format!(" [flaky, retry #{}]", r.retry)
@@ -7521,8 +7689,10 @@ fn render_report(
                         }
                     );
                     if let Some(ref diag) = r.diagnosis {
-                        println!("  {}", diag.compact_line());
-                        println!("    Suggestion: {}", diag.suggestion);
+                        if diag.category != crate::flake_diagnosis::FlakeCategory::Unknown {
+                            println!("  {}", diag.compact_line());
+                            println!("    Suggestion: {}", diag.suggestion);
+                        }
                     }
                 } else if r.status == "skipped" {
                     println!("SKIP  {}:{} > {}{}", r.file, r.line, r.titlePath_str(), r.repeat_suffix());
@@ -7530,12 +7700,12 @@ fn render_report(
                     println!("INTR  {}:{} > {}{}", r.file, r.line, r.titlePath_str(), r.repeat_suffix());
                 } else {
                     println!(
-                        "FAIL  {}:{} > {}{} [{}] ({}ms)",
+                        "FAIL  {}:{} > {}{}{} ({}ms)",
                         r.file,
                         r.line,
                         r.titlePath_str(),
                         r.repeat_suffix(),
-                        r.project_name,
+                        proj,
                         r.duration_ms
                     );
                     if let Some(ref at) = r.error_location {
@@ -7544,14 +7714,26 @@ fn render_report(
                     if let Some(ref msg) = r.error_message {
                         println!("  Error: {msg}");
                     }
+                    let msg_has_expected = r
+                        .error_message
+                        .as_deref()
+                        .is_some_and(|m| m.contains("Expected:") || m.contains("Expected "));
+                    let msg_has_received = r
+                        .error_message
+                        .as_deref()
+                        .is_some_and(|m| m.contains("Received:") || m.contains("Received "));
                     if let Some(ref loc) = r.locator {
                         println!("    Locator: {loc}");
                     }
-                    if let Some(ref exp) = r.expected {
-                        println!("    Expected: {exp}");
+                    if !msg_has_expected {
+                        if let Some(ref exp) = r.expected {
+                            println!("    Expected: {exp}");
+                        }
                     }
-                    if let Some(ref act) = r.actual {
-                        println!("    Received: {act}");
+                    if !msg_has_received {
+                        if let Some(ref act) = r.actual {
+                            println!("    Received: {act}");
+                        }
                     }
                     if let Some(ref near) = r.near_matches {
                         if !near.is_empty() {
@@ -7635,11 +7817,16 @@ fn render_report(
                     "interrupted" => "INTR",
                     _ => "FAIL",
                 };
+                let proj = if r.project_name.is_empty() {
+                    String::new()
+                } else {
+                    format!(" [{}]", r.project_name)
+                };
                 println!(
-                    "  {tag}  {}{} [{}] ({}ms)",
+                    "  {tag}  {}{}{} ({}ms)",
                     r.titlePath_str(),
                     r.repeat_suffix(),
-                    r.project_name,
+                    proj,
                     r.duration_ms
                 );
                 if r.status == "failed" {
@@ -7652,14 +7839,26 @@ fn render_report(
                             println!("        {line}");
                         }
                     }
+                    let msg_has_expected = r
+                        .error_message
+                        .as_deref()
+                        .is_some_and(|m| m.contains("Expected:") || m.contains("Expected "));
+                    let msg_has_received = r
+                        .error_message
+                        .as_deref()
+                        .is_some_and(|m| m.contains("Received:") || m.contains("Received "));
                     if let Some(ref loc) = r.locator {
                         println!("        Locator:  {loc}");
                     }
-                    if let Some(ref exp) = r.expected {
-                        println!("        Expected: {exp}");
+                    if !msg_has_expected {
+                        if let Some(ref exp) = r.expected {
+                            println!("        Expected: {exp}");
+                        }
                     }
-                    if let Some(ref act) = r.actual {
-                        println!("        Received: {act}");
+                    if !msg_has_received {
+                        if let Some(ref act) = r.actual {
+                            println!("        Received: {act}");
+                        }
                     }
                     if let Some(near) = r.near_matches.as_ref().filter(|n| !n.is_empty()) {
                         let listed: Vec<String> = near
@@ -7733,6 +7932,8 @@ fn build_playwright_json_report(
     #[serde(rename_all = "camelCase")]
     struct PwJsonError {
         message: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        stack: Option<String>,
     }
 
     #[derive(Serialize)]
@@ -7795,7 +7996,14 @@ fn build_playwright_json_report(
         spec: PwJsonSpec<'a>,
     ) {
         if describe_path.is_empty() {
-            suite.specs.push(spec);
+            if let Some(existing) = suite.specs.iter_mut().find(|s| {
+                s.id == spec.id && s.line == spec.line && s.title == spec.title
+            }) {
+                existing.ok = existing.ok && spec.ok;
+                existing.tests.extend(spec.tests);
+            } else {
+                suite.specs.push(spec);
+            }
             return;
         }
         let head = &describe_path[0];
@@ -7897,14 +8105,19 @@ fn build_playwright_json_report(
             }
         };
 
+        let make_pw_error = |m: &String| {
+            let has_stack = m.contains("\n    at ");
+            PwJsonError {
+                message: m.clone(),
+                stack: has_stack.then(|| m.clone()),
+            }
+        };
         let errors: Vec<PwJsonError> = r
             .error_message
             .as_ref()
-            .map(|m| vec![PwJsonError { message: m.clone() }])
+            .map(|m| vec![make_pw_error(m)])
             .unwrap_or_default();
-        let error = errors.first().map(|e| PwJsonError {
-            message: e.message.clone(),
-        });
+        let error = r.error_message.as_ref().map(make_pw_error);
         let attachments: Vec<PwJsonAttachment<'_>> = r
             .attachments
             .iter()
@@ -7929,10 +8142,11 @@ fn build_playwright_json_report(
             &[]
         };
 
+        // Spec ID is stable across projects so multi-project results group under one spec.
         let spec_id = format!(
             "{}-{}",
             stable_hex_id(&rel_file),
-            stable_hex_id(&format!("{}::{}::{}", r.project_name, r.title_path.join("\0"), r.title))
+            stable_hex_id(&format!("{}::{}", describe_path.join("\0"), r.title))
         );
 
         let spec = PwJsonSpec {
@@ -7999,6 +8213,155 @@ fn build_playwright_json_report(
         "stats": stats,
     });
     Ok(serde_json::to_string_pretty(&report)?)
+}
+
+/// Parses either a PlayRight legacy JSON report (`{ tests: [...] }`), a Playwright JSON report
+/// (`{ suites: [...] }`), or a bare JSON array of `TestResultEvent`s.
+pub(crate) fn parse_test_result_events_from_value(
+    val: &serde_json::Value,
+) -> Option<Vec<TestResultEvent>> {
+    fn collect_pw_suites(
+        suite: &serde_json::Value,
+        parent_titles: &[String],
+        out: &mut Vec<TestResultEvent>,
+    ) {
+        let suite_title = suite
+            .get("title")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        let suite_file = suite
+            .get("file")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        let mut next_titles = parent_titles.to_vec();
+        if !suite_title.is_empty() && suite_title != suite_file {
+            next_titles.push(suite_title.to_string());
+        }
+        if let Some(specs) = suite.get("specs").and_then(serde_json::Value::as_array) {
+            for spec in specs {
+                let spec_title = spec
+                    .get("title")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_string();
+                let spec_file = spec
+                    .get("file")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(suite_file)
+                    .to_string();
+                let line = spec
+                    .get("line")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0) as u32;
+                let mut full_title_path = next_titles.clone();
+                if !spec_title.is_empty() {
+                    full_title_path.push(spec_title.clone());
+                }
+                if let Some(tests) = spec.get("tests").and_then(serde_json::Value::as_array) {
+                    for t in tests {
+                        let project_name = t
+                            .get("projectName")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or_default()
+                            .to_string();
+                        let results = t.get("results").and_then(serde_json::Value::as_array);
+                        let last_res = results.and_then(|arr| arr.last());
+                        let raw_status = last_res
+                            .and_then(|r| r.get("status"))
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("skipped");
+                        let status = match raw_status {
+                            "timedOut" => "failed".to_string(),
+                            other => other.to_string(),
+                        };
+                        let retry = last_res
+                            .and_then(|r| r.get("retry"))
+                            .and_then(serde_json::Value::as_u64)
+                            .unwrap_or(0) as usize;
+                        let duration_ms = last_res
+                            .and_then(|r| r.get("duration"))
+                            .and_then(serde_json::Value::as_u64)
+                            .unwrap_or(0);
+                        let error_message = last_res.and_then(|r| {
+                            r.get("error")
+                                .and_then(|e| e.get("message"))
+                                .and_then(serde_json::Value::as_str)
+                                .or_else(|| {
+                                    r.get("errors")
+                                        .and_then(serde_json::Value::as_array)
+                                        .and_then(|errs| errs.first())
+                                        .and_then(|e| e.get("message"))
+                                        .and_then(serde_json::Value::as_str)
+                                })
+                                .map(ToString::to_string)
+                        });
+                        let attachments = last_res
+                            .and_then(|r| r.get("attachments"))
+                            .and_then(serde_json::Value::as_array)
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|a| {
+                                        serde_json::from_value::<TestAttachmentMeta>(a.clone()).ok()
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        out.push(TestResultEvent {
+                            event_type: "test_result".to_string(),
+                            file: spec_file.clone(),
+                            line,
+                            title: spec_title.clone(),
+                            title_path: full_title_path.clone(),
+                            project_name,
+                            engine: String::new(),
+                            status,
+                            retry,
+                            duration_ms,
+                            error_message,
+                            error_location: None,
+                            locator: None,
+                            expected: None,
+                            actual: None,
+                            near_matches: None,
+                            heal_suggestions: Vec::new(),
+                            failure_som_path: None,
+                            diff_paths: None,
+                            telemetry_events: Vec::new(),
+                            attachments,
+                            repeat_each_index: 0,
+                            diagnosis: None,
+                            visited_routes: Vec::new(),
+                        });
+                    }
+                }
+            }
+        }
+        if let Some(children) = suite.get("suites").and_then(serde_json::Value::as_array) {
+            for child in children {
+                collect_pw_suites(child, &next_titles, out);
+            }
+        }
+    }
+
+    if let Some(tests) = val.get("tests") {
+        if let Ok(parsed) = serde_json::from_value::<Vec<TestResultEvent>>(tests.clone()) {
+            return Some(parsed);
+        }
+    }
+    if let Some(suites) = val.get("suites").and_then(serde_json::Value::as_array) {
+        let mut out = Vec::new();
+        for s in suites {
+            collect_pw_suites(s, &[], &mut out);
+        }
+        return Some(out);
+    }
+    if val.is_array() {
+        if let Ok(parsed) = serde_json::from_value::<Vec<TestResultEvent>>(val.clone()) {
+            return Some(parsed);
+        }
+    }
+    None
 }
 
 fn format_unix_secs_iso8601(secs: u64) -> String {

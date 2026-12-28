@@ -13,7 +13,7 @@ use playright_protocol::{
     MouseButton, OpenOpts, PressOpts, ResponsePayload, ResponseStatus, RpcRequest, RpcResponse,
     SnapOpts, TelemetryEventKind, TypeOpts, ViewportConfig, WaitOpts, PROTOCOL_VERSION,
 };
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
@@ -2450,27 +2450,19 @@ pub(crate) fn compute_capsule_id(cwd_canon: &Path, ev: &TestResultEvent) -> Stri
     )
 }
 
-#[derive(Deserialize)]
-struct RawResultsEnvelope {
-    #[serde(default)]
-    tests: Vec<TestResultEvent>,
-}
-
 fn parse_test_events_from_bytes(bytes: &[u8]) -> anyhow::Result<Vec<TestResultEvent>> {
-    if let Ok(env) = serde_json::from_slice::<RawResultsEnvelope>(bytes) {
-        if !env.tests.is_empty() || std::str::from_utf8(bytes).is_ok_and(|s| s.contains("\"tests\""))
-        {
-            return Ok(env.tests);
+    if let Ok(val) = serde_json::from_slice::<Value>(bytes) {
+        if let Some(events) = crate::test_runner::parse_test_result_events_from_value(&val) {
+            return Ok(events);
         }
-    }
-    if let Ok(arr) = serde_json::from_slice::<Vec<TestResultEvent>>(bytes) {
-        return Ok(arr);
     }
     let text = std::str::from_utf8(bytes).context("results output is not valid UTF-8")?;
     if let (Some(start), Some(end)) = (text.find('{'), text.rfind('}')) {
         if end >= start {
-            if let Ok(env) = serde_json::from_str::<RawResultsEnvelope>(&text[start..=end]) {
-                return Ok(env.tests);
+            if let Ok(val) = serde_json::from_str::<Value>(&text[start..=end]) {
+                if let Some(events) = crate::test_runner::parse_test_result_events_from_value(&val) {
+                    return Ok(events);
+                }
             }
         }
     }

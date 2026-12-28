@@ -28,6 +28,7 @@ fn track(st: &mut PageTelemetryState, id: &str, frame: &str, loader: &str) {
             redirect_count: 0,
             redirected_from_hop_id: None,
             frame_url: None,
+            wall_time: None,
         },
     );
 }

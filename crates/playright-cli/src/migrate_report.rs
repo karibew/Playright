@@ -392,22 +392,22 @@ fn collect_config_files(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
-    let mut paths: Vec<PathBuf> = entries
+    let mut items: Vec<(PathBuf, bool)> = entries
         .filter_map(Result::ok)
         .filter_map(|e| {
             let ft = e.file_type().ok()?;
             if ft.is_symlink() {
                 return None;
             }
-            Some(e.path())
+            Some((e.path(), ft.is_dir()))
         })
         .collect();
-    paths.sort();
-    for path in paths {
+    items.sort_by(|a, b| a.0.cmp(&b.0));
+    for (path, is_dir) in items {
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if path.is_dir() {
+        if is_dir {
             if SKIPPED_DIRS.contains(&name) {
                 continue;
             }
@@ -421,17 +421,21 @@ fn collect_config_files(dir: &Path, out: &mut Vec<PathBuf>) {
 fn discover_files(root: &Path) -> Vec<ScannedFile> {
     let mut config_paths = Vec::new();
     collect_config_files(root, &mut config_paths);
-    let mut custom_test_dirs = extract_configured_test_dirs(root, &config_paths);
-    custom_test_dirs.sort();
-    custom_test_dirs.dedup();
-    let restrict_to_test_dirs = !custom_test_dirs.is_empty();
+    let (mut spec_dirs, mut helper_dirs) = extract_configured_test_dirs(root, &config_paths);
+    spec_dirs.sort();
+    spec_dirs.dedup();
+    helper_dirs.sort();
+    helper_dirs.dedup();
+    let restrict_to_test_dirs = !spec_dirs.is_empty();
 
     let mut out = Vec::new();
     walk_dir(
         root,
         root,
-        &custom_test_dirs,
+        &spec_dirs,
+        &helper_dirs,
         restrict_to_test_dirs,
+        false,
         false,
         &mut out,
     );
@@ -439,8 +443,35 @@ fn discover_files(root: &Path) -> Vec<ScannedFile> {
     out
 }
 
-fn extract_configured_test_dirs(root: &Path, config_paths: &[PathBuf]) -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
+/// Returns `(spec_dirs, helper_dirs)` canonicalized and constrained strictly within `root`.
+/// `spec_dirs` governs which directories can yield `FileKind::Spec` when configs are present;
+/// `helper_dirs` only contains strict subdirectories of `root` so `testDir: '.'` never scans
+/// unrelated application files under `src/` as Playwright helpers.
+fn extract_configured_test_dirs(
+    root: &Path,
+    config_paths: &[PathBuf],
+) -> (Vec<PathBuf>, Vec<PathBuf>) {
+    let canonical_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    let mut spec_dirs = Vec::new();
+    let mut helper_dirs = Vec::new();
+    let mut push_checked = |path: &Path, allow_as_helper: bool| {
+        if std::fs::symlink_metadata(path)
+            .is_ok_and(|m| m.file_type().is_symlink() || !m.is_dir())
+        {
+            return;
+        }
+        let Ok(canon) = std::fs::canonicalize(path) else {
+            return;
+        };
+        if !canon.starts_with(&canonical_root) {
+            return;
+        }
+        spec_dirs.push(canon.clone());
+        if allow_as_helper && canon != canonical_root {
+            helper_dirs.push(canon);
+        }
+    };
+
     for cfg_path in config_paths {
         let Ok(content) = std::fs::read_to_string(cfg_path) else {
             continue;
@@ -450,30 +481,35 @@ fn extract_configured_test_dirs(root: &Path, config_paths: &[PathBuf]) -> Vec<Pa
         for line in strip_js_comments(&content) {
             if let Some(raw_dir) = extract_quoted_value_after_key(&line, "testDir") {
                 let trimmed = raw_dir.trim().trim_start_matches("./");
-                let resolved = if trimmed.is_empty() || trimmed == "." {
+                let is_dot = trimmed.is_empty() || trimmed == ".";
+                let resolved = if is_dot {
                     cfg_dir.to_path_buf()
                 } else {
                     cfg_dir.join(trimmed)
                 };
-                if let Ok(canon) = std::fs::canonicalize(&resolved) {
-                    dirs.push(canon);
-                } else {
-                    dirs.push(resolved);
-                }
+                push_checked(&resolved, !is_dot);
                 found_in_cfg = true;
             }
         }
         if !found_in_cfg {
-            // Config without explicit testDir: only restrict when conventional Playwright dirs exist.
+            // Config without explicit testDir: prefer conventional Playwright dirs when present,
+            // otherwise keep `cfg_dir` in `spec_dirs` so monorepo sibling configs are not dropped.
+            let mut found_conventional = false;
             for sub in ["e2e", "tests"] {
                 let candidate = cfg_dir.join(sub);
-                if candidate.is_dir() {
-                    dirs.push(std::fs::canonicalize(&candidate).unwrap_or(candidate));
+                if std::fs::symlink_metadata(&candidate)
+                    .is_ok_and(|m| !m.file_type().is_symlink() && m.is_dir())
+                {
+                    push_checked(&candidate, true);
+                    found_conventional = true;
                 }
+            }
+            if !found_conventional {
+                push_checked(cfg_dir, false);
             }
         }
     }
-    dirs
+    (spec_dirs, helper_dirs)
 }
 
 fn extract_quoted_value_after_key(line: &str, key: &str) -> Option<String> {
@@ -489,51 +525,62 @@ fn extract_quoted_value_after_key(line: &str, key: &str) -> Option<String> {
     Some(inner[..end].to_string())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn walk_dir(
     root: &Path,
     dir: &Path,
-    custom_test_dirs: &[PathBuf],
+    spec_dirs: &[PathBuf],
+    helper_dirs: &[PathBuf],
     restrict_to_test_dirs: bool,
-    in_test_dir: bool,
+    in_spec_dir: bool,
+    in_helper_dir: bool,
     out: &mut Vec<ScannedFile>,
 ) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
-    let dir_is_configured = in_test_dir
-        || custom_test_dirs
+    let dir_canon = std::fs::canonicalize(dir).unwrap_or_else(|_| dir.to_path_buf());
+    let dir_allows_specs = in_spec_dir
+        || spec_dirs
             .iter()
-            .any(|d| d == dir || dir.starts_with(d));
+            .any(|d| d == &dir_canon || dir_canon.starts_with(d));
+    let dir_allows_helpers = in_helper_dir
+        || helper_dirs
+            .iter()
+            .any(|d| d == &dir_canon || dir_canon.starts_with(d));
 
-    let mut paths: Vec<PathBuf> = entries
+    let mut items: Vec<(PathBuf, bool)> = entries
         .filter_map(Result::ok)
         .filter_map(|e| {
             let ft = e.file_type().ok()?;
             if ft.is_symlink() {
                 return None;
             }
-            Some(e.path())
+            Some((e.path(), ft.is_dir()))
         })
         .collect();
-    paths.sort();
+    items.sort_by(|a, b| a.0.cmp(&b.0));
 
-    for path in paths {
+    for (path, is_dir) in items {
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
-        if path.is_dir() {
+        if is_dir {
             if SKIPPED_DIRS.contains(&name) {
                 continue;
             }
-            let child_is_test_dir = dir_is_configured
-                || (!restrict_to_test_dirs && DEFAULT_TEST_DIR_NAMES.contains(&name))
-                || custom_test_dirs.iter().any(|d| d == &path);
+            let child_is_spec_dir = dir_allows_specs
+                || (!restrict_to_test_dirs && DEFAULT_TEST_DIR_NAMES.contains(&name));
+            let child_is_helper_dir = dir_allows_helpers
+                || (!restrict_to_test_dirs && DEFAULT_TEST_DIR_NAMES.contains(&name));
             walk_dir(
                 root,
                 &path,
-                custom_test_dirs,
+                spec_dirs,
+                helper_dirs,
                 restrict_to_test_dirs,
-                child_is_test_dir,
+                child_is_spec_dir,
+                child_is_helper_dir,
                 out,
             );
             continue;
@@ -568,13 +615,13 @@ fn walk_dir(
             continue;
         }
 
-        if is_spec_file(name) && (!restrict_to_test_dirs || dir_is_configured) {
+        if is_spec_file(name) && (!restrict_to_test_dirs || dir_allows_specs) {
             out.push(ScannedFile {
                 path,
                 rel_path,
                 kind: FileKind::Spec,
             });
-        } else if dir_is_configured && is_js_ts_file(name) {
+        } else if dir_allows_helpers && is_js_ts_file(name) {
             out.push(ScannedFile {
                 path,
                 rel_path,

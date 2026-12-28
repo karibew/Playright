@@ -230,6 +230,8 @@ pub(super) struct TrackedRequest {
     pub(super) redirected_from_hop_id: Option<String>,
     /// URL of the frame that initiated this request, when known.
     pub(super) frame_url: Option<String>,
+    /// Unix wall-clock timestamp (seconds) from `Network.requestWillBeSent.wallTime`.
+    pub(super) wall_time: Option<f64>,
 }
 
 pub(super) const MAX_HEADERS: usize = 100;

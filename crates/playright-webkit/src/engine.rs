@@ -281,10 +281,13 @@ impl BrowserEngine for WebKitEngine {
             ) {
                 if let Some(pos) = raw.find("<key>CFBundleShortVersionString</key>") {
                     let rest = &raw[pos..];
-                    if let (Some(s), Some(e)) = (rest.find("<string>"), rest.find("</string>")) {
-                        let candidate = rest[s + 8..e].trim();
-                        if !candidate.is_empty() {
-                            return candidate.to_string();
+                    if let Some(s) = rest.find("<string>") {
+                        let after = &rest[s + 8..];
+                        if let Some(e) = after.find("</string>") {
+                            let candidate = after[..e].trim();
+                            if !candidate.is_empty() {
+                                return candidate.to_string();
+                            }
                         }
                     }
                 }

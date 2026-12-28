@@ -3081,7 +3081,7 @@ pub fn materialize_flight_record(
         .title
         .as_deref()
         .filter(|t| !t.trim().is_empty())
-        .map(redact_flight_secrets)
+        .map(|t| truncate_utf8(&redact_flight_secrets(t), 512))
         .unwrap_or_else(|| format!("Attempt-{} Flight Record ({})", opts.attempt, snap.session_id));
     let safe_page_url = redact_flight_url(page_url);
     let safe_page_title = truncate_utf8(&redact_flight_secrets(page_title), 512);
@@ -3150,54 +3150,70 @@ pub fn materialize_flight_record(
         .filter(|s| !s.trim().is_empty())
         .map(|s| truncate_utf8(&redact_flight_secrets(s), MAX_ERROR_TEXT_BYTES));
 
-    let failure = actions
-        .iter()
-        .rev()
-        .find_map(|a| {
-            let err = a.error.as_ref()?;
+    let explicit_failure_msg = opts
+        .failure_message
+        .as_deref()
+        .filter(|m| !m.trim().is_empty())
+        .map(|msg| truncate_utf8(&redact_flight_secrets(msg), MAX_ERROR_TEXT_BYTES));
+
+    let action_failure = actions.iter().rev().find_map(|a| {
+        let err = a.error.as_ref()?;
+        Some(FlightFailureSummary {
+            call_id: Some(a.call_id.clone()),
+            api_name: Some(a.api_name.clone()),
+            locator: a.locator.clone(),
+            error_code: err.code.clone(),
+            message: err.message.clone(),
+            stack: sanitized_stack.clone(),
+            expected: err.expected.clone(),
+            actual: err.actual.clone(),
+            near_matches: err.near_matches.clone(),
+        })
+    });
+
+    // If an explicit test/fixture failure message was reported and does not match the last failed
+    // daemon RPC (e.g. a caught RPC error followed by a fixture teardown failure), report the
+    // actual test/fixture failure instead of pairing a stale RPC message with a newer stack.
+    let failure = match (action_failure, explicit_failure_msg) {
+        (Some(af), Some(ref em)) if !em.contains(&af.message) && !af.message.contains(em.as_str()) => {
             Some(FlightFailureSummary {
-                call_id: Some(a.call_id.clone()),
-                api_name: Some(a.api_name.clone()),
-                locator: a.locator.clone(),
-                error_code: err.code.clone(),
-                message: err.message.clone(),
+                call_id: None,
+                api_name: actions.last().map(|a| a.api_name.clone()),
+                locator: actions.last().and_then(|a| a.locator.clone()),
+                error_code: "TEST_FAILURE".to_string(),
+                message: em.clone(),
                 stack: sanitized_stack.clone(),
-                expected: err.expected.clone(),
-                actual: err.actual.clone(),
-                near_matches: err.near_matches.clone(),
+                expected: None,
+                actual: None,
+                near_matches: Vec::new(),
             })
-        })
-        .or_else(|| {
-            opts.failure_message
-                .as_deref()
-                .filter(|m| !m.trim().is_empty())
-                .map(|msg| FlightFailureSummary {
-                    call_id: None,
-                    api_name: actions.last().map(|a| a.api_name.clone()),
-                    locator: actions.last().and_then(|a| a.locator.clone()),
-                    error_code: "TEST_FAILURE".to_string(),
-                    message: truncate_utf8(&redact_flight_secrets(msg), MAX_ERROR_TEXT_BYTES),
-                    stack: sanitized_stack.clone(),
-                    expected: None,
-                    actual: None,
-                    near_matches: Vec::new(),
-                })
-        })
-        .or_else(|| {
-            console.iter().rev().find(|c| c.is_page_error).map(|c| {
-                FlightFailureSummary {
-                    call_id: None,
-                    api_name: actions.last().map(|a| a.api_name.clone()),
-                    locator: None,
-                    error_code: "UNCAUGHT_PAGE_ERROR".to_string(),
-                    message: c.text.clone(),
-                    stack: sanitized_stack.clone(),
-                    expected: None,
-                    actual: None,
-                    near_matches: Vec::new(),
-                }
-            })
-        });
+        }
+        (Some(af), _) => Some(af),
+        (None, Some(em)) => Some(FlightFailureSummary {
+            call_id: None,
+            api_name: actions.last().map(|a| a.api_name.clone()),
+            locator: actions.last().and_then(|a| a.locator.clone()),
+            error_code: "TEST_FAILURE".to_string(),
+            message: em,
+            stack: sanitized_stack.clone(),
+            expected: None,
+            actual: None,
+            near_matches: Vec::new(),
+        }),
+        (None, None) => console.iter().rev().find(|c| c.is_page_error).map(|c| {
+            FlightFailureSummary {
+                call_id: None,
+                api_name: actions.last().map(|a| a.api_name.clone()),
+                locator: None,
+                error_code: "UNCAUGHT_PAGE_ERROR".to_string(),
+                message: c.text.clone(),
+                stack: sanitized_stack.clone(),
+                expected: None,
+                actual: None,
+                near_matches: Vec::new(),
+            }
+        }),
+    };
 
     let trace_path_str = actual_trace_path.to_string_lossy().to_string();
     let safe_screenshot = screenshot_path.map(redact_flight_secrets);
@@ -3573,6 +3589,10 @@ mod tests {
 
         // Materialize Attempt-0 bundle (`trace.zip` + `failure-capsule.json`)
         let out_dir = root.join("test-results").join("attempt0-login-fail");
+        let oversized_title = format!(
+            "login Attempt-0 failure with Bearer {raw_bearer} {}",
+            "x".repeat(700)
+        );
         let exported = materialize_flight_record(
             &paths,
             &handle,
@@ -3581,7 +3601,9 @@ mod tests {
             None,
             &ExportFlightRecordOpts {
                 output_dir: Some(out_dir.to_string_lossy().to_string()),
-                title: Some("login Attempt-0 failure".to_string()),
+                title: Some(oversized_title),
+                failure_message: Some(format!("Teardown boom: {raw_stripe}")),
+                failure_stack: Some(format!("Error: {raw_jwt}\n    at fixture (/app/auth.ts:12:5)")),
                 attempt: 0,
                 ..Default::default()
             },
@@ -3639,6 +3661,11 @@ mod tests {
                 "secret '{secret}' leaked into exported trace/capsule:\n{combined_disk}"
             );
         }
+        let capsule_val: serde_json::Value = serde_json::from_str(&capsule_json).unwrap();
+        assert!(
+            capsule_val["title"].as_str().unwrap_or("").len() <= 520,
+            "capsule title must be bounded to ~512 bytes"
+        );
 
         // Verify `retention::collect` cleanly reclaims both artifacts when expired
         cfg.retention.entry(Kind::Results).or_default().max_age_days = Some(0);

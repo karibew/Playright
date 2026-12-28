@@ -53,27 +53,28 @@ test.describe('auth', () => {
     assert_eq!(out.status.code(), Some(1), "{}", RunnerEnv::text(&out));
 
     // Per-test lines use Playwright's `list` symbols and relative file:line › suite › title.
+    // Unnamed default project omits `[project]` prefix to match Playwright (`projectName === ""`).
     assert!(
-        stdout.contains("✓  1 [chromium] › e2e/suite.spec.ts:4 › auth › passes cleanly ("),
+        stdout.contains("✓  1 e2e/suite.spec.ts:4 › auth › passes cleanly ("),
         "missing pass line:\n{stdout}"
     );
     assert!(
-        stdout.contains("✓  2 [chromium] › e2e/suite.spec.ts:8 › auth › flaky once (retry #1) ("),
+        stdout.contains("✓  2 e2e/suite.spec.ts:8 › auth › flaky once (retry #1) ("),
         "missing flaky line:\n{stdout}"
     );
     assert!(
-        stdout.contains("-  3 [chromium] › e2e/suite.spec.ts:12 › auth › skipped case"),
+        stdout.contains("-  3 e2e/suite.spec.ts:12 › auth › skipped case"),
         "missing skip line:\n{stdout}"
     );
     assert!(
-        stdout.contains("✘  4 [chromium] › e2e/suite.spec.ts:16 › auth › always fails ("),
+        stdout.contains("✘  4 e2e/suite.spec.ts:16 › auth › always fails ("),
         "missing fail line:\n{stdout}"
     );
     // Must NOT fall back to the `terminal` reporter's `PASS  ` / `FAIL  ` lines.
     assert!(!stdout.contains("  PASS  "), "list reporter must not print terminal report:\n{stdout}");
 
     // Failure details & summary counts at the end.
-    assert!(stdout.contains("  1) [chromium] › e2e/suite.spec.ts:16 › auth › always fails"), "{stdout}");
+    assert!(stdout.contains("  1) e2e/suite.spec.ts:16 › auth › always fails"), "{stdout}");
     assert!(stdout.contains("  1 failed"), "{stdout}");
     assert!(stdout.contains("  1 flaky"), "{stdout}");
     assert!(stdout.contains("  1 skipped"), "{stdout}");
@@ -89,10 +90,11 @@ test.describe('auth', () => {
     let stdout = String::from_utf8_lossy(&out.stdout);
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(!stdout.contains("✓  1 "), "list lines must not corrupt JSON stdout:\n{stdout}");
-    assert!(stderr.contains("✓  1 [chromium] › e2e/suite.spec.ts:4 › auth › passes cleanly"), "{stderr}");
-    let start = stdout.find("{\n  \"stats\"").expect("JSON report on stdout");
+    assert!(stderr.contains("✓  1 e2e/suite.spec.ts:4 › auth › passes cleanly"), "{stderr}");
+    let start = stdout.find("{\n  \"config\"").expect("Playwright JSON report on stdout");
     let report: Value = serde_json::from_str(&stdout[start..]).expect("valid JSON report");
-    assert_eq!(report["stats"]["failed"], 1);
+    assert_eq!(report["stats"]["unexpected"], 1);
+    assert!(report["suites"].is_array(), "expected Playwright suites array: {report}");
 }
 
 /// Issue #68: verify `list` truly streams lines as each test completes rather than buffering until
@@ -223,7 +225,7 @@ test('broken: case', async () => {
     let out = run("full.config.ts");
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert_eq!(out.status.code(), Some(1), "{}", RunnerEnv::text(&out));
-    assert!(stdout.contains("✓  1 [chromium] › e2e/mixed.spec.ts:3 › slow: pass, ok"), "{}", RunnerEnv::text(&out));
+    assert!(stdout.contains("✓  1 e2e/mixed.spec.ts:3 › slow: pass, ok"), "{}", RunnerEnv::text(&out));
     assert!(!stdout.contains("  PASS  "), "should use list reporter without duplicating terminal:\n{stdout}");
 
     let errors: Vec<&str> = stdout.lines().filter(|l| l.starts_with("::error ")).collect();
@@ -233,7 +235,7 @@ test('broken: case', async () => {
     assert_eq!(errors.len(), 1, "expected 1 ::error:\n{stdout}");
     assert!(
         errors[0].contains("file=e2e/mixed.spec.ts,line=13,")
-            && errors[0].contains("title=[chromium] › e2e/mixed.spec.ts%3A12 › broken%3A case::"),
+            && errors[0].contains("title=e2e/mixed.spec.ts%3A12 › broken%3A case::"),
         "unexpected ::error: {}",
         errors[0]
     );
@@ -241,7 +243,7 @@ test('broken: case', async () => {
     assert_eq!(warnings.len(), 1, "expected 1 ::warning for flaky test:\n{stdout}");
     assert!(
         warnings[0].starts_with(
-            "::warning file=e2e/mixed.spec.ts,line=8,title=[chromium] › e2e/mixed.spec.ts%3A8 › flaky%3A case::Flaky test: passed on retry #1 ("
+            "::warning file=e2e/mixed.spec.ts,line=8,title=e2e/mixed.spec.ts%3A8 › flaky%3A case::Flaky test: passed on retry #1 ("
         ),
         "unexpected ::warning: {}",
         warnings[0]
@@ -250,7 +252,7 @@ test('broken: case', async () => {
     assert_eq!(notices.len(), 1, "expected 1 ::notice for slow test:\n{stdout}");
     assert!(
         notices[0].starts_with(
-            "::notice file=e2e/mixed.spec.ts,line=3,title=[chromium] › e2e/mixed.spec.ts%3A3 › slow%3A pass%2C ok::Slow test took "
+            "::notice file=e2e/mixed.spec.ts,line=3,title=e2e/mixed.spec.ts%3A3 › slow%3A pass%2C ok::Slow test took "
         ) && notices[0].contains("(threshold 1.5s)"),
         "unexpected ::notice: {}",
         notices[0]
@@ -272,7 +274,7 @@ test('broken: case', async () => {
     assert_eq!(stderr.lines().filter(|l| l.starts_with("::error ")).count(), 1, "{stderr}");
     assert_eq!(stderr.lines().filter(|l| l.starts_with("::warning ")).count(), 1, "{stderr}");
     assert_eq!(stderr.lines().filter(|l| l.starts_with("::notice ")).count(), 1, "{stderr}");
-    let start = stdout.find("{\n  \"stats\"").expect("JSON report on stdout");
+    let start = stdout.find("{\n  \"config\"").expect("Playwright JSON report on stdout");
     let report: Value = serde_json::from_str(&stdout[start..]).expect("valid JSON report");
-    assert_eq!(report["stats"]["failed"], 1);
+    assert_eq!(report["stats"]["unexpected"], 1);
 }

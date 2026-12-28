@@ -56,45 +56,6 @@ function extractInterfaceMembers(dtsSource, interfaceName) {
   return members;
 }
 
-// Explicit allowlist of Playwright members intentionally not yet implemented in PlayRight.
-// Keeping this list explicit ensures new regressions fail CI and lets us shrink it deliberately.
-const KNOWN_UNIMPLEMENTED = {
-  Page: new Set([
-    'accessibility',
-    'pause',
-    'dragAndDrop', // present, kept out if found
-    'routeWebSocket', // present
-    'setChecked',
-    'tap',
-    'unrouteAll', // present
-    'waitForClose',
-    'waitForConsoleMessage',
-    'waitForFileChooser',
-    'waitForPopup',
-    'waitForWebSocket',
-    'waitForWorker',
-    'screenshot',
-  ]),
-  Request: new Set([]),
-  Response: new Set([]),
-  Browser: new Set([
-    'bind',
-    'browserType',
-    'unbind',
-  ]),
-  BrowserContext: new Set([
-    'isClosed',
-    'newPage',
-    'setDefaultNavigationTimeout',
-    'setDefaultTimeout',
-  ]),
-  TestInfo: new Set([
-    '_test',
-    'retry',
-    'testId',
-  ]),
-};
-
 // Required high-value members from Klarteq parity batch 1 (P0/P1/P2) that MUST always exist in dist/index.d.ts.
 const REQUIRED_PARITY_MEMBERS = {
   TestInfo: [
@@ -252,6 +213,4 @@ test('Public API parity surface vs installed Playwright types (coverage report &
       `${iface} parity regressed (${coveragePct}% coverage; ${missing.length} > budget ${maxMissingBudget[iface]}): missing [${missing.join(', ')}]`
     );
   }
-  // Suppress unused warning on allowlist reference
-  assert.ok(KNOWN_UNIMPLEMENTED);
 });

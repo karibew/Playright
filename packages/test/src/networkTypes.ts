@@ -132,6 +132,12 @@ function parseSecurityDetails(raw: unknown): ResponseSecurityDetails | null {
 export interface ManagedRequest extends Request {
   /** Internal mutators used by PageImpl to preserve strict `===` identity across network lifecycle events. */
   _updateFromEvent(kind: Record<string, unknown>): void;
+  _applyRouteOverrides(overrides: {
+    url?: string;
+    method?: string;
+    headers?: Record<string, string>;
+    postData?: string | Uint8Array;
+  }): void;
   _setResponse(resp: Response): void;
   _setFailure(err: { errorText: string }): void;
   _setRedirectedFrom(prev: ManagedRequest | null): void;
@@ -166,6 +172,10 @@ export function makeRequest(parts: {
   let sizesVal: RequestSizes | null = parts.sizes ? { ...parts.sizes } : null;
   let latestHeaders: Record<string, string> | null = null;
   let latestPostData: string | null | undefined = undefined;
+  let overrideUrl: string | undefined = undefined;
+  let overrideMethod: string | undefined = undefined;
+  let overrideHeaders: Record<string, string> | undefined = undefined;
+  let overridePostData: string | null | undefined = undefined;
   let responseResolver = parts.response ?? (async () => cachedResponse);
   let resolveFinished!: (val: null | Error) => void;
   let isFinished = false;
@@ -173,12 +183,19 @@ export function makeRequest(parts: {
     resolveFinished = resolve;
   });
 
-  const getHeaders = () => latestHeaders ?? parts.headers();
-  const getPostData = () => (latestPostData !== undefined ? latestPostData : parts.postData());
+  const getUrl = () => overrideUrl ?? parts.url();
+  const getMethod = () => overrideMethod ?? parts.method();
+  const getHeaders = () => overrideHeaders ?? latestHeaders ?? parts.headers();
+  const getPostData = () =>
+    overridePostData !== undefined
+      ? overridePostData
+      : latestPostData !== undefined
+        ? latestPostData
+        : parts.postData();
 
   const req: ManagedRequest = {
-    url: parts.url,
-    method: parts.method,
+    url: getUrl,
+    method: getMethod,
     headers: getHeaders,
     ...headerHelpers(getHeaders),
     postData: getPostData,
@@ -219,6 +236,22 @@ export function makeRequest(parts: {
       if (typeof kind.post_data === 'string') latestPostData = kind.post_data;
       if (kind.timing) timingVal = parseTiming(kind.timing);
       if (kind.sizes) sizesVal = parseSizes(kind.sizes, getHeaders(), getPostData());
+    },
+    _applyRouteOverrides(o: {
+      url?: string;
+      method?: string;
+      headers?: Record<string, string>;
+      postData?: string | Uint8Array;
+    }) {
+      if (o.url !== undefined) overrideUrl = o.url;
+      if (o.method !== undefined) overrideMethod = o.method;
+      if (o.headers !== undefined) overrideHeaders = { ...o.headers };
+      if (o.postData !== undefined) {
+        overridePostData =
+          typeof o.postData === 'string'
+            ? o.postData
+            : Buffer.from(o.postData).toString('utf8');
+      }
     },
     _setResponse(resp: Response) {
       cachedResponse = resp;
@@ -335,34 +368,39 @@ export function buildDocumentResponse(
   reported: number | undefined,
   readContent: () => Promise<string>,
   readInnerText: () => Promise<string>,
-  resolveFrame?: () => Frame
+  resolveFrame?: () => Frame,
+  existingRequest?: ManagedRequest
 ): Response | null {
   // An HTTP document always has a response, also when the engine could not read its status
   // in time: report 200 then, as before, rather than hand back `null`.
   if (typeof reported !== 'number' && !/^https?:/i.test(url)) return null;
   const status = typeof reported === 'number' ? reported : 200;
-  const request = makeRequest({
-    url: () => url,
-    method: () => 'GET',
-    headers: () => ({}),
-    postData: () => null,
-    resourceType: () => 'document',
-    resolveFrame,
-  });
+  const request =
+    existingRequest ??
+    makeRequest({
+      url: () => url,
+      method: () => 'GET',
+      headers: () => ({}),
+      postData: () => null,
+      resourceType: () => 'document',
+      resolveFrame,
+    });
+  const trackedResp = existingRequest?.existingResponse() ?? null;
+  const getHeaders = () => trackedResp?.headers() ?? {};
   const docResponse: Response = {
     url: () => url,
     status: () => status,
-    statusText: () => '',
+    statusText: () => trackedResp?.statusText() ?? '',
     ok: () => status >= 200 && status < 300,
-    headers: () => ({}),
-    ...headerHelpers(() => ({})),
+    headers: getHeaders,
+    ...headerHelpers(getHeaders),
     request: () => request,
     frame: () => request.frame(),
-    finished: async () => null,
-    securityDetails: async () => null,
-    serverAddr: async () => null,
-    fromServiceWorker: () => false,
-    httpVersion: async () => 'HTTP/1.1',
+    finished: async () => (trackedResp ? trackedResp.finished() : null),
+    securityDetails: async () => (trackedResp ? trackedResp.securityDetails() : null),
+    serverAddr: async () => (trackedResp ? trackedResp.serverAddr() : null),
+    fromServiceWorker: () => trackedResp?.fromServiceWorker() ?? false,
+    httpVersion: async () => (trackedResp ? trackedResp.httpVersion() : 'HTTP/1.1'),
     body: async () => Buffer.from(await readContent(), 'utf8'),
     text: readContent,
     // A JSON document is shown by the browser inside its own markup: parse what it shows.
@@ -375,8 +413,10 @@ export function buildDocumentResponse(
       }
     },
   };
-  request._setResponse(docResponse);
-  request._markFinished(null);
+  if (!trackedResp) {
+    request._setResponse(docResponse);
+    request._markFinished(null);
+  }
   return docResponse;
 }
 
@@ -467,12 +507,12 @@ export function dispatchRouteIntercept(
       method: () => overrides.method ?? payload.method,
       headers: () => overrides.headers ?? payload.headers ?? {},
       postData: postDataText,
-      resourceType: () => payload.resource_type,
+      resourceType: () => (payload.resource_type || 'other').toLowerCase(),
       resolveFrame: ctx.resolveFrame
         ? () => ctx.resolveFrame!(payload.frame_id, payload.frame_url)
         : undefined,
     });
-  const reqObj: Request = ctx.resolveRequest
+  const reqObj: ManagedRequest = ctx.resolveRequest
     ? ctx.resolveRequest(payload, makeFallbackReq)
     : makeFallbackReq();
 
@@ -529,6 +569,7 @@ export function dispatchRouteIntercept(
     fallback: async (opts) => {
       if (resolved || stepDone) throw new Error('Route is already handled!');
       overrides = { ...overrides, ...(opts ?? {}) };
+      reqObj._applyRouteOverrides(overrides);
       markHandled(false);
     },
     fulfill: async (opts?: RouteFulfillOptions) => {
