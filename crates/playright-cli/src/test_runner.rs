@@ -2121,10 +2121,7 @@ fn should_run_startup_retention_collect(paths: &RuntimePaths, cfg: &PlayRightCon
             return true;
         }
     }
-    if has_dead_pid_scratch(paths) || run_lock_held(paths) {
-        return true;
-    }
-    false
+    has_dead_pid_scratch(paths) || run_lock_held(paths)
 }
 
 fn touch_startup_retention_stamp(paths: &RuntimePaths) {

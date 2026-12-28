@@ -493,12 +493,20 @@ pub struct WebKitContext {
     disposed: AtomicBool,
 }
 
+fn saturating_dec(counter: &AtomicUsize) {
+    let mut cur = counter.load(Ordering::Acquire);
+    while cur > 0 {
+        match counter.compare_exchange_weak(cur, cur - 1, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => break,
+            Err(next) => cur = next,
+        }
+    }
+}
+
 impl Drop for WebKitContext {
     fn drop(&mut self) {
         if self.is_root && !self.disposed.swap(true, Ordering::AcqRel) {
-            let _ = self
-                .live_contexts
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| Some(n.saturating_sub(1)));
+            saturating_dec(&self.live_contexts);
         }
     }
 }
@@ -825,9 +833,7 @@ impl EngineContext for WebKitContext {
             return Ok(());
         }
         if self.is_root {
-            let _ = self
-                .live_contexts
-                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| Some(n.saturating_sub(1)));
+            saturating_dec(&self.live_contexts);
             self.proxy.shutdown().await;
         } else {
             self.proxy.unregister_page(&self.page_id).await;
