@@ -349,7 +349,8 @@ const builtinNames = {
   viewport: true, deviceScaleFactor: true, locale: true, timezoneId: true, colorScheme: true,
   reducedMotion: true, forcedColors: true, contrast: true,
   offline: true, geolocation: true, userAgent: true, isMobile: true, hasTouch: true,
-  httpCredentials: true, javaScriptEnabled: true, recordHar: true,
+  httpCredentials: true, javaScriptEnabled: true, permissions: true, acceptDownloads: true,
+  proxy: true, recordHar: true,
 } satisfies Record<keyof BuiltinFixtures, true>;
 // A valid Playwright option is not a misspelled custom fixture, even when
 // a particular engine does not implement its behavior.

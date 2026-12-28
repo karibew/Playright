@@ -121,6 +121,8 @@ impl WebKitEngine {
             && opts.http_credentials.is_none()
             && !opts.ignore_https_errors
             && opts.javascript_enabled
+            && opts.accept_downloads
+            && opts.proxy.is_none()
             && opts.user_agent.is_none()
             && !opts.is_mobile
             && !opts.has_touch
@@ -141,6 +143,7 @@ impl WebKitEngine {
                     "extra_headers": {},
                     "ignore_https_errors": false,
                     "javascript_enabled": true,
+                    "accept_downloads": true,
                     "proxy_port": proxy.port(),
                     "proxy_username": proxy.username(),
                     "proxy_password": proxy.password(),
@@ -319,6 +322,9 @@ impl BrowserEngine for WebKitEngine {
         opts: ContextOptions,
     ) -> Result<Box<dyn EngineContext>, EngineError> {
         let mut unsupported: Vec<&'static str> = Vec::new();
+        if opts.proxy.is_some() {
+            unsupported.push("proxy");
+        }
         if opts.user_agent.is_some() {
             unsupported.push("userAgent");
         }
@@ -401,6 +407,7 @@ impl BrowserEngine for WebKitEngine {
                     "extra_headers": opts.extra_headers,
                     "ignore_https_errors": opts.ignore_https_errors,
                     "javascript_enabled": opts.javascript_enabled,
+                    "accept_downloads": opts.accept_downloads,
                     "proxy_port": proxy.port(),
                     "proxy_username": proxy.username(),
                     "proxy_password": proxy.password(),
@@ -698,6 +705,25 @@ impl EngineContext for WebKitContext {
         Err(EngineError::coded(
             ErrorCode::UnsupportedByEngine,
             "context.setGeolocation() is not supported by the WebKit engine; run this test on Chromium"
+                .to_string(),
+            false,
+        ))
+    }
+
+    async fn set_http_credentials(
+        &self,
+        http_credentials: Option<playright_protocol::HttpCredentialsSpec>,
+    ) -> Result<(), EngineError> {
+        if self.proxy.is_active() {
+            self.proxy.set_http_credentials(http_credentials).await;
+            return Ok(());
+        }
+        if http_credentials.is_none() {
+            return Ok(());
+        }
+        Err(EngineError::coded(
+            ErrorCode::UnsupportedByEngine,
+            "context.setHTTPCredentials() requires macOS 14+ on the WebKit engine; run this test on Chromium"
                 .to_string(),
             false,
         ))

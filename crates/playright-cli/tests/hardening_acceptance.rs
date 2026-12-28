@@ -483,10 +483,10 @@ async fn h3_lease_reaping_and_engine_crash_recovery() {
             &mut stream,
             1,
             "default",
-            Command::LeaseTestContext(LeaseContextOpts {
+            Command::LeaseTestContext(Box::new(LeaseContextOpts {
                 engine: Some(EngineKind::Chromium),
                 ..Default::default()
-            }),
+            })),
         )
         .await;
         assert_eq!(resp.status, ResponseStatus::Ok, "{resp:?}");
@@ -610,10 +610,10 @@ async fn h4_shadow_dom_scoped_combinators_and_autowait() {
             &mut stream,
             next_id,
             "default",
-            Command::LeaseTestContext(LeaseContextOpts {
+            Command::LeaseTestContext(Box::new(LeaseContextOpts {
                 engine: Some(engine),
                 ..Default::default()
-            }),
+            })),
         )
         .await;
         next_id += 1;
@@ -1240,10 +1240,10 @@ async fn h7_leased_test_sessions_are_unguessable_and_isolated() {
         &mut owner_stream,
         1,
         "default",
-        Command::LeaseTestContext(LeaseContextOpts {
+        Command::LeaseTestContext(Box::new(LeaseContextOpts {
             engine: Some(EngineKind::Chromium),
             ..Default::default()
-        }),
+        })),
     )
     .await;
     assert_eq!(lease_resp.status, ResponseStatus::Ok, "{lease_resp:?}");

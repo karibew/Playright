@@ -204,7 +204,8 @@ pub struct ChromiumPage {
     pub(super) raw_sessions: Mutex<HashMap<String, Arc<RawCdpSession>>>,
     pub(super) is_mobile: bool,
     pub(super) user_agent: Option<String>,
-    pub(super) http_credentials: Option<HttpCredentialsSpec>,
+    pub(super) http_credentials: Arc<Mutex<Option<HttpCredentialsSpec>>>,
+    pub(super) proxy_credentials: Option<Arc<(String, String)>>,
     pub(super) javascript_enabled: bool,
     pub(super) screencast_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// Tracked CDP remote object handles (`objectId` -> owning session/frame), bounded to `MAX_TRACKED_HANDLES`.
@@ -3184,14 +3185,15 @@ impl EnginePage for ChromiumPage {
     }
 
     async fn set_fetch_patterns(&self, patterns: Vec<String>) -> Result<(), EngineError> {
+        let cur_creds = self.http_credentials.lock().await.clone();
+        let has_proxy_auth = self.proxy_credentials.is_some();
         if patterns.is_empty() {
-            let fallback_fetch = self
-                .http_credentials
-                .as_ref()
-                .map(fetch_enable_params_for_auth);
+            let fallback_fetch =
+                compute_fetch_enable_params(&[], cur_creds.as_ref(), has_proxy_auth);
             let (drained, oopif_sids) = {
                 let mut guard = self.telemetry.lock().await;
                 guard.has_user_routes = false;
+                guard.user_route_patterns.clear();
                 guard.active_fetch_params = fallback_fetch.clone();
                 let items: Vec<InterceptedRequestPayload> =
                     guard.intercept_queue.drain(..).collect();
@@ -3252,30 +3254,13 @@ impl EnginePage for ChromiumPage {
             }
             return Ok(());
         }
-        let mut merged_patterns = patterns;
-        if let Some(auth_pattern) = self
-            .http_credentials
-            .as_ref()
-            .and_then(auth_origin_url_pattern)
-        {
-            if !merged_patterns.iter().any(|p| p == &auth_pattern) {
-                merged_patterns.push(auth_pattern);
-            }
-        }
-        let mut cdp_patterns: Vec<Value> = merged_patterns
-            .into_iter()
-            .map(|p| json!({ "urlPattern": p, "requestStage": "Request" }))
-            .collect();
-        if cdp_patterns.is_empty() && self.http_credentials.is_some() {
-            cdp_patterns.push(json!({ "urlPattern": "*", "requestStage": "Request" }));
-        }
-        let enable_params = json!({
-            "patterns": cdp_patterns,
-            "handleAuthRequests": self.http_credentials.is_some(),
-        });
+        let enable_params =
+            compute_fetch_enable_params(&patterns, cur_creds.as_ref(), has_proxy_auth)
+                .expect("non-empty patterns always produces Fetch.enable params");
         let oopif_sids: Vec<String> = {
             let mut guard = self.telemetry.lock().await;
             guard.has_user_routes = true;
+            guard.user_route_patterns = patterns;
             guard.active_fetch_params = Some(enable_params.clone());
             guard.oopif_sessions.keys().cloned().collect()
         };
@@ -3381,7 +3366,8 @@ impl EnginePage for ChromiumPage {
                 post_data_base64,
             } => {
                 let mut params = json!({ "requestId": intercept_id });
-                let target_origin_matches = match (url.as_deref(), self.http_credentials.as_ref()) {
+                let cur_creds = self.http_credentials.lock().await.clone();
+                let target_origin_matches = match (url.as_deref(), cur_creds.as_ref()) {
                     (Some(rewritten), Some(creds)) => creds
                         .origin
                         .as_deref()

@@ -12,8 +12,8 @@ use crate::session::{CaptureOutput, CodedAppError, DaemonState};
 use crate::settle::wait_for_smart_settle;
 
 use super::helpers::{
-    attach_http_status, build_cached_capsule, drain_session_telemetry, validate_geolocation,
-    validate_http_credentials,
+    attach_http_status, build_cached_capsule, drain_session_telemetry, is_known_permission,
+    validate_geolocation, validate_http_credentials,
 };
 use super::DispatchResult;
 
@@ -67,6 +67,24 @@ pub(super) async fn handle_lease_test_context(
             return (Err(e), None);
         }
     }
+    if let Some(bad) = opts.permissions.iter().find(|p| !is_known_permission(p)) {
+        return (
+            Err(CodedAppError::simple(
+                ErrorCode::InvalidRequest,
+                format!("Unknown permission: {bad}"),
+                false,
+            )),
+            None,
+        );
+    }
+    if let Some(ref proxy) = opts.proxy {
+        if let Err(msg) = playright_protocol::validate_proxy_spec(proxy) {
+            return (
+                Err(CodedAppError::simple(ErrorCode::InvalidRequest, msg, false)),
+                None,
+            );
+        }
+    }
     let test_sid = match state.allocate_lease_session_id().await {
         Ok(id) => id,
         Err(e) => return (Err(e), None),
@@ -88,6 +106,8 @@ pub(super) async fn handle_lease_test_context(
     entry.user_agent = opts.user_agent.clone();
     entry.http_credentials = opts.http_credentials.clone();
     entry.javascript_enabled = opts.javascript_enabled;
+    entry.accept_downloads = opts.accept_downloads;
+    entry.proxy = opts.proxy.clone();
     entry.record_video = opts.record_video.clone();
     entry.sync_meta();
     let effective_viewport = match (opts.viewport.as_ref(), opts.device_scale_factor) {
@@ -132,6 +152,12 @@ pub(super) async fn handle_lease_test_context(
         if let Some(geo) = opts.geolocation {
             live.context
                 .set_geolocation(Some(geo))
+                .await
+                .map_err(CodedAppError::from_engine)?;
+        }
+        if !opts.permissions.is_empty() {
+            live.context
+                .grant_permissions(&opts.permissions, None)
                 .await
                 .map_err(CodedAppError::from_engine)?;
         }

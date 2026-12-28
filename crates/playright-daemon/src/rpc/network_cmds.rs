@@ -7,7 +7,7 @@ use crate::session::{CodedAppError, DaemonState};
 
 use super::helpers::{
     cdp_session_page, cookie_matches_urls, cookie_to_pw_json, is_known_permission,
-    normalize_origin, parse_cookie_inputs, validate_geolocation,
+    normalize_origin, parse_cookie_inputs, validate_geolocation, validate_http_credentials,
 };
 use super::DispatchResult;
 
@@ -971,6 +971,29 @@ pub(super) async fn dispatch(
                 .map_err(CodedAppError::from_engine)?;
             Ok(ResponsePayload::Ack {
                 message: "geolocation updated".to_string(),
+            })
+        }
+        .await;
+        (res, None)
+    }
+    Command::ContextSetHttpCredentials {
+        mut http_credentials,
+    } => {
+        let arc = state.get_or_create_session(&session_id).await;
+        let mut entry = arc.lock().await;
+        let res = async {
+            if let Some(ref mut creds) = http_credentials {
+                validate_http_credentials(creds)?;
+            }
+            let _ = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
+            let live = entry.live.as_ref().unwrap();
+            live.context
+                .set_http_credentials(http_credentials.clone())
+                .await
+                .map_err(CodedAppError::from_engine)?;
+            entry.http_credentials = http_credentials;
+            Ok(ResponsePayload::Ack {
+                message: "http credentials updated".to_string(),
             })
         }
         .await;

@@ -313,6 +313,8 @@ pub struct SessionEntry {
     pub user_agent: Option<String>,
     pub http_credentials: Option<playright_protocol::HttpCredentialsSpec>,
     pub javascript_enabled: bool,
+    pub accept_downloads: bool,
+    pub proxy: Option<playright_protocol::ProxySpec>,
     pub record_video: Option<playright_protocol::RecordVideoSpec>,
     pub video_recorder: Option<crate::video::VideoRecorder>,
     pub engine_kind: EngineKind,
@@ -447,6 +449,8 @@ impl SessionEntry {
             user_agent: None,
             http_credentials: None,
             javascript_enabled: true,
+            accept_downloads: true,
+            proxy: None,
             record_video: None,
             video_recorder: None,
             engine_kind: EngineKind::Chromium,
@@ -1791,6 +1795,8 @@ impl DaemonState {
                         user_agent: entry.user_agent.clone(),
                         http_credentials: entry.http_credentials.clone(),
                         javascript_enabled: entry.javascript_enabled,
+                        accept_downloads: entry.accept_downloads,
+                        proxy: entry.proxy.clone(),
                     })
                     .await
                 {
@@ -4343,6 +4349,8 @@ async fn capture_engine_for_diff(
             user_agent: None,
             http_credentials: None,
             javascript_enabled: true,
+            accept_downloads: true,
+            proxy: None,
         })
         .await
         .map_err(CodedAppError::from_engine)?;
@@ -5236,6 +5244,8 @@ mod engine_recovery_tests {
                 user_agent: None,
                 http_credentials: None,
                 javascript_enabled: true,
+                accept_downloads: true,
+                proxy: None,
             })
             .await
             .unwrap();

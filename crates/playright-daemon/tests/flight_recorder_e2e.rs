@@ -17,7 +17,7 @@ use playright_daemon::rpc::handle_connection;
 use playright_daemon::session::{DaemonState, sweeper_loop};
 use playright_protocol::framing::{WireFormat, read_frame, send_handshake, write_frame};
 use playright_protocol::{
-    Command, EngineKind, ExportFlightRecordOpts, FillOpts, LeaseContextOpts, LocatorActionKind,
+    Command, EngineKind, ExportFlightRecordOpts, FillOpts, LocatorActionKind,
     LocatorAssertionKind, LocatorChain, LocatorStep, MouseButton, NetworkDetail, OpenOpts,
     ResponsePayload, ResponseStatus, RpcRequest, RpcResponse, StringMatcher, TabLifecycleState,
     TelemetryEventKind, PROTOCOL_VERSION,
@@ -251,7 +251,7 @@ async fn attempt0_failure_materializes_show_trace_zip_and_capsule_while_passing_
         fmt,
         1,
         "default",
-        Command::LeaseTestContext(LeaseContextOpts::default()),
+        Command::LeaseTestContext(Box::default()),
     )
     .await;
     assert_eq!(lease_pass.status, ResponseStatus::Ok, "{lease_pass:?}");
@@ -317,7 +317,7 @@ async fn attempt0_failure_materializes_show_trace_zip_and_capsule_while_passing_
         fmt,
         10,
         "default",
-        Command::LeaseTestContext(LeaseContextOpts::default()),
+        Command::LeaseTestContext(Box::default()),
     )
     .await;
     let fail_sid = match lease_fail.data {

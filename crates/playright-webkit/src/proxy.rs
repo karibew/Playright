@@ -398,6 +398,11 @@ impl ContextProxy {
         st.extra_headers = Arc::new(headers);
     }
 
+    pub async fn set_http_credentials(&self, creds: Option<HttpCredentialsSpec>) {
+        let mut st = self.state.lock().await;
+        st.http_credentials = creds.map(Arc::new);
+    }
+
     /// Registers a one-shot navigation `Referer` override for `url` so `http://` navigations
     /// through `ContextProxy` carry the requested `Referer` even when `WKWebView` strips or
     /// omits it (e.g. `https://` -> `http://` downgrade or child-frame `window.location.href`).

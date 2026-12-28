@@ -223,6 +223,8 @@ mod macos {
                 user_agent: None,
                 http_credentials: opts.http_credentials,
                 javascript_enabled: opts.javascript_enabled,
+                accept_downloads: opts.accept_downloads,
+                proxy: opts.proxy,
             };
 
             let inner = self.webkit.claim_context(webkit_opts).await?;
@@ -342,6 +344,7 @@ mod macos {
                 fn clear_permissions(&self) -> Result<(), EngineError>;
                 fn set_offline(&self, offline: bool) -> Result<(), EngineError>;
                 fn set_geolocation(&self, geolocation: Option<GeolocationSpec>) -> Result<(), EngineError>;
+                fn set_http_credentials(&self, http_credentials: Option<playright_protocol::HttpCredentialsSpec>) -> Result<(), EngineError>;
                 fn dispose(&self) -> Result<(), EngineError>;
             }
         }

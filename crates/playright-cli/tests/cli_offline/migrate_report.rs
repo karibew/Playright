@@ -334,7 +334,7 @@ import { chromium } from 'playwright';
 
 test('uses unsupported apis and options', async ({ page, browser }) => {
   const b = await chromium.launch({ headless: true });
-  const ctx = await browser.newContext({ permissions: ['clipboard-read'] });
+  const ctx = await browser.newContext({ permissions: ['clipboard-read'], acceptDownloads: false, proxy: { server: 'http://127.0.0.1:8080' }, bypassCSP: true });
   await page.goto('http://127.0.0.1:3000', {
     waitUntil: 'load',
     referer: 'https://referrer.example',
@@ -407,11 +407,14 @@ test('uses unsupported apis and options', async ({ page, browser }) => {
                     })
         })
     };
-    assert!(has_opt("permissions", 6), "missing permissions option finding: {findings:?}");
+    assert!(has_opt("bypassCSP", 6), "missing bypassCSP option finding: {findings:?}");
     assert!(has_opt("unknownNavOpt", 10), "missing unknownNavOpt option finding: {findings:?}");
     assert!(has_opt("unknownFillOpt", 12), "missing unknownFillOpt option finding: {findings:?}");
     assert!(has_opt("_diffColor", 16), "missing _diffColor option finding: {findings:?}");
-    // Options newly implemented in Track 3A-2 must NOT be flagged as unsupported:
+    // Options newly implemented in Track 3A-2 & Track 3A-3 must NOT be flagged as unsupported:
+    assert!(!has_opt("permissions", 6), "permissions should now be supported: {findings:?}");
+    assert!(!has_opt("acceptDownloads", 6), "acceptDownloads should now be supported: {findings:?}");
+    assert!(!has_opt("proxy", 6), "proxy should now be supported: {findings:?}");
     assert!(!has_opt("referer", 9), "referer should now be supported: {findings:?}");
     assert!(!has_opt("force", 12), "fill force should now be supported: {findings:?}");
     assert!(!has_opt("stylePath", 14), "stylePath should now be supported: {findings:?}");

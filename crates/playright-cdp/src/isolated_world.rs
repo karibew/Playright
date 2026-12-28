@@ -1656,6 +1656,8 @@ mod tests {
                 user_agent: None,
                 http_credentials: None,
                 javascript_enabled: true,
+                accept_downloads: true,
+                proxy: None,
             })
             .await
             .expect("claim context");

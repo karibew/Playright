@@ -6,14 +6,14 @@ use serde::{Deserialize, Serialize};
 
 pub use batch::{parse_batch_step, BatchStep};
 pub use locator::{
-    CookieDeleteSpec, CookieInputSpec, ExposedBindingCallPayload, FileChooserPayloadFile, GeolocationSpec,
-    HttpCredentialsSpec, IndexedDbDatabaseSpec, IndexedDbIndexSpec, IndexedDbRecordSpec,
-    IndexedDbStoreSpec, InterceptedDialogPayload, InterceptedFileChooserPayload,
-    InterceptedRequestPayload, LeaseContextOpts, LocatorActionKind, LocatorAssertionKind,
-    LocatorChain, LocatorQueryKind, LocatorStep, OriginStorageEntrySpec, OriginStorageSeedSpec,
-    PageAssertionKind, RecordVideoSpec, RouteResolution, ScreenshotAnimations, ScreenshotCaret,
-    ScreenshotClip, ScreenshotImageType, ScreenshotScale, SelectOptionSpec, StringMatcher,
-    VideoSizeSpec, WorkerTargetInfo,
+    validate_proxy_spec, CookieDeleteSpec, CookieInputSpec, ExposedBindingCallPayload,
+    FileChooserPayloadFile, GeolocationSpec, HttpCredentialsSpec, IndexedDbDatabaseSpec,
+    IndexedDbIndexSpec, IndexedDbRecordSpec, IndexedDbStoreSpec, InterceptedDialogPayload,
+    InterceptedFileChooserPayload, InterceptedRequestPayload, LeaseContextOpts, LocatorActionKind,
+    LocatorAssertionKind, LocatorChain, LocatorQueryKind, LocatorStep, OriginStorageEntrySpec,
+    OriginStorageSeedSpec, PageAssertionKind, ProxySpec, RecordVideoSpec, RouteResolution,
+    ScreenshotAnimations, ScreenshotCaret, ScreenshotClip, ScreenshotImageType, ScreenshotScale,
+    SelectOptionSpec, StringMatcher, VideoSizeSpec, WorkerTargetInfo,
 };
 
 pub const PROTOCOL_VERSION: u16 = 1;
@@ -294,7 +294,7 @@ pub enum Command {
     SetPinned {
         pinned: bool,
     },
-    LeaseTestContext(LeaseContextOpts),
+    LeaseTestContext(Box<LeaseContextOpts>),
     ReleaseTestContext {
         #[serde(default)]
         capture_failure_snap: Option<String>,
@@ -581,6 +581,10 @@ pub enum Command {
     ContextSetGeolocation {
         #[serde(default)]
         geolocation: Option<GeolocationSpec>,
+    },
+    ContextSetHttpCredentials {
+        #[serde(default)]
+        http_credentials: Option<HttpCredentialsSpec>,
     },
     ContextSetExtraHeaders {
         headers: std::collections::BTreeMap<String, String>,
@@ -2225,5 +2229,71 @@ mod frame_origin_tests {
         assert!(validate_referer_header("https://example.com/\nX-Evil: 1").is_err());
         assert!(validate_referer_header("https://example.com/\r").is_err());
         assert!(validate_referer_header("https://example.com/\0bad").is_err());
+    }
+
+    #[test]
+    fn validate_proxy_spec_and_redacts_passwords_in_debug() {
+        for ok in [
+            "http://127.0.0.1:8080",
+            "https://proxy.example.com:8443",
+            "socks5://127.0.0.1:1080",
+            "http://[::1]:3128",
+            "127.0.0.1:8888",
+            "proxy.internal:3128",
+            "[::1]:8080",
+        ] {
+            let spec = ProxySpec {
+                server: ok.to_string(),
+                bypass: Some(".example.com, localhost, <-loopback>".to_string()),
+                username: Some("proxy-user".to_string()),
+                password: Some("SUPER_SECRET_PROXY_PASS".to_string()),
+            };
+            assert!(validate_proxy_spec(&spec).is_ok(), "expected valid: {ok}");
+            let dbg = format!("{spec:?}");
+            assert!(!dbg.contains("SUPER_SECRET_PROXY_PASS"), "password leaked in Debug: {dbg}");
+            assert!(dbg.contains("[REDACTED]"));
+        }
+
+        for bad in [
+            "",
+            "ftp://127.0.0.1:21",
+            "javascript:alert(1)",
+            "http://127.0.0.1:8080\r\nX-Inject: 1",
+            "http://127.0.0.1:8080\n",
+            "http://127.0.0.1:8080\0",
+            "http://127.0.0.1:8080 extra",
+            "http://127.0.0.1:0",
+            "http://127.0.0.1:99999",
+            "http://user:pass@127.0.0.1:8080",
+            "http://127.0.0.1:8080/path",
+            "http://127.0.0.1:8080;http://evil:80",
+            "onlyhost",
+        ] {
+            let spec = ProxySpec {
+                server: bad.to_string(),
+                bypass: None,
+                username: None,
+                password: None,
+            };
+            assert!(validate_proxy_spec(&spec).is_err(), "expected invalid: {bad:?}");
+        }
+
+        let bad_bypass = ProxySpec {
+            server: "http://127.0.0.1:8080".to_string(),
+            bypass: Some("localhost\r\nX-Inject: 1".to_string()),
+            username: None,
+            password: None,
+        };
+        assert!(validate_proxy_spec(&bad_bypass).is_err());
+
+        let creds = HttpCredentialsSpec {
+            username: "alice".to_string(),
+            password: "TOP_SECRET_HTTP_PASS".to_string(),
+            origin: Some("http://example.com".to_string()),
+            send: Some("always".to_string()),
+        };
+        let creds_dbg = format!("{creds:?}");
+        assert!(!creds_dbg.contains("TOP_SECRET_HTTP_PASS"));
+        assert!(creds_dbg.contains("[REDACTED]"));
     }
 }

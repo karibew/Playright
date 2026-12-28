@@ -35,6 +35,7 @@ import type {
   EngineName,
   ExposeBindingOptions,
   Geolocation,
+  HttpCredentials,
   Page,
   RecordHarOptions,
   Request,
@@ -1016,6 +1017,16 @@ export class BrowserContextImpl implements BrowserContext {
               ...(geolocation.accuracy !== undefined ? { accuracy: geolocation.accuracy } : {}),
             },
     });
+  }
+
+  async setHTTPCredentials(httpCredentials: HttpCredentials | null): Promise<void> {
+    await this.primaryPage.client.send(
+      this.primaryPage.sessionId,
+      'context_set_http_credentials',
+      {
+        http_credentials: httpCredentials === null ? null : httpCredentials,
+      }
+    );
   }
 
   async setExtraHTTPHeaders(headers: Record<string, string>): Promise<void> {

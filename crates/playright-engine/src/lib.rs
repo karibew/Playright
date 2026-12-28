@@ -26,7 +26,7 @@ pub fn next_url_seq() -> u64 {
 use playright_protocol::{
     EngineKind, ErrorCode, GeolocationSpec, HandleArg, HandlePropertyEntry, HttpCredentialsSpec,
     InterceptedRequestPayload, LocatorAssertionKind, LocatorChain, LocatorQueryKind, MouseButton,
-    PageAssertionKind, RemoteHandleDescriptor, RouteResolution, SelectOptionSpec,
+    PageAssertionKind, ProxySpec, RemoteHandleDescriptor, RouteResolution, SelectOptionSpec,
     TelemetryEventKind, ViewportConfig,
 };
 use serde::{Deserialize, Serialize};
@@ -75,6 +75,10 @@ pub struct ContextOptions {
     pub http_credentials: Option<HttpCredentialsSpec>,
     #[serde(default = "default_true")]
     pub javascript_enabled: bool,
+    #[serde(default = "default_true")]
+    pub accept_downloads: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<ProxySpec>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -630,6 +634,17 @@ pub trait EngineContext: Send + Sync {
         Err(EngineError::coded(
             ErrorCode::UnsupportedByEngine,
             "context.setGeolocation() is not supported by this engine".to_string(),
+            false,
+        ))
+    }
+    /// `context.setHTTPCredentials(httpCredentials)` (`None` clears the credentials).
+    async fn set_http_credentials(
+        &self,
+        _http_credentials: Option<HttpCredentialsSpec>,
+    ) -> Result<(), EngineError> {
+        Err(EngineError::coded(
+            ErrorCode::UnsupportedByEngine,
+            "context.setHTTPCredentials() is not supported by this engine".to_string(),
             false,
         ))
     }

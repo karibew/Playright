@@ -483,6 +483,9 @@ async function leaseBrowserContext(
       has_touch: !!useOpts.hasTouch,
       http_credentials: useOpts.httpCredentials ?? undefined,
       javascript_enabled: useOpts.javaScriptEnabled ?? true,
+      permissions: useOpts.permissions ?? [],
+      accept_downloads: useOpts.acceptDownloads ?? true,
+      proxy: useOpts.proxy ?? undefined,
       record_video: recordVideo
         ? {
             dir: path.resolve(recordVideo.dir),
@@ -885,6 +888,9 @@ const CONTEXT_OPTION_KEYS = [
   'hasTouch',
   'httpCredentials',
   'javaScriptEnabled',
+  'permissions',
+  'acceptDownloads',
+  'proxy',
   'recordHar',
   'trace',
   'video',
@@ -2068,6 +2074,9 @@ async function executeJob(
       isMobile: fileUse.isMobile,
       hasTouch: fileUse.hasTouch,
       httpCredentials: fileUse.httpCredentials,
+      permissions: fileUse.permissions,
+      acceptDownloads: fileUse.acceptDownloads,
+      proxy: fileUse.proxy,
       recordHar: fileUse.recordHar,
     };
     const workerInfo: WorkerInfo = {
@@ -2917,6 +2926,9 @@ async function executeJob(
                   hasTouch: useOpts.hasTouch,
                   httpCredentials: useOpts.httpCredentials,
                   javaScriptEnabled: useOpts.javaScriptEnabled,
+                  permissions: useOpts.permissions,
+                  acceptDownloads: useOpts.acceptDownloads,
+                  proxy: useOpts.proxy,
                   recordHar: useOpts.recordHar,
                   trace: useOpts.trace,
                   video: useOpts.video,

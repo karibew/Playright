@@ -1596,7 +1596,8 @@ pub(super) async fn cdp_session_event_router(
                     guard.early_response_headers.remove(&req_id);
                     guard.early_rewrites.remove(&req_id);
                     guard.early_header_overrides.remove(&req_id);
-                    guard.attempted_auth_requests.remove(&req_id);
+                    guard.attempted_auth_requests.remove(&format!("proxy:{req_id}"));
+                    guard.attempted_auth_requests.remove(&format!("server:{req_id}"));
                     if let Some(err) = err_info {
                         if err.has_extra_info && (!err.got_request_extra || !err.got_response_extra)
                         {
@@ -1679,7 +1680,8 @@ pub(super) async fn cdp_session_event_router(
                 guard.early_request_headers.remove(&req_id);
                 guard.early_response_headers.remove(&req_id);
                 guard.early_rewrites.remove(&req_id);
-                guard.attempted_auth_requests.remove(&req_id);
+                guard.attempted_auth_requests.remove(&format!("proxy:{req_id}"));
+                guard.attempted_auth_requests.remove(&format!("server:{req_id}"));
                 let maybe_err = guard.pending_error_bodies.remove(&req_id);
                 if let Some(err) = maybe_err {
                     let hop_id = removed
@@ -2603,19 +2605,16 @@ pub(super) async fn cdp_session_event_router(
             "Fetch.authRequired" => {
                 let request_id = ev.params["requestId"].as_str().unwrap_or_default().to_string();
                 if !request_id.is_empty() {
+                    let source = ev.params["authChallenge"]["source"].as_str();
                     let challenge_origin = ev.params["authChallenge"]["origin"]
                         .as_str()
                         .unwrap_or_default();
                     let response = {
                         let mut guard = state_arc.lock().await;
                         let st = &mut *guard;
-                        let creds_match = st.http_credentials.as_ref().and_then(|creds| {
-                            let origin_ok = match creds.origin.as_deref() {
-                                None => true,
-                                Some(expected) => origins_match(expected, challenge_origin),
-                            };
-                            if !origin_ok || st.attempted_auth_requests.contains(&request_id) {
-                                return None;
+                        let mut record_attempt = |key: String| -> bool {
+                            if st.attempted_auth_requests.contains(&key) {
+                                return false;
                             }
                             while st.attempted_auth_requests.len() >= EARLY_HEADERS_MAX {
                                 match st.attempted_auth_order.pop_front() {
@@ -2625,14 +2624,45 @@ pub(super) async fn cdp_session_event_router(
                                     None => break,
                                 }
                             }
-                            st.attempted_auth_requests.insert(request_id.clone());
-                            st.attempted_auth_order.push_back(request_id.clone());
+                            st.attempted_auth_requests.insert(key.clone());
+                            st.attempted_auth_order.push_back(key);
                             if st.attempted_auth_order.len() > EARLY_HEADERS_MAX * 4 {
                                 let live = &st.attempted_auth_requests;
                                 st.attempted_auth_order.retain(|k| live.contains(k));
                             }
-                            Some((creds.username.clone(), creds.password.clone()))
-                        });
+                            true
+                        };
+                        // STRICTLY gate on `authChallenge.source`:
+                        // - "Proxy" uses ONLY per-context proxy.{username,password}
+                        // - "Server" uses ONLY http_credentials (matching origin)
+                        // - Unknown/missing source fails closed with CancelAuth.
+                        let creds_match = match source {
+                            Some("Proxy") => {
+                                let creds = st.proxy_credentials.clone();
+                                creds.and_then(|p| {
+                                    if record_attempt(format!("proxy:{request_id}")) {
+                                        Some((p.0.clone(), p.1.clone()))
+                                    } else {
+                                        None
+                                    }
+                                })
+                            }
+                            Some("Server") => {
+                                let creds = st.http_credentials.clone();
+                                creds.and_then(|c| {
+                                    let origin_ok = match c.origin.as_deref() {
+                                        None => true,
+                                        Some(expected) => origins_match(expected, challenge_origin),
+                                    };
+                                    if origin_ok && record_attempt(format!("server:{request_id}")) {
+                                        Some((c.username, c.password))
+                                    } else {
+                                        None
+                                    }
+                                })
+                            }
+                            _ => None,
+                        };
                         match creds_match {
                             Some((username, password)) => json!({
                                 "response": "ProvideCredentials",

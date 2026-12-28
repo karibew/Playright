@@ -427,12 +427,19 @@ pub(super) struct PageTelemetryState {
     pub(super) browser_context_id: String,
     /// HTTP Basic/Digest credentials configured on the context, if any.
     pub(super) http_credentials: Option<HttpCredentialsSpec>,
-    /// `Fetch.authRequired` request IDs we already supplied credentials for (prevents infinite 401 loops).
+    /// Per-context HTTP/SOCKS proxy credentials `(username, password)`, if any.
+    pub(super) proxy_credentials: Option<Arc<(String, String)>>,
+    /// `Fetch.authRequired` request IDs we already supplied credentials for, prefixed by
+    /// `"proxy:"` or `"server:"` so a single request traversing both a 407 proxy and a 401
+    /// origin answers each challenge once without infinite loops.
     pub(super) attempted_auth_requests: HashSet<String>,
     /// Arrival order for `attempted_auth_requests`, to bound memory if `Fetch.RequestId` differs from `Network.RequestId`.
     pub(super) attempted_auth_order: VecDeque<String>,
     /// Whether `page.route()` / `context.route()` has active user patterns on this page.
     pub(super) has_user_routes: bool,
+    /// Active user `page.route()` / `context.route()` URL patterns so `set_http_credentials`
+    /// can recompute `Fetch.enable` without losing user routes.
+    pub(super) user_route_patterns: Vec<String>,
     /// Paused intercept headers that received origin-scoped `send: 'always'` Basic `Authorization`,
     /// preserved across `RouteResolution::Continue` when the caller omits `headers`.
     pub(super) pending_auth_intercept_headers: HashMap<String, BTreeMap<String, String>>,
@@ -779,9 +786,11 @@ impl PageTelemetryState {
             frames: HashSet::new(),
             browser_context_id: String::new(),
             http_credentials: None,
+            proxy_credentials: None,
             attempted_auth_requests: HashSet::new(),
             attempted_auth_order: VecDeque::new(),
             has_user_routes: false,
+            user_route_patterns: Vec::new(),
             pending_auth_intercept_headers: HashMap::new(),
             worker_ua_override: None,
             worker_locale: None,
@@ -973,17 +982,86 @@ pub(super) fn auth_origin_url_pattern(creds: &HttpCredentialsSpec) -> Option<Str
     Some(format!("{normalized}*"))
 }
 
-pub(super) fn fetch_enable_params_for_auth(creds: &HttpCredentialsSpec) -> Value {
-    if let Some(pattern) = auth_origin_url_pattern(creds) {
-        return json!({
-            "handleAuthRequests": true,
-            "patterns": [{ "urlPattern": pattern, "requestStage": "Request" }],
-        });
+pub(super) fn extract_proxy_credentials(
+    proxy: Option<&ProxySpec>,
+) -> Option<Arc<(String, String)>> {
+    let p = proxy?;
+    if p.username.is_some() || p.password.is_some() {
+        Some(Arc::new((
+            p.username.clone().unwrap_or_default(),
+            p.password.clone().unwrap_or_default(),
+        )))
+    } else {
+        None
     }
-    json!({
-        "handleAuthRequests": true,
-        "patterns": [{ "urlPattern": "*", "requestStage": "Request" }],
-    })
+}
+
+pub(super) fn format_cdp_proxy_bypass_list(bypass: &str) -> String {
+    bypass
+        .split(',')
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(|t| {
+            if t.starts_with('.') {
+                format!("*{t}")
+            } else {
+                t.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+pub(super) fn compute_fetch_enable_params(
+    user_patterns: &[String],
+    http_credentials: Option<&HttpCredentialsSpec>,
+    has_proxy_auth: bool,
+) -> Option<Value> {
+    let need_auth = http_credentials.is_some() || has_proxy_auth;
+    if user_patterns.is_empty() {
+        if !need_auth {
+            return None;
+        }
+        if !has_proxy_auth {
+            if let Some(pattern) = http_credentials.and_then(auth_origin_url_pattern) {
+                return Some(json!({
+                    "handleAuthRequests": true,
+                    "patterns": [{ "urlPattern": pattern, "requestStage": "Request" }],
+                }));
+            }
+        }
+        return Some(json!({
+            "handleAuthRequests": true,
+            "patterns": [{ "urlPattern": "*", "requestStage": "Request" }],
+        }));
+    }
+
+    let mut merged = user_patterns.to_vec();
+    if has_proxy_auth {
+        if !merged.iter().any(|p| p == "*") {
+            merged.push("*".to_string());
+        }
+    } else if let Some(auth_pattern) = http_credentials.and_then(auth_origin_url_pattern) {
+        if !merged.iter().any(|p| p == &auth_pattern) {
+            merged.push(auth_pattern);
+        }
+    }
+    let mut cdp_patterns: Vec<Value> = merged
+        .into_iter()
+        .map(|p| json!({ "urlPattern": p, "requestStage": "Request" }))
+        .collect();
+    if cdp_patterns.is_empty() && need_auth {
+        cdp_patterns.push(json!({ "urlPattern": "*", "requestStage": "Request" }));
+    }
+    Some(json!({
+        "patterns": cdp_patterns,
+        "handleAuthRequests": need_auth,
+    }))
+}
+
+#[cfg(test)]
+pub(super) fn fetch_enable_params_for_auth(creds: &HttpCredentialsSpec) -> Value {
+    compute_fetch_enable_params(&[], Some(creds), false).expect("auth fetch params")
 }
 
 pub(super) static SETTLE_GLOB_CACHE: CachedPatternMatcher<Arc<GlobSetMatcher>> = CachedPatternMatcher::new();

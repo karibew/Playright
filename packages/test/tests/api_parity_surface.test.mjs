@@ -159,6 +159,7 @@ const REQUIRED_PARITY_MEMBERS = {
     'listenerCount',
     'backgroundPages',
     'setStorageState',
+    'setHTTPCredentials',
     'browser',
   ],
   Browser: [
@@ -230,7 +231,7 @@ test('Public API parity surface vs installed Playwright types (coverage report &
     Request: 0,
     Response: 0,
     Browser: 0,
-    BrowserContext: 1,
+    BrowserContext: 0,
     TestInfo: 0,
     Locator: 0,
   };

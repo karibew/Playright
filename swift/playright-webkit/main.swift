@@ -345,6 +345,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
     let isPopup: Bool
     let ignoreHttpsErrors: Bool
     let javascriptEnabled: Bool
+    let acceptDownloads: Bool
     /// True when `WKWebsiteDataStore.proxyConfigurations` is configured (macOS 14+), so the
     /// Rust loopback proxy handles headers, routing, and network telemetry natively.
     let nativeProxyActive: Bool
@@ -431,6 +432,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
         injectedConfiguration: WKWebViewConfiguration? = nil,
         ignoreHttpsErrors: Bool = false,
         javascriptEnabled: Bool = true,
+        acceptDownloads: Bool = true,
         proxyPort: Int? = nil,
         proxyUsername: String? = nil,
         proxyPassword: String? = nil,
@@ -446,6 +448,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
         self.isPopup = injectedConfiguration != nil
         self.ignoreHttpsErrors = ignoreHttpsErrors
         self.javascriptEnabled = javascriptEnabled
+        self.acceptDownloads = acceptDownloads
         self.server = server
 
         if let injected = injectedConfiguration {
@@ -937,7 +940,11 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
     }
 
     func download(_ download: WKDownload, decideDestinationUsing response: URLResponse, suggestedFilename: String, completionHandler: @escaping @MainActor (URL?) -> Void) {
-        guard let entry = activeDownloads[ObjectIdentifier(download)] else { completionHandler(nil); return }
+        guard acceptDownloads, let entry = activeDownloads[ObjectIdentifier(download)] else {
+            activeDownloads.removeValue(forKey: ObjectIdentifier(download))
+            completionHandler(nil)
+            return
+        }
         try? FileManager.default.createDirectory(at: downloadDir, withIntermediateDirectories: true)
         let name = Self.safeDownloadName(downloadNameHints[entry.url].flatMap { $0.isEmpty ? nil : $0 } ?? suggestedFilename)
         activeDownloads[ObjectIdentifier(download)] = (entry.id, entry.url, name, entry.dest)
@@ -2553,8 +2560,10 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
            let mutated = requestWithExtraHeaders(navigationAction.request) {
             decisionHandler(.cancel, preferences)
             if navigationAction.shouldPerformDownload {
-                webView.startDownload(using: mutated) { [weak self] download in
-                    self?.registerDownload(download, fallbackURL: mutated.url)
+                if acceptDownloads {
+                    webView.startDownload(using: mutated) { [weak self] download in
+                        self?.registerDownload(download, fallbackURL: mutated.url)
+                    }
                 }
             } else {
                 server?.emitEvent(event: "navigation_requested", pageId: pageId, payload: [:])
@@ -2564,7 +2573,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
         }
         // `<a download>` (also blob: URLs).
         if navigationAction.shouldPerformDownload {
-            decisionHandler(.download, preferences)
+            decisionHandler(acceptDownloads ? .download : .cancel, preferences)
             return
         }
         if Self.isNonBlankUrl(navigationAction.request.url?.absoluteString) {
@@ -2691,11 +2700,11 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
         if let http = navigationResponse.response as? HTTPURLResponse,
            let disp = http.value(forHTTPHeaderField: "Content-Disposition"),
            disp.lowercased().hasPrefix("attachment") {
-            decisionHandler(.download)
+            decisionHandler(acceptDownloads ? .download : .cancel)
             return
         }
         if !navigationResponse.canShowMIMEType {
-            decisionHandler(.download)
+            decisionHandler(acceptDownloads ? .download : .cancel)
             return
         }
         decisionHandler(.allow)
@@ -4839,6 +4848,7 @@ final class WebKitServer {
             injectedConfiguration: configuration,
             ignoreHttpsErrors: parent.ignoreHttpsErrors,
             javascriptEnabled: parent.javascriptEnabled,
+            acceptDownloads: parent.acceptDownloads,
             inheritedNativeProxyActive: parent.nativeProxyActive
         )
         host.emulatedLocale = parent.emulatedLocale
@@ -4931,6 +4941,7 @@ final class WebKitServer {
             let hdrs = params["extra_headers"] as? [String: String] ?? [:]
             let ignoreHttps = (params["ignore_https_errors"] as? Bool) ?? false
             let jsEnabled = (params["javascript_enabled"] as? Bool) ?? true
+            let acceptDownloads = (params["accept_downloads"] as? Bool) ?? true
             let proxyPort = (params["proxy_port"] as? NSNumber)?.intValue
             let proxyUsername = params["proxy_username"] as? String
             let proxyPassword = params["proxy_password"] as? String
@@ -4944,6 +4955,7 @@ final class WebKitServer {
                 server: self,
                 ignoreHttpsErrors: ignoreHttps,
                 javascriptEnabled: jsEnabled,
+                acceptDownloads: acceptDownloads,
                 proxyPort: proxyPort,
                 proxyUsername: proxyUsername,
                 proxyPassword: proxyPassword
@@ -5115,6 +5127,7 @@ final class WebKitServer {
                 sharedDataStore: parent.dataStore,
                 ignoreHttpsErrors: parent.ignoreHttpsErrors,
                 javascriptEnabled: parent.javascriptEnabled,
+                acceptDownloads: parent.acceptDownloads,
                 inheritedNativeProxyActive: parent.nativeProxyActive
             )
             childHost.emulatedLocale = parent.emulatedLocale

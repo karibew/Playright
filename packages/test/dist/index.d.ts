@@ -170,8 +170,14 @@ export interface PlayRightUseOptions {
   isMobile?: boolean;
   /** Whether the viewport supports touch events (Chromium only). */
   hasTouch?: boolean;
-  /** Credentials for HTTP Basic/Digest authentication (Chromium only). */
+  /** Credentials for HTTP Basic/Digest authentication. */
   httpCredentials?: HttpCredentials;
+  /** Permissions to grant to all pages in this context. */
+  permissions?: string[];
+  /** Whether to automatically download all attachments (defaults to `true`). */
+  acceptDownloads?: boolean;
+  /** Network proxy settings for this context (Chromium only). */
+  proxy?: ProxySettings;
   /** Custom attribute name used by `getByTestId()` (defaults to `'data-testid'`). */
   testIdAttribute?: string;
   /** Whether to ignore HTTPS errors when sending network requests (defaults to `false`). */
@@ -2064,6 +2070,8 @@ export interface BrowserContext {
   setOffline(offline: boolean): Promise<void>;
   /** Overrides geolocation for all pages in this context (`null` clears). Chromium only. */
   setGeolocation(geolocation: Geolocation | null): Promise<void>;
+  /** Sets or clears HTTP Basic/Digest authentication credentials for all pages in this context. */
+  setHTTPCredentials(httpCredentials: HttpCredentials | null): Promise<void>;
   /** Replaces the extra HTTP headers sent with every request in this context. */
   setExtraHTTPHeaders(headers: Record<string, string>): Promise<void>;
   addInitScript<Arg = unknown>(
@@ -2299,6 +2307,9 @@ export interface NewContextOptions {
   hasTouch?: boolean;
   httpCredentials?: HttpCredentials;
   javaScriptEnabled?: boolean;
+  permissions?: string[];
+  acceptDownloads?: boolean;
+  proxy?: ProxySettings;
   /** Enables video recording for all pages in this context into the specified directory. */
   recordVideo?: RecordVideoOptions;
   /** Record a HAR archive of network traffic for this context. */
@@ -2376,6 +2387,9 @@ export interface BuiltinFixtures {
   hasTouch: boolean | undefined;
   httpCredentials: HttpCredentials | undefined;
   javaScriptEnabled: boolean | undefined;
+  permissions: string[] | undefined;
+  acceptDownloads: boolean | undefined;
+  proxy: ProxySettings | undefined;
   recordHar: RecordHarOptions | undefined;
 }
 
