@@ -358,7 +358,16 @@ mod macos {
         impl EnginePage for IosSafariPage via inner {
             custom {
                 async fn navigate(&self, url: &str, timeout_ms: u64) -> Result<NavigationOutcome, EngineError> {
-                    let outcome = self.inner.navigate(url, timeout_ms).await?;
+                    self.navigate_with_referer(url, None, timeout_ms).await
+                }
+
+                async fn navigate_with_referer(
+                    &self,
+                    url: &str,
+                    referer: Option<&str>,
+                    timeout_ms: u64,
+                ) -> Result<NavigationOutcome, EngineError> {
+                    let outcome = self.inner.navigate_with_referer(url, referer, timeout_ms).await?;
                     if validate_simulator_url(url).is_ok()
                         && std::env::var("PLAYRIGHT_IOS_SKIP_OPENURL").as_deref() != Ok("1")
                     {
@@ -437,7 +446,9 @@ mod macos {
                 fn mouse_up(&self, button: MouseButton, click_count: u8) -> Result<(), EngineError>;
                 fn mouse_wheel(&self, delta_x: f64, delta_y: f64) -> Result<(), EngineError>;
                 fn mouse_click(&self, x: f64, y: f64, button: MouseButton, click_count: u8) -> Result<(), EngineError>;
+                fn mouse_click_with_delay(&self, x: f64, y: f64, button: MouseButton, click_count: u8, delay_ms: u64) -> Result<(), EngineError>;
                 fn fill_target(&self, x: f64, y: f64, backend_node_id: Option<i64>, fallback_css: Option<&str>, value: &str, clear: bool) -> Result<(), EngineError>;
+                fn fill_target_with_force(&self, x: f64, y: f64, backend_node_id: Option<i64>, fallback_css: Option<&str>, value: &str, clear: bool, force: bool) -> Result<(), EngineError>;
                 fn type_text(&self, text: &str, delay_ms: u64) -> Result<(), EngineError>;
                 fn key_press(&self, key_chord: &str) -> Result<(), EngineError>;
                 fn key_down(&self, key: &str) -> Result<(), EngineError>;
@@ -490,6 +501,7 @@ mod macos {
                 fn list_frames(&self) -> Result<Vec<FrameInfo>, EngineError>;
                 fn eval_in_frame(&self, frame_id: &str, expression: &str, await_promise: bool, timeout_ms: Option<u64>) -> Result<serde_json::Value, EngineError>;
                 fn navigate_frame(&self, frame_id: &str, url: &str, wait_until: Option<&str>, timeout_ms: Option<u64>) -> Result<String, EngineError>;
+                fn navigate_frame_with_referer(&self, frame_id: &str, url: &str, referer: Option<&str>, wait_until: Option<&str>, timeout_ms: Option<u64>) -> Result<String, EngineError>;
                 fn wait_for_frame_load_state(&self, frame_id: &str, state: &str, timeout_ms: Option<u64>) -> Result<(), EngineError>;
                 fn eval_handle(&self, expression: &str, args: &[HandleArg], return_by_value: bool, await_promise: bool, frame_id: Option<&str>, timeout_ms: Option<u64>) -> Result<serde_json::Value, EngineError>;
                 fn call_on_handle(&self, handle_id: &str, function_declaration: &str, args: &[HandleArg], return_by_value: bool, await_promise: bool, timeout_ms: Option<u64>) -> Result<serde_json::Value, EngineError>;

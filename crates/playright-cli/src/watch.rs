@@ -786,6 +786,7 @@ async fn handle_http(
                     &req.id,
                     Command::Open(OpenOpts {
                         wait_until: None,
+                        referer: None,
                         url: safe_url,
                         engine: None,
                         as_profile: None,
@@ -996,6 +997,7 @@ async fn dispatch_watch_action(
                 .map_err(|e| anyhow::anyhow!(e))?;
             Command::Open(OpenOpts {
                 wait_until: None,
+                referer: None,
                 url: safe_url,
                 engine,
                 as_profile,

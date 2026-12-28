@@ -1536,29 +1536,50 @@ impl EnginePage for WebKitPage {
     }
 
     async fn navigate(&self, url: &str, timeout_ms: u64) -> Result<NavigationOutcome, EngineError> {
+        self.navigate_with_referer(url, None, timeout_ms).await
+    }
+
+    async fn navigate_with_referer(
+        &self,
+        url: &str,
+        referer: Option<&str>,
+        timeout_ms: u64,
+    ) -> Result<NavigationOutcome, EngineError> {
+        if let Some(r) = referer {
+            playright_protocol::validate_referer_header(r)
+                .map_err(|msg| EngineError::coded(ErrorCode::InvalidRequest, msg, false))?;
+        }
         self.clear_tracked_handles().await;
+        let nav_ref_id = if let Some(r) = referer.filter(|s| !s.is_empty()) {
+            Some(self.proxy.register_nav_referer(url, r).await)
+        } else {
+            None
+        };
         let rpc_timeout = Duration::from_millis(timeout_ms)
             .saturating_add(Duration::from_secs(5))
             .max(Duration::from_secs(30));
-        let res = self
+        let mut params = json!({
+            "page_id": self.page_id,
+            "url": url,
+            "timeout_ms": timeout_ms,
+        });
+        if let Some(r) = referer.filter(|s| !s.is_empty()) {
+            params["referer"] = json!(r);
+        }
+        let call_res = self
             .transport
-            .call_with_timeout(
-                "navigate",
-                json!({
-                    "page_id": self.page_id,
-                    "url": url,
-                    "timeout_ms": timeout_ms,
-                }),
-                rpc_timeout,
-            )
-            .await
-            .map_err(|e| {
-                if e.code() == ErrorCode::NavigationTimeout {
-                    e
-                } else {
-                    EngineError::coded(ErrorCode::NavigationFailed, e.to_string(), false)
-                }
-            })?;
+            .call_with_timeout("navigate", params, rpc_timeout)
+            .await;
+        if let Some(id) = nav_ref_id {
+            self.proxy.clear_nav_referer(id).await;
+        }
+        let res = call_res.map_err(|e| {
+            if e.code() == ErrorCode::NavigationTimeout {
+                e
+            } else {
+                EngineError::coded(ErrorCode::NavigationFailed, e.to_string(), false)
+            }
+        })?;
         Ok(NavigationOutcome {
             final_url: res["final_url"].as_str().unwrap_or(url).to_string(),
             title: res["title"].as_str().unwrap_or("").to_string(),
@@ -1984,7 +2005,40 @@ impl EnginePage for WebKitPage {
         Ok(())
     }
 
+    async fn mouse_click_with_delay(
+        &self,
+        x: f64,
+        y: f64,
+        button: MouseButton,
+        click_count: u8,
+        delay_ms: u64,
+    ) -> Result<(), EngineError> {
+        if delay_ms == 0 {
+            return self.mouse_click(x, y, button, click_count).await;
+        }
+        self.mouse_move(x, y).await?;
+        for count in 1..=click_count.max(1) {
+            self.mouse_down(button, count).await?;
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            self.mouse_up(button, count).await?;
+        }
+        Ok(())
+    }
+
     async fn fill_target(
+        &self,
+        x: f64,
+        y: f64,
+        backend_node_id: Option<i64>,
+        fallback_css: Option<&str>,
+        value: &str,
+        clear: bool,
+    ) -> Result<(), EngineError> {
+        self.fill_target_with_force(x, y, backend_node_id, fallback_css, value, clear, false)
+            .await
+    }
+
+    async fn fill_target_with_force(
         &self,
         x: f64,
         y: f64,
@@ -1992,8 +2046,11 @@ impl EnginePage for WebKitPage {
         fallback_css: Option<&str>,
         value: &str,
         clear: bool,
+        force: bool,
     ) -> Result<(), EngineError> {
-        self.mouse_click(x, y, MouseButton::Left, 1).await?;
+        if !force {
+            self.mouse_click(x, y, MouseButton::Left, 1).await?;
+        }
 
         let css_json = serde_json::to_string(&fallback_css).unwrap_or("null".into());
         if clear {
@@ -3113,49 +3170,89 @@ impl EnginePage for WebKitPage {
         wait_until: Option<&str>,
         timeout_ms: Option<u64>,
     ) -> Result<String, EngineError> {
+        self.navigate_frame_with_referer(frame_id, url, None, wait_until, timeout_ms)
+            .await
+    }
+
+    async fn navigate_frame_with_referer(
+        &self,
+        frame_id: &str,
+        url: &str,
+        referer: Option<&str>,
+        wait_until: Option<&str>,
+        timeout_ms: Option<u64>,
+    ) -> Result<String, EngineError> {
+        if let Some(r) = referer {
+            playright_protocol::validate_referer_header(r)
+                .map_err(|msg| EngineError::coded(ErrorCode::InvalidRequest, msg, false))?;
+        }
         let total_ms = timeout_ms.unwrap_or(30_000);
         let deadline = tokio::time::Instant::now() + Duration::from_millis(total_ms);
         let mut events_rx = self.subscribe_events();
-        self.transport
+        let nav_ref_id = if let Some(r) = referer.filter(|s| !s.is_empty()) {
+            Some(self.proxy.register_nav_referer(url, r).await)
+        } else {
+            None
+        };
+        let mut params = json!({
+            "page_id": self.page_id,
+            "frame_id": frame_id,
+            "url": url,
+            "timeout_ms": total_ms,
+        });
+        if let Some(r) = referer.filter(|s| !s.is_empty()) {
+            params["referer"] = json!(r);
+        }
+        let call_res = self
+            .transport
             .call_with_timeout(
                 "navigate_frame",
-                json!({
-                    "page_id": self.page_id,
-                    "frame_id": frame_id,
-                    "url": url,
-                    "timeout_ms": total_ms,
-                }),
+                params,
                 Duration::from_millis(total_ms.saturating_add(2_000)),
             )
-            .await?;
+            .await;
+        if let Err(err) = call_res {
+            if let Some(id) = nav_ref_id {
+                self.proxy.clear_nav_referer(id).await;
+            }
+            return Err(err);
+        }
 
         let target_state = wait_until.unwrap_or("load");
-        if target_state != "commit" {
-            // Wait for the incoming document to report `frame_navigated` before polling
-            // `document.readyState`, so we never read `"complete"` from the outgoing document.
-            loop {
-                match tokio::time::timeout_at(deadline, events_rx.recv()).await {
-                    Ok(Ok(EngineRawEvent::Telemetry(TelemetryEventKind::FrameNavigated {
-                        frame_id: fid,
-                        ..
-                    }))) if fid == frame_id => break,
-                    Ok(Ok(_)) | Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
-                    Ok(Err(broadcast::error::RecvError::Closed)) => break,
-                    Err(_) => {
-                        return Err(EngineError::coded(
-                            ErrorCode::NavigationTimeout,
-                            format!("frame.goto({url}) timed out after {total_ms}ms"),
-                            true,
-                        ));
+        let wait_res: Result<(), EngineError> = async {
+            if target_state != "commit" {
+                // Wait for the incoming document to report `frame_navigated` before polling
+                // `document.readyState`, so we never read `"complete"` from the outgoing document.
+                loop {
+                    match tokio::time::timeout_at(deadline, events_rx.recv()).await {
+                        Ok(Ok(EngineRawEvent::Telemetry(TelemetryEventKind::FrameNavigated {
+                            frame_id: fid,
+                            ..
+                        }))) if fid == frame_id => break,
+                        Ok(Ok(_)) | Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
+                        Ok(Err(broadcast::error::RecvError::Closed)) => break,
+                        Err(_) => {
+                            return Err(EngineError::coded(
+                                ErrorCode::NavigationTimeout,
+                                format!("frame.goto({url}) timed out after {total_ms}ms"),
+                                true,
+                            ));
+                        }
                     }
                 }
+                let remaining = deadline
+                    .saturating_duration_since(tokio::time::Instant::now())
+                    .as_millis() as u64;
+                self.wait_for_frame_load_state(frame_id, target_state, Some(remaining.max(100)))
+                    .await?;
             }
-            let remaining = deadline
-                .saturating_duration_since(tokio::time::Instant::now())
-                .as_millis() as u64;
-            self.wait_for_frame_load_state(frame_id, target_state, Some(remaining.max(100)))
-                .await?;
+            Ok(())
         }
+        .await;
+        if let Some(id) = nav_ref_id {
+            self.proxy.clear_nav_referer(id).await;
+        }
+        wait_res?;
         let frames = self.list_frames().await.unwrap_or_default();
         let final_url = frames
             .into_iter()

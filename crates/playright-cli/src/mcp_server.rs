@@ -1309,6 +1309,7 @@ async fn ensure_root_materialized(
                 strict_settle: false,
                 timeout_ms: None,
                 wait_until: Some("commit".to_string()),
+                referer: None,
             }),
             true,
         )
@@ -1352,6 +1353,7 @@ async fn handle_tool_call(
                     strict_settle: false,
                     timeout_ms: None,
                     wait_until: Some("commit".to_string()),
+                    referer: None,
                 }),
                 true,
             )
@@ -1458,6 +1460,7 @@ async fn handle_tool_call(
                             .get("wait_until")
                             .and_then(Value::as_str)
                             .map(ToString::to_string),
+                        referer: None,
                     }),
                     true,
                 )
@@ -1588,6 +1591,7 @@ async fn handle_tool_call(
                         .get("wait_until")
                         .and_then(Value::as_str)
                         .map(ToString::to_string),
+                    referer: None,
                 }),
                 true,
             )
@@ -3659,6 +3663,7 @@ fn parse_mcp_batch_steps(
                             strict_settle: false,
                             timeout_ms: map.get("timeout_ms").and_then(Value::as_u64),
                             wait_until: None,
+                            referer: None,
                         }));
                     }
                     "click" => {

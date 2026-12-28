@@ -3,11 +3,14 @@ import type {
   CheckOptions,
   ClickOptions,
   FilePayload,
+  FillOptions,
   ForceTimeoutOptions,
   HoverOptions,
   Locator,
   PressOptions,
   SelectOptionInput,
+  SelectOptionOptions,
+  SetInputFilesOptions,
   TapOptions,
   TimeoutOption,
 } from './types.ts';
@@ -363,7 +366,7 @@ export interface SelectorShorthandHost {
 }
 
 export interface SelectorShorthandMethods {
-  fill(selector: string, value: string, options?: ForceTimeoutOptions & { strict?: boolean }): Promise<void>;
+  fill(selector: string, value: string, options?: FillOptions & { strict?: boolean }): Promise<void>;
   click(selector: string, options?: ClickOptions & { strict?: boolean }): Promise<void>;
   dblclick(selector: string, options?: ClickOptions & { strict?: boolean }): Promise<void>;
   focus(selector: string, options?: TimeoutOption & { strict?: boolean }): Promise<void>;
@@ -387,12 +390,12 @@ export interface SelectorShorthandMethods {
   selectOption(
     selector: string,
     values: string | string[] | SelectOptionInput | SelectOptionInput[] | null,
-    options?: TimeoutOption & { strict?: boolean }
+    options?: SelectOptionOptions & { strict?: boolean }
   ): Promise<string[]>;
   setInputFiles(
     selector: string,
     files: string | string[] | FilePayload | FilePayload[],
-    options?: TimeoutOption & { strict?: boolean }
+    options?: SetInputFilesOptions & { strict?: boolean }
   ): Promise<void>;
   textContent(selector: string, options?: TimeoutOption & { strict?: boolean }): Promise<string | null>;
   innerText(selector: string, options?: TimeoutOption & { strict?: boolean }): Promise<string>;

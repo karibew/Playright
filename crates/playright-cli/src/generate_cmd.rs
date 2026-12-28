@@ -1333,6 +1333,7 @@ pub async fn run_generate_command(paths: &RuntimePaths, opts: GenerateOpts) -> R
                             strict_settle: false,
                             timeout_ms: opts.timeout_ms,
                             wait_until: None,
+                            referer: None,
                         }),
                         true,
                     )
@@ -1466,6 +1467,7 @@ pub async fn run_generate_command(paths: &RuntimePaths, opts: GenerateOpts) -> R
                             strict_settle: false,
                             timeout_ms: opts.timeout_ms,
                             wait_until: None,
+                            referer: None,
                         })
                     }
                     PlannedStep::Click { target } => Command::LocatorAction {
@@ -1473,6 +1475,7 @@ pub async fn run_generate_command(paths: &RuntimePaths, opts: GenerateOpts) -> R
                         action: LocatorActionKind::Click {
                             button: MouseButton::Left,
                             click_count: 1,
+                            delay_ms: 0,
                             force: false,
                             modifiers: Vec::new(),
                             trial: false,
@@ -1485,6 +1488,7 @@ pub async fn run_generate_command(paths: &RuntimePaths, opts: GenerateOpts) -> R
                         locator: field_locator_chain(target),
                         action: LocatorActionKind::Fill {
                             value: value.clone(),
+                            force: false,
                         },
                         timeout_ms: opts.timeout_ms,
                         settle_mode: None,
@@ -1504,6 +1508,7 @@ pub async fn run_generate_command(paths: &RuntimePaths, opts: GenerateOpts) -> R
                         action: LocatorActionKind::SelectOption {
                             values: vec![value.clone()],
                             specs: Vec::new(),
+                            force: false,
                         },
                         timeout_ms: opts.timeout_ms,
                         settle_mode: None,

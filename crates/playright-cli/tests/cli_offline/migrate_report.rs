@@ -338,9 +338,14 @@ test('uses unsupported apis and options', async ({ page, browser }) => {
   await page.goto('http://127.0.0.1:3000', {
     waitUntil: 'load',
     referer: 'https://referrer.example',
+    unknownNavOpt: true,
   });
-  await page.locator('#name').fill('alice', { force: true });
-  await expect(page).toHaveScreenshot({ stylePath: './hide.css', maxDiffPixels: 5 });
+  await page.locator('#name').fill('alice', { force: true, unknownFillOpt: 1 });
+  await expect(page).toHaveScreenshot({
+    stylePath: './hide.css',
+    maxDiffPixels: 5,
+    _diffColor: '#ff0000',
+  });
   await ctx.close();
   await b.close();
 });
@@ -403,9 +408,13 @@ test('uses unsupported apis and options', async ({ page, browser }) => {
         })
     };
     assert!(has_opt("permissions", 6), "missing permissions option finding: {findings:?}");
-    assert!(has_opt("referer", 9), "missing referer option finding: {findings:?}");
-    assert!(has_opt("force", 11), "missing force option finding: {findings:?}");
-    assert!(has_opt("stylePath", 12), "missing stylePath option finding: {findings:?}");
+    assert!(has_opt("unknownNavOpt", 10), "missing unknownNavOpt option finding: {findings:?}");
+    assert!(has_opt("unknownFillOpt", 12), "missing unknownFillOpt option finding: {findings:?}");
+    assert!(has_opt("_diffColor", 16), "missing _diffColor option finding: {findings:?}");
+    // Options newly implemented in Track 3A-2 must NOT be flagged as unsupported:
+    assert!(!has_opt("referer", 9), "referer should now be supported: {findings:?}");
+    assert!(!has_opt("force", 12), "fill force should now be supported: {findings:?}");
+    assert!(!has_opt("stylePath", 14), "stylePath should now be supported: {findings:?}");
 }
 
 #[cfg(unix)]

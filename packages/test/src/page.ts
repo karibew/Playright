@@ -120,6 +120,7 @@ import type {
   Dialog,
   DialogType,
   Download,
+  DragToOptions,
   ElementHandle,
   EmulateMediaOptions,
   ExposeBindingOptions,
@@ -432,14 +433,26 @@ export class PageImpl implements Page {
       click: async (
         x: number,
         y: number,
-        opts?: { button?: 'left' | 'right' | 'middle'; clickCount?: number }
+        opts?: { button?: 'left' | 'right' | 'middle'; clickCount?: number; delay?: number }
       ) => {
         await this.waitDialogReady();
+        const button = opts?.button ?? 'left';
+        const clickCount = opts?.clickCount ?? 1;
+        const delay = opts?.delay ?? 0;
+        if (delay > 0) {
+          await this.mouse.move(x, y);
+          for (let i = 1; i <= Math.max(1, clickCount); i++) {
+            await this.mouse.down({ button, clickCount: i });
+            await abortableDelay(delay);
+            await this.mouse.up({ button, clickCount: i });
+          }
+          return;
+        }
         const resp = await this.client.send(this.sessionId, 'mouse_click_at', {
           x,
           y,
-          click_count: opts?.clickCount ?? 1,
-          button: opts?.button ?? 'left',
+          click_count: clickCount,
+          button,
         });
         const ack = resp.data?.payload as { message?: string } | undefined;
         if (ack?.message && /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(ack.message)) {
@@ -529,12 +542,13 @@ export class PageImpl implements Page {
         });
         return resp.data?.payload;
       },
-      navigateFrame: async (frameId, url, waitUntil, timeoutMs) => {
+      navigateFrame: async (frameId, url, waitUntil, timeoutMs, referer) => {
         const resp = await this.client.send(this.sessionId, 'navigate_frame', {
           frame_id: frameId,
           url,
           ...(waitUntil !== undefined ? { wait_until: waitUntil } : {}),
           ...(timeoutMs !== undefined ? { timeout_ms: timeoutMs } : {}),
+          ...(referer !== undefined ? { referer } : {}),
         });
         const payload = resp.data?.payload as { url?: string } | undefined;
         return { url: typeof payload?.url === 'string' ? payload.url : url };
@@ -1446,9 +1460,13 @@ export class PageImpl implements Page {
     options?: {
       waitUntil?: 'smart' | 'load' | 'domcontentloaded' | 'commit' | 'networkidle';
       timeout?: number;
+      referer?: string;
     }
   ): Promise<Response | null> {
     assertSupportedOptions('page.goto', options);
+    if (options?.referer !== undefined && /[\r\n\0]/.test(options.referer)) {
+      throw new Error('Invalid referer header: must not contain CR, LF, or NUL characters');
+    }
     await this.waitDialogReady();
     const navSinceSeq = await this.syncTelemetryWatermark();
     const navEpoch = ++this.navEpoch;
@@ -1459,6 +1477,7 @@ export class PageImpl implements Page {
       strict_settle: false,
       timeout_ms: this.resolveNavTimeout(options?.timeout),
       ...this.navigationWaitUntil(options?.waitUntil),
+      ...(options?.referer !== undefined ? { referer: options.referer } : {}),
     });
     const cap = resp.data?.payload as { url?: string; http_status?: number } | undefined;
     if (cap?.url) {
@@ -4102,7 +4121,7 @@ ${rawExpr}
   async dragAndDrop(
     source: string,
     target: string,
-    options?: ForceTimeoutOptions
+    options?: DragToOptions
   ): Promise<void> {
     await this.locator(source).dragTo(this.locator(target), options);
   }

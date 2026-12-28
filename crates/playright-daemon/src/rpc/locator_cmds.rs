@@ -15,7 +15,7 @@ use crate::settle::wait_for_smart_settle;
 
 use super::helpers::{
     act_on_hit_target, action_point, displayed_url, drain_session_telemetry, enrich_locator_error,
-    with_modifiers,
+    inject_screenshot_style, next_screenshot_style_id, remove_screenshot_style, with_modifiers,
 };
 use super::DispatchResult;
 
@@ -63,6 +63,7 @@ pub(super) async fn handle_locator_query(
                 animations,
                 caret,
                 scale,
+                style,
                 trace_frame,
             } = query
             {
@@ -96,6 +97,18 @@ pub(super) async fn handle_locator_query(
                         false,
                     ));
                 }
+                if let Some(ref css) = style {
+                    if css.len() > playright_protocol::MAX_SCREENSHOT_STYLE_BYTES {
+                        return Err(CodedAppError::simple(
+                            ErrorCode::InvalidRequest,
+                            format!(
+                                "screenshot style exceeds maximum size of {} bytes",
+                                playright_protocol::MAX_SCREENSHOT_STYLE_BYTES
+                            ),
+                            false,
+                        ));
+                    }
+                }
                 let jpeg_quality = quality.unwrap_or(80);
                 let parsed_mask_color = match mask_color.as_deref() {
                     Some(color) => parse_css_color(color).map_err(|e| {
@@ -107,6 +120,10 @@ pub(super) async fn handle_locator_query(
                 let disable_animations =
                     animations == playright_protocol::ScreenshotAnimations::Disabled;
                 let hide_caret = caret == playright_protocol::ScreenshotCaret::Hide;
+                let custom_style_id = style
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                    .map(|_| next_screenshot_style_id());
 
                 if disable_animations {
                     let _ = live
@@ -148,6 +165,9 @@ pub(super) async fn handle_locator_query(
                         )
                         .await;
                 }
+                if let (Some(ref sid), Some(ref css)) = (&custom_style_id, &style) {
+                    inject_screenshot_style(live.page.as_ref(), sid, css).await;
+                }
 
                 enum Capture {
                     TraceJpeg(String),
@@ -156,13 +176,14 @@ pub(super) async fn handle_locator_query(
                 let capture_result: Result<Capture, CodedAppError> =
                     async {
                         // Avoid PNG decoding and JPEG re-encoding under the session lock.
-                        // Never bypass transformations such as masking or cropping.
+                        // Never bypass transformations such as masking, cropping, or custom CSS.
                         if trace_frame
                             && image_type == playright_protocol::ScreenshotImageType::Jpeg
                             && !full_page
                             && locator.is_none()
                             && clip.is_none()
                             && mask.is_empty()
+                            && custom_style_id.is_none()
                             && scale == playright_protocol::ScreenshotScale::Device
                         {
                             if let Some(data) = live.page
@@ -233,6 +254,9 @@ pub(super) async fn handle_locator_query(
                     }
                     .await;
 
+                if let Some(ref sid) = custom_style_id {
+                    remove_screenshot_style(live.page.as_ref(), sid).await;
+                }
                 if hide_caret {
                     let _ = live
                         .page
@@ -380,6 +404,8 @@ pub(super) async fn dispatch_other(
                 LocatorActionKind::SetInputFiles { .. } => LocatorMode::Attached,
                 LocatorActionKind::Hover { force: false, .. } => LocatorMode::Hover,
                 LocatorActionKind::Click { force: true, .. }
+                | LocatorActionKind::Fill { force: true, .. }
+                | LocatorActionKind::SelectOption { force: true, .. }
                 | LocatorActionKind::Check { force: true, .. }
                 | LocatorActionKind::Uncheck { force: true, .. }
                 | LocatorActionKind::Hover { force: true, .. }
@@ -398,6 +424,9 @@ pub(super) async fn dispatch_other(
                 | LocatorActionKind::Uncheck { position, .. }
                 | LocatorActionKind::Hover { position, .. }
                 | LocatorActionKind::Tap { position, .. } => position.map(|p| (p.x, p.y)),
+                LocatorActionKind::DragTo { source_position, .. } => {
+                    source_position.map(|p| (p.x, p.y))
+                }
                 _ => None,
             };
             let ap = live
@@ -422,6 +451,7 @@ pub(super) async fn dispatch_other(
                 LocatorActionKind::Click {
                     button,
                     click_count,
+                    delay_ms,
                     modifiers,
                     trial,
                     ..
@@ -439,7 +469,14 @@ pub(super) async fn dispatch_other(
                                 let (page, modifiers) = (&live.page, &modifiers);
                                 async move {
                                     with_modifiers(page, modifiers, async {
-                                        page.mouse_click(x, y, button, click_count).await
+                                        page.mouse_click_with_delay(
+                                            x,
+                                            y,
+                                            button,
+                                            click_count,
+                                            delay_ms,
+                                        )
+                                        .await
                                     })
                                     .await
                                 }
@@ -449,14 +486,14 @@ pub(super) async fn dispatch_other(
                         should_settle = true;
                     }
                 }
-                LocatorActionKind::Fill { value } => {
+                LocatorActionKind::Fill { value, force } => {
                     let secret_before = if entry.flight_recorder.is_active() {
                         typed_field_is_secret(live.page.as_ref(), Some((bnid, None))).await
                     } else {
                         false
                     };
                     live.page
-                        .fill_target(x, y, bnid, None, &value, true)
+                        .fill_target_with_force(x, y, bnid, None, &value, true, force)
                         .await
                         .map_err(CodedAppError::from_engine)?;
                     if entry.flight_recorder.is_active()
@@ -525,7 +562,7 @@ pub(super) async fn dispatch_other(
                         entry.flight_recorder.mark_current_action_secret();
                     }
                 }
-                LocatorActionKind::SelectOption { values, specs } => {
+                LocatorActionKind::SelectOption { values, specs, .. } => {
                     let selected = live
                         .page
                         .select_options(bnid, None, &specs, &values)
@@ -673,7 +710,77 @@ pub(super) async fn dispatch_other(
                         .await
                         .map_err(CodedAppError::from_engine)?;
                 }
-                LocatorActionKind::DragTo { target, force } => {
+                LocatorActionKind::DragTo {
+                    target,
+                    force,
+                    trial,
+                    target_position,
+                    ..
+                } => {
+                    let target_pos = target_position.map(|p| (p.x, p.y));
+                    if trial {
+                        let remaining_ms = action_deadline
+                            .saturating_duration_since(tokio::time::Instant::now())
+                            .as_millis() as u64;
+                        let ap_dst = live
+                            .page
+                            .resolve_strict_locator_for_action(
+                                &target,
+                                LocatorMode::Pointer { force },
+                                remaining_ms.max(1),
+                                target_pos,
+                            )
+                            .await
+                            .map_err(CodedAppError::from_engine)?;
+                        match ap_dst {
+                            ActionPointResult::Ready { .. } => {}
+                            ActionPointResult::NotFound => {
+                                return Err(CodedAppError::simple(
+                                    ErrorCode::ElementNotFound,
+                                    format!("drag target matched 0 elements: {}", target.describe()),
+                                    true,
+                                ));
+                            }
+                            ActionPointResult::Ambiguous { count } => {
+                                return Err(CodedAppError::simple(
+                                    ErrorCode::StrictModeViolation,
+                                    format!(
+                                        "drag target matched {count} elements: {}",
+                                        target.describe()
+                                    ),
+                                    false,
+                                ));
+                            }
+                            ActionPointResult::NotVisible => {
+                                return Err(CodedAppError::simple(
+                                    ErrorCode::ElementNotVisible,
+                                    "drag target is not visible",
+                                    true,
+                                ));
+                            }
+                            ActionPointResult::Disabled => {
+                                return Err(CodedAppError::simple(
+                                    ErrorCode::ElementDisabled,
+                                    "drag target is disabled",
+                                    false,
+                                ));
+                            }
+                            ActionPointResult::NotStable => {
+                                return Err(CodedAppError::simple(
+                                    ErrorCode::ElementNotStable,
+                                    "drag target is not stable",
+                                    true,
+                                ));
+                            }
+                            ActionPointResult::Obscured { blocker } => {
+                                return Err(CodedAppError::simple(
+                                    ErrorCode::ElementObscured,
+                                    format!("drag target obscured by {blocker}"),
+                                    false,
+                                ));
+                            }
+                        }
+                    } else {
                     let cleanup_js = r#"(() => {
                       try { window.__pr_cleanup_drag_probe?.(); } catch (_) {}
                       const clearAttr = (root, attr) => {
@@ -712,9 +819,17 @@ pub(super) async fn dispatch_other(
                         .await;
 
                     let drag_res: Result<(), CodedAppError> = async {
+                        let remaining_ms = action_deadline
+                            .saturating_duration_since(tokio::time::Instant::now())
+                            .as_millis() as u64;
                         let ap_dst = live
                             .page
-                            .resolve_strict_locator_for_action(&target, LocatorMode::Pointer { force }, timeout, None)
+                            .resolve_strict_locator_for_action(
+                                &target,
+                                LocatorMode::Pointer { force },
+                                remaining_ms.max(1),
+                                target_pos,
+                            )
                             .await
                             .map_err(CodedAppError::from_engine)?;
                         let (tx, ty) = match ap_dst {
@@ -820,116 +935,115 @@ pub(super) async fn dispatch_other(
                             .await
                             .map_err(CodedAppError::from_engine)?;
 
-                        let _ = live
-                            .page
-                            .eval_json(
-                                r#"(() => {
-                                  const findMarked = (root, attr) => {
+                        let synth_js = format!(
+                            r#"(() => {{
+                                  const srcX = {x};
+                                  const srcY = {y};
+                                  const dstX = {tx};
+                                  const dstY = {ty};
+                                  const findMarked = (root, attr) => {{
                                     if (!root) return null;
                                     if (root.hasAttribute && root.hasAttribute(attr)) return root;
                                     const kids = root.children || [];
-                                    for (const c of kids) {
+                                    for (const c of kids) {{
                                       if (c.hasAttribute && c.hasAttribute(attr)) return c;
-                                      if (c.shadowRoot) {
+                                      if (c.shadowRoot) {{
                                         const sHit = findMarked(c.shadowRoot, attr);
                                         if (sHit) return sHit;
-                                      }
-                                      if (c.tagName === 'IFRAME' || c.tagName === 'FRAME') {
-                                        try {
-                                          if (c.contentDocument?.documentElement) {
+                                      }}
+                                      if (c.tagName === 'IFRAME' || c.tagName === 'FRAME') {{
+                                        try {{
+                                          if (c.contentDocument?.documentElement) {{
                                             const fHit = findMarked(c.contentDocument.documentElement, attr);
                                             if (fHit) return fHit;
-                                          }
-                                        } catch (_) {}
-                                      }
+                                          }}
+                                        }} catch (_) {{}}
+                                      }}
                                       const sub = findMarked(c, attr);
                                       if (sub) return sub;
-                                    }
+                                    }}
                                     return null;
-                                  };
+                                  }};
                                   const dragSrc = findMarked(document.documentElement, 'data-__pr-drag-src');
                                   const dst = findMarked(document.documentElement, 'data-__pr-drag-dst');
-                                  try { window.__pr_cleanup_drag_probe?.(); } catch (_) {}
+                                  try {{ window.__pr_cleanup_drag_probe?.(); }} catch (_) {{}}
                                   if (window.__pr_saw_native_drop || !dragSrc || !dst) return 'native';
                                   const isDraggable = dragSrc.getAttribute && dragSrc.getAttribute('draggable') === 'true';
                                   if (!isDraggable) return 'no-draggable';
                                   const srcWin = dragSrc.ownerDocument?.defaultView || window;
                                   const dstWin = dst.ownerDocument?.defaultView || window;
                                   let dt = null;
-                                  try { dt = new dstWin.DataTransfer(); } catch (_) {
-                                    try { dt = new DataTransfer(); } catch (_) {}
-                                  }
-                                  if (dt) {
+                                  try {{ dt = new dstWin.DataTransfer(); }} catch (_) {{
+                                    try {{ dt = new DataTransfer(); }} catch (_) {{}}
+                                  }}
+                                  if (dt) {{
                                     const store = new Map();
                                     const origSet = typeof dt.setData === 'function' ? dt.setData.bind(dt) : null;
                                     const origGet = typeof dt.getData === 'function' ? dt.getData.bind(dt) : null;
                                     const origClear = typeof dt.clearData === 'function' ? dt.clearData.bind(dt) : null;
                                     const norm = (f) => (f === 'text' ? 'text/plain' : f === 'url' ? 'text/uri-list' : String(f || ''));
-                                    try {
-                                      Object.defineProperty(dt, 'setData', {
+                                    try {{
+                                      Object.defineProperty(dt, 'setData', {{
                                         configurable: true,
-                                        value: (fmt, val) => {
+                                        value: (fmt, val) => {{
                                           const k = norm(fmt);
                                           store.set(k, String(val));
-                                          try { origSet?.(k, String(val)); } catch (_) {}
-                                        }
-                                      });
-                                      Object.defineProperty(dt, 'getData', {
+                                          try {{ origSet?.(k, String(val)); }} catch (_) {{}}
+                                        }}
+                                      }});
+                                      Object.defineProperty(dt, 'getData', {{
                                         configurable: true,
-                                        value: (fmt) => {
+                                        value: (fmt) => {{
                                           const k = norm(fmt);
-                                          const nativeVal = (() => { try { return origGet?.(k) || ''; } catch (_) { return ''; } })();
+                                          const nativeVal = (() => {{ try {{ return origGet?.(k) || ''; }} catch (_) {{ return ''; }} }})();
                                           return nativeVal || store.get(k) || '';
-                                        }
-                                      });
-                                      Object.defineProperty(dt, 'clearData', {
+                                        }}
+                                      }});
+                                      Object.defineProperty(dt, 'clearData', {{
                                         configurable: true,
-                                        value: (fmt) => {
+                                        value: (fmt) => {{
                                           if (fmt === undefined) store.clear();
                                           else store.delete(norm(fmt));
-                                          try { origClear?.(fmt); } catch (_) {}
-                                        }
-                                      });
-                                    } catch (_) {}
-                                  }
-                                  const fire = (el, win, type) => {
-                                    const rect = el.getBoundingClientRect();
-                                    const cx = rect.left + rect.width * 0.5;
-                                    const cy = rect.top + rect.height * 0.5;
+                                          try {{ origClear?.(fmt); }} catch (_) {{}}
+                                        }}
+                                      }});
+                                    }} catch (_) {{}}
+                                  }}
+                                  const fire = (el, win, type, cx, cy) => {{
                                     const Ev = win.DragEvent || win.Event;
                                     let ev;
-                                    try {
-                                      ev = new Ev(type, {
+                                    try {{
+                                      ev = new Ev(type, {{
                                         bubbles: true,
                                         cancelable: true,
                                         dataTransfer: dt,
                                         clientX: cx,
                                         clientY: cy,
-                                      });
-                                    } catch (_) {
-                                      ev = new win.Event(type, { bubbles: true, cancelable: true });
-                                      try { Object.defineProperty(ev, 'dataTransfer', { value: dt }); } catch (_) {}
-                                      try { Object.defineProperty(ev, 'clientX', { value: cx }); } catch (_) {}
-                                      try { Object.defineProperty(ev, 'clientY', { value: cy }); } catch (_) {}
-                                    }
+                                      }});
+                                    }} catch (_) {{
+                                      ev = new win.Event(type, {{ bubbles: true, cancelable: true }});
+                                      try {{ Object.defineProperty(ev, 'dataTransfer', {{ value: dt }}); }} catch (_) {{}}
+                                      try {{ Object.defineProperty(ev, 'clientX', {{ value: cx }}); }} catch (_) {{}}
+                                      try {{ Object.defineProperty(ev, 'clientY', {{ value: cy }}); }} catch (_) {{}}
+                                    }}
                                     return el.dispatchEvent(ev);
-                                  };
-                                  fire(dragSrc, srcWin, 'dragstart');
-                                  fire(dst, dstWin, 'dragenter');
-                                  fire(dst, dstWin, 'dragover');
-                                  fire(dst, dstWin, 'drop');
-                                  fire(dragSrc, srcWin, 'dragend');
+                                  }};
+                                  fire(dragSrc, srcWin, 'dragstart', srcX, srcY);
+                                  fire(dst, dstWin, 'dragenter', dstX, dstY);
+                                  fire(dst, dstWin, 'dragover', dstX, dstY);
+                                  fire(dst, dstWin, 'drop', dstX, dstY);
+                                  fire(dragSrc, srcWin, 'dragend', dstX, dstY);
                                   return 'synthetic';
-                                })()"#,
-                                false,
-                            )
-                            .await;
+                                }})()"#
+                        );
+                        let _ = live.page.eval_json(&synth_js, false).await;
                         Ok(())
                     }
                     .await;
                     let _ = live.page.eval_json(cleanup_js, false).await;
                     drag_res?;
                     should_settle = true;
+                    }
                 }
             }
 

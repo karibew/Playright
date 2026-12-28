@@ -92,6 +92,7 @@ fn parse_open(args: &[String]) -> Result<BatchStep, String> {
     }
     Ok(BatchStep::Open(OpenOpts {
         wait_until: None,
+        referer: None,
         url: url.ok_or("open requires <url>")?,
         engine,
         as_profile,

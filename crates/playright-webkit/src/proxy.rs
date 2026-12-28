@@ -215,6 +215,25 @@ impl BodyCache {
     }
 }
 
+const MAX_PENDING_NAV_REFERERS: usize = 32;
+const PENDING_NAV_REFERER_TTL: Duration = Duration::from_secs(15);
+
+struct PendingNavReferer {
+    id: u64,
+    url: String,
+    referer: String,
+    created_at: Instant,
+}
+
+fn normalize_nav_referer_url(raw: &str) -> String {
+    let without_frag = strip_url_fragment(raw);
+    if let Some(parsed) = parse_http_url(without_frag) {
+        parsed.full_url
+    } else {
+        without_frag.to_string()
+    }
+}
+
 struct ProxyState {
     extra_headers: Arc<BTreeMap<String, String>>,
     accept_language: Option<Arc<str>>,
@@ -224,6 +243,8 @@ struct ProxyState {
     pending_routes: HashMap<String, oneshot::Sender<RouteResolution>>,
     in_flight: HashMap<u64, InFlightEntry>,
     body_cache: BodyCache,
+    pending_nav_referers: VecDeque<PendingNavReferer>,
+    next_nav_referer_id: u64,
 }
 
 pub struct ContextProxy {
@@ -270,6 +291,8 @@ impl ContextProxy {
             pending_routes: HashMap::new(),
             in_flight: HashMap::new(),
             body_cache: BodyCache::new(),
+            pending_nav_referers: VecDeque::new(),
+            next_nav_referer_id: 1,
         }));
         let upstream_pool = Arc::new(Mutex::new(UpstreamPool::default()));
 
@@ -373,6 +396,33 @@ impl ContextProxy {
     pub async fn set_extra_headers(&self, headers: BTreeMap<String, String>) {
         let mut st = self.state.lock().await;
         st.extra_headers = Arc::new(headers);
+    }
+
+    /// Registers a one-shot navigation `Referer` override for `url` so `http://` navigations
+    /// through `ContextProxy` carry the requested `Referer` even when `WKWebView` strips or
+    /// omits it (e.g. `https://` -> `http://` downgrade or child-frame `window.location.href`).
+    pub async fn register_nav_referer(&self, url: &str, referer: &str) -> u64 {
+        let mut st = self.state.lock().await;
+        let now = Instant::now();
+        st.pending_nav_referers
+            .retain(|entry| now.duration_since(entry.created_at) <= PENDING_NAV_REFERER_TTL);
+        while st.pending_nav_referers.len() >= MAX_PENDING_NAV_REFERERS {
+            st.pending_nav_referers.pop_front();
+        }
+        let id = st.next_nav_referer_id;
+        st.next_nav_referer_id = st.next_nav_referer_id.wrapping_add(1).max(1);
+        st.pending_nav_referers.push_back(PendingNavReferer {
+            id,
+            url: normalize_nav_referer_url(url),
+            referer: sanitize_header_value(referer),
+            created_at: now,
+        });
+        id
+    }
+
+    pub async fn clear_nav_referer(&self, id: u64) {
+        let mut st = self.state.lock().await;
+        st.pending_nav_referers.retain(|entry| entry.id != id);
     }
 
     pub async fn set_emulated_locale(&self, locale: Option<&str>) {
@@ -1623,13 +1673,32 @@ async fn handle_http_request(
     };
 
     // Snapshot context-level network settings via cheap Arc clones under lock (zero map cloning).
-    let (extra_headers, accept_lang, http_creds, offline) = {
-        let st = ctx.state.lock().await;
+    let (extra_headers, accept_lang, http_creds, offline, pending_nav_referer) = {
+        let mut st = ctx.state.lock().await;
+        let nav_referer = if method.eq_ignore_ascii_case("GET") && !st.pending_nav_referers.is_empty()
+        {
+            let now = Instant::now();
+            st.pending_nav_referers
+                .retain(|entry| now.duration_since(entry.created_at) <= PENDING_NAV_REFERER_TTL);
+            let target_norm = normalize_nav_referer_url(&parsed.full_url);
+            if let Some(pos) = st
+                .pending_nav_referers
+                .iter()
+                .position(|entry| entry.url == target_norm)
+            {
+                st.pending_nav_referers.remove(pos).map(|e| e.referer)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         (
             Arc::clone(&st.extra_headers),
             st.accept_language.clone(),
             st.http_credentials.clone(),
             st.offline,
+            nav_referer,
         )
     };
 
@@ -1655,6 +1724,13 @@ async fn handle_http_request(
             continue;
         }
         set_header(&mut headers, k, sanitize_header_value(v));
+    }
+
+    // Apply one-shot `page.goto({ referer })` / `frame.goto({ referer })` override.
+    if let Some(ref nav_ref) = pending_nav_referer {
+        if !nav_ref.is_empty() {
+            set_header(&mut headers, "Referer", sanitize_header_value(nav_ref));
+        }
     }
 
     // Preemptive httpCredentials when `send == "always"`.
@@ -3102,5 +3178,28 @@ mod tests {
         let out3 = build_continued_headers(&incoming, cross_hdrs, "127.0.0.1:8080", "127.0.0.1:9090");
         assert_eq!(get_header(&out3, "cookie"), None);
         assert_eq!(get_header(&out3, "host"), Some("127.0.0.1:9090"));
+    }
+
+    #[tokio::test]
+    async fn pending_nav_referer_is_one_shot_and_clearable() {
+        let proxy = ContextProxy::start(BTreeMap::new(), None).await.unwrap();
+        let id = proxy
+            .register_nav_referer("http://127.0.0.1:8080/page#frag", "https://ref.example/origin")
+            .await;
+        {
+            let st = proxy.state.lock().await;
+            assert_eq!(st.pending_nav_referers.len(), 1);
+            assert_eq!(st.pending_nav_referers[0].url, "http://127.0.0.1:8080/page");
+            assert_eq!(
+                st.pending_nav_referers[0].referer,
+                "https://ref.example/origin"
+            );
+        }
+        proxy.clear_nav_referer(id).await;
+        {
+            let st = proxy.state.lock().await;
+            assert!(st.pending_nav_referers.is_empty());
+        }
+        proxy.shutdown().await;
     }
 }

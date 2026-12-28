@@ -18,6 +18,17 @@ pub use locator::{
 
 pub const PROTOCOL_VERSION: u16 = 1;
 
+/// Maximum UTF-8 byte size allowed for screenshot custom CSS (`style` / `stylePath`): 1 MiB.
+pub const MAX_SCREENSHOT_STYLE_BYTES: usize = 1024 * 1024;
+
+/// Rejects CR, LF, and NUL in an HTTP `Referer` header value to prevent header injection.
+pub fn validate_referer_header(referer: &str) -> Result<(), &'static str> {
+    if referer.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+        return Err("invalid referer header: must not contain CR, LF, or NUL characters");
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum EngineKind {
@@ -372,6 +383,22 @@ pub enum Command {
         full_page: bool,
         #[serde(default)]
         negate: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        clip: Option<ScreenshotClip>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        style: Option<String>,
+        #[serde(default)]
+        omit_background: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mask_color: Option<String>,
+        #[serde(default)]
+        caret: ScreenshotCaret,
+        #[serde(default)]
+        scale: ScreenshotScale,
+        /// When false, skips writing `expected`/`actual`/`diff` files on intermediate polling
+        /// mismatches (defaults to true for backward wire compatibility).
+        #[serde(default = "default_true")]
+        save_artifacts: bool,
     },
     SetViewport {
         width: u32,
@@ -516,6 +543,8 @@ pub enum Command {
         wait_until: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         timeout_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        referer: Option<String>,
     },
     /// Waits for a specific frame to reach a load state (`load`, `domcontentloaded`, `networkidle`).
     WaitForFrameLoadState {
@@ -870,6 +899,9 @@ pub struct OpenOpts {
     /// without the smart settle (network quiet + DOM quiet). Absent: smart settle.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait_until: Option<String>,
+    /// Optional HTTP `Referer` header sent on the navigation request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub referer: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -2183,5 +2215,15 @@ mod frame_origin_tests {
         let mp = rmp_serde::to_vec_named(&populated).unwrap();
         let from_mp: RpcResponse = rmp_serde::from_slice(&mp).unwrap();
         assert_eq!(from_mp.visited_routes, vec!["/login", "/dashboard"]);
+    }
+
+    #[test]
+    fn validate_referer_header_rejects_crlf_and_nul() {
+        assert!(validate_referer_header("https://example.com/path?a=1").is_ok());
+        assert!(validate_referer_header("").is_ok());
+        assert!(validate_referer_header("https://example.com/\r\nX-Evil: 1").is_err());
+        assert!(validate_referer_header("https://example.com/\nX-Evil: 1").is_err());
+        assert!(validate_referer_header("https://example.com/\r").is_err());
+        assert!(validate_referer_header("https://example.com/\0bad").is_err());
     }
 }

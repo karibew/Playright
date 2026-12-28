@@ -1286,6 +1286,7 @@ fn locator_action_method(action: &LocatorActionKind) -> (&'static str, Value) {
         LocatorActionKind::Click {
             button,
             click_count,
+            delay_ms,
             force,
             modifiers,
             trial,
@@ -1297,6 +1298,7 @@ fn locator_action_method(action: &LocatorActionKind) -> (&'static str, Value) {
                 json!({
                     "button": button,
                     "clickCount": click_count,
+                    "delay": delay_ms,
                     "force": force,
                     "modifiers": modifiers,
                     "trial": trial,
@@ -1304,15 +1306,17 @@ fn locator_action_method(action: &LocatorActionKind) -> (&'static str, Value) {
                 }),
             )
         }
-        LocatorActionKind::Fill { value } => ("fill", json!({ "value": value })),
+        LocatorActionKind::Fill { value, force } => {
+            ("fill", json!({ "value": value, "force": force }))
+        }
         LocatorActionKind::Clear => ("clear", json!({})),
         LocatorActionKind::Press { key } => ("press", json!({ "key": key })),
         LocatorActionKind::PressSequentially { text, delay_ms } => (
             "pressSequentially",
             json!({ "text": text, "delay": delay_ms }),
         ),
-        LocatorActionKind::SelectOption { values, .. } => {
-            ("selectOption", json!({ "values": values }))
+        LocatorActionKind::SelectOption { values, force, .. } => {
+            ("selectOption", json!({ "values": values, "force": force }))
         }
         LocatorActionKind::Check { force, trial, .. } => {
             ("check", json!({ "force": force, "trial": trial }))
@@ -1332,9 +1336,21 @@ fn locator_action_method(action: &LocatorActionKind) -> (&'static str, Value) {
         LocatorActionKind::Highlight => ("highlight", json!({})),
         LocatorActionKind::ScrollIntoView => ("scrollIntoViewIfNeeded", json!({})),
         LocatorActionKind::SetInputFiles { files } => ("setInputFiles", json!({ "files": files })),
-        LocatorActionKind::DragTo { target, force } => (
+        LocatorActionKind::DragTo {
+            target,
+            force,
+            trial,
+            source_position,
+            target_position,
+        } => (
             "dragTo",
-            json!({ "target": target.describe(), "force": force }),
+            json!({
+                "target": target.describe(),
+                "force": force,
+                "trial": trial,
+                "sourcePosition": source_position,
+                "targetPosition": target_position,
+            }),
         ),
     }
 }
@@ -3463,6 +3479,7 @@ mod tests {
             strict_settle: false,
             timeout_ms: None,
             wait_until: None,
+            referer: None,
         });
         let draft = classify_command_for_flight(&open_cmd).unwrap();
         handle.record_action(draft.into_record(

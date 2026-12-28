@@ -965,16 +965,34 @@ impl EnginePage for ChromiumPage {
     }
 
     async fn navigate(&self, url: &str, timeout_ms: u64) -> Result<NavigationOutcome, EngineError> {
+        self.navigate_with_referer(url, None, timeout_ms).await
+    }
+
+    async fn navigate_with_referer(
+        &self,
+        url: &str,
+        referer: Option<&str>,
+        timeout_ms: u64,
+    ) -> Result<NavigationOutcome, EngineError> {
+        if let Some(r) = referer {
+            playright_protocol::validate_referer_header(r)
+                .map_err(|msg| EngineError::coded(ErrorCode::InvalidRequest, msg, false))?;
+        }
         self.release_all_handles().await;
         let rpc_timeout = Duration::from_millis(timeout_ms)
             .saturating_add(Duration::from_secs(5))
             .max(Duration::from_secs(30));
+        let mut params = json!({ "url": url });
+        if let Some(r) = referer.filter(|s| !s.is_empty()) {
+            params["referrer"] = json!(r);
+            params["referrerPolicy"] = json!("unsafeUrl");
+        }
         let res = tokio::time::timeout(
             Duration::from_millis(timeout_ms),
             self.conn.call_with_timeout(
                 Some(&self.cdp_session_id),
                 "Page.navigate",
-                Some(json!({ "url": url })),
+                Some(params),
                 rpc_timeout,
             ),
         )
@@ -1552,6 +1570,17 @@ impl EnginePage for ChromiumPage {
         button: MouseButton,
         click_count: u8,
     ) -> Result<(), EngineError> {
+        self.mouse_click_with_delay(x, y, button, click_count, 0).await
+    }
+
+    async fn mouse_click_with_delay(
+        &self,
+        x: f64,
+        y: f64,
+        button: MouseButton,
+        click_count: u8,
+        delay_ms: u64,
+    ) -> Result<(), EngineError> {
         let btn = match button {
             MouseButton::Left => "left",
             MouseButton::Right => "right",
@@ -1559,7 +1588,7 @@ impl EnginePage for ChromiumPage {
         };
         self.mouse_move(x, y).await?;
         let modifiers = self.mouse.lock().unwrap().modifiers;
-        for count in 1..=click_count {
+        for count in 1..=click_count.max(1) {
             self.conn
                 .call(
                     Some(&self.cdp_session_id),
@@ -1574,6 +1603,9 @@ impl EnginePage for ChromiumPage {
                     })),
                 )
                 .await?;
+            if delay_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            }
             self.conn
                 .call(
                     Some(&self.cdp_session_id),
@@ -1628,6 +1660,20 @@ impl EnginePage for ChromiumPage {
         value: &str,
         clear: bool,
     ) -> Result<(), EngineError> {
+        self.fill_target_with_force(x, y, backend_node_id, fallback_css, value, clear, false)
+            .await
+    }
+
+    async fn fill_target_with_force(
+        &self,
+        x: f64,
+        y: f64,
+        backend_node_id: Option<i64>,
+        fallback_css: Option<&str>,
+        value: &str,
+        clear: bool,
+        force: bool,
+    ) -> Result<(), EngineError> {
         const VERIFY_SETTLED_FN: &str = r#"function(expected) {
           const win = this.ownerDocument?.defaultView || window;
           if ('value' in this && this.value !== expected && !this.isContentEditable) {
@@ -1642,7 +1688,9 @@ impl EnginePage for ChromiumPage {
           this.dispatchEvent(new win.Event('change', { bubbles: true }));
         }"#;
 
-        self.mouse_click(x, y, MouseButton::Left, 1).await?;
+        if !force {
+            self.mouse_click(x, y, MouseButton::Left, 1).await?;
+        }
 
         // Resolve the DOM element once and reuse `obj_id` across `Input.insertText` to cut
         // redundant `DOM.resolveNode` + `Runtime.releaseObject` round-trips.
@@ -4147,6 +4195,22 @@ impl EnginePage for ChromiumPage {
         wait_until: Option<&str>,
         timeout_ms: Option<u64>,
     ) -> Result<String, EngineError> {
+        self.navigate_frame_with_referer(frame_id, url, None, wait_until, timeout_ms)
+            .await
+    }
+
+    async fn navigate_frame_with_referer(
+        &self,
+        frame_id: &str,
+        url: &str,
+        referer: Option<&str>,
+        wait_until: Option<&str>,
+        timeout_ms: Option<u64>,
+    ) -> Result<String, EngineError> {
+        if let Some(r) = referer {
+            playright_protocol::validate_referer_header(r)
+                .map_err(|msg| EngineError::coded(ErrorCode::InvalidRequest, msg, false))?;
+        }
         let total_ms = timeout_ms.unwrap_or(30_000);
         let started = tokio::time::Instant::now();
         let deadline = started + Duration::from_millis(total_ms);
@@ -4177,15 +4241,21 @@ impl EnginePage for ChromiumPage {
             )
         })?;
 
+        let mut nav_params = json!({
+            "url": url,
+            "frameId": frame_id,
+        });
+        if let Some(r) = referer.filter(|s| !s.is_empty()) {
+            nav_params["referrer"] = json!(r);
+            nav_params["referrerPolicy"] = json!("unsafeUrl");
+        }
+
         let nav_res = self
             .conn
             .call_with_timeout(
                 Some(&cdp_sid),
                 "Page.navigate",
-                Some(json!({
-                    "url": url,
-                    "frameId": frame_id,
-                })),
+                Some(nav_params),
                 Duration::from_millis(total_ms),
             )
             .await?;

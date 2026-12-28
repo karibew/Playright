@@ -274,6 +274,7 @@ async fn attempt0_failure_materializes_show_trace_zip_and_capsule_while_passing_
             strict_settle: false,
             timeout_ms: Some(5000),
             wait_until: None,
+            referer: None,
         }),
     )
     .await;
@@ -340,6 +341,7 @@ async fn attempt0_failure_materializes_show_trace_zip_and_capsule_while_passing_
             strict_settle: false,
             timeout_ms: Some(5000),
             wait_until: None,
+            referer: None,
         }),
     )
     .await;
@@ -379,6 +381,7 @@ async fn attempt0_failure_materializes_show_trace_zip_and_capsule_while_passing_
             locator: pw_chain,
             action: LocatorActionKind::Fill {
                 value: "locator-pw-secret-888".to_string(),
+                force: false,
             },
             timeout_ms: Some(3000),
             settle_mode: None,
@@ -417,6 +420,7 @@ async fn attempt0_failure_materializes_show_trace_zip_and_capsule_while_passing_
             action: LocatorActionKind::Click {
                 button: MouseButton::Left,
                 click_count: 1,
+                delay_ms: 0,
                 force: false,
                 modifiers: Vec::new(),
                 trial: false,
@@ -666,6 +670,7 @@ async fn attempt0_failure_materializes_show_trace_zip_and_capsule_while_passing_
             strict_settle: false,
             timeout_ms: Some(5000),
             wait_until: None,
+            referer: None,
         }),
     )
     .await;

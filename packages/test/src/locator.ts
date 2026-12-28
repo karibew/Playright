@@ -25,9 +25,11 @@ import type {
   ByRoleOptions,
   CheckOptions,
   ClickOptions,
+  DragToOptions,
   ElementHandle,
   HoverOptions,
   FilePayload,
+  FillOptions,
   ForceTimeoutOptions,
   FrameLocator,
   JSHandle,
@@ -37,11 +39,15 @@ import type {
   LocatorStepPayload,
   LocatorWaitForOptions,
   ScreenshotOptions,
+  SelectOptionOptions,
+  SetInputFilesOptions,
   StringMatcherPayload,
   PressOptions,
   TapOptions,
   TimeoutOption,
 } from './types.ts';
+
+export const MAX_SCREENSHOT_STYLE_BYTES = 1024 * 1024;
 
 export function buildScreenshotQuery(options?: ScreenshotOptions): Record<string, unknown> {
   let type: 'png' | 'jpeg' = options?.type ?? 'png';
@@ -75,6 +81,16 @@ export function buildScreenshotQuery(options?: ScreenshotOptions): Record<string
       height <= 0
     ) {
       throw new Error('Clipped area is either empty or outside the resulting image');
+    }
+  }
+  if (options?.style !== undefined) {
+    if (typeof options.style !== 'string') {
+      throw new Error('screenshot style must be a string');
+    }
+    if (Buffer.byteLength(options.style, 'utf8') > MAX_SCREENSHOT_STYLE_BYTES) {
+      throw new Error(
+        `screenshot style exceeds maximum size of ${MAX_SCREENSHOT_STYLE_BYTES} bytes`
+      );
     }
   }
   const maskChains = (options?.mask ?? [])
@@ -114,6 +130,9 @@ export function buildScreenshotQuery(options?: ScreenshotOptions): Record<string
   }
   if (options?.scale !== undefined) {
     query.scale = options.scale;
+  }
+  if (options?.style !== undefined && options.style.length > 0) {
+    query.style = options.style;
   }
   return query;
 }
@@ -1110,11 +1129,16 @@ export class LocatorImpl implements Locator {
 
   async click(options?: ClickOptions): Promise<void> {
     assertSupportedOptions('locator.click', options);
+    const delayMs =
+      typeof options?.delay === 'number' && Number.isFinite(options.delay) && options.delay > 0
+        ? Math.round(options.delay)
+        : 0;
     await this.runAction(
       {
         action: 'click',
         button: options?.button ?? 'left',
         click_count: options?.clickCount ?? 1,
+        ...(delayMs > 0 ? { delay_ms: delayMs } : {}),
         force: !!options?.force,
         modifiers: options?.modifiers ?? [],
         trial: !!options?.trial,
@@ -1127,11 +1151,16 @@ export class LocatorImpl implements Locator {
 
   async dblclick(options?: ClickOptions): Promise<void> {
     assertSupportedOptions('locator.dblclick', options);
+    const delayMs =
+      typeof options?.delay === 'number' && Number.isFinite(options.delay) && options.delay > 0
+        ? Math.round(options.delay)
+        : 0;
     await this.runAction(
       {
         action: 'click',
         button: options?.button ?? 'left',
         click_count: 2,
+        ...(delayMs > 0 ? { delay_ms: delayMs } : {}),
         force: !!options?.force,
         modifiers: options?.modifiers ?? [],
         trial: !!options?.trial,
@@ -1143,9 +1172,13 @@ export class LocatorImpl implements Locator {
     );
   }
 
-  async fill(value: string, options?: TimeoutOption): Promise<void> {
+  async fill(value: string, options?: FillOptions): Promise<void> {
     assertSupportedOptions('locator.fill', options);
-    await this.runAction({ action: 'fill', value }, options?.timeout);
+    await this.runAction(
+      { action: 'fill', value, force: !!options?.force },
+      options?.timeout,
+      options?.noWaitAfter
+    );
   }
 
   async clear(options?: TimeoutOption): Promise<void> {
@@ -1251,7 +1284,7 @@ export class LocatorImpl implements Locator {
       | string[]
       | { label?: string; value?: string; index?: number }
       | Array<{ label?: string; value?: string; index?: number }>,
-    options?: TimeoutOption
+    options?: SelectOptionOptions
   ): Promise<string[]> {
     assertSupportedOptions('locator.selectOption', options);
     const rawArr = Array.isArray(values) ? values : [values];
@@ -1269,8 +1302,14 @@ export class LocatorImpl implements Locator {
       }
     }
     const payload = await this.runAction(
-      { action: 'select_option', values: stringValues, specs },
-      options?.timeout
+      {
+        action: 'select_option',
+        values: stringValues,
+        specs,
+        force: !!options?.force,
+      },
+      options?.timeout,
+      options?.noWaitAfter
     );
     if (Array.isArray(payload)) {
       return payload.map((x) => String(x));
@@ -1372,7 +1411,7 @@ export class LocatorImpl implements Locator {
 
   async setInputFiles(
     files: string | FilePayload | Array<string | FilePayload>,
-    options?: TimeoutOption
+    options?: SetInputFilesOptions
   ): Promise<void> {
     assertSupportedOptions('locator.setInputFiles', options);
     const list = Array.isArray(files) ? files : [files];
@@ -1415,7 +1454,8 @@ export class LocatorImpl implements Locator {
     });
     await this.runAction(
       { action: 'set_input_files', files: arr },
-      options?.timeout
+      options?.timeout,
+      options?.noWaitAfter
     );
   }
 
@@ -1597,7 +1637,7 @@ export class LocatorImpl implements Locator {
     return buf;
   }
 
-  async dragTo(target: Locator, options?: ForceTimeoutOptions): Promise<void> {
+  async dragTo(target: Locator, options?: DragToOptions): Promise<void> {
     assertSupportedOptions('locator.dragTo', options);
     if (!isLocatorLike(target)) {
       throw new Error('dragTo() requires a PlayRight Locator');
@@ -1610,8 +1650,12 @@ export class LocatorImpl implements Locator {
         action: 'drag_to',
         target: target.chain,
         force: !!options?.force,
+        trial: !!options?.trial,
+        ...(options?.sourcePosition ? { source_position: options.sourcePosition } : {}),
+        ...(options?.targetPosition ? { target_position: options.targetPosition } : {}),
       },
-      options?.timeout
+      options?.timeout,
+      options?.noWaitAfter
     );
   }
 

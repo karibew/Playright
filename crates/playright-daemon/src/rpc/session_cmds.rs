@@ -525,6 +525,14 @@ pub(super) async fn dispatch_other(
         (res, None)
     }
     Command::Open(opts) => {
+        if let Some(ref referer) = opts.referer {
+            if let Err(msg) = playright_protocol::validate_referer_header(referer) {
+                return (
+                    Err(CodedAppError::simple(ErrorCode::InvalidRequest, msg, false)),
+                    None,
+                );
+            }
+        }
         let arc = match state.get_or_create_session_checked(&session_id).await {
             Ok(a) => a,
             Err(e) => return (Err(e), None),
@@ -548,7 +556,12 @@ pub(super) async fn dispatch_other(
             let outcome = {
                 let (failed_epoch, first) = {
                     let live = entry.live.as_ref().unwrap();
-                    (live.engine_epoch, live.page.navigate(&opts.url, timeout).await)
+                    (
+                        live.engine_epoch,
+                        live.page
+                            .navigate_with_referer(&opts.url, opts.referer.as_deref(), timeout)
+                            .await,
+                    )
                 };
                 match first {
                     Ok(o) => o,
@@ -565,7 +578,7 @@ pub(super) async fn dispatch_other(
                             .await?;
                         let live = entry.live.as_ref().unwrap();
                         live.page
-                            .navigate(&opts.url, timeout)
+                            .navigate_with_referer(&opts.url, opts.referer.as_deref(), timeout)
                             .await
                             .map_err(CodedAppError::from_engine)?
                     }

@@ -2646,6 +2646,11 @@ impl DaemonState {
         let url_before = entry.url.clone();
         match step {
             BatchStep::Open(opts) => {
+                if let Some(ref referer) = opts.referer {
+                    if let Err(msg) = playright_protocol::validate_referer_header(referer) {
+                        return Err(CodedAppError::simple(ErrorCode::InvalidRequest, msg, false));
+                    }
+                }
                 if let Some(ref prof_name) = opts.as_profile {
                     let prof = load_profile(&self.paths.profiles_dir, prof_name)
                         .map_err(CodedAppError::from_engine)?;
@@ -2658,7 +2663,12 @@ impl DaemonState {
                 let outcome = {
                     let (failed_epoch, first) = {
                         let live = entry.live.as_ref().unwrap();
-                        (live.engine_epoch, live.page.navigate(&opts.url, timeout).await)
+                        (
+                            live.engine_epoch,
+                            live.page
+                                .navigate_with_referer(&opts.url, opts.referer.as_deref(), timeout)
+                                .await,
+                        )
                     };
                     match first {
                         Ok(o) => o,
@@ -2675,7 +2685,7 @@ impl DaemonState {
                                 .await?;
                             let live = entry.live.as_ref().unwrap();
                             live.page
-                                .navigate(&opts.url, timeout)
+                                .navigate_with_referer(&opts.url, opts.referer.as_deref(), timeout)
                                 .await
                                 .map_err(CodedAppError::from_engine)?
                         }

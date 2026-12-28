@@ -232,6 +232,8 @@ pub enum LocatorActionKind {
         #[serde(default = "default_one")]
         click_count: u8,
         #[serde(default)]
+        delay_ms: u64,
+        #[serde(default)]
         force: bool,
         /// Keys held during the click (`Alt`, `Control`, `ControlOrMeta`, `Meta`, `Shift`).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -243,6 +245,8 @@ pub enum LocatorActionKind {
     },
     Fill {
         value: String,
+        #[serde(default)]
+        force: bool,
     },
     Clear,
     Press {
@@ -258,6 +262,8 @@ pub enum LocatorActionKind {
         values: Vec<String>,
         #[serde(default)]
         specs: Vec<SelectOptionSpec>,
+        #[serde(default)]
+        force: bool,
     },
     Check {
         #[serde(default)]
@@ -310,6 +316,12 @@ pub enum LocatorActionKind {
         target: LocatorChain,
         #[serde(default)]
         force: bool,
+        #[serde(default)]
+        trial: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_position: Option<ActionPosition>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_position: Option<ActionPosition>,
     },
 }
 
@@ -396,6 +408,9 @@ pub enum LocatorQueryKind {
         caret: ScreenshotCaret,
         #[serde(default)]
         scale: ScreenshotScale,
+        /// Optional stylesheet text injected for the duration of the screenshot (capped <= 1 MiB).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        style: Option<String>,
         /// Internal tracing hint: only the JPEG bytes are needed for a viewport frame.
         #[serde(default)]
         trace_frame: bool,

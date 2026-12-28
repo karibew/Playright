@@ -1956,6 +1956,7 @@ async fn real_main(cli: Cli, paths: RuntimePaths, effective_headed: bool) -> any
             if selected_engine == Some(EngineArg::Both) {
                 pre_cmds.push(Command::Open(OpenOpts {
                     wait_until: None,
+                    referer: None,
                     url: url.clone(),
                     engine: Some(EngineKind::Chromium),
                     as_profile: as_profile.clone(),
@@ -1975,6 +1976,7 @@ async fn real_main(cli: Cli, paths: RuntimePaths, effective_headed: bool) -> any
             } else {
                 Command::Open(OpenOpts {
                     wait_until: None,
+                    referer: None,
                     url,
                     engine: explicit_single_engine,
                     as_profile,

@@ -629,6 +629,7 @@ async fn h4_shadow_dom_scoped_combinators_and_autowait() {
             &sid,
             Command::Open(OpenOpts {
                 wait_until: None,
+                referer: None,
                 url: format!("{base_url}/shadow"),
                 engine: Some(engine),
                 as_profile: None,
@@ -659,6 +660,7 @@ async fn h4_shadow_dom_scoped_combinators_and_autowait() {
                 locator: shadow_label_chain.clone(),
                 action: LocatorActionKind::Fill {
                     value: "shadow@playright.dev".to_string(),
+                    force: false,
                 },
                 timeout_ms: Some(3000),
                 settle_mode: Some("off".to_string()),
@@ -677,6 +679,7 @@ async fn h4_shadow_dom_scoped_combinators_and_autowait() {
                 action: LocatorActionKind::Click {
                     button: MouseButton::Left,
                     click_count: 1,
+                    delay_ms: 0,
                     force: false,
                     modifiers: Vec::new(),
                     trial: false,
@@ -780,6 +783,7 @@ async fn h4_shadow_dom_scoped_combinators_and_autowait() {
                 action: LocatorActionKind::Click {
                     button: MouseButton::Left,
                     click_count: 1,
+                    delay_ms: 0,
                     force: false,
                     modifiers: Vec::new(),
                     trial: false,
@@ -831,6 +835,7 @@ async fn h4_shadow_dom_scoped_combinators_and_autowait() {
                 action: LocatorActionKind::Click {
                     button: MouseButton::Left,
                     click_count: 1,
+                    delay_ms: 0,
                     force: false,
                     modifiers: Vec::new(),
                     trial: false,
@@ -1266,6 +1271,7 @@ async fn h7_leased_test_sessions_are_unguessable_and_isolated() {
         &leased_id,
         Command::Open(OpenOpts {
             wait_until: None,
+            referer: None,
             url: format!("{base_url}/simple"),
             engine: Some(EngineKind::Chromium),
             as_profile: None,

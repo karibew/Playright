@@ -2297,8 +2297,12 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
 
     // MARK: - Navigation
 
-    func navigate(urlStr: String, timeoutMs: Int, completion: @escaping (Result<(String, String), Error>) -> Void) {
+    func navigate(urlStr: String, referer: String? = nil, timeoutMs: Int, completion: @escaping (Result<(String, String), Error>) -> Void) {
         clearPendingDialogs()
+        if let ref = referer, ref.unicodeScalars.contains(where: { $0.value == 0x0d || $0.value == 0x0a || $0.value == 0x00 }) {
+            completion(.failure(NSError(domain: "WebKitPage", code: 4, userInfo: [NSLocalizedDescriptionKey: "invalid referer header: must not contain CR, LF, or NUL characters"])))
+            return
+        }
         if urlStr == "about:blank" {
             completePendingNavigation(.failure(NSError(domain: "WebKitPage", code: 3, userInfo: [NSLocalizedDescriptionKey: "superseded navigation"])))
             navReceivedHttpResponse = false
@@ -2318,6 +2322,9 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
             for (k, v) in effectiveExtraHeaders {
                 req.setValue(v, forHTTPHeaderField: k)
             }
+        }
+        if let ref = referer, !ref.isEmpty {
+            req.setValue(ref, forHTTPHeaderField: "Referer")
         }
         completePendingNavigation(.failure(NSError(domain: "WebKitPage", code: 3, userInfo: [NSLocalizedDescriptionKey: "superseded navigation"])))
         resetInFlight()
@@ -5233,8 +5240,9 @@ final class WebKitServer {
         case "navigate":
             guard let page = pageFor(params) else { sendErr(id: reqId, message: "page not found", to: clientFd); return }
             let url = params["url"] as? String ?? "about:blank"
+            let referer = params["referer"] as? String
             let timeout = (params["timeout_ms"] as? NSNumber)?.intValue ?? 10000
-            page.navigate(urlStr: url, timeoutMs: timeout) { res in
+            page.navigate(urlStr: url, referer: referer, timeoutMs: timeout) { res in
                 switch res {
                 case .success(let (finalUrl, title)):
                     self.sendOk(id: reqId, result: ["final_url": finalUrl, "title": title], to: clientFd)
@@ -5362,12 +5370,20 @@ final class WebKitServer {
                 sendErr(id: reqId, message: "invalid navigate_frame args", to: clientFd)
                 return
             }
+            let referer = params["referer"] as? String
+            if let ref = referer, ref.unicodeScalars.contains(where: { $0.value == 0x0d || $0.value == 0x0a || $0.value == 0x00 }) {
+                sendErr(id: reqId, message: "invalid referer header: must not contain CR, LF, or NUL characters", to: clientFd)
+                return
+            }
             if frameId == "main" {
                 guard let url = URL(string: urlStr) else {
                     sendErr(id: reqId, message: "invalid URL '\(urlStr)'", to: clientFd)
                     return
                 }
-                let req = page.requestWithExtraHeaders(URLRequest(url: url)) ?? URLRequest(url: url)
+                var req = page.requestWithExtraHeaders(URLRequest(url: url)) ?? URLRequest(url: url)
+                if let ref = referer, !ref.isEmpty {
+                    req.setValue(ref, forHTTPHeaderField: "Referer")
+                }
                 page.webView.load(req)
                 sendOk(id: reqId, result: ["url": urlStr], to: clientFd)
                 return

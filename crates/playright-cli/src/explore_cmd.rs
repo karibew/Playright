@@ -1071,6 +1071,7 @@ pub async fn run_explore_command(paths: &RuntimePaths, opts: ExploreOpts) -> Res
                         strict_settle: false,
                         timeout_ms: opts.timeout_ms,
                         wait_until: None,
+                        referer: None,
                     }),
                     true,
                 )
@@ -1629,6 +1630,7 @@ pub async fn run_explore_command(paths: &RuntimePaths, opts: ExploreOpts) -> Res
                             strict_settle: false,
                             timeout_ms: opts.timeout_ms,
                             wait_until: None,
+                            referer: None,
                         }),
                         true,
                     )

@@ -12,7 +12,12 @@ import {
   refreshPageUrls,
 } from './ipc.ts';
 import { hasActiveApiCallTracking, trackApiCall } from './apiCall.ts';
-import { isLocatorLike, LocatorImpl, toStringMatcher } from './locator.ts';
+import {
+  isLocatorLike,
+  LocatorImpl,
+  MAX_SCREENSHOT_STYLE_BYTES,
+  toStringMatcher,
+} from './locator.ts';
 import type { PageImpl } from './page.ts';
 import { isPageBrand, sanitizeForFilePath } from './utils.ts';
 import { assertSupportedOptions } from './optionGuard.ts';
@@ -2270,7 +2275,8 @@ class LocatorAssertionsImpl extends BaseValueAssertions implements LocatorAssert
       nameOrOpts,
       opts,
       this.negate,
-      this.soft
+      this.soft,
+      this.defaultTimeout
     );
   }
 
@@ -2287,7 +2293,8 @@ class LocatorAssertionsImpl extends BaseValueAssertions implements LocatorAssert
       nameOrOpts,
       opts,
       this.negate,
-      this.soft
+      this.soft,
+      this.defaultTimeout
     );
   }
 
@@ -2474,7 +2481,8 @@ class PageAssertionsImpl extends BaseValueAssertions implements PageAssertions {
       nameOrOpts,
       opts,
       this.negate,
-      this.soft
+      this.soft,
+      this.defaultTimeout
     );
   }
 
@@ -2491,7 +2499,8 @@ class PageAssertionsImpl extends BaseValueAssertions implements PageAssertions {
       nameOrOpts,
       opts,
       this.negate,
-      this.soft
+      this.soft,
+      this.defaultTimeout
     );
   }
 
@@ -2552,6 +2561,103 @@ class PageAssertionsImpl extends BaseValueAssertions implements PageAssertions {
   }
 }
 
+/**
+ * Reads `stylePath` (`string | string[]`) resolved relative to `process.cwd()`, verifying every
+ * entry is a regular non-symlink file and enforcing a <= 1 MiB combined CSS cap before RPC.
+ */
+function resolveStylePathCss(stylePath: string | string[]): string {
+  const entries = Array.isArray(stylePath) ? stylePath : [stylePath];
+  if (entries.length === 0) return '';
+  const chunks: string[] = [];
+  let totalBytes = 0;
+  const openFlags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
+  for (let idx = 0; idx < entries.length; idx++) {
+    const raw = entries[idx];
+    if (typeof raw !== 'string' || raw.length === 0 || raw.includes('\0')) {
+      throw new Error('expect.toHaveScreenshot: stylePath must be a non-empty file path string');
+    }
+    const resolved = path.resolve(process.cwd(), raw);
+    let lst: fs.Stats;
+    try {
+      lst = fs.lstatSync(resolved);
+    } catch (err) {
+      throw new Error(
+        `expect.toHaveScreenshot: failed to stat stylePath "${raw}": ${err instanceof Error ? err.message : String(err)}`
+      );
+    }
+    if (!lst.isFile()) {
+      throw new Error(
+        `expect.toHaveScreenshot: stylePath "${raw}" must be a regular file`
+      );
+    }
+    const sepBytes = idx > 0 ? 1 : 0;
+    if (lst.size + sepBytes > MAX_SCREENSHOT_STYLE_BYTES - totalBytes) {
+      throw new Error(
+        `expect.toHaveScreenshot: stylePath CSS exceeds maximum total size of ${MAX_SCREENSHOT_STYLE_BYTES} bytes`
+      );
+    }
+    let fd: number;
+    try {
+      fd = fs.openSync(resolved, openFlags);
+    } catch (err) {
+      throw new Error(
+        `expect.toHaveScreenshot: failed to open stylePath "${raw}": ${err instanceof Error ? err.message : String(err)}`
+      );
+    }
+    try {
+      const fst = fs.fstatSync(fd);
+      if (!fst.isFile()) {
+        throw new Error(
+          `expect.toHaveScreenshot: stylePath "${raw}" must be a regular file`
+        );
+      }
+      const remaining = MAX_SCREENSHOT_STYLE_BYTES - totalBytes - sepBytes;
+      if (fst.size > remaining) {
+        throw new Error(
+          `expect.toHaveScreenshot: stylePath CSS exceeds maximum total size of ${MAX_SCREENSHOT_STYLE_BYTES} bytes`
+        );
+      }
+      const buf = Buffer.allocUnsafe(remaining + 1);
+      let offset = 0;
+      while (offset <= remaining) {
+        const n = fs.readSync(fd, buf, offset, buf.length - offset, null);
+        if (n <= 0) break;
+        offset += n;
+      }
+      if (offset > remaining) {
+        throw new Error(
+          `expect.toHaveScreenshot: stylePath CSS exceeds maximum total size of ${MAX_SCREENSHOT_STYLE_BYTES} bytes`
+        );
+      }
+      totalBytes += sepBytes + offset;
+      chunks.push(buf.subarray(0, offset).toString('utf8'));
+    } finally {
+      fs.closeSync(fd);
+    }
+  }
+  return chunks.join('\n');
+}
+
+function isRetryableScreenshotError(err: unknown): boolean {
+  if (!isPlayRightRpcError(err)) return false;
+  if (
+    err.code !== 'VISUAL_DIFF_FAILED' &&
+    err.code !== 'ELEMENT_NOT_FOUND' &&
+    err.code !== 'ELEMENT_NOT_VISIBLE'
+  ) {
+    return false;
+  }
+  // Never retry a first-run missing baseline that was just written (otherwise the retry would
+  // compare against the freshly written file and falsely pass).
+  if (
+    err.message.includes("A snapshot doesn't exist at") ||
+    err.message.includes('no snapshot exists at')
+  ) {
+    return false;
+  }
+  return true;
+}
+
 async function runMatchScreenshot(
   client: PageImpl['client'],
   sessionId: string,
@@ -2559,7 +2665,8 @@ async function runMatchScreenshot(
   nameOrOpts?: string | VisualDiffOptions,
   maybeOpts?: VisualDiffOptions,
   negate = false,
-  soft = false
+  soft = false,
+  defaultTimeout = 5000
 ): Promise<void> {
   const ctx = getActiveExpectContext();
   if (!soft) {
@@ -2577,6 +2684,35 @@ async function runMatchScreenshot(
     rawName = `${baseTitle}-${seq}`;
   }
 
+  if (opts?.clip !== undefined) {
+    const { x, y, width, height } = opts.clip;
+    if (
+      !Number.isFinite(x) ||
+      !Number.isFinite(y) ||
+      !Number.isFinite(width) ||
+      !Number.isFinite(height) ||
+      width <= 0 ||
+      height <= 0
+    ) {
+      handleSoftOrThrow(
+        new Error('Clipped area is either empty or outside the resulting image'),
+        soft
+      );
+      return;
+    }
+  }
+
+  let resolvedStyle: string | undefined;
+  if (opts?.stylePath !== undefined) {
+    try {
+      const css = resolveStylePathCss(opts.stylePath);
+      if (css.length > 0) resolvedStyle = css;
+    } catch (err) {
+      handleSoftOrThrow(err, soft);
+      return;
+    }
+  }
+
   const specFile = ctx?.testInfo.file ?? 'default.spec.ts';
   const specDir = path.dirname(specFile);
   const specBase = path.basename(specFile);
@@ -2585,17 +2721,19 @@ async function runMatchScreenshot(
   const safeName = rawName
     .replace(/\.(png|webp)$/i, '')
     .replace(/[^a-zA-Z0-9._-]+/g, '-');
+  const omitBackground = !!opts?.omitBackground;
   let baselinePath: string;
   let playwrightBaselinePath: string | undefined;
   if (ctx?.hasSnapshotPathTemplate && typeof ctx.testInfo.snapshotPath === 'function') {
     const nameWithExt = /\.[a-zA-Z0-9]+$/.test(rawName) ? rawName : `${rawName}.png`;
     baselinePath = ctx.testInfo.snapshotPath(nameWithExt);
   } else {
+    const ext = omitBackground ? 'png' : 'webp';
     baselinePath = path.join(
       specDir,
       snapshotDir,
       specBase,
-      `${engine}-${safeName}.webp`
+      `${engine}-${safeName}.${ext}`
     );
     // Playwright's default baseline for a named screenshot, kept by a migrated suite:
     // `<spec>-snapshots/<name>-<project>-<platform>.png` (read only, until PlayRight has its own).
@@ -2611,28 +2749,69 @@ async function runMatchScreenshot(
     .filter((m): m is LocatorImpl => isLocatorLike(m))
     .map((m) => m.chain);
 
-  try {
-    await client.send(sessionId, 'match_screenshot', {
-      locator: locator?.chain,
-      baseline_path: baselinePath,
-      playwright_baseline_path: playwrightBaselinePath,
-      artifact_dir: artifactDir,
-      update_snapshots: !!ctx?.updateSnapshots,
-      threshold: opts?.threshold ?? ctx?.defaultVisualOpts?.threshold ?? 0.1,
-      max_diff_pixels:
-        opts?.maxDiffPixels ?? ctx?.defaultVisualOpts?.maxDiffPixels,
-      max_diff_pixel_ratio:
-        opts?.maxDiffPixelRatio ?? ctx?.defaultVisualOpts?.maxDiffPixelRatio,
-      mask: maskChains,
-      disable_animations: opts?.animations !== 'allow',
-      full_page: !!opts?.fullPage,
-      negate,
-    });
-  } catch (err) {
+  const timeout = Math.max(0, opts?.timeout ?? defaultTimeout);
+  const deadline = Date.now() + timeout;
+  const intervals = [50, 100, 100, 200, 250];
+  let attempt = 0;
+
+  while (true) {
+    const remaining = deadline - Date.now();
+    const saveArtifacts = timeout <= 0 || remaining <= 250;
     try {
-      recordErrorMeta(err, locator ? locator._describe() : 'page.toMatchScreenshot', locator);
-    } catch (recorded) {
-      handleSoftOrThrow(recorded, soft);
+      await client.send(sessionId, 'match_screenshot', {
+        locator: locator?.chain,
+        baseline_path: baselinePath,
+        playwright_baseline_path: playwrightBaselinePath,
+        artifact_dir: artifactDir,
+        update_snapshots: !!ctx?.updateSnapshots,
+        threshold: opts?.threshold ?? ctx?.defaultVisualOpts?.threshold ?? 0.1,
+        max_diff_pixels:
+          opts?.maxDiffPixels ?? ctx?.defaultVisualOpts?.maxDiffPixels,
+        max_diff_pixel_ratio:
+          opts?.maxDiffPixelRatio ?? ctx?.defaultVisualOpts?.maxDiffPixelRatio,
+        mask: maskChains,
+        disable_animations: opts?.animations !== 'allow',
+        full_page: !!opts?.fullPage,
+        negate,
+        ...(opts?.clip !== undefined
+          ? {
+              clip: {
+                x: opts.clip.x,
+                y: opts.clip.y,
+                width: opts.clip.width,
+                height: opts.clip.height,
+              },
+            }
+          : {}),
+        ...(resolvedStyle !== undefined ? { style: resolvedStyle } : {}),
+        omit_background: omitBackground,
+        ...(opts?.maskColor !== undefined ? { mask_color: opts.maskColor } : {}),
+        ...(opts?.caret !== undefined ? { caret: opts.caret } : {}),
+        ...(opts?.scale !== undefined ? { scale: opts.scale } : {}),
+        save_artifacts: saveArtifacts,
+      });
+      if (!soft) {
+        clearTransientErrorMeta(ctx);
+      }
+      return;
+    } catch (err) {
+      if (isTestAbortedError(err)) throw err;
+      const now = Date.now();
+      if (now < deadline && isRetryableScreenshotError(err)) {
+        const delayMs = Math.min(
+          intervals[Math.min(attempt, intervals.length - 1)],
+          Math.max(1, deadline - now)
+        );
+        attempt++;
+        await abortableDelay(delayMs);
+        continue;
+      }
+      try {
+        recordErrorMeta(err, locator ? locator._describe() : 'page.toMatchScreenshot', locator);
+      } catch (recorded) {
+        handleSoftOrThrow(recorded, soft);
+      }
+      return;
     }
   }
 }

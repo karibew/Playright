@@ -1,13 +1,20 @@
 use std::path::Path;
 
 use playright_engine::CaptureOptions;
-use playright_protocol::{Command, ErrorCode, ResponsePayload};
-use playright_vision::{diff_webp_images_ex, prepare_screenshot_webp_frame, CropRect};
+use playright_protocol::{
+    Command, ErrorCode, ResponsePayload, ScreenshotCaret, ScreenshotScale,
+    MAX_SCREENSHOT_STYLE_BYTES,
+};
+use playright_vision::{
+    diff_images_ex, parse_css_color, prepare_screenshot_encoded_frame, CropRect,
+    ScreenshotEncoding, DEFAULT_MASK_COLOR,
+};
 
 use crate::recorder::compile_exported_test;
 use crate::retention::{self, Kind};
 use crate::session::{CodedAppError, CodedAppErrorDetails, DaemonState};
 
+use super::helpers::{inject_screenshot_style, next_screenshot_style_id, remove_screenshot_style};
 use super::DispatchResult;
 
 pub(super) async fn dispatch(
@@ -100,13 +107,59 @@ pub(super) async fn dispatch(
         disable_animations,
         full_page,
         negate,
+        clip,
+        style,
+        omit_background,
+        mask_color,
+        caret,
+        scale,
+        save_artifacts,
     } => {
         let arc = state.get_or_create_session(&session_id).await;
         let mut entry = arc.lock().await;
         let res = async {
+            if clip.is_some_and(|c| {
+                !c.x.is_finite()
+                    || !c.y.is_finite()
+                    || !c.width.is_finite()
+                    || !c.height.is_finite()
+                    || c.width <= 0.0
+                    || c.height <= 0.0
+            }) {
+                return Err(CodedAppError::simple(
+                    ErrorCode::InvalidRequest,
+                    "Clipped area is either empty or outside the resulting image",
+                    false,
+                ));
+            }
+            if let Some(ref css) = style {
+                if css.len() > MAX_SCREENSHOT_STYLE_BYTES {
+                    return Err(CodedAppError::simple(
+                        ErrorCode::InvalidRequest,
+                        format!(
+                            "screenshot style exceeds maximum size of {MAX_SCREENSHOT_STYLE_BYTES} bytes"
+                        ),
+                        false,
+                    ));
+                }
+            }
+            let parsed_mask_color = match mask_color.as_deref() {
+                Some(color) => parse_css_color(color).map_err(|e| {
+                    CodedAppError::simple(ErrorCode::InvalidRequest, e.to_string(), false)
+                })?,
+                None => DEFAULT_MASK_COLOR,
+            };
+
             let _ = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
             let live = entry.live.as_ref().unwrap();
             let _ = live.page.eval_json("document.fonts.ready", true).await;
+
+            let hide_caret = caret == ScreenshotCaret::Hide;
+            let custom_style_id = style
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(|_| next_screenshot_style_id());
+
             if disable_animations {
                 let _ = live
                     .page
@@ -115,8 +168,125 @@ pub(super) async fn dispatch(
                           if (!document.getElementById('__pr_freeze_anim')) {
                             const s = document.createElement('style');
                             s.id = '__pr_freeze_anim';
-                            s.textContent = '*, *::before, *::after { animation-duration: 0s !important; animation-delay: 0s !important; transition-duration: 0s !important; transition-delay: 0s !important; caret-color: transparent !important; }';
-                            document.head.appendChild(s);
+                            s.textContent = '*, *::before, *::after { animation-duration: 0s !important; animation-delay: 0s !important; transition-duration: 0s !important; transition-delay: 0s !important; }';
+                            (document.head || document.documentElement)?.appendChild(s);
+                          }
+                          window.__pr_paused_anims = [];
+                          if (typeof document.getAnimations === 'function') {
+                            for (const a of document.getAnimations()) {
+                              if (a.playState === 'running') {
+                                try { a.pause(); window.__pr_paused_anims.push(a); } catch (_) {}
+                              }
+                            }
+                          }
+                        })()"#,
+                        false,
+                    )
+                    .await;
+            }
+            if hide_caret {
+                let _ = live
+                    .page
+                    .eval_json(
+                        r#"(() => {
+                          if (!document.getElementById('__pr_hide_caret')) {
+                            const s = document.createElement('style');
+                            s.id = '__pr_hide_caret';
+                            s.textContent = '*, *::before, *::after { caret-color: transparent !important; }';
+                            (document.head || document.documentElement)?.appendChild(s);
+                          }
+                        })()"#,
+                        false,
+                    )
+                    .await;
+            }
+            if let (Some(ref sid), Some(ref css)) = (&custom_style_id, &style) {
+                inject_screenshot_style(live.page.as_ref(), sid, css).await;
+            }
+
+            let capture_result: Result<
+                (Option<CropRect>, Vec<CropRect>, playright_engine::CapturedFrame),
+                CodedAppError,
+            > = async {
+                let crop = if let Some(ref loc) = locator {
+                    let boxes = live
+                        .page
+                        .locator_bounding_boxes(std::slice::from_ref(loc))
+                        .await
+                        .map_err(CodedAppError::from_engine)?;
+                    let b = boxes.into_iter().next().flatten().ok_or_else(|| {
+                        CodedAppError::simple(
+                            ErrorCode::ElementNotFound,
+                            "screenshot locator element not visible",
+                            true,
+                        )
+                    })?;
+                    Some(CropRect {
+                        x: b.x,
+                        y: b.y,
+                        width: b.width,
+                        height: b.height,
+                    })
+                } else {
+                    clip.map(|c| CropRect {
+                        x: c.x,
+                        y: c.y,
+                        width: c.width,
+                        height: c.height,
+                    })
+                };
+
+                let masks: Vec<CropRect> = if mask.is_empty() {
+                    Vec::new()
+                } else {
+                    live.page
+                        .locator_all_bounding_boxes(&mask, full_page)
+                        .await
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|b| CropRect {
+                            x: b.x,
+                            y: b.y,
+                            width: b.width,
+                            height: b.height,
+                        })
+                        .collect()
+                };
+
+                let raw_frame = live
+                    .page
+                    .capture_frame(CaptureOptions {
+                        full_page,
+                        omit_background,
+                    })
+                    .await
+                    .map_err(CodedAppError::from_engine)?;
+
+                Ok((crop, masks, raw_frame))
+            }
+            .await;
+
+            // Guaranteed DOM cleanup on ALL paths (including locator not visible / capture errors).
+            if let Some(ref sid) = custom_style_id {
+                remove_screenshot_style(live.page.as_ref(), sid).await;
+            }
+            if hide_caret {
+                let _ = live
+                    .page
+                    .eval_json("document.getElementById('__pr_hide_caret')?.remove()", false)
+                    .await;
+            }
+            if disable_animations {
+                let _ = live
+                    .page
+                    .eval_json(
+                        r#"(() => {
+                          document.getElementById('__pr_freeze_anim')?.remove();
+                          if (Array.isArray(window.__pr_paused_anims)) {
+                            for (const a of window.__pr_paused_anims) {
+                              try { a.play(); } catch (_) {}
+                            }
+                            delete window.__pr_paused_anims;
                           }
                         })()"#,
                         false,
@@ -124,72 +294,30 @@ pub(super) async fn dispatch(
                     .await;
             }
 
-            let crop = if let Some(ref loc) = locator {
-                let boxes = live
-                    .page
-                    .locator_bounding_boxes(std::slice::from_ref(loc))
-                    .await
-                    .map_err(CodedAppError::from_engine)?;
-                let b = boxes.into_iter().next().flatten().ok_or_else(|| {
-                    CodedAppError::simple(
-                        ErrorCode::ElementNotFound,
-                        "screenshot locator element not visible",
-                        true,
-                    )
-                })?;
-                Some(CropRect {
-                    x: b.x,
-                    y: b.y,
-                    width: b.width,
-                    height: b.height,
-                })
+            let (crop, masks, raw_frame) = capture_result?;
+            let css_scale = scale == ScreenshotScale::Css;
+            let use_png =
+                baseline_path.to_ascii_lowercase().ends_with(".png") || omit_background;
+            let encoding = if use_png {
+                ScreenshotEncoding::Png
             } else {
-                None
+                ScreenshotEncoding::Webp
             };
-
-            let mask_boxes = live
-                .page
-                .locator_bounding_boxes(&mask)
-                .await
-                .unwrap_or_default();
-            let masks: Vec<CropRect> = mask_boxes
-                .into_iter()
-                .flatten()
-                .map(|b| CropRect {
-                    x: b.x,
-                    y: b.y,
-                    width: b.width,
-                    height: b.height,
-                })
-                .collect();
-
-            let raw_frame = live
-                .page
-                .capture_frame(CaptureOptions {
-                    full_page,
-                    ..Default::default()
-                })
-                .await
-                .map_err(CodedAppError::from_engine)?;
-
-            if disable_animations {
-                let _ = live
-                    .page
-                    .eval_json("document.getElementById('__pr_freeze_anim')?.remove()", false)
-                    .await;
-            }
 
             let paths_clone = state.paths.clone();
             let (match_res, written_bytes) = tokio::task::spawn_blocking(move || {
                 let mut written: u64 = 0;
-                let actual =
-                    prepare_screenshot_webp_frame(&raw_frame, crop, &masks).map_err(|e| {
-                        CodedAppError::simple(
-                            ErrorCode::EngineUnavailable,
-                            e.to_string(),
-                            false,
-                        )
-                    })?;
+                let actual = prepare_screenshot_encoded_frame(
+                    &raw_frame,
+                    crop,
+                    &masks,
+                    parsed_mask_color,
+                    css_scale,
+                    encoding,
+                )
+                .map_err(|e| {
+                    CodedAppError::simple(ErrorCode::EngineUnavailable, e.to_string(), false)
+                })?;
 
                 let mut baseline_path = baseline_path;
                 // A migrated suite keeps its Playwright baselines: compare against one until
@@ -207,14 +335,7 @@ pub(super) async fn dispatch(
                                 false,
                             )
                         })?;
-                        let webp = playright_vision::png_to_webp(&png).map_err(|e| {
-                            CodedAppError::simple(
-                                ErrorCode::InvalidRequest,
-                                format!("failed to decode baseline {pw}: {e}"),
-                                false,
-                            )
-                        })?;
-                        playwright_baseline = Some(webp);
+                        playwright_baseline = Some(png);
                         baseline_path = pw.to_string();
                     }
                 }
@@ -237,14 +358,14 @@ pub(super) async fn dispatch(
                     if let Some(p) = baseline.parent() {
                         let _ = std::fs::create_dir_all(p);
                     }
-                    std::fs::write(baseline, &actual.webp_bytes).map_err(|e| {
+                    std::fs::write(baseline, &actual.bytes).map_err(|e| {
                         CodedAppError::simple(
                             ErrorCode::InvalidRequest,
                             format!("failed to write baseline {baseline_path}: {e}"),
                             false,
                         )
                     })?;
-                    written = written.saturating_add(actual.webp_bytes.len() as u64);
+                    written = written.saturating_add(actual.bytes.len() as u64);
                     if update_snapshots {
                         return Ok((
                             Ok(ResponsePayload::Ack {
@@ -283,15 +404,24 @@ pub(super) async fn dispatch(
 
                 let art_dir = Path::new(&artifact_dir);
                 let mut save = |name: &str, bytes: &[u8]| {
+                    if !save_artifacts {
+                        return None;
+                    }
                     written = written.saturating_add(bytes.len() as u64);
                     retention::artifact(&paths_clone, Kind::Results, &art_dir.join(name), bytes)
                         .ok()
                         .map(|p| p.to_string_lossy().into_owned())
                 };
+                let expected_ext = if expected_bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+                    "png"
+                } else {
+                    "webp"
+                };
+                let actual_ext = if use_png { "png" } else { "webp" };
 
-                let res = match diff_webp_images_ex(
+                let res = match diff_images_ex(
                     &expected_bytes,
-                    &actual.webp_bytes,
+                    &actual.bytes,
                     threshold,
                     false,
                     false,
@@ -321,9 +451,12 @@ pub(super) async fn dispatch(
                                 })
                             }
                         } else if raw_failed {
-                            let _ = std::fs::create_dir_all(art_dir);
-                            let expected_out = save("expected.webp", &expected_bytes);
-                            let actual_out = save("actual.webp", &actual.webp_bytes);
+                            if save_artifacts {
+                                let _ = std::fs::create_dir_all(art_dir);
+                            }
+                            let expected_out =
+                                save(&format!("expected.{expected_ext}"), &expected_bytes);
+                            let actual_out = save(&format!("actual.{actual_ext}"), &actual.bytes);
                             let diff_out = save("diff.webp", &report.diff_webp_bytes);
                             Err(CodedAppError::with_details(
                                 ErrorCode::VisualDiffFailed,
@@ -347,9 +480,12 @@ pub(super) async fn dispatch(
                         }
                     }
                     Err(e) => {
-                        let _ = std::fs::create_dir_all(art_dir);
-                        let expected_out = save("expected.webp", &expected_bytes);
-                        let actual_out = save("actual.webp", &actual.webp_bytes);
+                        if save_artifacts {
+                            let _ = std::fs::create_dir_all(art_dir);
+                        }
+                        let expected_out =
+                            save(&format!("expected.{expected_ext}"), &expected_bytes);
+                        let actual_out = save(&format!("actual.{actual_ext}"), &actual.bytes);
                         Err(CodedAppError::with_details(
                             ErrorCode::VisualDiffFailed,
                             e.to_string(),

@@ -624,7 +624,16 @@ pub(super) async fn dispatch(
         url,
         wait_until,
         timeout_ms,
+        referer,
     } => {
+        if let Some(ref r) = referer {
+            if let Err(msg) = playright_protocol::validate_referer_header(r) {
+                return (
+                    Err(CodedAppError::simple(ErrorCode::InvalidRequest, msg, false)),
+                    None,
+                );
+            }
+        }
         let page_opt = { state.route_pages.read().await.get(&session_id).cloned() };
         let page_res = if let Some(page) = page_opt {
             Ok(page)
@@ -638,7 +647,13 @@ pub(super) async fn dispatch(
         };
         let res = match page_res {
             Ok(page) => page
-                .navigate_frame(&frame_id, &url, wait_until.as_deref(), timeout_ms)
+                .navigate_frame_with_referer(
+                    &frame_id,
+                    &url,
+                    referer.as_deref(),
+                    wait_until.as_deref(),
+                    timeout_ms,
+                )
                 .await
                 .map(|final_url| {
                     ResponsePayload::QueryResult(serde_json::json!({ "url": final_url }))

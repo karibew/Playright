@@ -642,6 +642,15 @@ pub trait EngineContext: Send + Sync {
 pub trait EnginePage: Send + Sync {
     fn page_id(&self) -> &str;
     async fn navigate(&self, url: &str, timeout_ms: u64) -> Result<NavigationOutcome, EngineError>;
+    /// Navigates the main frame to `url` with an optional HTTP `Referer` header.
+    async fn navigate_with_referer(
+        &self,
+        url: &str,
+        _referer: Option<&str>,
+        timeout_ms: u64,
+    ) -> Result<NavigationOutcome, EngineError> {
+        self.navigate(url, timeout_ms).await
+    }
     /// `page.setContent(html, { timeout, waitUntil })`: replaces the current document's HTML
     /// markup and waits for `"commit"`, `"domcontentloaded"`, or `"load"`.
     async fn set_content(
@@ -728,6 +737,27 @@ pub trait EnginePage: Send + Sync {
         button: MouseButton,
         click_count: u8,
     ) -> Result<(), EngineError>;
+    /// Dispatches `click_count` click(s) at `(x, y)`, holding `delay_ms` between each `mousedown`
+    /// and `mouseup`.
+    async fn mouse_click_with_delay(
+        &self,
+        x: f64,
+        y: f64,
+        button: MouseButton,
+        click_count: u8,
+        delay_ms: u64,
+    ) -> Result<(), EngineError> {
+        if delay_ms == 0 {
+            return self.mouse_click(x, y, button, click_count).await;
+        }
+        self.mouse_move(x, y).await?;
+        for count in 1..=click_count.max(1) {
+            self.mouse_down(button, count).await?;
+            tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+            self.mouse_up(button, count).await?;
+        }
+        Ok(())
+    }
     /// `locator.tap()`: dispatches a single-point touch tap (`touchStart` + `touchEnd`) at
     /// `(x, y)` in CSS pixels, carrying the currently held modifier keys. Chromium only.
     async fn touchscreen_tap(&self, _x: f64, _y: f64) -> Result<(), EngineError> {
@@ -747,6 +777,22 @@ pub trait EnginePage: Send + Sync {
         value: &str,
         clear: bool,
     ) -> Result<(), EngineError>;
+    /// Fills a target input/textarea/contenteditable element; when `force == true`, focuses the
+    /// element directly without dispatching a pointer click that could hit a covering overlay.
+    #[allow(clippy::too_many_arguments)]
+    async fn fill_target_with_force(
+        &self,
+        x: f64,
+        y: f64,
+        backend_node_id: Option<i64>,
+        fallback_css: Option<&str>,
+        value: &str,
+        clear: bool,
+        _force: bool,
+    ) -> Result<(), EngineError> {
+        self.fill_target(x, y, backend_node_id, fallback_css, value, clear)
+            .await
+    }
 
     async fn type_text(&self, text: &str, delay_ms: u64) -> Result<(), EngineError>;
     async fn key_press(&self, key_chord: &str) -> Result<(), EngineError>;
@@ -1206,6 +1252,19 @@ pub trait EnginePage: Send + Sync {
             "frame.goto() is not supported by this engine".to_string(),
             false,
         ))
+    }
+
+    /// Navigates a specific frame to `url` with an optional HTTP `Referer` header.
+    async fn navigate_frame_with_referer(
+        &self,
+        frame_id: &str,
+        url: &str,
+        _referer: Option<&str>,
+        wait_until: Option<&str>,
+        timeout_ms: Option<u64>,
+    ) -> Result<String, EngineError> {
+        self.navigate_frame(frame_id, url, wait_until, timeout_ms)
+            .await
     }
 
     /// Waits for a specific frame to reach `state` (`load` | `domcontentloaded` | `networkidle`).

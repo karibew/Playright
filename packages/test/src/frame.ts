@@ -68,7 +68,8 @@ export interface FrameHost {
     frameId: string,
     url: string,
     waitUntil?: string,
-    timeoutMs?: number
+    timeoutMs?: number,
+    referer?: string
   ): Promise<{ url: string }>;
   waitForFrameLoadState(frameId: string, state: string, timeoutMs?: number): Promise<void>;
   /** The page's URL matching (globs as in `page.route`). */
@@ -284,15 +285,25 @@ export class FrameImpl implements Frame {
     options?: {
       timeout?: number;
       waitUntil?: 'load' | 'domcontentloaded' | 'networkidle' | 'commit';
+      referer?: string;
     }
   ): Promise<Response | null> {
     assertSupportedOptions('frame.goto', options);
     this.assertAttached('goto');
+    if (options?.referer !== undefined && /[\r\n\0]/.test(options.referer)) {
+      throw new Error('Invalid referer header: must not contain CR, LF, or NUL characters');
+    }
     if (this.isMain) {
       return await this.page().goto(url, options);
     }
     const timeout = options?.timeout ?? this.tree.host.defaultTimeout();
-    const res = await this.tree.host.navigateFrame(this.frameId, url, options?.waitUntil, timeout);
+    const res = await this.tree.host.navigateFrame(
+      this.frameId,
+      url,
+      options?.waitUntil,
+      timeout,
+      options?.referer
+    );
     if (res && typeof res.url === 'string' && res.url) {
       this.snapshot.url = res.url;
     } else {

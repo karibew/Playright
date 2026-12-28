@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use playright_engine::{
@@ -9,6 +10,54 @@ use playright_protocol::{
 };
 
 use crate::session::{locator_near_matches, CodedAppError, DaemonState, SessionEntry};
+
+static SCREENSHOT_STYLE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+pub(super) fn next_screenshot_style_id() -> String {
+    let seq = SCREENSHOT_STYLE_SEQ.fetch_add(1, Ordering::Relaxed);
+    format!("__pr_shot_style_{seq}")
+}
+
+fn js_string_literal(s: &str) -> String {
+    serde_json::to_string(s)
+        .unwrap_or_else(|_| "\"\"".to_string())
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029")
+}
+
+/// Injects a temporary `<style>` element for screenshot capture strictly via `textContent`
+/// (never `innerHTML`), tagged with a unique per-call DOM ID so removal is unambiguous.
+pub(super) async fn inject_screenshot_style(
+    page: &dyn playright_engine::EnginePage,
+    style_id: &str,
+    css: &str,
+) {
+    let id_js = js_string_literal(style_id);
+    let css_js = js_string_literal(css);
+    let script = format!(
+        r#"(() => {{
+  const id = {id_js};
+  const existing = document.getElementById(id);
+  if (existing) existing.remove();
+  const s = document.createElement('style');
+  s.id = id;
+  s.setAttribute('data-playright-style', '1');
+  s.textContent = {css_js};
+  (document.head || document.documentElement)?.appendChild(s);
+}})()"#
+    );
+    let _ = page.eval_json(&script, false).await;
+}
+
+/// Removes a previously injected temporary screenshot `<style>` element by its unique ID.
+pub(super) async fn remove_screenshot_style(
+    page: &dyn playright_engine::EnginePage,
+    style_id: &str,
+) {
+    let id_js = js_string_literal(style_id);
+    let script = format!("document.getElementById({id_js})?.remove()");
+    let _ = page.eval_json(&script, false).await;
+}
 
 pub(super) enum TelemetryStream {
     Console,

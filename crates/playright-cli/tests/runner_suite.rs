@@ -32,6 +32,8 @@ mod v038_project_dependencies;
 mod v038_repeat_each;
 #[path = "runner_suite/v180_track3a1.rs"]
 mod v180_track3a1;
+#[path = "runner_suite/v180_track3a2.rs"]
+mod v180_track3a2;
 #[path = "runner_suite/watch_and_live_ui.rs"]
 mod watch_and_live_ui;
 #[path = "runner_suite/worker_crash_regressions.rs"]

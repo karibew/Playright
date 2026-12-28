@@ -765,12 +765,40 @@ export interface ActionPosition {
 export interface ClickOptions extends ForceTimeoutOptions {
   button?: 'left' | 'right' | 'middle';
   clickCount?: number;
+  /** Time to wait between `mousedown` and `mouseup` in milliseconds. Defaults to 0. */
+  delay?: number;
   modifiers?: KeyModifier[];
   /** Return right after the click, without waiting for a navigation it starts. */
   noWaitAfter?: boolean;
   /** Offset relative to the top-left corner of the element's padding box. */
   position?: ActionPosition;
   /** Perform actionability checks without actually clicking. */
+  trial?: boolean;
+}
+
+export interface FillOptions extends ForceTimeoutOptions {
+  /** @deprecated No-op matching Playwright's deprecated `noWaitAfter` option. */
+  noWaitAfter?: boolean;
+}
+
+export interface SelectOptionOptions extends ForceTimeoutOptions {
+  /** @deprecated No-op matching Playwright's deprecated `noWaitAfter` option. */
+  noWaitAfter?: boolean;
+}
+
+export interface SetInputFilesOptions extends TimeoutOption {
+  /** @deprecated No-op matching Playwright's deprecated `noWaitAfter` option. */
+  noWaitAfter?: boolean;
+}
+
+export interface DragToOptions extends ForceTimeoutOptions {
+  /** @deprecated No-op matching Playwright's deprecated `noWaitAfter` option. */
+  noWaitAfter?: boolean;
+  /** Clicks on the source element at this point relative to its top-left padding box corner. */
+  sourcePosition?: ActionPosition;
+  /** Drops on the target element at this point relative to its top-left padding box corner. */
+  targetPosition?: ActionPosition;
+  /** When set, performs actionability checks without actually dragging. */
   trial?: boolean;
 }
 
@@ -835,6 +863,8 @@ export interface ScreenshotOptions {
   caret?: 'hide' | 'initial';
   /** When set to `'css'`, screenshot has a single pixel per CSS pixel. Defaults to `'device'`. */
   scale?: 'css' | 'device';
+  /** Stylesheet text to apply while making the screenshot (<= 1 MiB). */
+  style?: string;
   /** Maximum time in milliseconds. */
   timeout?: number;
 }
@@ -886,6 +916,20 @@ export interface VisualDiffOptions {
   animations?: 'disabled' | 'allow';
   mask?: Locator[];
   fullPage?: boolean;
+  /** An object which specifies clipping of the resulting image. */
+  clip?: ScreenshotClip;
+  /** Path(s) to stylesheet file(s) applied while making the screenshot (resolved relative to cwd, <= 1 MiB total). */
+  stylePath?: string | string[];
+  /** Hides default white background and captures an alpha-preserving PNG. */
+  omitBackground?: boolean;
+  /** Color of the overlay box for masked elements in CSS color format. Defaults to `'#FF00FF'`. */
+  maskColor?: string;
+  /** When set to `'hide'`, screenshot hides text caret. Defaults to `'hide'`. */
+  caret?: 'hide' | 'initial';
+  /** When set to `'css'`, screenshot has a single pixel per CSS pixel. Defaults to `'device'`. */
+  scale?: 'css' | 'device';
+  /** Time to retry the assertion for in milliseconds. */
+  timeout?: number;
 }
 
 export interface LocatorFilterOptions {
@@ -929,7 +973,7 @@ export interface Locator {
 
   click(options?: ClickOptions): Promise<void>;
   dblclick(options?: ClickOptions): Promise<void>;
-  fill(value: string, options?: TimeoutOption): Promise<void>;
+  fill(value: string, options?: FillOptions): Promise<void>;
   clear(options?: TimeoutOption): Promise<void>;
   press(key: string, options?: PressOptions): Promise<void>;
   pressSequentially(text: string, options?: { delay?: number; timeout?: number }): Promise<void>;
@@ -946,7 +990,7 @@ export interface Locator {
   ): Promise<void>;
   selectOption(
     values: string | string[] | SelectOptionInput | SelectOptionInput[],
-    options?: TimeoutOption
+    options?: SelectOptionOptions
   ): Promise<string[]>;
   check(options?: CheckOptions): Promise<void>;
   uncheck(options?: CheckOptions): Promise<void>;
@@ -969,7 +1013,7 @@ export interface Locator {
    */
   setInputFiles(
     files: string | FilePayload | Array<string | FilePayload>,
-    options?: TimeoutOption
+    options?: SetInputFilesOptions
   ): Promise<void>;
 
   textContent(options?: TimeoutOption): Promise<string | null>;
@@ -997,7 +1041,7 @@ export interface Locator {
     options?: TimeoutOption
   ): Promise<{ x: number; y: number; width: number; height: number } | null>;
   screenshot(options?: ScreenshotOptions): Promise<Uint8Array>;
-  dragTo(target: Locator, options?: ForceTimeoutOptions): Promise<void>;
+  dragTo(target: Locator, options?: DragToOptions): Promise<void>;
   /** Returns Playwright-style locator description (e.g. `locator('li').first()`). */
   toString(): string;
   /** Returns a cloned locator with a custom description surfaced in errors and traces. */
@@ -1080,6 +1124,7 @@ export interface Frame {
     options?: {
       timeout?: number;
       waitUntil?: 'load' | 'domcontentloaded' | 'networkidle' | 'commit';
+      referer?: string;
     }
   ): Promise<Response | null>;
   waitForLoadState(
@@ -1098,7 +1143,7 @@ export interface Frame {
   getByTestId(testId: string | RegExp): Locator;
   click(selector: string, options?: ClickOptions & { strict?: boolean }): Promise<void>;
   dblclick(selector: string, options?: ClickOptions & { strict?: boolean }): Promise<void>;
-  fill(selector: string, value: string, options?: ForceTimeoutOptions & { strict?: boolean }): Promise<void>;
+  fill(selector: string, value: string, options?: FillOptions & { strict?: boolean }): Promise<void>;
   focus(selector: string, options?: TimeoutOption & { strict?: boolean }): Promise<void>;
   hover(selector: string, options?: HoverOptions & { strict?: boolean }): Promise<void>;
   press(selector: string, key: string, options?: PressOptions & { strict?: boolean }): Promise<void>;
@@ -1121,9 +1166,9 @@ export interface Frame {
   selectOption(
     selector: string,
     values: string | string[] | SelectOptionInput | SelectOptionInput[] | null,
-    options?: TimeoutOption & { strict?: boolean }
+    options?: SelectOptionOptions & { strict?: boolean }
   ): Promise<string[]>;
-  setInputFiles(selector: string, files: string | string[] | FilePayload | FilePayload[], options?: TimeoutOption & { strict?: boolean }): Promise<void>;
+  setInputFiles(selector: string, files: string | string[] | FilePayload | FilePayload[], options?: SetInputFilesOptions & { strict?: boolean }): Promise<void>;
   textContent(selector: string, options?: TimeoutOption & { strict?: boolean }): Promise<string | null>;
   innerText(selector: string, options?: TimeoutOption & { strict?: boolean }): Promise<string>;
   innerHTML(selector: string, options?: TimeoutOption & { strict?: boolean }): Promise<string>;
@@ -1479,7 +1524,7 @@ export interface Mouse {
    * the pointer unless the page cancels it; the scroll may land after this resolves, so poll for it.
    */
   wheel(deltaX: number, deltaY: number): Promise<void>;
-  click(x: number, y: number, options?: { button?: 'left' | 'right' | 'middle'; clickCount?: number }): Promise<void>;
+  click(x: number, y: number, options?: { button?: 'left' | 'right' | 'middle'; clickCount?: number; delay?: number }): Promise<void>;
   dblclick(x: number, y: number, options?: { button?: 'left' | 'right' | 'middle'; delay?: number }): Promise<void>;
 }
 
@@ -1536,6 +1581,8 @@ export interface Page {
        */
       waitUntil?: 'smart' | 'load' | 'domcontentloaded' | 'commit' | 'networkidle';
       timeout?: number;
+      /** Referer header value. */
+      referer?: string;
     }
   ): Promise<Response | null>;
   /** `waitUntil` as in `goto`. */
@@ -1544,7 +1591,7 @@ export interface Page {
     timeout?: number;
   }): Promise<Response | null>;
   /** Shorthand for `page.locator(selector).fill(value)` (non-strict by default). */
-  fill(selector: string, value: string, options?: ForceTimeoutOptions & { strict?: boolean }): Promise<void>;
+  fill(selector: string, value: string, options?: FillOptions & { strict?: boolean }): Promise<void>;
   click(selector: string, options?: ClickOptions & { strict?: boolean }): Promise<void>;
   dblclick(selector: string, options?: ClickOptions & { strict?: boolean }): Promise<void>;
   focus(selector: string, options?: TimeoutOption & { strict?: boolean }): Promise<void>;
@@ -1569,9 +1616,9 @@ export interface Page {
   selectOption(
     selector: string,
     values: string | string[] | SelectOptionInput | SelectOptionInput[] | null,
-    options?: TimeoutOption & { strict?: boolean }
+    options?: SelectOptionOptions & { strict?: boolean }
   ): Promise<string[]>;
-  setInputFiles(selector: string, files: string | string[] | FilePayload | FilePayload[], options?: TimeoutOption & { strict?: boolean }): Promise<void>;
+  setInputFiles(selector: string, files: string | string[] | FilePayload | FilePayload[], options?: SetInputFilesOptions & { strict?: boolean }): Promise<void>;
   textContent(selector: string, options?: TimeoutOption & { strict?: boolean }): Promise<string | null>;
   innerText(selector: string, options?: TimeoutOption & { strict?: boolean }): Promise<string>;
   innerHTML(selector: string, options?: TimeoutOption & { strict?: boolean }): Promise<string>;
@@ -1862,7 +1909,7 @@ export interface Page {
   frame(selector: string | { name?: string; url?: string | RegExp | ((url: URL) => boolean) }): Frame | null;
 
   frameLocator(selector: string): FrameLocator;
-  dragAndDrop(source: string, target: string, options?: ForceTimeoutOptions): Promise<void>;
+  dragAndDrop(source: string, target: string, options?: DragToOptions): Promise<void>;
 
   locator(selector: string, options?: LocatorFilterOptions): Locator;
   getByRole(role: AriaRole, options?: ByRoleOptions): Locator;
