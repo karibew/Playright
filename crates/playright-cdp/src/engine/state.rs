@@ -252,6 +252,7 @@ pub(super) struct TrackedRequest {
 /// before emitting `TelemetryEventKind::HttpRequest` or `HttpFailure`.
 #[derive(Debug)]
 pub(super) struct PendingExtraInfoResponse {
+    pub(super) cdp_session_id: String,
     pub(super) method: String,
     pub(super) url: String,
     pub(super) status: u16,
@@ -618,6 +619,20 @@ impl PageTelemetryState {
         self.early_response_headers.entry(req_id).or_default().extend(headers);
     }
 
+    fn restore_skipped_extra_counts(&mut self, req_id: &str, entry: &PendingExtraInfoResponse) {
+        if entry.pending_skipped_request_extra == 0 && entry.pending_skipped_response_extra == 0 {
+            return;
+        }
+        if let Some(req) = self.in_flight.get_mut(req_id) {
+            req.pending_skipped_request_extra = req
+                .pending_skipped_request_extra
+                .saturating_add(entry.pending_skipped_request_extra);
+            req.pending_skipped_response_extra = req
+                .pending_skipped_response_extra
+                .saturating_add(entry.pending_skipped_response_extra);
+        }
+    }
+
     /// Stores a `hasExtraInfo: true` response waiting for late `*ExtraInfo` events.
     /// Bounded to `EARLY_HEADERS_MAX`; returns any evicted oldest entry so the caller can flush it.
     pub(super) fn stash_pending_extra_info(
@@ -631,6 +646,7 @@ impl PageTelemetryState {
                 match self.pending_extra_info_order.pop_front() {
                     Some(old_id) => {
                         if let Some(old_entry) = self.pending_extra_info.remove(&old_id) {
+                            self.restore_skipped_extra_counts(&old_id, &old_entry);
                             evicted = Some((old_id, old_entry));
                             break;
                         }
@@ -644,7 +660,9 @@ impl PageTelemetryState {
                 self.pending_extra_info_order.retain(|k| live.contains(k));
             }
         }
-        self.pending_extra_info.insert(req_id, entry);
+        if let Some(replaced) = self.pending_extra_info.insert(req_id.clone(), entry) {
+            self.restore_skipped_extra_counts(&req_id, &replaced);
+        }
         evicted
     }
 
@@ -665,6 +683,7 @@ impl PageTelemetryState {
         let mut out = Vec::with_capacity(expired_ids.len());
         for id in expired_ids {
             if let Some(entry) = self.pending_extra_info.remove(&id) {
+                self.restore_skipped_extra_counts(&id, &entry);
                 out.push((id, entry));
             }
         }

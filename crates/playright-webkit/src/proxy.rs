@@ -1786,6 +1786,10 @@ async fn handle_http_request(
                             detail: NetworkDetail {
                                 request_headers: req_hdr_map.clone(),
                                 post_data: post_preview.clone(),
+                                extra: Some(Box::new(playright_protocol::NetworkDetailExtra {
+                                    request_headers_complete: Some(true),
+                                    ..playright_protocol::NetworkDetailExtra::default()
+                                })),
                                 ..NetworkDetail::default()
                             },
                         },
@@ -1888,6 +1892,10 @@ async fn handle_http_request(
                             detail: NetworkDetail {
                                 request_headers: req_hdr_map.clone(),
                                 post_data: post_preview.clone(),
+                                extra: Some(Box::new(playright_protocol::NetworkDetailExtra {
+                                    request_headers_complete: Some(true),
+                                    ..playright_protocol::NetworkDetailExtra::default()
+                                })),
                                 ..NetworkDetail::default()
                             },
                         },
@@ -1992,6 +2000,10 @@ async fn handle_http_request(
                 detail: NetworkDetail {
                     request_headers: req_hdr_map.clone(),
                     post_data: post_preview.clone(),
+                    extra: Some(Box::new(playright_protocol::NetworkDetailExtra {
+                        request_headers_complete: Some(true),
+                        ..playright_protocol::NetworkDetailExtra::default()
+                    })),
                     ..NetworkDetail::default()
                 },
             },
@@ -2044,6 +2056,10 @@ async fn handle_http_request(
             detail: NetworkDetail {
                 request_headers: req_hdr_map.clone(),
                 post_data: post_preview.clone(),
+                extra: Some(Box::new(playright_protocol::NetworkDetailExtra {
+                    request_headers_complete: Some(true),
+                    ..playright_protocol::NetworkDetailExtra::default()
+                })),
                 ..NetworkDetail::default()
             },
         },

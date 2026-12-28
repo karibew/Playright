@@ -127,4 +127,98 @@ describe('networkTypes header settlement and abort fast paths', () => {
     assert.deepEqual(await req.headersArray(), [{ name: 'x-a', value: '1' }]);
     assert.equal(polls, 1, 'unpaused null refresh must latch headersSettled so repeated calls do not re-stall');
   });
+
+  it('pass-through route.continue() retains cookie on buildDocumentResponse().request().allHeaders()', async () => {
+    let cachedReq: ManagedRequest | undefined;
+    let routeDone!: () => void;
+    const finished = new Promise<void>((r) => {
+      routeDone = r;
+    });
+
+    dispatchRouteIntercept(
+      {
+        routeClient: {
+          send: async () => ({ ok: true, data: {} }),
+        } as any,
+        socketPath: '/tmp/unused.sock',
+        sessionId: 'sess-1',
+        browserContext: { engineName: 'chromium' } as any,
+        handlerChain: () => [
+          {
+            matcher: () => true,
+            cdpPattern: '*',
+            handler: async (route) => {
+              await route.continue();
+              routeDone();
+            },
+          },
+        ],
+        resolveRequest: (_p, fallback) => {
+          cachedReq = fallback();
+          return cachedReq;
+        },
+      },
+      {
+        intercept_id: 'ic-pass',
+        url: 'http://127.0.0.1:39978/doc',
+        method: 'GET',
+        resource_type: 'Document',
+        headers: { accept: 'text/html' },
+        request_id: 'req-pass',
+      }
+    );
+
+    await finished;
+    await new Promise((r) => setTimeout(r, 10));
+    assert.ok(cachedReq);
+
+    let refreshCalled = 0;
+    const docResp = buildDocumentResponse(
+      'http://127.0.0.1:39978/doc',
+      200,
+      async () => '<html></html>',
+      async () => '',
+      undefined,
+      cachedReq,
+      async () => ({ 'content-type': 'text/html' }),
+      async () => {
+        refreshCalled += 1;
+        return { accept: 'text/html', cookie: 'a=1; b=2' };
+      }
+    );
+    assert.ok(docResp);
+    assert.equal(docResp.request(), cachedReq);
+    const hdrs = await docResp.request().allHeaders();
+    assert.equal(refreshCalled, 1, 'buildDocumentResponse must wire refreshRequestHeaders onto fallback request');
+    assert.equal(hdrs.cookie, 'a=1; b=2');
+    assert.equal(await docResp.request().headerValue('cookie'), 'a=1; b=2');
+  });
+
+  it('late pre-mutation request_started snapshot does not overwrite already-settled cookie headers', async () => {
+    const req = makeRequest({
+      url: () => 'http://127.0.0.1:39978/api',
+      method: () => 'GET',
+      headers: () => ({ accept: 'application/json' }),
+      postData: () => null,
+      resourceType: () => 'fetch',
+      refreshHeaders: async () => ({ accept: 'application/json', cookie: 'a=1; b=2' }),
+    });
+
+    const first = await req.allHeaders();
+    assert.equal(first.cookie, 'a=1; b=2');
+
+    // Simulate a concurrent networkFeed poll delivering an older pre-mutation request_started snapshot.
+    req._updateFromEvent({
+      type: 'request_started',
+      request_headers: { accept: 'application/json' },
+    });
+
+    const second = await req.allHeaders();
+    assert.equal(
+      second.cookie,
+      'a=1; b=2',
+      'stale request_started snapshot without request_headers_complete must not clobber settled cookie'
+    );
+    assert.equal(await req.headerValue('cookie'), 'a=1; b=2');
+  });
 });

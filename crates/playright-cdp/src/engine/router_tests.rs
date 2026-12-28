@@ -2270,3 +2270,173 @@ async fn extra_info_4xx_late_and_canceled_request_headers_complete() {
     assert!(got_500_failure, "500 pending_extra_info flushed on loadingFailed must emit HttpFailure");
     assert!(!got_500_as_http_request, "500 pending_extra_info must not flush as HttpRequest");
 }
+
+#[tokio::test]
+async fn extra_info_timeout_restores_redirect_skip_counters_and_304_revalidation_matches_200() {
+    let (conn, _cmd_rx, msg_tx) = CdpConnection::spawn_mock_for_test();
+    let dispatchers: TelemetryMap = Arc::new(RwLock::new(HashMap::new()));
+    let download_retry = Arc::new(Notify::new());
+    let shutting_down = Arc::new(AtomicBool::new(false));
+
+    let mut st = PageTelemetryState::new();
+    st.init_main_frame("main-f".into(), "main-s".into());
+    let mut rx = st.events_tx.subscribe();
+    let state = Arc::new(Mutex::new(st));
+    dispatchers
+        .write()
+        .await
+        .insert("main-s".to_string(), Arc::clone(&state));
+
+    let ev_rx = conn.subscribe_session("main-s");
+    spawn_cdp_session_event_router(
+        "main-s".into(),
+        ev_rx,
+        Arc::clone(&conn),
+        Arc::clone(&state),
+        dispatchers,
+        download_retry,
+        Arc::clone(&shutting_down),
+    );
+    tokio::task::yield_now().await;
+
+    // Case 1 (Part 2 Serious #1): Slow-body redirect where pending_extra_info expires at 150ms
+    // while in_flight is still open. Late Hop-0 requestWillBeSentExtraInfo must still be skipped
+    // and NEVER leak Hop-0 cookies into Hop-1 via RequestHeadersUpdated.
+    msg_tx
+        .send(json!({
+            "sessionId": "main-s",
+            "method": "Network.requestWillBeSent",
+            "params": {
+                "requestId": "req-timeout-skip",
+                "type": "Document",
+                "request": { "url": "http://origin-a.test/auth", "method": "GET", "headers": {} }
+            }
+        }))
+        .unwrap();
+    msg_tx
+        .send(json!({
+            "sessionId": "main-s",
+            "method": "Network.requestWillBeSent",
+            "params": {
+                "requestId": "req-timeout-skip",
+                "type": "Document",
+                "redirectHasExtraInfo": true,
+                "redirectResponse": { "url": "http://origin-a.test/auth", "status": 302, "statusText": "Found", "headers": { "location": "http://origin-b.test/stream" } },
+                "request": { "url": "http://origin-b.test/stream", "method": "GET", "headers": {} }
+            }
+        }))
+        .unwrap();
+    msg_tx
+        .send(json!({
+            "sessionId": "main-s",
+            "method": "Network.responseReceived",
+            "params": {
+                "requestId": "req-timeout-skip",
+                "hasExtraInfo": true,
+                "response": { "url": "http://origin-b.test/stream", "status": 200, "statusText": "OK", "headers": {} }
+            }
+        }))
+        .unwrap();
+
+    // Wait past the 150ms pending_extra_info deadline (no loadingFinished sent, so in_flight stays open).
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    // Now Hop-0's very late requestWillBeSentExtraInfo arrives carrying origin-a's secret cookie.
+    msg_tx
+        .send(json!({
+            "sessionId": "main-s",
+            "method": "Network.requestWillBeSentExtraInfo",
+            "params": {
+                "requestId": "req-timeout-skip",
+                "headers": { "cookie": "origin_a_secret=leak" }
+            }
+        }))
+        .unwrap();
+
+    // Case 2 (Part 1 Minor #3): Conditional 304 cache revalidation — Chromium emits
+    // responseReceived(status: 200, hasExtraInfo: true) followed by responseReceivedExtraInfo(statusCode: 304).
+    let t_304_start = tokio::time::Instant::now();
+    msg_tx
+        .send(json!({
+            "sessionId": "main-s",
+            "method": "Network.requestWillBeSent",
+            "params": {
+                "requestId": "req-reval-304",
+                "type": "Fetch",
+                "request": { "url": "http://127.0.0.1:39978/cached", "method": "GET", "headers": {} }
+            }
+        }))
+        .unwrap();
+    msg_tx
+        .send(json!({
+            "sessionId": "main-s",
+            "method": "Network.responseReceived",
+            "params": {
+                "requestId": "req-reval-304",
+                "hasExtraInfo": true,
+                "response": { "url": "http://127.0.0.1:39978/cached", "status": 200, "statusText": "OK", "headers": {} }
+            }
+        }))
+        .unwrap();
+    msg_tx
+        .send(json!({
+            "sessionId": "main-s",
+            "method": "Network.requestWillBeSentExtraInfo",
+            "params": {
+                "requestId": "req-reval-304",
+                "headers": { "cookie": "reval=1" }
+            }
+        }))
+        .unwrap();
+    msg_tx
+        .send(json!({
+            "sessionId": "main-s",
+            "method": "Network.responseReceivedExtraInfo",
+            "params": {
+                "requestId": "req-reval-304",
+                "statusCode": 304,
+                "headers": { "etag": "\"v2\"", "set-cookie": "refreshed=1" }
+            }
+        }))
+        .unwrap();
+
+    let mut leaked_hop0_cookie = false;
+    let mut got_reval: Option<(Duration, NetworkDetail)> = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(80), rx.recv()).await {
+            Ok(Ok(EngineRawEvent::Telemetry(TelemetryEventKind::RequestHeadersUpdated {
+                request_id,
+                request_headers,
+            }))) if request_id == "req-timeout-skip#r1"
+                && request_headers.get("cookie").map(String::as_str)
+                    == Some("origin_a_secret=leak") =>
+            {
+                leaked_hop0_cookie = true;
+            }
+            Ok(Ok(EngineRawEvent::Telemetry(TelemetryEventKind::HttpRequest {
+                request_id: Some(rid),
+                detail,
+                ..
+            }))) if rid == "req-reval-304" => {
+                got_reval = Some((t_304_start.elapsed(), detail));
+                break;
+            }
+            Err(_) if got_reval.is_some() => break,
+            _ => {}
+        }
+    }
+
+    assert!(
+        !leaked_hop0_cookie,
+        "expired pending_extra_info must restore pending_skipped_request_extra onto in_flight"
+    );
+    let (elapsed_304, detail_304) = got_reval.expect("304 cache revalidation HttpRequest emitted");
+    assert!(
+        elapsed_304 < Duration::from_millis(120),
+        "304 cache revalidation must emit immediately without 150ms stall (took {elapsed_304:?})"
+    );
+    assert_eq!(detail_304.request_headers.get("cookie").map(String::as_str), Some("reval=1"));
+    assert_eq!(detail_304.response_headers.get("set-cookie").map(String::as_str), Some("refreshed=1"));
+    assert_eq!(detail_304.response_headers.get("etag").map(String::as_str), Some("\"v2\""));
+}

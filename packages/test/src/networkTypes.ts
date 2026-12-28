@@ -144,6 +144,7 @@ export interface ManagedRequest extends Request {
   _setRedirectedFrom(prev: ManagedRequest | null): void;
   _setRedirectedTo(next: ManagedRequest | null): void;
   _setResponseResolver(fn: () => Promise<Response | null>): void;
+  _setRefreshHeaders(fn: () => Promise<Record<string, string> | null>): void;
   _setPausedInRoute(paused: boolean): void;
   _markFinished(err: Error | null): void;
   _waitFinished(): Promise<null | Error>;
@@ -183,6 +184,7 @@ export function makeRequest(parts: {
   let overrideHeaders: Record<string, string> | undefined = undefined;
   let overridePostData: string | null | undefined = undefined;
   let responseResolver = parts.response ?? (async () => cachedResponse);
+  let refreshHeadersFn = parts.refreshHeaders;
   let resolveFinished!: (val: null | Error) => void;
   let isFinished = false;
   const finishedPromise = new Promise<null | Error>((resolve) => {
@@ -199,9 +201,8 @@ export function makeRequest(parts: {
         ? latestPostData
         : parts.postData();
   const loadAllHeaders = async (): Promise<Record<string, string>> => {
-    if (!overrideHeaders && !headersSettled && !pausedInRoute && parts.refreshHeaders) {
-      inflightRefresh ??= parts
-        .refreshHeaders()
+    if (!overrideHeaders && !headersSettled && !pausedInRoute && refreshHeadersFn) {
+      inflightRefresh ??= refreshHeadersFn()
         .catch(() => null)
         .finally(() => {
           inflightRefresh = null;
@@ -276,15 +277,20 @@ export function makeRequest(parts: {
     _updateFromEvent(kind: Record<string, unknown>) {
       if (typeof kind.url === 'string' && kind.url) overrideUrl = kind.url;
       if (typeof kind.method === 'string' && kind.method) overrideMethod = kind.method;
-      const hdrs = headerRecord(kind.request_headers);
-      if (Object.keys(hdrs).length > 0) latestHeaders = hdrs;
       const evType = typeof kind.type === 'string' ? kind.type : '';
-      if (
+      const isComplete =
         evType === 'http_request' ||
         evType === 'http_failure' ||
         evType === 'request_failed' ||
-        (evType === 'request_started' && kind.request_headers_complete === true)
+        (evType === 'request_started' && kind.request_headers_complete === true);
+      const hdrs = headerRecord(kind.request_headers);
+      if (
+        Object.keys(hdrs).length > 0 &&
+        !(headersSettled && evType === 'request_started' && !isComplete)
       ) {
+        latestHeaders = hdrs;
+      }
+      if (isComplete) {
         headersSettled = true;
       }
       if (typeof kind.post_data === 'string') latestPostData = kind.post_data;
@@ -327,6 +333,9 @@ export function makeRequest(parts: {
     },
     _setResponseResolver(fn: () => Promise<Response | null>) {
       responseResolver = fn;
+    },
+    _setRefreshHeaders(fn: () => Promise<Record<string, string> | null>) {
+      refreshHeadersFn ??= fn;
     },
     _setPausedInRoute(paused: boolean) {
       pausedInRoute = paused;
@@ -438,6 +447,9 @@ export function buildDocumentResponse(
   // in time: report 200 then, as before, rather than hand back `null`.
   if (typeof reported !== 'number' && !/^https?:/i.test(url)) return null;
   const status = typeof reported === 'number' ? reported : 200;
+  if (existingRequest && refreshRequestHeaders) {
+    existingRequest._setRefreshHeaders(refreshRequestHeaders);
+  }
   const request =
     existingRequest ??
     makeRequest({

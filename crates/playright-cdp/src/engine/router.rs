@@ -460,9 +460,17 @@ async fn emit_http_request_event(
     req_id: String,
     pending: PendingExtraInfoResponse,
 ) {
+    let effective_sid = if pending.cdp_session_id.is_empty() {
+        sid
+    } else {
+        pending.cdp_session_id.as_str()
+    };
     if pending.is_error {
-        let (conn_clone, sid_clone, state_clone) =
-            (Arc::clone(conn), sid.to_string(), Arc::clone(state_arc));
+        let (conn_clone, sid_clone, state_clone) = (
+            Arc::clone(conn),
+            effective_sid.to_string(),
+            Arc::clone(state_arc),
+        );
         tokio::spawn(async move {
             let mut detail = pending.detail;
             if detail.post_data.is_none() && pending.needs_post_data {
@@ -513,8 +521,11 @@ async fn emit_http_request_event(
             guard.in_flight.remove(&req_id);
         });
     } else if pending.needs_post_data {
-        let (conn_clone, sid_clone, state_clone) =
-            (Arc::clone(conn), sid.to_string(), Arc::clone(state_arc));
+        let (conn_clone, sid_clone, state_clone) = (
+            Arc::clone(conn),
+            effective_sid.to_string(),
+            Arc::clone(state_arc),
+        );
         tokio::spawn(async move {
             let mut detail = pending.detail;
             detail.post_data = fetch_request_post_data(&conn_clone, &sid_clone, &req_id).await;
@@ -1326,7 +1337,9 @@ pub(super) async fn cdp_session_event_router(
                             pending.pending_skipped_response_extra -= 1;
                             continue;
                         }
-                        if extra_status.is_some_and(|s| s != pending.status) {
+                        if extra_status.is_some_and(|s| {
+                            s != pending.status && !(pending.status == 200 && s == 304)
+                        }) {
                             continue;
                         }
                         pending.detail.response_headers.extend(headers);
@@ -1484,6 +1497,7 @@ pub(super) async fn cdp_session_event_router(
                             (0, 0)
                         };
                     let pending = PendingExtraInfoResponse {
+                        cdp_session_id: sid.clone(),
                         method,
                         url,
                         status,
@@ -1505,6 +1519,7 @@ pub(super) async fn cdp_session_event_router(
                 } else {
                     drop(guard);
                     let pending = PendingExtraInfoResponse {
+                        cdp_session_id: sid.clone(),
                         method,
                         url,
                         status,
@@ -1550,6 +1565,7 @@ pub(super) async fn cdp_session_event_router(
                                     (0, 0)
                                 };
                             let pending = PendingExtraInfoResponse {
+                                cdp_session_id: sid.clone(),
                                 method: err.method,
                                 url: err.url,
                                 status: err.status,
@@ -1567,6 +1583,7 @@ pub(super) async fn cdp_session_event_router(
                             (None, evicted)
                         } else {
                             let ready = PendingExtraInfoResponse {
+                                cdp_session_id: sid.clone(),
                                 method: err.method,
                                 url: err.url,
                                 status: err.status,

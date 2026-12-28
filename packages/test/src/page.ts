@@ -2572,6 +2572,15 @@ ${rawExpr}
     const frameUrl = typeof kind.frame_url === 'string' ? kind.frame_url : undefined;
     const existing = requestId ? this.requestsById.get(requestId) : undefined;
     if (existing) {
+      existing._setRefreshHeaders(() =>
+        this.pollTerminalNetworkHeaders({
+          requestId,
+          url: existing.url(),
+          method: existing.method(),
+          sinceSeq: startedSeq !== undefined ? Math.max(0, startedSeq - 1) : undefined,
+          field: 'request_headers',
+        })
+      );
       existing._updateFromEvent(kind);
       if (redirectedFromId && !existing.redirectedFrom()) {
         const prev = this.requestsById.get(redirectedFromId) ?? null;
@@ -2729,6 +2738,7 @@ ${rawExpr}
     if (this.closed) return null;
     const targetUrl = this.stripUrlHash(opts.url);
     const includeStarted = opts.field === 'request_headers';
+    const filterByStartedSince = opts.requestId === undefined && opts.sinceSeq !== undefined;
     const deadline = Date.now() + (opts.maxWaitMs ?? 500);
     while (!this.closed) {
       try {
@@ -2738,13 +2748,23 @@ ${rawExpr}
           {
             errors_only: false,
             clear: false,
-            limit: 200,
-            include_started: includeStarted,
+            limit: 1000,
+            include_started: includeStarted || filterByStartedSince,
             ...(opts.sinceSeq !== undefined ? { since_seq: opts.sinceSeq } : {}),
           },
           { privileged: true }
         );
         const list = (resp.data?.payload ?? []) as Array<{ kind?: Record<string, unknown> }>;
+        let startedIdsSince: Set<string> | undefined;
+        if (filterByStartedSince) {
+          for (const entry of list) {
+            const k = entry?.kind;
+            if (k && String(k.type ?? '') === 'request_started' && typeof k.request_id === 'string' && k.request_id) {
+              startedIdsSince ??= new Set();
+              startedIdsSince.add(k.request_id);
+            }
+          }
+        }
         for (let i = list.length - 1; i >= 0; i--) {
           const evKind = list[i]?.kind;
           if (!evKind) continue;
@@ -2762,6 +2782,7 @@ ${rawExpr}
           if (opts.requestId !== undefined) {
             if (evRid !== opts.requestId) continue;
           } else {
+            if (startedIdsSince && evRid && !startedIdsSince.has(evRid)) continue;
             const matchUrl =
               this.stripUrlHash(String(evKind.url ?? '')) === targetUrl &&
               String(evKind.method ?? 'GET') === opts.method;
@@ -3137,7 +3158,16 @@ ${rawExpr}
                 const existing = this.requestsById.get(rid);
                 if (existing) return existing;
               }
-              return this.rememberManagedRequest(rid, fallback());
+              const req = fallback();
+              req._setRefreshHeaders(() =>
+                this.pollTerminalNetworkHeaders({
+                  requestId: rid,
+                  url: req.url(),
+                  method: req.method(),
+                  field: 'request_headers',
+                })
+              );
+              return this.rememberManagedRequest(rid, req);
             },
           },
           payload

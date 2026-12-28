@@ -657,6 +657,15 @@ test('route.fulfill and credentials:omit never stall allHeaders and never fabric
   await abortedCtrlReq.headerValue('cookie');
   await abortedCtrlReq.headersArray();
   expect(Date.now() - tAbortCtrl).toBeLessThan(350);
+
+  // Pass-through page.route(..., r => r.continue()) keeps browser-attached cookie on goto().request().allHeaders().
+  await page.route('**/passthrough-doc', (route) => route.continue());
+  const passResp = await page.goto(u + '/passthrough-doc');
+  expect(passResp).not.toBeNull();
+  const passReqHdrs = await passResp!.request().allHeaders();
+  expect(passReqHdrs.cookie).toContain('a=1');
+  expect(passReqHdrs.cookie).toContain('b=2');
+  expect(await passResp!.request().headerValue('cookie')).toContain('a=1');
 }});
 "#
         ),
