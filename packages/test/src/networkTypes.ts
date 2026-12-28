@@ -144,6 +144,7 @@ export interface ManagedRequest extends Request {
   _setRedirectedFrom(prev: ManagedRequest | null): void;
   _setRedirectedTo(next: ManagedRequest | null): void;
   _setResponseResolver(fn: () => Promise<Response | null>): void;
+  _setPausedInRoute(paused: boolean): void;
   _markFinished(err: Error | null): void;
   _waitFinished(): Promise<null | Error>;
 }
@@ -174,6 +175,8 @@ export function makeRequest(parts: {
   let sizesVal: RequestSizes | null = parts.sizes ? { ...parts.sizes } : null;
   let latestHeaders: Record<string, string> | null = null;
   let headersSettled = false;
+  let pausedInRoute = false;
+  let inflightRefresh: Promise<Record<string, string> | null> | null = null;
   let latestPostData: string | null | undefined = undefined;
   let overrideUrl: string | undefined = undefined;
   let overrideMethod: string | undefined = undefined;
@@ -196,13 +199,23 @@ export function makeRequest(parts: {
         ? latestPostData
         : parts.postData();
   const loadAllHeaders = async (): Promise<Record<string, string>> => {
-    if (!overrideHeaders && !headersSettled && parts.refreshHeaders) {
-      const refreshed = await parts.refreshHeaders().catch(() => null);
+    if (!overrideHeaders && !headersSettled && !pausedInRoute && parts.refreshHeaders) {
+      inflightRefresh ??= parts
+        .refreshHeaders()
+        .catch(() => null)
+        .finally(() => {
+          inflightRefresh = null;
+        });
+      const refreshed = await inflightRefresh;
       if (refreshed) {
         headersSettled = true;
         if (Object.keys(refreshed).length > 0) {
           latestHeaders = { ...(latestHeaders ?? parts.headers()), ...refreshed };
         }
+      } else if (isFinished) {
+        // Request already reached a terminal state without extra telemetry (e.g. route.abort);
+        // stop polling on subsequent allHeaders() calls.
+        headersSettled = true;
       }
     }
     return { ...getHeaders() };
@@ -212,7 +225,6 @@ export function makeRequest(parts: {
     url: getUrl,
     method: getMethod,
     headers: getHeaders,
-    ...headerHelpers(getHeaders),
     allHeaders: async () => {
       const hdrs = await loadAllHeaders();
       return headerHelpers(() => hdrs).allHeaders();
@@ -266,6 +278,15 @@ export function makeRequest(parts: {
       if (typeof kind.method === 'string' && kind.method) overrideMethod = kind.method;
       const hdrs = headerRecord(kind.request_headers);
       if (Object.keys(hdrs).length > 0) latestHeaders = hdrs;
+      const evType = typeof kind.type === 'string' ? kind.type : '';
+      if (
+        evType === 'http_request' ||
+        evType === 'http_failure' ||
+        evType === 'request_failed' ||
+        (evType === 'request_started' && kind.request_headers_complete === true)
+      ) {
+        headersSettled = true;
+      }
       if (typeof kind.post_data === 'string') latestPostData = kind.post_data;
       if (kind.timing) timingVal = parseTiming(kind.timing);
       if (kind.sizes) sizesVal = parseSizes(kind.sizes, getHeaders(), getPostData());
@@ -305,6 +326,9 @@ export function makeRequest(parts: {
     },
     _setResponseResolver(fn: () => Promise<Response | null>) {
       responseResolver = fn;
+    },
+    _setPausedInRoute(paused: boolean) {
+      pausedInRoute = paused;
     },
     _markFinished(err: Error | null) {
       if (!isFinished) {
@@ -424,10 +448,16 @@ export function buildDocumentResponse(
   const trackedResp = existingRequest?.existingResponse() ?? null;
   let latestResHeaders: Record<string, string> | null = null;
   let resHeadersSettled = trackedResp !== null && Object.keys(trackedResp.headers()).length > 0;
+  let inflightResRefresh: Promise<Record<string, string> | null> | null = null;
   const getHeaders = () => latestResHeaders ?? trackedResp?.headers() ?? {};
   const loadAllResHeaders = async (): Promise<Record<string, string>> => {
     if (!resHeadersSettled && refreshResponseHeaders) {
-      const refreshed = await refreshResponseHeaders().catch(() => null);
+      inflightResRefresh ??= refreshResponseHeaders()
+        .catch(() => null)
+        .finally(() => {
+          inflightResRefresh = null;
+        });
+      const refreshed = await inflightResRefresh;
       if (refreshed) {
         resHeadersSettled = true;
         if (Object.keys(refreshed).length > 0) {
@@ -721,6 +751,7 @@ export function dispatchRouteIntercept(
 
   void (async () => {
     const postSyncs: Array<() => Promise<void> | void> = [];
+    reqObj._setPausedInRoute(true);
     try {
       // Page routes before context routes, the latest registered first; a handler that
       // calls `route.fallback()` passes the request on to the next one, as in Playwright.
@@ -756,6 +787,7 @@ export function dispatchRouteIntercept(
         }
       }
     } finally {
+      reqObj._setPausedInRoute(false);
       for (const sync of postSyncs) {
         try {
           await sync();

@@ -32,6 +32,8 @@ fn track(st: &mut PageTelemetryState, id: &str, frame: &str, loader: &str) {
             has_request_extra_info: false,
             has_response_extra_info: false,
             response_extra_headers: BTreeMap::new(),
+            pending_skipped_request_extra: 0,
+            pending_skipped_response_extra: 0,
         },
     );
 }
@@ -95,8 +97,19 @@ fn main_frame_navigation_forgets_the_old_document_and_its_iframes() {
     track(&mut st, "new-main", "MAIN", "L2");
     track(&mut st, "no-loader", "MAIN", "");
     track(&mut st, "worker", "", "");
-    st.pending_error_bodies
-        .insert("old-main".into(), ("GET".into(), "http://x/old-main".into(), 500, NetworkDetail::default()));
+    st.pending_error_bodies.insert(
+        "old-main".into(),
+        PendingErrorBody {
+            method: "GET".into(),
+            url: "http://x/old-main".into(),
+            status: 500,
+            hop_id: "old-main".into(),
+            detail: NetworkDetail::default(),
+            has_extra_info: false,
+            got_request_extra: true,
+            got_response_extra: true,
+        },
+    );
     let mut rx = st.events_tx.subscribe();
 
     st.forget_requests_of_gone_documents("MAIN", Some("L2"), true);
@@ -1573,4 +1586,88 @@ async fn extra_info_race_waits_for_late_request_and_response_extra_info_and_skip
 
     let timed_out = seen.get("req-timeout").expect("req-timeout fallback HttpRequest emitted");
     assert_eq!(timed_out.request_headers.get("x-init").map(String::as_str), Some("1"));
+
+    // Case 4: Redirect hop 0 late `*ExtraInfo` arriving AFTER hop 1 starts must NOT contaminate hop 1.
+    msg_tx
+        .send(json!({
+            "sessionId": "main-s",
+            "method": "Network.requestWillBeSent",
+            "params": {
+                "requestId": "req-redir",
+                "type": "Document",
+                "request": { "url": "http://127.0.0.1:39978/step1", "method": "GET", "headers": {} }
+            }
+        }))
+        .unwrap();
+    msg_tx
+        .send(json!({
+            "sessionId": "main-s",
+            "method": "Network.requestWillBeSent",
+            "params": {
+                "requestId": "req-redir",
+                "type": "Document",
+                "request": { "url": "http://127.0.0.1:39978/step2", "method": "GET", "headers": {} },
+                "redirectResponse": { "url": "http://127.0.0.1:39978/step1", "status": 302, "statusText": "Found", "headers": { "location": "/step2" } }
+            }
+        }))
+        .unwrap();
+    // Late hop-0 extraInfo (must be skipped!)
+    msg_tx
+        .send(json!({
+            "sessionId": "main-s",
+            "method": "Network.requestWillBeSentExtraInfo",
+            "params": { "requestId": "req-redir", "headers": { "cookie": "hop0=stale" } }
+        }))
+        .unwrap();
+    msg_tx
+        .send(json!({
+            "sessionId": "main-s",
+            "method": "Network.responseReceivedExtraInfo",
+            "params": { "requestId": "req-redir", "statusCode": 302, "headers": { "set-cookie": "hop0=302" } }
+        }))
+        .unwrap();
+    // Now hop-1 responseReceived + hop-1 extraInfo
+    msg_tx
+        .send(json!({
+            "sessionId": "main-s",
+            "method": "Network.responseReceived",
+            "params": {
+                "requestId": "req-redir",
+                "hasExtraInfo": true,
+                "response": { "url": "http://127.0.0.1:39978/step2", "status": 200, "statusText": "OK", "headers": {} }
+            }
+        }))
+        .unwrap();
+    msg_tx
+        .send(json!({
+            "sessionId": "main-s",
+            "method": "Network.requestWillBeSentExtraInfo",
+            "params": { "requestId": "req-redir", "headers": { "cookie": "hop1=fresh" } }
+        }))
+        .unwrap();
+    msg_tx
+        .send(json!({
+            "sessionId": "main-s",
+            "method": "Network.responseReceivedExtraInfo",
+            "params": { "requestId": "req-redir", "statusCode": 200, "headers": { "set-cookie": "hop1=200" } }
+        }))
+        .unwrap();
+
+    let mut hop1_detail: Option<NetworkDetail> = None;
+    let deadline2 = tokio::time::Instant::now() + Duration::from_secs(2);
+    while hop1_detail.is_none() && tokio::time::Instant::now() < deadline2 {
+        if let Ok(Ok(EngineRawEvent::Telemetry(TelemetryEventKind::HttpRequest {
+            request_id: Some(rid),
+            detail,
+            ..
+        }))) = tokio::time::timeout(Duration::from_millis(500), rx.recv()).await
+        {
+            if rid == "req-redir#r1" {
+                hop1_detail = Some(detail);
+            }
+        }
+    }
+    let hop1 = hop1_detail.expect("hop-1 HttpRequest emitted");
+    assert_eq!(hop1.request_headers.get("cookie").map(String::as_str), Some("hop1=fresh"));
+    assert_eq!(hop1.response_headers.get("set-cookie").map(String::as_str), Some("hop1=200"));
 }

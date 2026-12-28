@@ -30,7 +30,10 @@ fn spawn_batch2_server() -> (u16, Arc<AtomicBool>) {
                         .next()
                         .and_then(|l| l.split_whitespace().nth(1))
                         .unwrap_or("/");
-                    let resp = if path.starts_with("/api") {
+                    let resp = if path.starts_with("/slow-api") {
+                        thread::sleep(std::time::Duration::from_millis(700));
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 13\r\nConnection: close\r\n\r\n{\"slow\":true}"
+                    } else if path.starts_with("/api") {
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}"
                     } else if path.starts_with("/redir") {
                         "HTTP/1.1 302 Found\r\nLocation: /api\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
@@ -563,6 +566,44 @@ test('route.fulfill and credentials:omit never stall allHeaders and never fabric
   expect(docResp).not.toBeNull();
   expect((await docResp!.request().allHeaders()).cookie).toBe('a=1; b=2');
   expect((await docResp!.allHeaders())['content-type']).toContain('text/html');
+
+  // Fragment URL (`#hash`) on a real navigation still matches CDP telemetry without stalling.
+  const tHash = Date.now();
+  const hashResp = await page.goto(u + '/api#section');
+  expect(hashResp).not.toBeNull();
+  expect((await hashResp!.allHeaders())['content-type']).toContain('application/json');
+  expect((await hashResp!.request().allHeaders()).cookie).toContain('a=1');
+  expect(Date.now() - tHash).toBeLessThan(2000);
+
+  // Security & parity: waitForRequest(u)+goto(u) -> clearCookies() -> goto(u) / reload() must NEVER leak Nav 1's cookie!
+  await Promise.all([page.waitForRequest(u + '/'), page.goto(u)]);
+  await context.clearCookies();
+  const nav2Resp = await page.goto(u);
+  expect((await nav2Resp!.request().allHeaders()).cookie).toBeUndefined();
+  const reloadResp = await page.reload();
+  expect((await reloadResp!.request().allHeaders()).cookie).toBeUndefined();
+
+  // route.request().allHeaders() inside page.route() must NOT stall 500ms.
+  let routeHdrMs = -1;
+  await page.route('**/route-fast', async (route) => {{
+    const t0 = Date.now();
+    await route.request().allHeaders();
+    routeHdrMs = Date.now() - t0;
+    await route.fulfill({{ status: 200, body: 'fast' }});
+  }});
+  await page.evaluate(() => fetch('/route-fast').then((r) => r.text()));
+  expect(routeHdrMs).toBeGreaterThanOrEqual(0);
+  expect(routeHdrMs).toBeLessThan(250);
+
+  // Slow (>700ms) server: request.allHeaders() returns cookie immediately once requestWillBeSentExtraInfo arrives.
+  await fill(context);
+  const slowFetch = page.evaluate(() => fetch('/slow-api').then((r) => r.text()));
+  const slowReq = await page.waitForRequest('**/slow-api');
+  const tSlow = Date.now();
+  const slowHdrs = await slowReq.allHeaders();
+  expect(Date.now() - tSlow).toBeLessThan(400);
+  expect(slowHdrs.cookie).toBe('a=1; b=2');
+  await slowFetch;
 }});
 "#
         ),

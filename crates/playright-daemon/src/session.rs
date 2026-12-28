@@ -149,6 +149,41 @@ impl TelemetryBuffer {
     }
 
     pub fn push(&mut self, kind: TelemetryEventKind) {
+        if let TelemetryEventKind::RequestHeadersUpdated {
+            request_id,
+            request_headers,
+        } = kind
+        {
+            // Merge authoritative wire request headers in-place into matching buffered events
+            // without consuming a ring-buffer slot or emitting a duplicate `request` event.
+            for ev in self.events.iter_mut().rev() {
+                match &mut ev.kind {
+                    TelemetryEventKind::RequestStarted {
+                        request_id: Some(rid),
+                        detail,
+                        ..
+                    }
+                    | TelemetryEventKind::HttpRequest {
+                        request_id: Some(rid),
+                        detail,
+                        ..
+                    }
+                    | TelemetryEventKind::HttpFailure {
+                        request_id: Some(rid),
+                        detail,
+                        ..
+                    } if rid == &request_id => {
+                        detail.request_headers.extend(request_headers.clone());
+                        detail
+                            .extra
+                            .get_or_insert_with(Default::default)
+                            .request_headers_complete = Some(true);
+                    }
+                    _ => {}
+                }
+            }
+            return;
+        }
         match &kind {
             TelemetryEventKind::FrameNavigated {
                 url,

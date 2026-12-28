@@ -238,11 +238,18 @@ pub(super) struct TrackedRequest {
     pub(super) has_response_extra_info: bool,
     /// Authoritative wire response headers from `Network.responseReceivedExtraInfo`.
     pub(super) response_extra_headers: BTreeMap<String, String>,
+    /// Prior redirect hops on this same CDP `requestId` whose `requestWillBeSentExtraInfo` had
+    /// not arrived yet when `redirectResponse` fired; skip that many incoming events before
+    /// attributing one to the current hop.
+    pub(super) pending_skipped_request_extra: u32,
+    /// Prior redirect hops on this same CDP `requestId` whose `responseReceivedExtraInfo` had
+    /// not arrived yet when `redirectResponse` fired.
+    pub(super) pending_skipped_response_extra: u32,
 }
 
-/// A `Network.responseReceived(hasExtraInfo=true)` waiting briefly for late
-/// `Network.requestWillBeSentExtraInfo` and/or `Network.responseReceivedExtraInfo`
-/// before emitting `TelemetryEventKind::HttpRequest`.
+/// A `Network.responseReceived(hasExtraInfo=true)` (or 4xx/5xx `loadingFinished`) waiting briefly
+/// for late `Network.requestWillBeSentExtraInfo` and/or `Network.responseReceivedExtraInfo`
+/// before emitting `TelemetryEventKind::HttpRequest` or `HttpFailure`.
 #[derive(Debug)]
 pub(super) struct PendingExtraInfoResponse {
     pub(super) method: String,
@@ -251,6 +258,21 @@ pub(super) struct PendingExtraInfoResponse {
     pub(super) hop_id: String,
     pub(super) detail: NetworkDetail,
     pub(super) needs_post_data: bool,
+    pub(super) is_error: bool,
+    pub(super) got_request_extra: bool,
+    pub(super) got_response_extra: bool,
+    pub(super) deadline: tokio::time::Instant,
+}
+
+/// A 4xx/5xx response waiting for `Network.loadingFinished` so its error body can be fetched.
+#[derive(Debug)]
+pub(super) struct PendingErrorBody {
+    pub(super) method: String,
+    pub(super) url: String,
+    pub(super) status: u16,
+    pub(super) hop_id: String,
+    pub(super) detail: NetworkDetail,
+    pub(super) has_extra_info: bool,
     pub(super) got_request_extra: bool,
     pub(super) got_response_extra: bool,
 }
@@ -312,7 +334,7 @@ pub(super) struct PageTelemetryState {
     /// so their subsequent `responseReceived` / `loadingFinished` / `loadingFailed` stay silent.
     pub(super) ignored_requests: HashSet<String>,
     pub(super) ignored_requests_order: VecDeque<String>,
-    pub(super) pending_error_bodies: HashMap<String, (String, String, u16, NetworkDetail)>,
+    pub(super) pending_error_bodies: HashMap<String, PendingErrorBody>,
     /// `requestWillBeSentExtraInfo` headers that arrived before their `requestWillBeSent`.
     pub(super) early_request_headers: HashMap<String, BTreeMap<String, String>>,
     /// Arrival order of `early_request_headers` keys (may hold keys already removed).
@@ -471,24 +493,34 @@ impl PageTelemetryState {
             self.early_response_headers.remove(&id);
             self.attempted_auth_requests.remove(&id);
             if let Some(pending) = self.pending_extra_info.remove(&id) {
-                let _ = self.events_tx.send(EngineRawEvent::Telemetry(
+                let ev = if pending.is_error {
+                    TelemetryEventKind::HttpFailure {
+                        method: pending.method,
+                        url: pending.url,
+                        status: pending.status,
+                        body_preview: None,
+                        request_id: (!pending.hop_id.is_empty()).then_some(pending.hop_id),
+                        detail: pending.detail,
+                    }
+                } else {
                     TelemetryEventKind::HttpRequest {
                         method: pending.method,
                         url: pending.url,
                         status: pending.status,
                         request_id: (!pending.hop_id.is_empty()).then_some(pending.hop_id),
                         detail: pending.detail,
-                    },
-                ));
+                    }
+                };
+                let _ = self.events_tx.send(EngineRawEvent::Telemetry(ev));
             }
-            if let Some((method, url, status, detail)) = self.pending_error_bodies.remove(&id) {
+            if let Some(err) = self.pending_error_bodies.remove(&id) {
                 let _ = self.events_tx.send(EngineRawEvent::Telemetry(TelemetryEventKind::HttpFailure {
-                    method,
-                    url,
-                    status,
+                    method: err.method,
+                    url: err.url,
+                    status: err.status,
                     body_preview: None,
-                    request_id: Some(id),
-                    detail,
+                    request_id: Some(err.hop_id),
+                    detail: err.detail,
                 }));
             }
         }
@@ -604,6 +636,29 @@ impl PageTelemetryState {
         }
         self.pending_extra_info.insert(req_id, entry);
         evicted
+    }
+
+    pub(super) fn next_pending_extra_info_deadline(&self) -> Option<tokio::time::Instant> {
+        self.pending_extra_info.values().map(|e| e.deadline).min()
+    }
+
+    pub(super) fn take_expired_pending_extra_info(
+        &mut self,
+        now: tokio::time::Instant,
+    ) -> Vec<(String, PendingExtraInfoResponse)> {
+        let expired_ids: Vec<String> = self
+            .pending_extra_info
+            .iter()
+            .filter(|(_, e)| e.deadline <= now)
+            .map(|(k, _)| k.clone())
+            .collect();
+        let mut out = Vec::with_capacity(expired_ids.len());
+        for id in expired_ids {
+            if let Some(entry) = self.pending_extra_info.remove(&id) {
+                out.push((id, entry));
+            }
+        }
+        out
     }
 
     pub(super) fn mark_ignored_request(&mut self, req_id: String) {
