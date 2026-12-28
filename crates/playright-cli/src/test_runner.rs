@@ -1146,12 +1146,46 @@ struct ProjectRun {
     engine_override: Option<EngineKind>,
 }
 
-/// Strips control characters and truncates an untrusted engine name for safe error display.
+/// Strips ANSI CSI/OSC escape sequences and control characters, truncating to 64 chars
+/// for safe error display.
 fn sanitize_engine_label(raw: &str) -> String {
-    raw.chars()
-        .filter(|c| !c.is_control())
-        .take(64)
-        .collect()
+    let mut out = String::new();
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    for c in chars.by_ref() {
+                        if ('@'..='~').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    while let Some(c) = chars.next() {
+                        if c == '\x07' || (c == '\x1b' && chars.peek() == Some(&'\\')) {
+                            if c == '\x1b' {
+                                chars.next();
+                            }
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+        if ch.is_control() {
+            continue;
+        }
+        out.push(ch);
+        if out.chars().count() >= 64 {
+            break;
+        }
+    }
+    out
 }
 
 fn parse_config_engine_name(raw: &str, source_field: &str) -> anyhow::Result<EngineKind> {
@@ -7375,9 +7409,13 @@ if (cfg.__hasMatchers) {{
   const seen = new Set();
   const visitedDirs = new Set();
   const candidates = [];
-  const walk = (dir) => {{
+  let realConfigDir = configDir;
+  try {{ realConfigDir = fs.realpathSync(configDir); }} catch {{}}
+  const isInsideDir = (target, root) => target === root || target.startsWith(root + path.sep);
+  const walk = (dir, confinedRoot = null) => {{
     let realDir = dir;
     try {{ realDir = fs.realpathSync(dir); }} catch {{ return; }}
+    if (confinedRoot && !isInsideDir(realDir, confinedRoot)) return;
     if (visitedDirs.has(realDir)) return;
     visitedDirs.add(realDir);
     let entries;
@@ -7387,12 +7425,19 @@ if (cfg.__hasMatchers) {{
       const p = path.join(dir, ent.name);
       let isDir = ent.isDirectory();
       if (ent.isSymbolicLink()) {{
+        if (confinedRoot) {{
+          try {{
+            const linkReal = fs.realpathSync(p);
+            if (!isInsideDir(linkReal, confinedRoot)) continue;
+          }} catch {{ continue; }}
+        }}
         try {{ isDir = fs.statSync(p).isDirectory(); }} catch {{ continue; }}
       }}
-      if (isDir) walk(p);
+      if (isDir) walk(p, confinedRoot);
       else if (isSource(ent.name)) {{
         let canon = p;
         try {{ canon = fs.realpathSync(p); }} catch {{}}
+        if (confinedRoot && !isInsideDir(canon, confinedRoot)) continue;
         if (!seen.has(canon)) {{ seen.add(canon); candidates.push(canon); }}
       }}
     }}
@@ -7408,9 +7453,28 @@ if (cfg.__hasMatchers) {{
         : configDir;
       walk(baseDir);
       for (const p of cfg.projects ?? []) {{
-        if (typeof p?.testDir === 'string' && p.testDir && !p.testDir.includes('\0')) {{
-          const projDir = path.isAbsolute(p.testDir) ? p.testDir : path.join(configDir, p.testDir);
-          walk(projDir);
+        if (typeof p?.testDir === 'string' && p.testDir.trim() && !p.testDir.includes('\0')) {{
+          const rawTd = p.testDir.trim();
+          const projDir = path.isAbsolute(rawTd) ? rawTd : path.resolve(realConfigDir, rawTd);
+          // Match Rust `resolve_project_dir`: never pre-walk relative `..`/symlink escapes outside `configDir`.
+          let realProj;
+          try {{ realProj = fs.realpathSync(projDir); }} catch {{ continue; }}
+          if (!path.isAbsolute(rawTd) && (!isInsideDir(projDir, realConfigDir) || !isInsideDir(realProj, realConfigDir))) {{
+            continue;
+          }}
+          if (path.isAbsolute(rawTd)) {{
+            let hasSymlink = false;
+            const segs = path.resolve(rawTd).split(path.sep).filter(Boolean);
+            let cur = path.parse(path.resolve(rawTd)).root;
+            for (let idx = 0; idx < segs.length; idx++) {{
+              cur = path.join(cur, segs[idx]);
+              if (idx >= 1) {{
+                try {{ if (fs.lstatSync(cur).isSymbolicLink()) {{ hasSymlink = true; break; }} }} catch {{}}
+              }}
+            }}
+            if (hasSymlink) continue;
+          }}
+          walk(realProj, path.isAbsolute(rawTd) ? realProj : realConfigDir);
         }}
       }}
     }} catch {{}}
@@ -10938,6 +11002,7 @@ mod tests {
             .to_string();
         assert!(err_top.contains("UnsupportedByEngine"));
         assert!(!err_top.contains('\x1b'), "must sanitize control chars: {err_top:?}");
+        assert!(!err_top.contains("[31m"), "must strip CSI escape sequence params: {err_top:?}");
     }
 
     #[test]
@@ -11393,5 +11458,81 @@ mod tests {
         // NUL byte rejected
         let nul = LoadedGlobalHook::Multiple(vec!["./ok.ts".to_string(), "./bad\0.ts".to_string()]);
         assert!(nul.into_resolved(cfg_dir).is_err());
+    }
+
+    #[tokio::test]
+    async fn t2_2_load_config_prematch_blocks_project_test_dir_escape_and_symlinks() {
+        let Ok((runtime_bin, is_bun)) = detect_js_runtime() else {
+            return;
+        };
+        let root = std::env::temp_dir().join(format!(
+            "playright-t22-prematch-escape-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let ws = root.join("workspace");
+        let outside = root.join("outside");
+        let rt_dir = root.join("rt");
+        let pkg_dir = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../packages/test"));
+        std::fs::create_dir_all(ws.join("tests")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(&rt_dir).unwrap();
+        let ok_spec = ws.join("tests/ok.spec.ts");
+        let secret_spec = outside.join("secret.spec.ts");
+        std::fs::write(&ok_spec, "export const ok = 1;\n").unwrap();
+        std::fs::write(&secret_spec, "export const secret = 1;\n").unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, ws.join("escape-link")).unwrap();
+        }
+        let cfg_path = ws.join("playright.config.mjs");
+        std::fs::write(
+            &cfg_path,
+            "export default {\n\
+               testDir: './tests',\n\
+               testMatch: '**/*.spec.ts',\n\
+               projects: [\n\
+                 { name: 'ok', testDir: './tests' },\n\
+                 { name: 'rel-escape', testDir: '../outside' },\n\
+                 { name: 'sym-escape', testDir: './escape-link' },\n\
+               ],\n\
+             };\n",
+        )
+        .unwrap();
+
+        let paths = RuntimePaths::from_root(rt_dir);
+        paths.ensure_dirs().unwrap();
+        let nm_root = ensure_runtime_symlink(&paths, &pkg_dir).unwrap();
+
+        let (_meta, pre_opt) = load_config_and_match_metadata(
+            &paths,
+            &runtime_bin,
+            is_bun,
+            &cfg_path,
+            &nm_root,
+            &pkg_dir,
+            &ws,
+            None,
+        )
+        .await
+        .unwrap();
+        let pre = pre_opt.expect("prematched");
+        let ok_canon = ok_spec.canonicalize().unwrap().to_string_lossy().to_string();
+        let secret_canon = secret_spec
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        assert!(pre.candidates.contains(&ok_canon));
+        assert!(
+            !pre.candidates.contains(&secret_canon),
+            "pre-walk must NEVER traverse escaped project.testDir: {:?}",
+            pre.candidates
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

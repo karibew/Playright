@@ -254,6 +254,11 @@ test('loads app cleanly', async ({ page, browser }) => {
   const ctx = await browser.newContext({ viewport: { width: 1280, height: 720 }, defaultBrowserType: 'chromium' });
   await page.goto('/dashboard', { waitUntil: 'domcontentloaded', timeout: 10000 });
   await page.getByRole('button', { name: 'Save', exact: true }).click({ force: true });
+  await page.selectOption('#color', { label: 'Two' });
+  await page.setInputFiles('#file', { name: 'a.txt', mimeType: 'text/plain', buffer: Buffer.from('hi') });
+  await page.dispatchEvent('#box', 'custom', { detail: { ok: true } });
+  await page.mainFrame().dispatchEvent('#box', 'custom', { detail: 1 });
+  await page.mainFrame().dispatchEvent('#box', 'custom', { detail: 1 }, { timeout: 5000 });
   await expect(page).toHaveScreenshot({ maxDiffPixels: 10, animations: 'disabled' });
   await ctx.close();
 });

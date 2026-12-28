@@ -665,8 +665,14 @@ fn read_bounded_utf8(path: &Path) -> Option<String> {
     String::from_utf8(buf).ok()
 }
 
-fn collect_config_files(dir: &Path, depth: usize, visited_files: &mut usize, out: &mut Vec<PathBuf>) {
-    if depth > MAX_WALK_DEPTH || *visited_files >= MAX_SCANNED_FILES {
+fn collect_config_files(
+    dir: &Path,
+    depth: usize,
+    max_files: usize,
+    visited_files: &mut usize,
+    out: &mut Vec<PathBuf>,
+) {
+    if depth > MAX_WALK_DEPTH || *visited_files >= max_files {
         return;
     }
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -684,7 +690,7 @@ fn collect_config_files(dir: &Path, depth: usize, visited_files: &mut usize, out
         .collect();
     items.sort_by(|a, b| a.0.cmp(&b.0));
     for (path, is_dir) in items {
-        if *visited_files >= MAX_SCANNED_FILES {
+        if *visited_files >= max_files {
             break;
         }
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
@@ -694,7 +700,7 @@ fn collect_config_files(dir: &Path, depth: usize, visited_files: &mut usize, out
             if SKIPPED_DIRS.contains(&name) || depth >= MAX_WALK_DEPTH {
                 continue;
             }
-            collect_config_files(&path, depth + 1, visited_files, out);
+            collect_config_files(&path, depth + 1, max_files, visited_files, out);
         } else {
             *visited_files += 1;
             if is_playwright_config_filename(name) {
@@ -705,9 +711,13 @@ fn collect_config_files(dir: &Path, depth: usize, visited_files: &mut usize, out
 }
 
 fn discover_files(root: &Path) -> Vec<ScannedFile> {
+    discover_files_with_cap(root, MAX_SCANNED_FILES)
+}
+
+fn discover_files_with_cap(root: &Path, max_files: usize) -> Vec<ScannedFile> {
     let mut config_paths = Vec::new();
     let mut config_visited = 0usize;
-    collect_config_files(root, 0, &mut config_visited, &mut config_paths);
+    collect_config_files(root, 0, max_files, &mut config_visited, &mut config_paths);
     let (mut spec_dirs, mut helper_dirs) = extract_configured_test_dirs(root, &config_paths);
     spec_dirs.sort();
     spec_dirs.dedup();
@@ -716,10 +726,13 @@ fn discover_files(root: &Path) -> Vec<ScannedFile> {
     let restrict_to_test_dirs = !spec_dirs.is_empty();
 
     let mut out = Vec::new();
+    let mut visited_files = 0usize;
     walk_dir(
         root,
         root,
         0,
+        max_files,
+        &mut visited_files,
         &spec_dirs,
         &helper_dirs,
         restrict_to_test_dirs,
@@ -818,6 +831,8 @@ fn walk_dir(
     root: &Path,
     dir: &Path,
     depth: usize,
+    max_files: usize,
+    visited_files: &mut usize,
     spec_dirs: &[PathBuf],
     helper_dirs: &[PathBuf],
     restrict_to_test_dirs: bool,
@@ -825,7 +840,7 @@ fn walk_dir(
     in_helper_dir: bool,
     out: &mut Vec<ScannedFile>,
 ) {
-    if depth > MAX_WALK_DEPTH || out.len() >= MAX_SCANNED_FILES {
+    if depth > MAX_WALK_DEPTH || *visited_files >= max_files {
         return;
     }
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -854,7 +869,7 @@ fn walk_dir(
     items.sort_by(|a, b| a.0.cmp(&b.0));
 
     for (path, is_dir) in items {
-        if out.len() >= MAX_SCANNED_FILES {
+        if *visited_files >= max_files {
             break;
         }
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
@@ -872,6 +887,8 @@ fn walk_dir(
                 root,
                 &path,
                 depth + 1,
+                max_files,
+                visited_files,
                 spec_dirs,
                 helper_dirs,
                 restrict_to_test_dirs,
@@ -881,6 +898,9 @@ fn walk_dir(
             );
             continue;
         }
+
+        // Count every visited non-directory file (matching or not) against `max_files`.
+        *visited_files += 1;
 
         let rel_path = relative_slash_path(root, &path);
 
@@ -2111,6 +2131,22 @@ fn classify_method_call(receiver: &str, method: &str) -> Option<(&'static str, u
         ("route", "fetch") => Some(("route.fetch", 0)),
         ("expect", "configure") => Some(("expect.configure", 0)),
         ("expect", "poll") => Some(("expect.poll", 1)),
+        // `page.*` / `frame.*` selector-first shorthands shift the options arg index by +1
+        // so data arguments (`values`, `files`, `eventInit`) are never misclassified as options.
+        ("page" | "frame", "click") => Some(("locator.click", 1)),
+        ("page" | "frame", "dblclick") => Some(("locator.dblclick", 1)),
+        ("page" | "frame", "hover") => Some(("locator.hover", 1)),
+        ("page" | "frame", "tap") => Some(("locator.tap", 1)),
+        ("page" | "frame", "check") => Some(("locator.check", 1)),
+        ("page" | "frame", "uncheck") => Some(("locator.uncheck", 1)),
+        ("page" | "frame", "setChecked") => Some(("locator.setChecked", 2)),
+        ("page" | "frame", "fill") => Some(("locator.fill", 2)),
+        ("page" | "frame", "press") => Some(("locator.press", 2)),
+        ("page" | "frame", "type") => Some(("locator.type", 2)),
+        ("page" | "frame", "selectOption") => Some(("locator.selectOption", 2)),
+        ("page" | "frame", "setInputFiles") => Some(("locator.setInputFiles", 2)),
+        ("page" | "frame", "focus") => Some(("locator.focus", 1)),
+        ("page" | "frame", "dispatchEvent") => Some(("locator.dispatchEvent", 3)),
         (_, "filter") => Some(("locator.filter", 0)),
         (_, "getByRole") => Some(("locator.getByRole", 1)),
         (_, "getByText") => Some(("locator.getByText", 1)),
@@ -2174,10 +2210,48 @@ fn classify_method_call(receiver: &str, method: &str) -> Option<(&'static str, u
     }
 }
 
+/// Precomputes matching delimiter offsets `(open_to_close, close_to_open)` for `(`, `{`, `[`
+/// in a single O(N) pass, preventing quadratic rescans on deeply nested calls in large files.
+fn build_delimiter_match_table(src: &str) -> (BTreeMap<usize, usize>, BTreeMap<usize, usize>) {
+    let bytes = src.as_bytes();
+    let mut open_to_close = BTreeMap::new();
+    let mut close_to_open = BTreeMap::new();
+    let mut stack: Vec<(u8, usize)> = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\'' || b == b'"' || b == b'`' {
+            i = skip_js_string(src, i);
+            continue;
+        }
+        match b {
+            b'(' | b'{' | b'[' => stack.push((b, i)),
+            b')' | b'}' | b']' => {
+                let expected = match b {
+                    b')' => b'(',
+                    b'}' => b'{',
+                    _ => b'[',
+                };
+                if let Some(&(open, open_idx)) = stack.last() {
+                    if open == expected {
+                        stack.pop();
+                        open_to_close.insert(open_idx, i);
+                        close_to_open.insert(i, open_idx);
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    (open_to_close, close_to_open)
+}
+
 /// Scans comment-stripped spec/helper source for Playwright method calls passing option keys
 /// that are not in `SUPPORTED_METHOD_OPTIONS` (mirrored from `packages/test/src/optionGuard.ts`).
 fn scan_unsupported_options(rel_path: &str, src: &str, builder: &mut ReportBuilder) {
     let bytes = src.as_bytes();
+    let (delim_matches, close_to_open) = build_delimiter_match_table(src);
     let mut i = 0usize;
     while i < bytes.len() {
         let b = bytes[i];
@@ -2198,7 +2272,27 @@ fn scan_unsupported_options(rel_path: &str, src: &str, builder: &mut ReportBuild
         while recv_start > 0 && is_ident_char(bytes[recv_start - 1] as char) {
             recv_start -= 1;
         }
-        let receiver = &src[recv_start..recv_end];
+        let mut receiver = &src[recv_start..recv_end];
+        // Recognize chained frame calls like `page.mainFrame().dispatchEvent(...)` or
+        // `el.contentFrame().selectOption(...)` as `frame` receivers.
+        if receiver.is_empty() && recv_end > 0 && bytes[recv_end - 1] == b')' {
+            if let Some(&open_idx) = close_to_open.get(&(recv_end - 1)) {
+                let mut fn_end = open_idx;
+                while fn_end > 0 && bytes[fn_end - 1].is_ascii_whitespace() {
+                    fn_end -= 1;
+                }
+                let mut fn_start = fn_end;
+                while fn_start > 0 && is_ident_char(bytes[fn_start - 1] as char) {
+                    fn_start -= 1;
+                }
+                if matches!(
+                    &src[fn_start..fn_end],
+                    "mainFrame" | "contentFrame" | "frame" | "parentFrame"
+                ) {
+                    receiver = "frame";
+                }
+            }
+        }
 
         // Extract method name following `.`
         let method_start = skip_ws(bytes, i + 1);
@@ -2225,7 +2319,7 @@ fn scan_unsupported_options(rel_path: &str, src: &str, builder: &mut ReportBuild
             i = method_end;
             continue;
         };
-        let Some(close_paren) = find_matching_delim(src, after_method, b'(', b')') else {
+        let Some(&close_paren) = delim_matches.get(&after_method) else {
             i = after_method + 1;
             continue;
         };
@@ -2241,7 +2335,7 @@ fn scan_unsupported_options(rel_path: &str, src: &str, builder: &mut ReportBuild
             if trimmed_start < trimmed_end
                 && bytes[trimmed_start] == b'{'
                 && bytes[trimmed_end - 1] == b'}'
-                && find_matching_brace(src, trimmed_start) == Some(trimmed_end - 1)
+                && delim_matches.get(&trimmed_start).copied() == Some(trimmed_end - 1)
             {
                 let keys = extract_object_literal_keys(src, trimmed_start, trimmed_end - 1);
                 for (key, key_offset) in keys {
@@ -2747,5 +2841,29 @@ test('loads dashboard', async ({ page }) => {
                 );
             }
         }
+    }
+
+    #[test]
+    fn walk_dir_caps_total_visited_files_including_non_matching_assets() {
+        let dir = TempDir::new("visited-cap");
+        // Write 12 non-matching asset files sorted before `tests/z.spec.ts`.
+        for i in 0..12 {
+            dir.write(&format!("assets/img_{i:02}.png"), "fake-png");
+        }
+        dir.write(
+            "tests/z.spec.ts",
+            "import { test } from '@playwright/test';\ntest('x', async () => {});\n",
+        );
+
+        let capped = discover_files_with_cap(&dir.0, 5);
+        assert!(
+            capped.is_empty(),
+            "visited-file cap must stop traversal after 5 non-matching files, got {} scanned",
+            capped.len()
+        );
+
+        let uncapped = discover_files_with_cap(&dir.0, 100);
+        assert_eq!(uncapped.len(), 1);
+        assert_eq!(uncapped[0].rel_path, "tests/z.spec.ts");
     }
 }
