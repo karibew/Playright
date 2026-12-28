@@ -498,6 +498,42 @@ test('Structured evaluate codec preserves key order, special values, cross-realm
   }
   assert.deepEqual(hijacked, { hello: 'world' });
 
+  // Security 2b: Patched main-world built-ins (Map.set, Object.keys, String.charCodeAt/charAt,
+  // Array iterator, RegExp.exec) must NOT be invoked by BROWSER_SERIALIZE_RESULT_EXPR (r2 / a9).
+  const traps = [];
+  const origMapSet = Map.prototype.set;
+  const origObjKeys = Object.keys;
+  const origCharCodeAt = String.prototype.charCodeAt;
+  const origCharAt = String.prototype.charAt;
+  const origArrIter = Array.prototype[Symbol.iterator];
+  const origRegExpExec = RegExp.prototype.exec;
+  Map.prototype.set = function (...a) { traps.push('Map.set'); return origMapSet.apply(this, a); };
+  Object.keys = function (...a) { traps.push('Object.keys'); return origObjKeys.apply(this, a); };
+  String.prototype.charCodeAt = function (...a) { traps.push('charCodeAt'); return origCharCodeAt.apply(this, a); };
+  String.prototype.charAt = function (...a) { traps.push('charAt'); return origCharAt.apply(this, a); };
+  Array.prototype[Symbol.iterator] = function (...a) { traps.push('arrIter'); return origArrIter.apply(this, a); };
+  RegExp.prototype.exec = function (...a) { traps.push('reExec'); return origRegExpExec.apply(this, a); };
+  let patchedWire;
+  try {
+    patchedWire = serialize({
+      secret: 'val\n\t\x00"\\',
+      arr: ['a', 'b'],
+      u: new URL('http://example.test/x'),
+    });
+  } finally {
+    Map.prototype.set = origMapSet;
+    Object.keys = origObjKeys;
+    String.prototype.charCodeAt = origCharCodeAt;
+    String.prototype.charAt = origCharAt;
+    Array.prototype[Symbol.iterator] = origArrIter;
+    RegExp.prototype.exec = origRegExpExec;
+  }
+  assert.deepEqual(traps, []);
+  const patchedDecoded = decodeEvaluateResult(patchedWire);
+  assert.equal(patchedDecoded.secret, 'val\n\t\x00"\\');
+  assert.deepEqual(patchedDecoded.arr, ['a', 'b']);
+  assert.equal(patchedDecoded.u.href, 'http://example.test/x');
+
   // Security 3: Deep nesting DoS throws controlled depth error instead of stack overflow.
   let nested = 'x';
   for (let i = 0; i < 400; i++) nested = { __prT: 'arr', v: [nested] };
