@@ -1090,9 +1090,15 @@ pub(super) async fn cdp_session_event_router(
                     let mut has_request_extra_info = false;
                     let mut has_response_extra_info = false;
                     let mut response_extra_headers = BTreeMap::new();
+                    let headers_overridden_by_route =
+                        guard.take_early_header_override(&req_id, is_redirect);
                     if !is_redirect {
                         if let Some(extra) = guard.early_request_headers.remove(&req_id) {
-                            request_headers.extend(extra);
+                            if headers_overridden_by_route && !extra.is_empty() {
+                                request_headers = extra;
+                            } else {
+                                request_headers.extend(extra);
+                            }
                             has_request_extra_info = true;
                         }
                         if let Some(extra_resp) = guard.early_response_headers.remove(&req_id) {
@@ -1216,6 +1222,7 @@ pub(super) async fn cdp_session_event_router(
                             response_extra_headers,
                             pending_skipped_request_extra,
                             pending_skipped_response_extra,
+                            headers_overridden_by_route,
                         },
                     );
                 }
@@ -1265,9 +1272,16 @@ pub(super) async fn cdp_session_event_router(
                             pending.pending_skipped_request_extra -= 1;
                             continue;
                         }
-                        pending.detail.request_headers.extend(headers.clone());
+                        if !headers.is_empty() {
+                            if pending.headers_overridden_by_route {
+                                pending.detail.request_headers = headers.clone();
+                            } else {
+                                pending.detail.request_headers.extend(headers.clone());
+                            }
+                        }
                         pending.got_request_extra = true;
                         let hop_id = pending.hop_id.clone();
+                        let updated_headers = pending.detail.request_headers.clone();
                         let ready = if pending.got_request_extra && pending.got_response_extra {
                             guard.pending_extra_info.remove(&req_id)
                         } else {
@@ -1276,7 +1290,7 @@ pub(super) async fn cdp_session_event_router(
                         let _ = guard.events_tx.send(EngineRawEvent::Telemetry(
                             TelemetryEventKind::RequestHeadersUpdated {
                                 request_id: hop_id,
-                                request_headers: headers,
+                                request_headers: updated_headers,
                             },
                         ));
                         ready
@@ -1285,22 +1299,41 @@ pub(super) async fn cdp_session_event_router(
                             req.pending_skipped_request_extra -= 1;
                             continue;
                         }
-                        req.request_headers.extend(headers.clone());
+                        if !headers.is_empty() {
+                            if req.headers_overridden_by_route {
+                                req.request_headers = headers.clone();
+                            } else {
+                                req.request_headers.extend(headers.clone());
+                            }
+                        }
                         req.has_request_extra_info = true;
                         let hop_id = req.active_hop_id.clone();
+                        let updated_headers = req.request_headers.clone();
                         if let Some(err) = guard.pending_error_bodies.get_mut(&req_id) {
-                            err.detail.request_headers.extend(headers.clone());
+                            if !headers.is_empty() {
+                                if err.headers_overridden_by_route {
+                                    err.detail.request_headers = headers.clone();
+                                } else {
+                                    err.detail.request_headers.extend(headers.clone());
+                                }
+                            }
                             err.got_request_extra = true;
                         }
                         let _ = guard.events_tx.send(EngineRawEvent::Telemetry(
                             TelemetryEventKind::RequestHeadersUpdated {
                                 request_id: hop_id,
-                                request_headers: headers,
+                                request_headers: updated_headers,
                             },
                         ));
                         None
                     } else if let Some(err) = guard.pending_error_bodies.get_mut(&req_id) {
-                        err.detail.request_headers.extend(headers);
+                        if !headers.is_empty() {
+                            if err.headers_overridden_by_route {
+                                err.detail.request_headers = headers;
+                            } else {
+                                err.detail.request_headers.extend(headers);
+                            }
+                        }
                         err.got_request_extra = true;
                         None
                     } else {
@@ -1408,6 +1441,7 @@ pub(super) async fn cdp_session_event_router(
                     mut got_request_extra,
                     mut got_response_extra,
                     mut response_extra_headers,
+                    headers_overridden_by_route,
                 ) = match guard.in_flight.get(&req_id) {
                     Some(r) => (
                         r.method.clone(),
@@ -1423,6 +1457,7 @@ pub(super) async fn cdp_session_event_router(
                         r.has_request_extra_info,
                         r.has_response_extra_info,
                         r.response_extra_headers.clone(),
+                        r.headers_overridden_by_route,
                     ),
                     None => (
                         "GET".to_string(),
@@ -1441,10 +1476,15 @@ pub(super) async fn cdp_session_event_router(
                         false,
                         false,
                         BTreeMap::new(),
+                        false,
                     ),
                 };
                 if let Some(extra_req) = guard.early_request_headers.remove(&req_id) {
-                    request_headers.extend(extra_req);
+                    if headers_overridden_by_route && !extra_req.is_empty() {
+                        request_headers = extra_req;
+                    } else {
+                        request_headers.extend(extra_req);
+                    }
                     got_request_extra = true;
                 }
                 if let Some(extra_resp) = guard.early_response_headers.remove(&req_id) {
@@ -1480,6 +1520,7 @@ pub(super) async fn cdp_session_event_router(
                             has_extra_info,
                             got_request_extra,
                             got_response_extra,
+                            headers_overridden_by_route,
                         },
                     );
                 } else if has_extra_info && (!got_request_extra || !got_response_extra) {
@@ -1509,6 +1550,7 @@ pub(super) async fn cdp_session_event_router(
                         got_response_extra,
                         pending_skipped_request_extra,
                         pending_skipped_response_extra,
+                        headers_overridden_by_route,
                         deadline: tokio::time::Instant::now() + Duration::from_millis(150),
                     };
                     let evicted = guard.stash_pending_extra_info(req_id, pending);
@@ -1531,6 +1573,7 @@ pub(super) async fn cdp_session_event_router(
                         got_response_extra: true,
                         pending_skipped_request_extra: 0,
                         pending_skipped_response_extra: 0,
+                        headers_overridden_by_route,
                         deadline: tokio::time::Instant::now(),
                     };
                     emit_http_request_event(&conn, &sid, &state_arc, req_id, pending).await;
@@ -1543,6 +1586,7 @@ pub(super) async fn cdp_session_event_router(
                     if guard.ignored_requests.remove(&req_id) {
                         guard.early_request_headers.remove(&req_id);
                         guard.early_response_headers.remove(&req_id);
+                        guard.early_header_overrides.remove(&req_id);
                         continue;
                     }
                     let err_info = guard.pending_error_bodies.remove(&req_id);
@@ -1551,6 +1595,7 @@ pub(super) async fn cdp_session_event_router(
                     guard.early_request_headers.remove(&req_id);
                     guard.early_response_headers.remove(&req_id);
                     guard.early_rewrites.remove(&req_id);
+                    guard.early_header_overrides.remove(&req_id);
                     guard.attempted_auth_requests.remove(&req_id);
                     if let Some(err) = err_info {
                         if err.has_extra_info && (!err.got_request_extra || !err.got_response_extra)
@@ -1577,6 +1622,7 @@ pub(super) async fn cdp_session_event_router(
                                 got_response_extra: err.got_response_extra,
                                 pending_skipped_request_extra,
                                 pending_skipped_response_extra,
+                                headers_overridden_by_route: err.headers_overridden_by_route,
                                 deadline: tokio::time::Instant::now() + Duration::from_millis(150),
                             };
                             let evicted = guard.stash_pending_extra_info(req_id.clone(), pending);
@@ -1595,6 +1641,7 @@ pub(super) async fn cdp_session_event_router(
                                 got_response_extra: true,
                                 pending_skipped_request_extra: 0,
                                 pending_skipped_response_extra: 0,
+                                headers_overridden_by_route: err.headers_overridden_by_route,
                                 deadline: tokio::time::Instant::now(),
                             };
                             (Some(ready), None)

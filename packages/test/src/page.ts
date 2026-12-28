@@ -1490,11 +1490,26 @@ export class PageImpl implements Page {
     return this.makeDocumentResponse(cap?.http_status, navSinceSeq, navEpoch);
   }
 
+  async setExtraHTTPHeaders(headers: Record<string, string>): Promise<void> {
+    if (!headers || typeof headers !== 'object' || Array.isArray(headers)) {
+      throw new TypeError('page.setExtraHTTPHeaders: headers must be a plain object');
+    }
+    const copy: Record<string, string> = {};
+    for (const [k, v] of Object.entries(headers)) {
+      copy[k] = String(v);
+    }
+    await this.client.send(this.sessionId, 'context_set_extra_headers', {
+      headers: copy,
+    });
+  }
+
   async goBack(options?: {
     waitUntil?: 'smart' | 'load' | 'domcontentloaded' | 'commit' | 'networkidle';
     timeout?: number;
   }): Promise<Response | null> {
     assertSupportedOptions('page.goBack', options);
+    const navSinceSeq = await this.currentNetworkSeq();
+    const navEpoch = ++this.navEpoch;
     const resp = await this.client.send(this.sessionId, 'navigate_history', {
       direction: 'back',
       snap: false,
@@ -1502,10 +1517,11 @@ export class PageImpl implements Page {
       timeout_ms: this.resolveNavTimeout(options?.timeout),
       ...this.navigationWaitUntil(options?.waitUntil),
     });
-    const cap = resp.data?.payload as { url?: string } | undefined;
+    const cap = resp.data?.payload as { url?: string; http_status?: number } | undefined;
     if (cap?.url) this.currentUrl = cap.url;
     await this.refreshFramesAfterNavigation();
-    return null;
+    if (typeof cap?.http_status !== 'number') return null;
+    return this.makeDocumentResponse(cap.http_status, navSinceSeq, navEpoch);
   }
 
   async goForward(options?: {
@@ -1513,6 +1529,8 @@ export class PageImpl implements Page {
     timeout?: number;
   }): Promise<Response | null> {
     assertSupportedOptions('page.goForward', options);
+    const navSinceSeq = await this.currentNetworkSeq();
+    const navEpoch = ++this.navEpoch;
     const resp = await this.client.send(this.sessionId, 'navigate_history', {
       direction: 'forward',
       snap: false,
@@ -1520,10 +1538,11 @@ export class PageImpl implements Page {
       timeout_ms: this.resolveNavTimeout(options?.timeout),
       ...this.navigationWaitUntil(options?.waitUntil),
     });
-    const cap = resp.data?.payload as { url?: string } | undefined;
+    const cap = resp.data?.payload as { url?: string; http_status?: number } | undefined;
     if (cap?.url) this.currentUrl = cap.url;
     await this.refreshFramesAfterNavigation();
-    return null;
+    if (typeof cap?.http_status !== 'number') return null;
+    return this.makeDocumentResponse(cap.http_status, navSinceSeq, navEpoch);
   }
 
   url(): string {

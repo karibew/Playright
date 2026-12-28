@@ -1675,7 +1675,7 @@ class LocatorAssertionsImpl extends BaseValueAssertions implements LocatorAssert
         }
       }
       try {
-        recordErrorMeta(err, this.loc.describe());
+        recordErrorMeta(err, this.loc._describe());
       } catch (recorded) {
         handleSoftOrThrow(recorded, this.soft);
       }
@@ -1708,7 +1708,7 @@ class LocatorAssertionsImpl extends BaseValueAssertions implements LocatorAssert
         const code = (err as { code?: string }).code;
         if (code !== 'ELEMENT_NOT_FOUND') {
           try {
-            recordErrorMeta(err, this.loc.describe());
+            recordErrorMeta(err, this.loc._describe());
           } catch (recorded) {
             handleSoftOrThrow(recorded, this.soft);
             return;
@@ -1726,7 +1726,7 @@ class LocatorAssertionsImpl extends BaseValueAssertions implements LocatorAssert
       await abortableDelay(Math.min(50, Math.max(1, deadline - Date.now())));
     }
     if (ctx) {
-      ctx.lastFailedLocator = this.loc.describe();
+      ctx.lastFailedLocator = this.loc._describe();
       ctx.lastExpected = this.negate ? `not ${expectedDesc}` : expectedDesc;
       ctx.lastActual = received;
     }
@@ -2086,7 +2086,7 @@ class LocatorAssertionsImpl extends BaseValueAssertions implements LocatorAssert
           `expect(locator).${this.negate ? 'not.' : ''}toMatchAriaSnapshot(expected) failed\n\nError: ${detail}`
         );
         try {
-          recordErrorMeta(wrapped, this.loc.describe());
+          recordErrorMeta(wrapped, this.loc._describe());
         } catch (recorded) {
           handleSoftOrThrow(recorded, this.soft);
         }
@@ -2106,7 +2106,7 @@ class LocatorAssertionsImpl extends BaseValueAssertions implements LocatorAssert
         `expect(locator).${this.negate ? 'not.' : ''}toMatchAriaSnapshot() failed\n\nError: expected argument must be a YAML template string or an options object { name?, timeout? }`
       );
       try {
-        recordErrorMeta(wrapped, this.loc.describe());
+        recordErrorMeta(wrapped, this.loc._describe());
       } catch (recorded) {
         handleSoftOrThrow(recorded, this.soft);
       }
@@ -2135,7 +2135,7 @@ class LocatorAssertionsImpl extends BaseValueAssertions implements LocatorAssert
       const detail = err instanceof Error ? err.message : String(err);
       const wrapped = new Error(`expect(locator).toMatchAriaSnapshot() failed\n\nError: ${detail}`);
       try {
-        recordErrorMeta(wrapped, this.loc.describe());
+        recordErrorMeta(wrapped, this.loc._describe());
       } catch (recorded) {
         handleSoftOrThrow(recorded, this.soft);
       }
@@ -2157,7 +2157,7 @@ class LocatorAssertionsImpl extends BaseValueAssertions implements LocatorAssert
       } catch (err) {
         if (isTestAbortedError(err)) throw err;
         try {
-          recordErrorMeta(err, this.loc.describe());
+          recordErrorMeta(err, this.loc._describe());
         } catch (recorded) {
           handleSoftOrThrow(recorded, this.soft);
         }
@@ -2190,7 +2190,7 @@ class LocatorAssertionsImpl extends BaseValueAssertions implements LocatorAssert
         } catch (writeErr) {
           if (isTestAbortedError(writeErr)) throw writeErr;
           try {
-            recordErrorMeta(writeErr, this.loc.describe());
+            recordErrorMeta(writeErr, this.loc._describe());
           } catch (recorded) {
             handleSoftOrThrow(recorded, this.soft);
           }
@@ -2202,7 +2202,7 @@ class LocatorAssertionsImpl extends BaseValueAssertions implements LocatorAssert
         `expect(locator).toMatchAriaSnapshot() failed\n\nSnapshot: ${snapshotPath}\nError: ${detail}`
       );
       try {
-        recordErrorMeta(wrapped, this.loc.describe());
+        recordErrorMeta(wrapped, this.loc._describe());
       } catch (recorded) {
         handleSoftOrThrow(recorded, this.soft);
       }
@@ -2225,7 +2225,7 @@ class LocatorAssertionsImpl extends BaseValueAssertions implements LocatorAssert
         } catch (writeErr) {
           if (isTestAbortedError(writeErr)) throw writeErr;
           try {
-            recordErrorMeta(writeErr, this.loc.describe());
+            recordErrorMeta(writeErr, this.loc._describe());
           } catch (recorded) {
             handleSoftOrThrow(recorded, this.soft);
           }
@@ -2236,7 +2236,7 @@ class LocatorAssertionsImpl extends BaseValueAssertions implements LocatorAssert
         err.message = `${err.message}\n\nSnapshot: ${snapshotPath}`;
       }
       try {
-        recordErrorMeta(err, this.loc.describe());
+        recordErrorMeta(err, this.loc._describe());
       } catch (recorded) {
         handleSoftOrThrow(recorded, this.soft);
       }
@@ -2614,7 +2614,7 @@ async function runMatchScreenshot(
     });
   } catch (err) {
     try {
-      recordErrorMeta(err, locator ? locator.describe() : 'page.toMatchScreenshot');
+      recordErrorMeta(err, locator ? locator._describe() : 'page.toMatchScreenshot');
     } catch (recorded) {
       handleSoftOrThrow(recorded, soft);
     }
@@ -3073,7 +3073,7 @@ function attachCustomMatchers<T extends object>(
  */
 function trackAssertions<T extends object>(target: T, name: string, locator?: LocatorImpl): T {
   if (!hasActiveApiCallTracking()) return target;
-  const describe = locator ? () => locator.describe() : undefined;
+  const describe = locator ? () => locator._describe() : undefined;
   return new Proxy(target, {
     get(t, prop) {
       const value = Reflect.get(t, prop, t);

@@ -694,6 +694,10 @@ function makeBrowser(args: {
       emitter.removeEventListener(event, listener);
       return browser;
     },
+    prependListener(event: string, listener: (...a: unknown[]) => unknown) {
+      emitter.prependEventListener(event, listener, false);
+      return browser;
+    },
     removeAllListeners(event?: string) {
       emitter.removeAllEventListeners(event);
       return browser;

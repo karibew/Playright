@@ -590,6 +590,7 @@ export class LocatorImpl implements Locator {
   readonly handleHost?: HandleHost;
   readonly ownerPage?: Page;
   readonly hasExplicitTimeout?: () => boolean;
+  readonly customDescription?: string;
 
   get defaultTimeout(): number {
     return typeof this.defaultTimeoutProvider === 'function'
@@ -608,7 +609,8 @@ export class LocatorImpl implements Locator {
     handlerHooks?: LocatorHandlerHooks,
     handleHost?: HandleHost,
     ownerPage?: Page,
-    hasExplicitTimeout?: () => boolean
+    hasExplicitTimeout?: () => boolean,
+    customDescription?: string
   ) {
     this.client = client;
     this.sessionId = sessionId;
@@ -621,6 +623,7 @@ export class LocatorImpl implements Locator {
     this.handleHost = handleHost;
     this.ownerPage = ownerPage;
     this.hasExplicitTimeout = hasExplicitTimeout;
+    this.customDescription = customDescription;
   }
 
   private append(step: LocatorStepPayload): LocatorImpl {
@@ -812,7 +815,7 @@ export class LocatorImpl implements Locator {
       | null
       | undefined;
     if (ctx && isPlayRightRpcError(err)) {
-      ctx.lastFailedLocator = this.describe();
+      ctx.lastFailedLocator = this._describe();
       if (err.nearMatches) ctx.lastNearMatches = err.nearMatches;
     }
     if (
@@ -951,7 +954,7 @@ export class LocatorImpl implements Locator {
     );
     if (boxed && typeof boxed === 'object') {
       if (typeof boxed.__pr_eval_error === 'string') {
-        throw new Error(`${this.describe()}.${kind === 'evaluate' ? 'evaluate' : 'evaluateAll'}: ${boxed.__pr_eval_error}`);
+        throw new Error(`${this._describe()}.${kind === 'evaluate' ? 'evaluate' : 'evaluateAll'}: ${boxed.__pr_eval_error}`);
       }
       if ('__pr_val' in boxed) return decodeEvaluateResult(boxed.__pr_val) as R;
     }
@@ -974,7 +977,7 @@ export class LocatorImpl implements Locator {
     if (arg !== undefined && containsJSHandle(arg) && this.handleHost) {
       const handle = await this.elementHandle(options);
       if (!handle) {
-        throw new Error(`${this.describe()}.evaluate: Element not found`);
+        throw new Error(`${this._describe()}.evaluate: Element not found`);
       }
       try {
         return await handle.evaluate<R, Arg>(fn, arg);
@@ -999,7 +1002,7 @@ export class LocatorImpl implements Locator {
   ): Promise<JSHandle<Awaited<R>>> {
     const handle = await this.elementHandle(options);
     if (!handle) {
-      throw new Error(`${this.describe()}.evaluateHandle: Element not found`);
+      throw new Error(`${this._describe()}.evaluateHandle: Element not found`);
     }
     try {
       return await handle.evaluateHandle<R, Arg>(fn, arg as Arg);
@@ -1066,7 +1069,7 @@ export class LocatorImpl implements Locator {
       }
       if (Date.now() >= deadline) {
         throw new Error(
-          `locator.elementHandle: Timeout ${timeoutMs}ms exceeded waiting for ${this.describe()}`
+          `locator.elementHandle: Timeout ${timeoutMs}ms exceeded waiting for ${this._describe()}`
         );
       }
       await abortableDelay(Number.isFinite(deadline) ? Math.min(25, Math.max(1, deadline - Date.now())) : 25);
@@ -1381,7 +1384,7 @@ export class LocatorImpl implements Locator {
         payloads,
         { timeout: rawTimeout }
       );
-      if (error) throw new Error(`${this.describe()}.setInputFiles: ${error}`);
+      if (error) throw new Error(`${this._describe()}.setInputFiles: ${error}`);
       return;
     }
     const arr = (list as string[]).map((f) => {
@@ -1468,7 +1471,7 @@ export class LocatorImpl implements Locator {
       options?.timeout
     );
     if (res && typeof res === 'object' && typeof res.__pr_query_error === 'string') {
-      throw new Error(`${this.describe()}.isEditable: ${res.__pr_query_error}`);
+      throw new Error(`${this._describe()}.isEditable: ${res.__pr_query_error}`);
     }
     return Boolean(res);
   }
@@ -1525,7 +1528,7 @@ export class LocatorImpl implements Locator {
         if (err instanceof PlayRightRpcError && err.code === 'ASSERTION_FAILED') {
           const te = new PlayRightTimeoutError({
             code: err.code,
-            message: `locator.waitFor: Timeout ${timeout}ms exceeded waiting for ${this.describe()} to be ${state}`,
+            message: `locator.waitFor: Timeout ${timeout}ms exceeded waiting for ${this._describe()} to be ${state}`,
             expected: err.expected,
             actual: err.actual,
             snapshot_path: err.snapshotPath,
@@ -1592,6 +1595,27 @@ export class LocatorImpl implements Locator {
     );
   }
 
+  describe(description: string): Locator {
+    return new LocatorImpl(
+      this.client,
+      this.sessionId,
+      [...this.chain.steps],
+      this.defaultTimeoutProvider,
+      this.settleMode,
+      this.beforeAction,
+      this.onUrlUpdate,
+      this.handlerHooks,
+      this.handleHost,
+      this.ownerPage,
+      this.hasExplicitTimeout,
+      String(description)
+    );
+  }
+
+  frameLocator(selector: string): FrameLocator {
+    return new FrameLocatorImpl(this.locator(selector) as LocatorImpl);
+  }
+
   contentFrame(): FrameLocator {
     return new FrameLocatorImpl(this);
   }
@@ -1644,10 +1668,16 @@ export class LocatorImpl implements Locator {
           }
         })
         .join('.');
-    return formatSteps(this.chain.steps);
+    const base = formatSteps(this.chain.steps);
+    return this.customDescription !== undefined
+      ? `${base}.describe(${q(this.customDescription)})`
+      : base;
   }
 
-  describe(): string {
+  _describe(): string {
+    if (this.customDescription !== undefined && this.customDescription.length > 0) {
+      return this.customDescription;
+    }
     return this.chain.steps
       .map((s) => {
         switch (s.kind) {
@@ -1769,9 +1799,11 @@ function fmtMatcher(m: StringMatcherPayload): string {
 }
 
 // A test timeout names the action or query it interrupted (`locator.click`) and its locator.
-// Tracing calls describe() before entering the API call scope. Wrapping it would recurse.
-instrumentApi(LocatorImpl.prototype, 'locator', (l: LocatorImpl) => l.describe(), [
+// Tracing calls _describe() before entering the API call scope. Wrapping it would recurse.
+instrumentApi(LocatorImpl.prototype, 'locator', (l: LocatorImpl) => l._describe(), [
+  '_describe',
   'describe',
+  'frameLocator',
   'toString',
   'runAction',
   'runQuery',

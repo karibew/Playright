@@ -245,6 +245,9 @@ pub(super) struct TrackedRequest {
     /// Prior redirect hops on this same CDP `requestId` whose `responseReceivedExtraInfo` had
     /// not arrived yet when `redirectResponse` fired.
     pub(super) pending_skipped_response_extra: u32,
+    /// True when `route.continue({ headers })` overrode this request's headers, so authoritative
+    /// `Network.requestWillBeSentExtraInfo` replaces (rather than unions with) pre-route headers.
+    pub(super) headers_overridden_by_route: bool,
 }
 
 /// A `Network.responseReceived(hasExtraInfo=true)` (or 4xx/5xx `loadingFinished`) waiting briefly
@@ -264,6 +267,7 @@ pub(super) struct PendingExtraInfoResponse {
     pub(super) got_response_extra: bool,
     pub(super) pending_skipped_request_extra: u32,
     pub(super) pending_skipped_response_extra: u32,
+    pub(super) headers_overridden_by_route: bool,
     pub(super) deadline: tokio::time::Instant,
 }
 
@@ -302,6 +306,7 @@ pub(super) struct PendingErrorBody {
     pub(super) has_extra_info: bool,
     pub(super) got_request_extra: bool,
     pub(super) got_response_extra: bool,
+    pub(super) headers_overridden_by_route: bool,
 }
 
 pub(super) const MAX_HEADERS: usize = 100;
@@ -384,6 +389,9 @@ pub(super) struct PageTelemetryState {
     /// `route.continue({ url })` rewrites of requests Chrome has not reported yet, by
     /// `Network` request id.
     pub(super) early_rewrites: HashMap<String, String>,
+    /// `route.continue({ headers })` markers for requests Chrome has not reported yet, by
+    /// `Network` request id.
+    pub(super) early_header_overrides: HashSet<String>,
     pub(super) intercept_dialogs: bool,
     pub(super) next_dialog_id: u64,
     /// Pending intercepted JS dialogs `(dialog_id, originating_cdp_session_id)` in FIFO order across frames.
@@ -569,6 +577,21 @@ impl PageTelemetryState {
         }
     }
 
+    pub(super) fn mark_intercept_headers_overridden(&mut self, intercept_id: &str) {
+        let Some(network_id) = self.intercept_network_ids.get(intercept_id).cloned() else {
+            return;
+        };
+        if let Some(req) = self.in_flight.get_mut(&network_id) {
+            req.headers_overridden_by_route = true;
+        } else if self.early_header_overrides.len() < EARLY_HEADERS_MAX {
+            self.early_header_overrides.insert(network_id);
+        }
+    }
+
+    pub(super) fn take_early_header_override(&mut self, req_id: &str, redirect: bool) -> bool {
+        self.early_header_overrides.remove(req_id) && !redirect
+    }
+
     /// The rewrite settled for `req_id` before Chrome reported it, now that it does. A redirect
     /// hop has its own URL: the rewrite (of the previous hop) is dropped.
     pub(super) fn take_early_rewrite(&mut self, req_id: &str, redirect: bool) -> Option<String> {
@@ -729,6 +752,7 @@ impl PageTelemetryState {
             intercept_sessions: HashMap::new(),
             intercept_network_ids: HashMap::new(),
             early_rewrites: HashMap::new(),
+            early_header_overrides: HashSet::new(),
             intercept_dialogs: false,
             next_dialog_id: 1,
             pending_dialogs: VecDeque::new(),

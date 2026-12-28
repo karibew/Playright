@@ -663,6 +663,45 @@ fn get_header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str
         .map(|(_, v)| v.as_str())
 }
 
+/// Builds the outgoing request header list for `RouteResolution::Continue { headers: Some(h) }`:
+/// - filters invalid header tokens and hop-by-hop proxy auth/connection headers,
+/// - preserves incoming `Cookie` headers on same-origin continuations when `next_headers` omits
+///   `cookie` (matching Chromium CDP/Playwright) without resurrecting deleted headers,
+/// - ensures `Host` is present for the target host.
+fn build_continued_headers(
+    incoming_headers: &[(String, String)],
+    next_headers: std::collections::BTreeMap<String, String>,
+    original_host: &str,
+    target_host: &str,
+) -> Vec<(String, String)> {
+    let incoming_cookies: Vec<(String, String)> =
+        if target_host.eq_ignore_ascii_case(original_host) {
+            incoming_headers
+                .iter()
+                .filter(|(k, _)| k.eq_ignore_ascii_case("cookie"))
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
+    let mut next_vec: Vec<(String, String)> = next_headers
+        .into_iter()
+        .filter(|(k, _)| {
+            is_valid_token(k)
+                && !k.eq_ignore_ascii_case("proxy-authorization")
+                && !k.eq_ignore_ascii_case("proxy-connection")
+        })
+        .map(|(k, v)| (k, sanitize_header_value(&v)))
+        .collect();
+    if !has_header(&next_vec, "cookie") {
+        next_vec.extend(incoming_cookies);
+    }
+    if !has_header(&next_vec, "host") {
+        next_vec.push(("Host".to_string(), target_host.to_string()));
+    }
+    next_vec
+}
+
 fn has_header(headers: &[(String, String)], name: &str) -> bool {
     headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(name))
 }
@@ -1942,6 +1981,7 @@ async fn handle_http_request(
                     headers: next_headers,
                     post_data_base64,
                 } => {
+                    let original_host = parsed.host_header.clone();
                     if let Some(re_parsed) = next_url
                         .as_deref()
                         .and_then(parse_http_url)
@@ -1954,19 +1994,12 @@ async fn handle_http_request(
                         method = m;
                     }
                     if let Some(h) = next_headers {
-                        let mut next_vec: Vec<(String, String)> = h
-                            .into_iter()
-                            .filter(|(k, _)| {
-                                is_valid_token(k)
-                                    && !k.eq_ignore_ascii_case("proxy-authorization")
-                                    && !k.eq_ignore_ascii_case("proxy-connection")
-                            })
-                            .map(|(k, v)| (k, sanitize_header_value(&v)))
-                            .collect();
-                        if !has_header(&next_vec, "host") {
-                            next_vec.push(("Host".to_string(), parsed.host_header.clone()));
-                        }
-                        headers = next_vec;
+                        headers = build_continued_headers(
+                            &headers,
+                            h,
+                            &original_host,
+                            &parsed.host_header,
+                        );
                     }
                     if let Some(b64) = post_data_base64 {
                         if let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(&b64) {
@@ -3030,5 +3063,44 @@ mod tests {
             );
             let _ = srv.await;
         }
+    }
+
+    #[test]
+    fn route_continue_preserves_same_origin_cookie_without_resurrecting_deleted_headers() {
+        let incoming = vec![
+            ("Host".to_string(), "127.0.0.1:8080".to_string()),
+            ("Cookie".to_string(), "sess=secret123".to_string()),
+            ("X-Removed".to_string(), "gone".to_string()),
+            ("X-Keep".to_string(), "stay".to_string()),
+        ];
+
+        // 1. Same-origin continue omitting `cookie` and `x-removed`, adding `X-Added`:
+        // preserves Cookie, keeps X-Added & X-Keep, does NOT resurrect X-Removed.
+        let mut override_hdrs = BTreeMap::new();
+        override_hdrs.insert("X-Keep".to_string(), "stay".to_string());
+        override_hdrs.insert("X-Added".to_string(), "1".to_string());
+        let out = build_continued_headers(&incoming, override_hdrs, "127.0.0.1:8080", "127.0.0.1:8080");
+        assert_eq!(get_header(&out, "cookie"), Some("sess=secret123"));
+        assert_eq!(get_header(&out, "x-added"), Some("1"));
+        assert_eq!(get_header(&out, "x-keep"), Some("stay"));
+        assert_eq!(get_header(&out, "x-removed"), None);
+        assert_eq!(get_header(&out, "host"), Some("127.0.0.1:8080"));
+
+        // 2. Explicit `cookie` override replaces incoming Cookie cleanly.
+        let mut explicit_cookie = BTreeMap::new();
+        explicit_cookie.insert("Cookie".to_string(), "custom=override".to_string());
+        let out2 = build_continued_headers(&incoming, explicit_cookie, "127.0.0.1:8080", "127.0.0.1:8080");
+        assert_eq!(get_header(&out2, "cookie"), Some("custom=override"));
+        assert_eq!(
+            out2.iter().filter(|(k, _)| k.eq_ignore_ascii_case("cookie")).count(),
+            1
+        );
+
+        // 3. Cross-origin URL rewrite must NOT leak original host's Cookie header.
+        let mut cross_hdrs = BTreeMap::new();
+        cross_hdrs.insert("X-Added".to_string(), "1".to_string());
+        let out3 = build_continued_headers(&incoming, cross_hdrs, "127.0.0.1:8080", "127.0.0.1:9090");
+        assert_eq!(get_header(&out3, "cookie"), None);
+        assert_eq!(get_header(&out3, "host"), Some("127.0.0.1:9090"));
     }
 }

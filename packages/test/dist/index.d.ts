@@ -1000,6 +1000,10 @@ export interface Locator {
   dragTo(target: Locator, options?: ForceTimeoutOptions): Promise<void>;
   /** Returns Playwright-style locator description (e.g. `locator('li').first()`). */
   toString(): string;
+  /** Returns a cloned locator with a custom description surfaced in errors and traces. */
+  describe(description: string): Locator;
+  /** Locates an iframe matching `selector` within this locator's subtree. */
+  frameLocator(selector: string): FrameLocator;
   contentFrame(): FrameLocator;
   /** Runs `fn(element, arg)` in the page on the single matching element. */
   evaluate<R, Arg = unknown>(
@@ -1100,6 +1104,20 @@ export interface Frame {
   press(selector: string, key: string, options?: PressOptions & { strict?: boolean }): Promise<void>;
   check(selector: string, options?: ForceTimeoutOptions & { strict?: boolean }): Promise<void>;
   uncheck(selector: string, options?: ForceTimeoutOptions & { strict?: boolean }): Promise<void>;
+  setChecked(selector: string, checked: boolean, options?: CheckOptions & { strict?: boolean }): Promise<void>;
+  tap(selector: string, options?: TapOptions & { strict?: boolean }): Promise<void>;
+  /** @deprecated Use `locator.pressSequentially` or `fill` instead. */
+  type(
+    selector: string,
+    text: string,
+    options?: { delay?: number; noWaitAfter?: boolean; timeout?: number; strict?: boolean }
+  ): Promise<void>;
+  dispatchEvent(
+    selector: string,
+    type: string,
+    eventInit?: unknown,
+    options?: TimeoutOption & { strict?: boolean }
+  ): Promise<void>;
   selectOption(
     selector: string,
     values: string | string[] | SelectOptionInput | SelectOptionInput[] | null,
@@ -1534,6 +1552,20 @@ export interface Page {
   press(selector: string, key: string, options?: PressOptions & { strict?: boolean }): Promise<void>;
   check(selector: string, options?: ForceTimeoutOptions & { strict?: boolean }): Promise<void>;
   uncheck(selector: string, options?: ForceTimeoutOptions & { strict?: boolean }): Promise<void>;
+  setChecked(selector: string, checked: boolean, options?: CheckOptions & { strict?: boolean }): Promise<void>;
+  tap(selector: string, options?: TapOptions & { strict?: boolean }): Promise<void>;
+  /** @deprecated Use `locator.pressSequentially` or `fill` instead. */
+  type(
+    selector: string,
+    text: string,
+    options?: { delay?: number; noWaitAfter?: boolean; timeout?: number; strict?: boolean }
+  ): Promise<void>;
+  dispatchEvent(
+    selector: string,
+    type: string,
+    eventInit?: unknown,
+    options?: TimeoutOption & { strict?: boolean }
+  ): Promise<void>;
   selectOption(
     selector: string,
     values: string | string[] | SelectOptionInput | SelectOptionInput[] | null,
@@ -1551,6 +1583,8 @@ export interface Page {
   isDisabled(selector: string, options?: TimeoutOption & { strict?: boolean }): Promise<boolean>;
   isChecked(selector: string, options?: TimeoutOption & { strict?: boolean }): Promise<boolean>;
   isEditable(selector: string, options?: TimeoutOption & { strict?: boolean }): Promise<boolean>;
+  /** Replaces the extra HTTP headers sent with every request on this page. */
+  setExtraHTTPHeaders(headers: Record<string, string>): Promise<void>;
   waitForNavigation(options?: {
     url?: string | RegExp | ((url: URL) => boolean);
     waitUntil?: 'load' | 'domcontentloaded' | 'networkidle' | 'commit';
@@ -1936,6 +1970,17 @@ export interface BrowserContext {
   removeListener(event: 'requestfinished', listener: (request: Request) => void | Promise<void>): this;
   removeListener(event: 'requestfailed', listener: (request: Request) => void | Promise<void>): this;
   removeListener(event: string, listener: (...args: unknown[]) => void): this;
+  prependListener(event: 'page', listener: (page: Page) => void | Promise<void>): this;
+  prependListener(event: 'serviceworker', listener: (worker: Worker) => void | Promise<void>): this;
+  prependListener(event: 'close', listener: (context: BrowserContext) => void | Promise<void>): this;
+  prependListener(event: 'console', listener: (message: ConsoleMessage) => void | Promise<void>): this;
+  prependListener(event: 'pageerror', listener: (error: Error) => void | Promise<void>): this;
+  prependListener(event: 'dialog', listener: (dialog: Dialog) => void | Promise<void>): this;
+  prependListener(event: 'request', listener: (request: Request) => void | Promise<void>): this;
+  prependListener(event: 'response', listener: (response: Response) => void | Promise<void>): this;
+  prependListener(event: 'requestfinished', listener: (request: Request) => void | Promise<void>): this;
+  prependListener(event: 'requestfailed', listener: (request: Request) => void | Promise<void>): this;
+  prependListener(event: string, listener: (...args: unknown[]) => void): this;
   removeAllListeners(event?: string): this;
   listenerCount(event: string): number;
   backgroundPages(): Page[];
@@ -2231,6 +2276,8 @@ export interface Browser {
   addListener(event: string, listener: (...args: unknown[]) => void): this;
   removeListener(event: 'disconnected', listener: (browser: Browser) => void | Promise<void>): this;
   removeListener(event: string, listener: (...args: unknown[]) => void): this;
+  prependListener(event: 'disconnected', listener: (browser: Browser) => void | Promise<void>): this;
+  prependListener(event: string, listener: (...args: unknown[]) => void): this;
   removeAllListeners(event?: string): this;
   listenerCount(event: string): number;
   /**

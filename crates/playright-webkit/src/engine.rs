@@ -1604,34 +1604,36 @@ impl EnginePage for WebKitPage {
             .and_then(|s| u16::try_from(s).ok())
     }
 
-    async fn go_back(&self, timeout_ms: u64) -> Result<(), EngineError> {
+    async fn go_back(&self, timeout_ms: u64) -> Result<bool, EngineError> {
         self.clear_tracked_handles().await;
         let rpc_timeout = Duration::from_millis(timeout_ms)
             .saturating_add(Duration::from_secs(5))
             .max(Duration::from_secs(30));
-        self.transport
+        let res = self
+            .transport
             .call_with_timeout(
                 "go_back",
                 json!({ "page_id": self.page_id, "timeout_ms": timeout_ms }),
                 rpc_timeout,
             )
             .await?;
-        Ok(())
+        Ok(res["navigated"].as_bool().unwrap_or(false))
     }
 
-    async fn go_forward(&self, timeout_ms: u64) -> Result<(), EngineError> {
+    async fn go_forward(&self, timeout_ms: u64) -> Result<bool, EngineError> {
         self.clear_tracked_handles().await;
         let rpc_timeout = Duration::from_millis(timeout_ms)
             .saturating_add(Duration::from_secs(5))
             .max(Duration::from_secs(30));
-        self.transport
+        let res = self
+            .transport
             .call_with_timeout(
                 "go_forward",
                 json!({ "page_id": self.page_id, "timeout_ms": timeout_ms }),
                 rpc_timeout,
             )
             .await?;
-        Ok(())
+        Ok(res["navigated"].as_bool().unwrap_or(false))
     }
 
     async fn reload(&self, timeout_ms: u64) -> Result<(), EngineError> {

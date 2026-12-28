@@ -623,13 +623,25 @@ impl ChromiumPage {
     /// interactive). `raw_rx` was subscribed before the move. Gives up looking for a commit after
     /// 2 s unless the main frame is loading a document meanwhile: a slow server then gets the
     /// whole timeout, and the old document is never taken for the new one.
+    ///
+    /// Returns `Ok(true)` if a real cross-document HTTP navigation committed, or `Ok(false)` for
+    /// same-document (`#hash`/`pushState`) moves, BFCache restores, non-HTTP documents, or
+    /// cancelled/204 navigations.
     pub(super) async fn wait_nav_transition(
         &self,
         prev_url: Option<&str>,
+        marker_id: u64,
         mut ev_rx: broadcast::Receiver<EngineRawEvent>,
         mut raw_rx: mpsc::UnboundedReceiver<CdpEvent>,
         timeout_ms: u64,
-    ) -> Result<(), EngineError> {
+    ) -> Result<bool, EngineError> {
+        enum RawOutcome {
+            Continue,
+            CrossDocCommitted(bool),
+            SameDocCommitted,
+            Ended,
+        }
+        let is_http = |u: &str| u.starts_with("http://") || u.starts_with("https://");
         let start = tokio::time::Instant::now();
         let commit_deadline = start + Duration::from_millis(timeout_ms.min(2000));
         let deadline = start + Duration::from_millis(timeout_ms);
@@ -639,54 +651,142 @@ impl ChromiumPage {
             started: false,
             document: None,
         };
+        let mut saw_http_doc_response = false;
+        let mut saw_bfcache_restore = false;
+        let marker_check_js = format!("window.__pr_nav_marker === {marker_id}");
+        let mut classify_raw = |nav: &mut MainFrameNavigation<'_>, ev: &CdpEvent| -> RawOutcome {
+            if ev.session_id.as_deref() == Some(self.cdp_session_id.as_str()) {
+                let p = &ev.params;
+                let on_main = p["frameId"].as_str() == Some(self.target_id.as_str());
+                match ev.method.as_str() {
+                    "Network.responseReceived"
+                        if on_main && p["type"].as_str() == Some("Document") =>
+                    {
+                        if p["response"]["url"].as_str().is_some_and(is_http) {
+                            saw_http_doc_response = true;
+                        }
+                        return RawOutcome::Continue;
+                    }
+                    "Page.navigatedWithinDocument" if on_main => {
+                        return RawOutcome::SameDocCommitted;
+                    }
+                    "Page.frameNavigated" if p["frame"]["parentId"].is_null() => {
+                        if p["type"].as_str() == Some("BackForwardCacheRestore") {
+                            saw_bfcache_restore = true;
+                            return RawOutcome::CrossDocCommitted(false);
+                        }
+                        let url = p["frame"]["url"].as_str().unwrap_or_default();
+                        return RawOutcome::CrossDocCommitted(saw_http_doc_response || is_http(url));
+                    }
+                    _ => {}
+                }
+            }
+            match nav.signal(ev) {
+                Some(NavigationSignal::Committed(url)) => {
+                    RawOutcome::CrossDocCommitted(saw_http_doc_response || is_http(&url))
+                }
+                // No new document after all (a 204, a cancelled load): the page stays.
+                Some(NavigationSignal::Ended) => RawOutcome::Ended,
+                _ => RawOutcome::Continue,
+            }
+        };
         let mut pending_raw: Option<CdpEvent> = None;
         loop {
             if let Some(ev) = pending_raw.take() {
-                match nav.signal(&ev) {
-                    Some(NavigationSignal::Committed(_)) => {
+                match classify_raw(&mut nav, &ev) {
+                    RawOutcome::CrossDocCommitted(http_nav) => {
                         let elapsed = start.elapsed().as_millis() as u64;
                         let rem = timeout_ms.saturating_sub(elapsed).max(200);
-                        return self.wait_load_event(rem).await;
+                        self.wait_load_event(rem).await?;
+                        return Ok(http_nav);
                     }
-                    Some(NavigationSignal::Ended) => return Ok(()),
-                    _ => {}
+                    RawOutcome::SameDocCommitted | RawOutcome::Ended => return Ok(false),
+                    RawOutcome::Continue => {}
                 }
             }
             while let Ok(ev) = raw_rx.try_recv() {
-                match nav.signal(&ev) {
-                    Some(NavigationSignal::Committed(_)) => {
+                match classify_raw(&mut nav, &ev) {
+                    RawOutcome::CrossDocCommitted(http_nav) => {
                         let elapsed = start.elapsed().as_millis() as u64;
                         let rem = timeout_ms.saturating_sub(elapsed).max(200);
-                        return self.wait_load_event(rem).await;
+                        self.wait_load_event(rem).await?;
+                        return Ok(http_nav);
                     }
-                    // No new document after all (a 204, a cancelled load): the page stays.
-                    Some(NavigationSignal::Ended) => return Ok(()),
-                    _ => {}
+                    RawOutcome::SameDocCommitted | RawOutcome::Ended => return Ok(false),
+                    RawOutcome::Continue => {}
                 }
             }
             while let Ok(ev) = ev_rx.try_recv() {
-                if matches!(ev, EngineRawEvent::FrameNavigated { .. }) {
+                if let EngineRawEvent::FrameNavigated { url } = ev {
+                    while let Ok(raw_ev) = raw_rx.try_recv() {
+                        match classify_raw(&mut nav, &raw_ev) {
+                            RawOutcome::CrossDocCommitted(http_nav) => {
+                                let elapsed = start.elapsed().as_millis() as u64;
+                                let rem = timeout_ms.saturating_sub(elapsed).max(200);
+                                self.wait_load_event(rem).await?;
+                                return Ok(http_nav);
+                            }
+                            RawOutcome::SameDocCommitted | RawOutcome::Ended => return Ok(false),
+                            RawOutcome::Continue => {}
+                        }
+                    }
                     let elapsed = start.elapsed().as_millis() as u64;
                     let rem = timeout_ms.saturating_sub(elapsed).max(200);
-                    return self.wait_load_event(rem).await;
+                    self.wait_load_event(rem).await?;
+                    return Ok(!saw_bfcache_restore && (saw_http_doc_response || is_http(&url)));
                 }
             }
-            if let Ok(marker_alive) = self
-                .eval_internal_json("window.__pr_nav_marker === true", false)
+            let marker_alive = self
+                .eval_internal_json(&marker_check_js, false)
                 .await
-            {
-                if marker_alive.as_bool() != Some(true) {
-                    let elapsed = start.elapsed().as_millis() as u64;
-                    let rem = timeout_ms.saturating_sub(elapsed).max(200);
-                    return self.wait_load_event(rem).await;
+                .ok()
+                .and_then(|v| v.as_bool());
+            if marker_alive == Some(false) {
+                while let Ok(raw_ev) = raw_rx.try_recv() {
+                    match classify_raw(&mut nav, &raw_ev) {
+                        RawOutcome::CrossDocCommitted(http_nav) => {
+                            let elapsed = start.elapsed().as_millis() as u64;
+                            let rem = timeout_ms.saturating_sub(elapsed).max(200);
+                            self.wait_load_event(rem).await?;
+                            return Ok(http_nav);
+                        }
+                        RawOutcome::SameDocCommitted | RawOutcome::Ended => return Ok(false),
+                        RawOutcome::Continue => {}
+                    }
                 }
+                let elapsed = start.elapsed().as_millis() as u64;
+                let rem = timeout_ms.saturating_sub(elapsed).max(200);
+                self.wait_load_event(rem).await?;
+                let cur_http = self
+                    .current_url()
+                    .await
+                    .map(|u| is_http(&u))
+                    .unwrap_or(false);
+                return Ok(!saw_bfcache_restore && (saw_http_doc_response || cur_http));
             }
             if let Some(prev) = prev_url {
                 if let Ok(now) = self.current_url().await {
                     if now != prev {
+                        while let Ok(raw_ev) = raw_rx.try_recv() {
+                            match classify_raw(&mut nav, &raw_ev) {
+                                RawOutcome::CrossDocCommitted(http_nav) => {
+                                    let elapsed = start.elapsed().as_millis() as u64;
+                                    let rem = timeout_ms.saturating_sub(elapsed).max(200);
+                                    self.wait_load_event(rem).await?;
+                                    return Ok(http_nav);
+                                }
+                                RawOutcome::SameDocCommitted | RawOutcome::Ended => return Ok(false),
+                                RawOutcome::Continue => {}
+                            }
+                        }
+                        if marker_alive == Some(true) {
+                            // URL changed within the same JS document (`#hash` / `pushState`).
+                            return Ok(false);
+                        }
                         let elapsed = start.elapsed().as_millis() as u64;
                         let rem = timeout_ms.saturating_sub(elapsed).max(200);
-                        return self.wait_load_event(rem).await;
+                        self.wait_load_event(rem).await?;
+                        return Ok(!saw_bfcache_restore && (saw_http_doc_response || is_http(&now)));
                     }
                 }
             }
@@ -715,10 +815,23 @@ impl ChromiumPage {
                     }
                 }
                 maybe_ev = ev_rx.recv() => {
-                    if matches!(maybe_ev, Ok(EngineRawEvent::FrameNavigated { .. })) {
+                    if let Ok(EngineRawEvent::FrameNavigated { url }) = maybe_ev {
+                        while let Ok(raw_ev) = raw_rx.try_recv() {
+                            match classify_raw(&mut nav, &raw_ev) {
+                                RawOutcome::CrossDocCommitted(http_nav) => {
+                                    let elapsed = start.elapsed().as_millis() as u64;
+                                    let rem = timeout_ms.saturating_sub(elapsed).max(200);
+                                    self.wait_load_event(rem).await?;
+                                    return Ok(http_nav);
+                                }
+                                RawOutcome::SameDocCommitted | RawOutcome::Ended => return Ok(false),
+                                RawOutcome::Continue => {}
+                            }
+                        }
                         let elapsed = start.elapsed().as_millis() as u64;
                         let rem = timeout_ms.saturating_sub(elapsed).max(200);
-                        return self.wait_load_event(rem).await;
+                        self.wait_load_event(rem).await?;
+                        return Ok(!saw_bfcache_restore && (saw_http_doc_response || is_http(&url)));
                     }
                 }
                 _ = tokio::time::sleep(step) => {}
@@ -726,7 +839,8 @@ impl ChromiumPage {
         }
         let elapsed = start.elapsed().as_millis() as u64;
         let rem = timeout_ms.saturating_sub(elapsed).max(200);
-        self.wait_load_event(rem).await
+        self.wait_load_event(rem).await?;
+        Ok(false)
     }
 
     pub(super) async fn resolve_node_object_id(
@@ -907,53 +1021,87 @@ impl EnginePage for ChromiumPage {
         .await
     }
 
-    async fn go_back(&self, timeout_ms: u64) -> Result<(), EngineError> {
+    async fn go_back(&self, timeout_ms: u64) -> Result<bool, EngineError> {
+        static NAV_MARKER_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let hist = self
             .conn
             .call(Some(&self.cdp_session_id), "Page.getNavigationHistory", None)
             .await?;
         let idx = hist["currentIndex"].as_u64().unwrap_or(0) as usize;
         if idx == 0 {
-            return Ok(());
+            return Ok(false);
         }
+        let entry_id = hist["entries"]
+            .as_array()
+            .and_then(|arr| arr.get(idx - 1))
+            .and_then(|e| e["id"].as_i64());
         let prev_url = self.current_url().await.ok();
+        let marker_id = NAV_MARKER_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let _ = self
-            .eval_internal_json("window.__pr_nav_marker = true", false)
+            .eval_internal_json(&format!("window.__pr_nav_marker = {marker_id}"), false)
             .await;
         let ev_rx = self.telemetry.lock().await.events_tx.subscribe();
         let raw_rx = self.conn.subscribe_session(&self.cdp_session_id);
-        self.eval_json("history.back()", false).await?;
+        if let Some(eid) = entry_id {
+            self.conn
+                .call(
+                    Some(&self.cdp_session_id),
+                    "Page.navigateToHistoryEntry",
+                    Some(json!({ "entryId": eid })),
+                )
+                .await?;
+        } else {
+            self.eval_json("history.back()", false).await?;
+        }
         self.release_all_handles().await;
-        self.wait_nav_transition(prev_url.as_deref(), ev_rx, raw_rx, timeout_ms)
+        self.wait_nav_transition(prev_url.as_deref(), marker_id, ev_rx, raw_rx, timeout_ms)
             .await
     }
 
-    async fn go_forward(&self, timeout_ms: u64) -> Result<(), EngineError> {
+    async fn go_forward(&self, timeout_ms: u64) -> Result<bool, EngineError> {
+        static NAV_MARKER_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let hist = self
             .conn
             .call(Some(&self.cdp_session_id), "Page.getNavigationHistory", None)
             .await?;
         let idx = hist["currentIndex"].as_u64().unwrap_or(0) as usize;
-        let count = hist["entries"].as_array().map(|a| a.len()).unwrap_or(0);
+        let entries = hist["entries"].as_array();
+        let count = entries.map(|a| a.len()).unwrap_or(0);
         if idx + 1 >= count {
-            return Ok(());
+            return Ok(false);
         }
+        let entry_id = entries
+            .and_then(|arr| arr.get(idx + 1))
+            .and_then(|e| e["id"].as_i64());
         let prev_url = self.current_url().await.ok();
+        let marker_id = NAV_MARKER_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let _ = self
-            .eval_internal_json("window.__pr_nav_marker = true", false)
+            .eval_internal_json(&format!("window.__pr_nav_marker = {marker_id}"), false)
             .await;
         let ev_rx = self.telemetry.lock().await.events_tx.subscribe();
         let raw_rx = self.conn.subscribe_session(&self.cdp_session_id);
-        self.eval_json("history.forward()", false).await?;
+        if let Some(eid) = entry_id {
+            self.conn
+                .call(
+                    Some(&self.cdp_session_id),
+                    "Page.navigateToHistoryEntry",
+                    Some(json!({ "entryId": eid })),
+                )
+                .await?;
+        } else {
+            self.eval_json("history.forward()", false).await?;
+        }
         self.release_all_handles().await;
-        self.wait_nav_transition(prev_url.as_deref(), ev_rx, raw_rx, timeout_ms)
+        self.wait_nav_transition(prev_url.as_deref(), marker_id, ev_rx, raw_rx, timeout_ms)
             .await
     }
 
     async fn reload(&self, timeout_ms: u64) -> Result<(), EngineError> {
+        static NAV_MARKER_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         self.release_all_handles().await;
+        let marker_id = NAV_MARKER_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let _ = self
-            .eval_internal_json("window.__pr_nav_marker = true", false)
+            .eval_internal_json(&format!("window.__pr_nav_marker = {marker_id}"), false)
             .await;
         let ev_rx = self.telemetry.lock().await.events_tx.subscribe();
         let raw_rx = self.conn.subscribe_session(&self.cdp_session_id);
@@ -977,7 +1125,10 @@ impl EnginePage for ChromiumPage {
                 true,
             )
         })??;
-        self.wait_nav_transition(None, ev_rx, raw_rx, timeout_ms).await
+        let _ = self
+            .wait_nav_transition(None, marker_id, ev_rx, raw_rx, timeout_ms)
+            .await?;
+        Ok(())
     }
 
     async fn add_page_init_script(&self, script: &str) -> Result<(), EngineError> {
@@ -3121,6 +3272,15 @@ impl EnginePage for ChromiumPage {
                 RouteResolution::Continue { url, .. } => url.as_deref(),
                 _ => None,
             };
+            if matches!(
+                &resolution,
+                RouteResolution::Continue {
+                    headers: Some(_),
+                    ..
+                }
+            ) {
+                guard.mark_intercept_headers_overridden(intercept_id);
+            }
             guard.settle_intercept(intercept_id, rewritten_url);
             let auth = guard.pending_auth_intercept_headers.remove(intercept_id);
             let sid = guard

@@ -173,7 +173,9 @@ impl TelemetryBuffer {
                         detail,
                         ..
                     } if rid == &request_id => {
-                        detail.request_headers.extend(request_headers.clone());
+                        if !request_headers.is_empty() {
+                            detail.request_headers = request_headers.clone();
+                        }
                         detail
                             .extra
                             .get_or_insert_with(Default::default)
@@ -3280,9 +3282,9 @@ impl DaemonState {
         timeout_ms: u64,
         strict_settle: bool,
         wait_until: Option<&str>,
-    ) -> Result<(bool, Option<String>), CodedAppError> {
+    ) -> Result<(bool, Option<String>, bool), CodedAppError> {
         let live = entry.live.as_ref().unwrap();
-        match direction {
+        let navigated = match direction {
             HistoryDirection::Back => live
                 .page
                 .go_back(timeout_ms)
@@ -3293,16 +3295,19 @@ impl DaemonState {
                 .go_forward(timeout_ms)
                 .await
                 .map_err(CodedAppError::from_engine)?,
-            HistoryDirection::Reload => live
-                .page
-                .reload(timeout_ms)
-                .await
-                .map_err(CodedAppError::from_engine)?,
-        }
+            HistoryDirection::Reload => {
+                live.page
+                    .reload(timeout_ms)
+                    .await
+                    .map_err(CodedAppError::from_engine)?;
+                true
+            }
+        };
         if !strict_settle && matches!(wait_until, Some("load" | "domcontentloaded" | "commit")) {
             // The engine returns once the document is interactive; `load` also waits for
             // subresources, as after `open`.
-            if wait_until == Some("load")
+            if navigated
+                && wait_until == Some("load")
                 && !crate::settle::wait_for_load_event(live.page.as_ref(), timeout_ms).await
             {
                 return Err(CodedAppError::simple(
@@ -3311,7 +3316,7 @@ impl DaemonState {
                     true,
                 ));
             }
-            return Ok((true, None));
+            return Ok((true, None, navigated));
         }
         let settle = wait_for_smart_settle(
             live.page.as_ref(),
@@ -3322,7 +3327,7 @@ impl DaemonState {
         )
         .await
         .map_err(CodedAppError::from_engine)?;
-        Ok((settle.settled, settle.warning))
+        Ok((settle.settled, settle.warning, navigated))
     }
 
     pub async fn run_diff_engines(

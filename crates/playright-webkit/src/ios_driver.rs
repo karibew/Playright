@@ -416,8 +416,8 @@ mod macos {
             }
             async {
                 fn set_content(&self, html: &str, wait_until: &str, timeout_ms: u64) -> Result<(), EngineError>;
-                fn go_back(&self, timeout_ms: u64) -> Result<(), EngineError>;
-                fn go_forward(&self, timeout_ms: u64) -> Result<(), EngineError>;
+                fn go_back(&self, timeout_ms: u64) -> Result<bool, EngineError>;
+                fn go_forward(&self, timeout_ms: u64) -> Result<bool, EngineError>;
                 fn reload(&self, timeout_ms: u64) -> Result<(), EngineError>;
                 fn set_lifecycle_state(&self, state: LifecycleState) -> Result<(), EngineError>;
                 fn current_url(&self) -> Result<String, EngineError>;

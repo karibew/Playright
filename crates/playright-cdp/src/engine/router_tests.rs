@@ -34,6 +34,7 @@ fn track(st: &mut PageTelemetryState, id: &str, frame: &str, loader: &str) {
             response_extra_headers: BTreeMap::new(),
             pending_skipped_request_extra: 0,
             pending_skipped_response_extra: 0,
+            headers_overridden_by_route: false,
         },
     );
 }
@@ -108,6 +109,7 @@ fn main_frame_navigation_forgets_the_old_document_and_its_iframes() {
             has_extra_info: false,
             got_request_extra: true,
             got_response_extra: true,
+            headers_overridden_by_route: false,
         },
     );
     let mut rx = st.events_tx.subscribe();

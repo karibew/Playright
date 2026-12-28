@@ -1,5 +1,6 @@
 import { DaemonSocketClient } from './ipc.ts';
 import type {
+  CheckOptions,
   ClickOptions,
   FilePayload,
   ForceTimeoutOptions,
@@ -7,6 +8,7 @@ import type {
   Locator,
   PressOptions,
   SelectOptionInput,
+  TapOptions,
   TimeoutOption,
 } from './types.ts';
 
@@ -369,6 +371,19 @@ export interface SelectorShorthandMethods {
   press(selector: string, key: string, options?: PressOptions & { strict?: boolean }): Promise<void>;
   check(selector: string, options?: ForceTimeoutOptions & { strict?: boolean }): Promise<void>;
   uncheck(selector: string, options?: ForceTimeoutOptions & { strict?: boolean }): Promise<void>;
+  setChecked(selector: string, checked: boolean, options?: CheckOptions & { strict?: boolean }): Promise<void>;
+  tap(selector: string, options?: TapOptions & { strict?: boolean }): Promise<void>;
+  type(
+    selector: string,
+    text: string,
+    options?: { delay?: number; noWaitAfter?: boolean; timeout?: number; strict?: boolean }
+  ): Promise<void>;
+  dispatchEvent(
+    selector: string,
+    type: string,
+    eventInit?: unknown,
+    options?: TimeoutOption & { strict?: boolean }
+  ): Promise<void>;
   selectOption(
     selector: string,
     values: string | string[] | SelectOptionInput | SelectOptionInput[] | null,
@@ -398,74 +413,126 @@ function targetLoc(host: SelectorShorthandHost, selector: string, options?: { st
 }
 
 /**
- * Installs the 21 Playwright selector-shorthand methods directly onto `proto` as own
+ * Strips `strict` (consumed by `targetLoc`) while preserving all own and inherited enumerable
+ * properties (including own `__proto__`) so downstream `assertSupportedOptions()` still catches
+ * unsupported keys.
+ */
+function withoutStrict<T extends { strict?: boolean }>(options?: T): Omit<T, 'strict'> | undefined {
+  if (!options || typeof options !== 'object') return options;
+  if (!('strict' in options)) return options;
+  const copy: Record<string, unknown> = {};
+  const rec = options as Record<string, unknown>;
+  const keys = new Set<string>(Object.keys(rec));
+  for (const k in rec) keys.add(k);
+  for (const k of keys) {
+    if (k === 'strict') continue;
+    Object.defineProperty(copy, k, {
+      value: rec[k],
+      enumerable: true,
+      configurable: true,
+      writable: true,
+    });
+  }
+  return copy as Omit<T, 'strict'>;
+}
+
+/**
+ * Installs the Playwright selector-shorthand methods directly onto `proto` as own
  * properties so both `PageImpl` and `FrameImpl` share one implementation and `instrumentApi`
  * wraps every method cleanly.
  */
 export function installSelectorShorthands(proto: SelectorShorthandHost): void {
   const methods: SelectorShorthandMethods = {
     async fill(selector, value, options) {
-      await targetLoc(this as unknown as SelectorShorthandHost, selector, options).fill(value, options);
+      await targetLoc(this as unknown as SelectorShorthandHost, selector, options).fill(value, withoutStrict(options));
     },
     async click(selector, options) {
-      await targetLoc(this as unknown as SelectorShorthandHost, selector, options).click(options);
+      await targetLoc(this as unknown as SelectorShorthandHost, selector, options).click(withoutStrict(options));
     },
     async dblclick(selector, options) {
-      await targetLoc(this as unknown as SelectorShorthandHost, selector, options).dblclick(options);
+      await targetLoc(this as unknown as SelectorShorthandHost, selector, options).dblclick(withoutStrict(options));
     },
     async focus(selector, options) {
-      await targetLoc(this as unknown as SelectorShorthandHost, selector, options).focus(options);
+      await targetLoc(this as unknown as SelectorShorthandHost, selector, options).focus(withoutStrict(options));
     },
     async hover(selector, options) {
-      await targetLoc(this as unknown as SelectorShorthandHost, selector, options).hover(options);
+      await targetLoc(this as unknown as SelectorShorthandHost, selector, options).hover(withoutStrict(options));
     },
     async press(selector, key, options) {
-      await targetLoc(this as unknown as SelectorShorthandHost, selector, options).press(key, options);
+      await targetLoc(this as unknown as SelectorShorthandHost, selector, options).press(key, withoutStrict(options));
     },
     async check(selector, options) {
-      await targetLoc(this as unknown as SelectorShorthandHost, selector, options).check(options);
+      await targetLoc(this as unknown as SelectorShorthandHost, selector, options).check(withoutStrict(options));
     },
     async uncheck(selector, options) {
-      await targetLoc(this as unknown as SelectorShorthandHost, selector, options).uncheck(options);
+      await targetLoc(this as unknown as SelectorShorthandHost, selector, options).uncheck(withoutStrict(options));
+    },
+    async setChecked(selector, checked, options) {
+      await targetLoc(this as unknown as SelectorShorthandHost, selector, options).setChecked(
+        checked,
+        withoutStrict(options)
+      );
+    },
+    async tap(selector, options) {
+      await targetLoc(this as unknown as SelectorShorthandHost, selector, options).tap(withoutStrict(options));
+    },
+    async type(selector, text, options) {
+      await targetLoc(this as unknown as SelectorShorthandHost, selector, options).type(text, withoutStrict(options));
+    },
+    async dispatchEvent(selector, type, eventInit, options) {
+      await targetLoc(this as unknown as SelectorShorthandHost, selector, options).dispatchEvent(
+        type,
+        eventInit,
+        withoutStrict(options)
+      );
     },
     async selectOption(selector, values, options) {
-      return targetLoc(this as unknown as SelectorShorthandHost, selector, options).selectOption(values === null ? [] : values, options);
+      return targetLoc(this as unknown as SelectorShorthandHost, selector, options).selectOption(
+        values === null ? [] : values,
+        withoutStrict(options)
+      );
     },
     async setInputFiles(selector, files, options) {
-      await targetLoc(this as unknown as SelectorShorthandHost, selector, options).setInputFiles(files, options);
+      await targetLoc(this as unknown as SelectorShorthandHost, selector, options).setInputFiles(
+        files,
+        withoutStrict(options)
+      );
     },
     async textContent(selector, options) {
-      return targetLoc(this as unknown as SelectorShorthandHost, selector, options).textContent(options);
+      return targetLoc(this as unknown as SelectorShorthandHost, selector, options).textContent(withoutStrict(options));
     },
     async innerText(selector, options) {
-      return targetLoc(this as unknown as SelectorShorthandHost, selector, options).innerText(options);
+      return targetLoc(this as unknown as SelectorShorthandHost, selector, options).innerText(withoutStrict(options));
     },
     async innerHTML(selector, options) {
-      return targetLoc(this as unknown as SelectorShorthandHost, selector, options).innerHTML(options);
+      return targetLoc(this as unknown as SelectorShorthandHost, selector, options).innerHTML(withoutStrict(options));
     },
     async getAttribute(selector, name, options) {
-      return targetLoc(this as unknown as SelectorShorthandHost, selector, options).getAttribute(name, options);
+      return targetLoc(this as unknown as SelectorShorthandHost, selector, options).getAttribute(
+        name,
+        withoutStrict(options)
+      );
     },
     async inputValue(selector, options) {
-      return targetLoc(this as unknown as SelectorShorthandHost, selector, options).inputValue(options);
+      return targetLoc(this as unknown as SelectorShorthandHost, selector, options).inputValue(withoutStrict(options));
     },
     async isVisible(selector, options) {
-      return targetLoc(this as unknown as SelectorShorthandHost, selector, options).isVisible(options);
+      return targetLoc(this as unknown as SelectorShorthandHost, selector, options).isVisible(withoutStrict(options));
     },
     async isHidden(selector, options) {
-      return targetLoc(this as unknown as SelectorShorthandHost, selector, options).isHidden(options);
+      return targetLoc(this as unknown as SelectorShorthandHost, selector, options).isHidden(withoutStrict(options));
     },
     async isEnabled(selector, options) {
-      return targetLoc(this as unknown as SelectorShorthandHost, selector, options).isEnabled(options);
+      return targetLoc(this as unknown as SelectorShorthandHost, selector, options).isEnabled(withoutStrict(options));
     },
     async isDisabled(selector, options) {
-      return targetLoc(this as unknown as SelectorShorthandHost, selector, options).isDisabled(options);
+      return targetLoc(this as unknown as SelectorShorthandHost, selector, options).isDisabled(withoutStrict(options));
     },
     async isChecked(selector, options) {
-      return targetLoc(this as unknown as SelectorShorthandHost, selector, options).isChecked(options);
+      return targetLoc(this as unknown as SelectorShorthandHost, selector, options).isChecked(withoutStrict(options));
     },
     async isEditable(selector, options) {
-      return targetLoc(this as unknown as SelectorShorthandHost, selector, options).isEditable(options);
+      return targetLoc(this as unknown as SelectorShorthandHost, selector, options).isEditable(withoutStrict(options));
     },
   };
   Object.assign(proto, methods);

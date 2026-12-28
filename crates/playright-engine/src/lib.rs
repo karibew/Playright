@@ -650,8 +650,14 @@ pub trait EnginePage: Send + Sync {
         wait_until: &str,
         timeout_ms: u64,
     ) -> Result<(), EngineError>;
-    async fn go_back(&self, timeout_ms: u64) -> Result<(), EngineError>;
-    async fn go_forward(&self, timeout_ms: u64) -> Result<(), EngineError>;
+    /// Navigates back in history. Returns `true` when an HTTP cross-document navigation
+    /// occurred (`false` for history boundary, same-document `#hash`/`pushState`, BFCache, or
+    /// non-HTTP documents).
+    async fn go_back(&self, timeout_ms: u64) -> Result<bool, EngineError>;
+    /// Navigates forward in history. Returns `true` when an HTTP cross-document navigation
+    /// occurred (`false` for history boundary, same-document `#hash`/`pushState`, BFCache, or
+    /// non-HTTP documents).
+    async fn go_forward(&self, timeout_ms: u64) -> Result<bool, EngineError>;
     async fn reload(&self, timeout_ms: u64) -> Result<(), EngineError>;
     async fn set_viewport(&self, viewport: ViewportConfig) -> Result<(), EngineError>;
     async fn set_lifecycle_state(&self, state: LifecycleState) -> Result<(), EngineError>;

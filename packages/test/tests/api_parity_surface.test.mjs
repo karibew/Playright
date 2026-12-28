@@ -142,6 +142,11 @@ const REQUIRED_PARITY_MEMBERS = {
     'requests',
     'requestGC',
     'coverage',
+    'setExtraHTTPHeaders',
+    'dispatchEvent',
+    'setChecked',
+    'tap',
+    'type',
   ],
   BrowserContext: [
     'on',
@@ -149,6 +154,7 @@ const REQUIRED_PARITY_MEMBERS = {
     'off',
     'addListener',
     'removeListener',
+    'prependListener',
     'removeAllListeners',
     'listenerCount',
     'backgroundPages',
@@ -168,8 +174,23 @@ const REQUIRED_PARITY_MEMBERS = {
     'off',
     'addListener',
     'removeListener',
+    'prependListener',
     'removeAllListeners',
     'listenerCount',
+  ],
+  Locator: [
+    'locator',
+    'describe',
+    'frameLocator',
+    'contentFrame',
+    'toString',
+    'page',
+    'click',
+    'fill',
+    'dispatchEvent',
+    'setChecked',
+    'tap',
+    'type',
   ],
 };
 
@@ -200,16 +221,18 @@ test('Public API parity surface vs installed Playwright types (coverage report &
     ['Browser', pwCoreDts],
     ['BrowserContext', pwCoreDts],
     ['TestInfo', pwTestDts],
+    ['Locator', pwCoreDts],
   ];
 
   // Expected maximum missing count per interface vs Playwright v1.56.1 (monotonically non-increasing).
   const maxMissingBudget = {
-    Page: 16,
+    Page: 1,
     Request: 0,
     Response: 0,
-    Browser: 2,
-    BrowserContext: 6,
-    TestInfo: 4,
+    Browser: 0,
+    BrowserContext: 1,
+    TestInfo: 0,
+    Locator: 0,
   };
 
   for (const [iface, pwSrc] of targets) {

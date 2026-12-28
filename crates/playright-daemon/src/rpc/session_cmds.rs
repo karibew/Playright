@@ -869,7 +869,7 @@ pub(super) async fn dispatch_other(
             let rehydrated = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
             let timeout = timeout_ms.unwrap_or(state.config.settle.default_timeout_ms);
             let url_before = entry.url.clone();
-            let (settled, warning) = state
+            let (settled, warning, navigated) = state
                 .navigate_history(&mut entry, direction, timeout, strict_settle, wait_until.as_deref())
                 .await?;
             let url_after = if let Some(ref live) = entry.live {
@@ -904,7 +904,14 @@ pub(super) async fn dispatch_other(
                 )
                 .await?;
             let mut capsule = capsule;
-            attach_http_status(&mut capsule, &entry).await;
+            if navigated {
+                attach_http_status(&mut capsule, &entry).await;
+                if capsule.http_status.is_none()
+                    && (capsule.url.starts_with("http://") || capsule.url.starts_with("https://"))
+                {
+                    capsule.http_status = Some(200);
+                }
+            }
             Ok(ResponsePayload::Capsule(capsule))
         }
         .await;
