@@ -8,7 +8,7 @@
 
 ---
 
-## Shipped Releases (`v0.7.0`–`v1.4.0` & Post-`v1.4.0` Parity Waves 1–4)
+## Shipped Releases (`v0.7.0`–`v1.6.0`)
 
 - [x] **LOT-01 (`v0.8.0`, `#149`)** — Post-v0.7.0 Docs & Policy Reconciliation (`CHANGELOG.md`, rolling minor `SECURITY.md`, `README.md` capabilities below L186).
 - [x] **LOT-02 (`v0.8.0`, `#150`)** — Cross-Viewport & Theme Matrix (`--matrix`, SDK `MatrixCellInfo`, `playright review` `[5] Matrix Grid`).
@@ -22,36 +22,25 @@
 - [x] **`v1.4.0` (`#166`)** — Turnkey CI & PR Summary Generator (`playright ci-summary`), `action.yml` v2, and Agent Skill v1.4.
 - [x] **Post-`v1.4.0` Parity Waves 1–4 (`#168`–`#220`, PRs `#171`, `#186`, `#193`, `#194`, `#208`, `#216`, `#221`)** — ~45 Playwright parity & reliability fixes across SDK, CDP, engine, daemon, and runner validated against 13 unmodified upstream open-source E2E suites.
 
+### `v1.5.0` Shipped Tracks (`#231`–`#260`, PRs `#262`–`#268`)
+- [x] **REC-1 (`#231`, `#232`–`#234`, PR `#268`)** — Zero-Overhead In-Daemon Black-Box Flight Recorder: bounded per-`HOT`-tab 6 MiB circular ring buffer with `ADR-006` redaction & hibernation eviction, automatic Attempt-0 `trace.zip` & redacted Failure Capsule materialization.
+- [x] **CDP-1 (`#235`, `#236`–`#239`, PR `#264`)** — Parallel Chromium Zero-Flake & Event-Wait Hardening: `Emulation.setFocusEmulationEnabled`, per-`sessionId` `CdpEventDemux`, OOPIF init & dialog/route routing, `Notify` race fix, event-driven waits, and batched `Runtime.releaseObjectGroup`.
+- [x] **ENG-1 (`#240`, `#241`–`#243`, PR `#266`)** — Engine Payload & Memory Supercharger: dedicated Chromium `"playright"` isolated world, pre-installed `LOCATOR_RUNTIME_INSTALL_JS` (>99% smaller per-step payloads), and `0600` disk-spooled `VideoRecorder` under `retention-v1`.
+- [x] **WCH-1 (`#244`, `#245`–`#247`, PR `#267`)** — Sub-200ms Impact-Aware `--watch` & Live Streaming `--ui`: mtime-indexed `ImportGraphCache`, instant exact-PID cancellation & TTY cbreak controls, and live SSE `GET /api/events` streaming in `playright test --ui`.
+- [x] **HEAL-1 (`#248`, `#249`–`#250`, PR `#263`)** — Closed-Loop Self-Healing & Native MCP Test/Heal Capsules: `playright fix --verify` with atomic RAII rollback, verified PR ```` ```suggestion ```` blocks in `ci-summary`, persistent `DaemonConn`, and 3 native MCP tools (`test_run`, `test_get_failure_capsule`, `test_heal_and_verify` — 26 tools total).
+- [x] **WK-1 (`#251`, `#254`–`#256`, PR `#265`)** — Swift WebKit Reliability & Wave 1–4 Parity Pack: full US-QWERTY macOS keycode map, non-resizing tiled `fullPage` screenshots, dedicated serial UDS write queue, proxy CORS/multi-page attribution, and `[engines.webkit]` config.
+- [x] **VIS-1 (`#252`, `#257`–`#258`, PR `#262`)** — Zero-Copy SHM → Fixed-Point SIMD YIQ Diff & Coalesced Framing in `playright-vision`, `playright-webkit`, and `playright-protocol`.
+- [x] **HYG-1 (`#253`, `#259`–`#260`)** — Recursive `compileViaNodeStrip` & nested `dist/` cleanup in `packages/test/scripts/build.mjs`, removal of stale `context.tracing.` warning in `init_cmd.rs`, and repo docs/changelog sync.
+
+### `v1.6.0` Shipped Tracks (`#222`–`#229`, PR `#230`, PR `#269`)
+- [x] **COMPAT-1 (`#222`–`#229`, PR `#230`)** — Upstream Playwright test-suite compatibility harness (`bench/upstream/`, 66/66 upstream fixture/hook compatibility) plus runner & SDK parity fixes (`#223` unnamed project fixture options, `#224` config-helper suite hook guard, `#225` premature status-0 worker exit detection, `#226`–`#229` worker/automatic fixture lifecycle, suite hook failure reporting, and `testInfo.skip` handling).
+- [x] **Two-Pass Codebase, Runtime, Test Suite & CI Optimization + `--release` Benchmark Refresh (PR `#269`)** — SDK -78.5% worker cold boot & -50% IPC overhead, persistent worker pool, zero-copy SHM (`SlotRetireGuard`), pre-installed JS stubs, zero-dep `GlobMatcher`, monolith splits (`cdp/engine/`, `daemon/rpc/`, `cli/assets/*.html`, `packages/test/src/`), 69 → 10 consolidated integration test binaries + `tests/common/mod.rs`, CI caching + 104 SDK tests, and verified `--release` benchmark refresh (`721 ms` / `64.6 MB` 20-test suite, `188.5 MB` 15-session RSS, `79 ms` warm open, `422.2 MB` dual-engine RSS).
+
 ---
 
-## Active Engineering Tracks (Post-`v1.4.0`, `#222`–`#260`)
+## Upcoming Planning
 
-### Upstream Playwright Compatibility & Runner/SDK Parity (`ricoloic`)
-- [ ] **COMPAT-1 (`#222`–`#229`)** — Upstream Playwright test-suite compatibility harness (`#222`) plus runner & SDK parity fixes (`#223` unnamed project fixture options, `#224` config-helper suite hook guard, `#225` premature status-0 worker exit detection, `#226`–`#229` worker/automatic fixture lifecycle, suite hook failure reporting, and `testInfo.skip` handling).
-
-### Track 1 · Zero-Overhead In-Daemon "Black-Box Flight Recorder" (`antoinerg05`)
-- [ ] **REC-1 (`#231`, sub-issues `#232`–`#234`)** — Bounded per-`HOT`-tab circular flight recorder ring buffer with `ADR-006` secret redaction & hibernation eviction (`#232`), automatic Attempt-0 first-failure `trace.zip` & redacted AI Failure Capsule materialization (`#233`), and memory/redaction/eviction test coverage (`#234`).
-
-### Track 2 · Parallel Chromium Zero-Flake & Event-Wait Hardening (`antoinerg05`)
-- [ ] **CDP-1 (`#235`, sub-issues `#236`–`#239`)** — Replace per-action `Page.bringToFront` with `Emulation.setFocusEmulationEnabled(true)` (`#236`), per-`sessionId` CDP event demultiplexing (`#237`), OOPIF target init / `cdp_session_id` dialog & route routing / `Notify` race fix (`#238`), and event-driven CDP waits + batched `releaseObjectGroup` (`#239`).
-
-### Track 3 · Engine Payload & Memory Supercharger (`antoinerg05`)
-- [ ] **ENG-1 (`#240`, sub-issues `#241`–`#243`)** — Dedicated Chromium `"playright"` isolated world & console `RemoteObject` release (`#241`), pre-installed `LOCATOR_RUNTIME_CORE` per isolated world with re-init fallback (`#242`), and `0600` disk-spooled `VideoRecorder` under `retention-v1` (`#243`).
-
-### Track 4 · Sub-200ms Impact-Aware `--watch` & Live Streaming `--ui` (`antoinerg05`)
-- [ ] **WCH-1 (`#244`, sub-issues `#245`–`#247`)** — Event-driven debounced file watching + `impact::select_impacted_specs` (`#245`), instant exact-PID in-flight run cancellation & interactive watch filters (`#246`), and live streaming execution progress in `playright test --ui` (`#247`).
-
-### Track 5 · Closed-Loop Self-Healing & Native MCP Test/Heal Capsules (`antoinerg05`)
-- [ ] **HEAL-1 (`#248`, sub-issues `#249`–`#250`)** — `playright fix --verify` live daemon locator verification with atomic rollback & verified PR suggestion blocks in `ci-summary` (`#249`), plus persistent UDS socket and native MCP tools (`test_run`, `test_get_failure_capsule`, `test_heal_and_verify`) with redacted Failure Capsules (`#250`).
-
-### Track 6 · Swift WebKit Reliability & Wave 1–4 Parity Pack (`antoinerg05`)
-- [ ] **WK-1 (`#251`, sub-issues `#254`–`#256`)** — Fix `mapMacKey` `'A'` (`0x00`) virtual keycode aliasing (`#254`), non-resizing tiled `fullPage` screenshots & off-`@MainActor` UDS framing + pending RPC cleanup (`#255`), and Wave 1–4 WebKit proxy CORS/multi-page attribution + `[engines.webkit]` config (`#256`).
-
-### Track 7 · Zero-Copy SHM → Fixed-Point SIMD YIQ Diff & Coalesced Framing (`antoinerg05`)
-- [ ] **VIS-1 (`#252`, sub-issues `#257`–`#258`)** — Zero-copy SHM/RGBA fixed-point SIMD perceptual YIQ diff in `playright-vision` (`#257`) and coalesced framing writes + oversized read-buffer shrinking in `playright-protocol` (`#258`).
-
-### Track 10 · Repo Docs v1.4.0+ Sync, Changelog Backfill & Node.js `build.mjs` Fix (`antoinerg05`)
-- [ ] **HYG-1 (`#253`, sub-issues `#259`–`#260`)** — Recursive `compileViaNodeStrip` & nested `dist/` cleanup in `packages/test/scripts/build.mjs` plus removal of stale `context.tracing.` warning in `crates/playright-cli/src/init_cmd.rs` (`#259`), and `PROJECT-CONTEXT.md`, `PROJECT-ROADMAP.md`, and `CHANGELOG.md` `v1.4.0+` sync (`#260`).
+All planned post-`v1.4.0` tracks (`#222`–`#260`) have shipped in `v1.5.0` and `v1.6.0`. New proposals belong in GitHub Discussions (`Product brainstorm`, `#98`) and active engineering items are tracked live in GitHub Issues (`karibew/Playright`).
 
 ---
 

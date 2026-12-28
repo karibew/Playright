@@ -3,11 +3,11 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/Single_Rust_Binary-~11_MB_(macOS)-10B981?style=flat-square&labelColor=060911" alt="Single ~11 MB Rust binary on macOS" />
-  <img src="https://img.shields.io/badge/Swift_6_WKWebView-336_KB-8B5CF6?style=flat-square&labelColor=060911" alt="336 KB Swift 6 WKWebView Helper" />
-  <img src="https://img.shields.io/badge/15_Parallel_Sessions-348.3_MB_RAM-059669?style=flat-square&labelColor=060911" alt="15 Parallel Sessions at 348.3 MB RSS" />
+  <img src="https://img.shields.io/badge/Single_Rust_Binary-19.3_MB_(macOS)-10B981?style=flat-square&labelColor=060911" alt="Single 19.3 MB Rust binary on macOS" />
+  <img src="https://img.shields.io/badge/Swift_6_WKWebView-456_KB-8B5CF6?style=flat-square&labelColor=060911" alt="456 KB Swift 6 WKWebView Helper" />
+  <img src="https://img.shields.io/badge/15_Parallel_Sessions-188.5_MB_RAM-059669?style=flat-square&labelColor=060911" alt="15 Parallel Sessions at 188.5 MB RSS" />
   <img src="https://img.shields.io/badge/Drop--in-%40crewkit%2Fplayright-3B82F6?style=flat-square&labelColor=060911" alt="Drop-in @crewkit/playright" />
-  <img src="https://img.shields.io/badge/Built--in_MCP-12_Tools-F59E0B?style=flat-square&labelColor=060911" alt="12 Built-in MCP Tools" />
+  <img src="https://img.shields.io/badge/Built--in_MCP-26_Tools-F59E0B?style=flat-square&labelColor=060911" alt="26 Built-in MCP Tools" />
   <img src="https://img.shields.io/badge/Platform-macOS_%2B_Linux-334155?style=flat-square&labelColor=060911" alt="macOS and Linux" />
 </p>
 
@@ -19,12 +19,12 @@
   <a href="#dual-engine">Dual-Engine WebKit</a> &nbsp;·&nbsp;
   <a href="#architecture">Architecture</a> &nbsp;·&nbsp;
   <a href="#quickstart">Quickstart &amp; CLI</a> &nbsp;·&nbsp;
-  <a href="#mcp-skill">MCP (12 Tools)</a>
+  <a href="#mcp-skill">MCP (26 Tools)</a>
 </p>
 
 ---
 
-**PlayRight** replaces *N* redundant Node.js drivers and ~7.8 GB of idle browser trees with **one `~11 MB` single-binary Rust control plane (`playrightd`)**, vision-first Set-of-Mark Context Capsules (~300 tokens), a drop-in **`@crewkit/playright`** runner that keeps browsers warm between runs, and a **`336 KB`** zero-download macOS `WKWebView` backend.
+**PlayRight** replaces *N* redundant Node.js drivers and ~7.8 GB of idle browser trees with **one `19.3 MB` single-binary Rust control plane (`playrightd`)**, vision-first Set-of-Mark Context Capsules (~300 tokens), a drop-in **`@crewkit/playright`** runner that keeps browsers warm between runs, and a **`456 KB`** zero-download macOS `WKWebView` backend.
 
 <br />
 
@@ -32,19 +32,19 @@
   <tr>
     <td width="33%" valign="top">
       <h3>AI Coding Agents</h3>
-      <strong>22× less RAM · 1-turn actions</strong>
+      <strong>41× less RAM · 1-turn actions</strong>
       <br /><br />
-      Run 15 worktrees or subagents in <strong>348.3 MB RSS</strong> total. Collapse multi-step logins into a single <code>playright do</code> command, pierce Shadow DOM &amp; iframes with <code>@1..@N</code> refs, and get HTTP <code>4xx/5xx</code> response bodies + console errors automatically on every turn.
+      Run 15 worktrees or subagents in <strong>188.5 MB RSS</strong> total. Collapse multi-step logins into a single <code>playright do</code> command, pierce Shadow DOM &amp; iframes with <code>@1..@N</code> refs, and get HTTP <code>4xx/5xx</code> response bodies + console errors automatically on every turn.
     </td>
     <td width="33%" valign="top">
       <h3>TypeScript E2E Suites</h3>
-      <strong>20 parallel tests in 1.56s</strong>
+      <strong>20 parallel tests in 0.72s</strong>
       <br /><br />
       Swap one import line from <code>@playwright/test</code> to <code>@crewkit/playright</code> (or run <code>npx @crewkit/playright@latest codemod .</code>). Tests lease standby contexts over a <code>0600</code> Unix socket, run in-page <code>MutationObserver</code> assertions, compute native Rust YIQ visual diffs, and emit copy-paste-free <strong>Agent Failure Capsules</strong>.
     </td>
     <td width="33%" valign="top">
       <h3>Chrome + Safari Parity</h3>
-      <strong>336 KB · 0 MB downloads</strong>
+      <strong>456 KB · 0 MB downloads</strong>
       <br /><br />
       Pair shared Chromium (<code>--remote-debugging-pipe</code>) with native macOS <code>WKWebView</code>. Capture <code>2560×1600</code> Retina WebP frames over POSIX shared memory in <strong>12 ms</strong> and catch WebKit layout shifts with <code>playright diff-engines</code>.
     </td>
@@ -108,9 +108,9 @@ playright diff-engines --threshold 0.15
 
 Playwright was built for single, human-authored test runs. As soon as 10–20 parallel coding agents, git worktrees, and tight TDD feedback loops hit one laptop, three architectural taxes stack up:
 
-1. **The Memory Tax (`~7.8 GB` vs `348.3 MB`)** — Standard Playwright & Playwright MCP spawn an independent Node.js server *and* a full Chromium process tree (`Browser` + `GPU` + `Network` + `Utility` + `Renderer`) per agent. Fifteen agents pin ~6–10 GB of RAM while sitting idle 90% of the time waiting on LLM inference.
+1. **The Memory Tax (`~7.8 GB` vs `188.5 MB`)** — Standard Playwright & Playwright MCP spawn an independent Node.js server *and* a full Chromium process tree (`Browser` + `GPU` + `Network` + `Utility` + `Renderer`) per agent. Fifteen agents pin ~6–10 GB of RAM while sitting idle 90% of the time waiting on LLM inference.
 2. **The Token & Round-Trip Tax (`40k+` tokens vs `~300` tokens)** — Raw DOM/ARIA snapshots burn tens of thousands of context tokens every step, raw screenshots leave models guessing pixel coordinates, and filling a 4-field form costs 5 slow LLM round-trips instead of 1 batched IPC call.
-3. **The HMR & Cold-Start Tax (`~3.8s` boot vs `1.56s` whole 20-test suite)** — Naive `networkidle` waits hang forever on Next.js (`/_next/webpack-hmr`), Vite (`/@vite/client`), SSE streams, and analytics beacons—forcing brittle `sleep` hacks—while `npx playwright test` boots transpilers, Node workers, and fresh browsers before line 1 executes (~3.8 s on our macOS reference machine; an independent Linux run measured ~0.6 s — see [Platform Support & Known Limits](#platform-limits)).
+3. **The HMR & Cold-Start Tax (`~3.8s` boot vs `0.72s` whole 20-test suite)** — Naive `networkidle` waits hang forever on Next.js (`/_next/webpack-hmr`), Vite (`/@vite/client`), SSE streams, and analytics beacons—forcing brittle `sleep` hacks—while `npx playwright test` boots transpilers, Node workers, and fresh browsers before line 1 executes (~3.8 s on our macOS reference machine; an independent Linux run measured ~0.6 s — see [Platform Support & Known Limits](#platform-limits)).
 
 PlayRight terminates all three taxes in a single binary: `playright` (CLI + `playrightd` daemon + MCP stdio server).
 
@@ -119,23 +119,23 @@ PlayRight terminates all three taxes in a single binary: `playright` (CLI + `pla
 ## Measured Benchmarks & Comparison
 
 <p align="center">
-  <img src="./docs/assets/ram-benchmark.svg" alt="Measured Apple Silicon benchmark: PlayRight uses 348.3 MB total RSS for 15 concurrent sessions vs ~7,800 MB with Playwright, 201.3 MB for 4 live WKWebView contexts, and finishes 20 parallel E2E tests in 1,562 ms." width="100%" />
+  <img src="./docs/assets/ram-benchmark.svg" alt="Measured Apple Silicon benchmark: PlayRight uses 188.5 MB total RSS for 15 concurrent sessions vs ~7,800 MB with Playwright, 206.6 MB for 4 live WKWebView contexts, and finishes 20 parallel E2E tests in 721 ms at 64.6 MB RAM." width="100%" />
 </p>
 
 > All PlayRight numbers below are directly measured on Apple Silicon via our end-to-end integration suites ([`phase1_acceptance.rs`](crates/playright-cli/tests/phase1_acceptance.rs), [`phase2_acceptance.rs`](crates/playright-cli/tests/phase2_acceptance.rs), [`phase3_acceptance.rs`](crates/playright-cli/tests/phase3_acceptance.rs), and [`hardening_acceptance.rs`](crates/playright-cli/tests/hardening_acceptance.rs)), in release builds (`cargo test --release`, median of 3 runs). Headless Chromium runs without the GPU by default (software rendering, which drops its ~250 MB GPU process; `PLAYRIGHT_CHROME_GPU=1` or `[engines.chromium] gpu = true` brings it back, and a headed browser always keeps it). Dual-engine RAM is read once stable after the suite.
 
 | Capability | Playwright + Node MCP | PlayRight (Measured) |
 | :--- | :--- | :--- |
-| **Shipped Binary Footprint** | ~1.2 GB downloaded browser binaries + Node | **`~11 MB`** Rust CLI/daemon + **`336 KB`** Swift 6 WebKit helper on macOS (+ the pinned `chrome-headless-shell`, ~110 MB compressed, downloaded once on first use; Linux: ~11 MB glibc binary + the same one-time download, ~282 MB unpacked) |
+| **Shipped Binary Footprint** | ~1.2 GB downloaded browser binaries + Node | **`19.3 MB`** Rust CLI/daemon + **`456 KB`** Swift 6 WebKit helper on macOS (+ the pinned `chrome-headless-shell`, ~110 MB compressed, downloaded once on first use; Linux: ~19 MB glibc binary + the same one-time download, ~282 MB unpacked) |
 | **Process Model** | *N* Node servers + *N* full browser trees | **1** Rust daemon (`playrightd`) + shared multi-context Chromium & WebKit pools |
-| **15 Concurrent Sessions RAM** | ~7,800 MB (`~6–10 GB`) | **`348.3 MB`** total RSS (`4` Hot/Frozen + `11` Cold hibernated sessions — **~95% less RAM**) |
-| **WebKit-Only Tree RAM** | ~350–450 MB custom WebKit build | **`201.3 MB`** across **4 live `WKWebView` contexts** (`Chromium` lazy=off) |
-| **20-Test E2E Suite Runtime** | ~3,800 ms cold boot *before* test 1 starts (macOS reference machine; ~600 ms measured independently on Linux) | **`1,562 ms` (`1.56 s`) total wall time** (`--workers=4`, **`239.8 MB`** total RAM) |
-| **20-Test Dual-Engine Matrix** | Separate WebKit + Chrome spawns | **`20/20` passing** across Chromium + WebKit at **`591.0 MB`** combined RSS |
+| **15 Concurrent Sessions RAM** | ~7,800 MB (`~6–10 GB`) | **`188.5 MB`** total RSS (`4` Hot/Frozen + `11` Cold hibernated sessions — **41× lighter · ~97.6% less RAM**) |
+| **WebKit-Only Tree RAM** | ~350–450 MB custom WebKit build | **`206.6 MB`** across **4 live `WKWebView` contexts** (`Chromium` lazy=off) |
+| **20-Test E2E Suite Runtime** | ~3,800 ms cold boot *before* test 1 starts (macOS reference machine; ~600 ms measured independently on Linux) | **`721 ms` (`0.72 s`) total wall time** (`--workers=4`, **`64.6 MB`** total RAM) |
+| **20-Test Dual-Engine Matrix** | Separate WebKit + Chrome spawns | **`20/20` passing** across Chromium + WebKit at **`422.2 MB`** combined RSS |
 | **Retina Visual Capture** | Base64 PNG round-trip through Node | **`12 ms` median** for `2560×1600` `takeSnapshot` -> POSIX `shm_open` -> SoM + WebP |
-| **Warm Page Open + Settle** | ~2,000–5,000 ms cold boot | **`111 ms` end-to-end** (incl. CLI spawn) · **`< 20 ms`** standby context claim |
+| **Warm Page Open + Settle** | ~2,000–5,000 ms cold boot | **`79 ms` end-to-end** (incl. CLI spawn) · **`< 20 ms`** standby context claim |
 | **Agent Vision & Context** | 20k–40k token DOM tree or unindexed PNG | **Context Capsule (~300–800 tokens)**: `@1..@N` SoM WebP + typed telemetry deltas |
-| **Multi-Step Forms** | 1 LLM turn per click/fill | **1-Turn Batching**: `playright do '...' --snap` (`250 ms` for 3-step batch + SoM + delta) |
+| **Multi-Step Forms** | 1 LLM turn per click/fill | **1-Turn Batching**: `playright do '...' --snap` (`244 ms` for 3-step batch + SoM + delta) |
 | **Dev Server / HMR** | `networkidle` stalls on HMR WebSockets | **HMR-Aware Smart Settle**: ignores HMR/SSE/telemetry + 50 ms DOM quiet window |
 | **Cached Cold Read** | Requires live browser process | **`< 2 ms`** via `playright snap --cached` without waking a `COLD` tab |
 
@@ -319,7 +319,7 @@ playright review --json              # machine-readable manifest of pending/reso
 ## Self-Healing Locators (`playright fix`) & Flake Diagnosis
 
 <p align="center">
-  <img src="./docs/assets/agent-native-loop.svg" alt="PlayRight AI-native testing loop showing 8-category Flake Diagnosis, playright fix ARIA near-match self-healing with unified diff preview, and the built-in 17-tool multi-session MCP server." width="100%" />
+  <img src="./docs/assets/agent-native-loop.svg" alt="PlayRight AI-native testing loop showing 8-category Flake Diagnosis, playright fix ARIA near-match self-healing with unified diff preview, and the built-in 26-tool multi-session MCP server." width="100%" />
 </p>
 
 - **Automatic 8-Category Flake Diagnosis**: Every failing test is automatically classified (`locator-not-found`, `timing-race`, `network-error`, `assertion-mismatch`, `console-exception`, `navigation-failed`, `strict-mode-violation`, `timeout`) with evidence drawn from buffered console logs, failed network requests, and DOM snapshots across `terminal`, `agent`, `json`, `html`, and `junit` reporters.
@@ -432,12 +432,12 @@ playright mock verify                              # fail CI if any vault contai
   <img src="./docs/assets/dual-engine-diff.svg" alt="PlayRight Dual-Engine diff pipeline comparing Chromium and macOS WKWebView rendering and catching a 60px Subscribe button layout shift via Rust YIQ diff in 12 ms." width="100%" />
 </p>
 
-On macOS, instead of downloading a ~400 MB third-party WebKit fork, PlayRight compiles a **`336 KB`** Swift 6 binary (`playright-webkit`, built automatically by `cargo build`) that runs system **`WebKit.framework`** and **JavaScriptCore** directly from the macOS `dyld` shared cache:
+On macOS, instead of downloading a ~400 MB third-party WebKit fork, PlayRight compiles a **`456 KB`** Swift 6 binary (`playright-webkit`, built automatically by `cargo build`) that runs system **`WebKit.framework`** and **JavaScriptCore** directly from the macOS `dyld` shared cache:
 
 - **Zero Dock Icon & Zero Focus Stealing**: Runs with `NSApplication.setActivationPolicy(.prohibited)` in headless offscreen buffered `NSWindow` hosts so Safari layout, Retina `2.0x` fonts, CSS `:hover`, and `requestAnimationFrame` run cleanly without hijacking focus.
 - **POSIX Shared Memory Ring (`12 ms` Retina Captures)**: `WKWebView.takeSnapshot` frames are copied as raw RGBA into a locked 4-slot 32 MB POSIX `shm_open` (`O_EXCL` + eager Darwin `shm_unlink`) ring—Rust reads, masks, overlays `@refs`, and encodes WebP with zero PNG/Base64 hops.
 - **Genuine `isTrusted === true` Native Input & Modal-Free Uploads**: Synthesizes AppKit `NSEvent` pointer/keyboard events and hooks `WKUIDelegate` file panels so React 19 controlled inputs, Radix UI menus, `Escape` handlers, and `<input type="file">` uploads behave identically to a real Safari user.
-- **Lazy Launch**: If you only use Chromium, `playright-webkit` never spawns (`0 MB` overhead). If you only use WebKit, Chromium never spawns (**`201.3 MB`** total WebKit tree RSS for 4 live contexts).
+- **Lazy Launch**: If you only use Chromium, `playright-webkit` never spawns (`0 MB` overhead). If you only use WebKit, Chromium never spawns (**`206.6 MB`** total WebKit tree RSS for 4 live contexts).
 
 ---
 
@@ -562,7 +562,7 @@ Every terminal, IDE agent, or subagent receives strict cookie/storage/`@ref` iso
 
 <a id="mcp-skill"></a>
 
-## Built-in MCP Server (`23` Multi-Session Tools) & Agent Skill
+## Built-in MCP Server (`26` Multi-Session Tools) & Agent Skill
 
 Point Claude Code, Cursor, Windsurf, or any MCP client directly at the `playright` binary automatically with `playright mcp install` (or `--config-path <file>` / `--print`)—no separate Node wrapper package required:
 
@@ -577,11 +577,12 @@ Point Claude Code, Cursor, Windsurf, or any MCP client directly at the `playrigh
 }
 ```
 
-**Exposed Async MCP Tool Surface (`23` tools, multi-session & multi-tab, strict `http://`/`https://` URL validation & secret redaction)**:
+**Exposed Async MCP Tool Surface (`26` tools, multi-session & multi-tab, strict `http://`/`https://` URL validation & secret redaction)**:
 - **Sessions (4)**: `browser_session_create` · `browser_session_list` · `browser_session_close` · `browser_session_pin`
 - **Tabs (4)**: `browser_tab_new` · `browser_tab_list` · `browser_tab_select` · `browser_tab_close`
 - **Navigation, Actions, Batching & Waits (10)**: `browser_navigate` · `browser_snapshot` · `browser_click` · `browser_fill` · `browser_type` · `browser_press` · `browser_batch` · `browser_wait_for` · `browser_evaluate` · `browser_screenshot`
 - **Telemetry, Audits & Export (5)**: `browser_console` · `browser_network` · `browser_audit` · `browser_export_test` · `browser_ai_prompt`
+- **Native E2E Test & Self-Healing (3)**: `test_run` · `test_get_failure_capsule` · `test_heal_and_verify`
 
 For shell-capable coding agents (Claude Code, Codex, Antigravity), install [`skills/playright/SKILL.md`](skills/playright/SKILL.md) to enforce the 1-turn batch + Auth Vault + Telemetry Delta + `.webp` inspection workflow.
 
@@ -591,7 +592,7 @@ For shell-capable coding agents (Claude Code, Codex, Antigravity), install [`ski
 
 ## Playwright API Compatibility
 
-Per-API parity of `@crewkit/playright` (v0.5.1, cross-checked against [`packages/test/src/types.ts`](packages/test/src/types.ts), the test runner, and both engines) to help evaluate a migration from `@playwright/test`:
+Per-API parity of `@crewkit/playright` (v1.6.0, cross-checked against [`packages/test/src/types.ts`](packages/test/src/types.ts), the test runner, and both engines) to help evaluate a migration from `@playwright/test`:
 
 | Area | API | Status | Notes & Open Issues |
 | :--- | :--- | :--- | :--- |
@@ -639,7 +640,7 @@ The benchmark figures above were measured on Apple Silicon. Platform, engine, an
 
 | Area | Status |
 | :--- | :--- |
-| **Linux binary** | ~11 MB, dynamically linked against glibc (not a static binary). |
+| **Linux binary** | ~19 MB, dynamically linked against glibc (not a static binary). |
 | **Chromium browser** | Headless runs use `chrome-headless-shell`: the full Chrome in `--headless=new` is about 1.6x slower with 3-4x the memory. With none installed, the first daemon start downloads the pinned build once into `~/.playright/browsers` (its archive SHA-256 is pinned per platform, for manual and automatic installs; `install --latest` builds are checked over HTTPS only; `PLAYRIGHT_SKIP_BROWSER_DOWNLOAD=1` to skip; a daemon isolated with `PLAYRIGHT_RUNTIME_DIR` never downloads but uses that shared build). Without it, PlayRight falls back to an installed Chrome/Chromium, and `playright doctor` says so. Each PlayRight release pins the exact build it installs and is tested against (`PINNED_CHROME_HEADLESS_SHELL_VERSION` in `crates/playright-cdp/src/launcher.rs`), so a lockfile fully determines the browser; bump it deliberately as part of a release. |
 | **WebKit** | macOS only (system `WebKit.framework`). On Linux `--engine webkit` and WebKit projects are unavailable. |
 | **Locale / timezone** | Emulated on Chromium and WebKit (`navigator.language`, `Intl`, `Date`, dedicated Web Workers, and `Accept-Language`). |
@@ -680,8 +681,8 @@ PlayRight/
 │   ├── playright-vision/               # Set-of-Mark compositor, WebP encoding, YIQ perceptual diff
 │   ├── playright-daemon/               # playrightd: LRU pool, smart settle, recorder, auth vault, TCP/SSH
 │   ├── playright-webkit/               # macOS WebKit & iOS Simulator Safari engine: Swift helper, SHM frames
-│   └── playright-cli/                  # Single binary (CLI, Mission Control, Visual Review UI, fix, migrate, 17-tool MCP, runner)
-│       └── tests/                      # phase1..phase6, hardening, visual_review & versioned regression suites
+│   └── playright-cli/                  # Single binary (CLI, Mission Control, Visual Review UI, fix, migrate, 26-tool MCP, runner)
+│       └── tests/                      # Consolidated acceptance, browser, lifecycle, runner & offline integration suites
 ├── swift/
 │   └── playright-webkit/               # Swift 6 macOS WKWebView helper (JSON over UDS + POSIX SHM frames)
 ├── packages/
@@ -705,12 +706,12 @@ The phase specs are the original design plans, kept as history: where they diffe
 | :--- | :--- | :--- |
 | **Core Architecture** | Framing protocol (`'M'`/`'J'`), session resolution precedence, Hot/Frozen/Cold state machine, `config.toml` | [ARCHITECTURE.md](ARCHITECTURE.md) |
 | **Phase 1 — Daemon & CLI** | `flock` auto-spawn, FD 3/4 CDP pipe, HMR smart settle, SoM WebP capsules, `playright do`, Auth Vault, `playright mcp` | [phase-1-core-daemon-and-agent-cli.md](docs/specs/phase-1-core-daemon-and-agent-cli.md) |
-| **Phase 2 — `@crewkit/playright`** | Drop-in TS SDK (`1.56s` / 20 tests), `MutationObserver` waits, Rust YIQ `toMatchScreenshot`, Failure Capsules, `export-test`, `record` | [phase-2-e2e-test-runner-and-recorder.md](docs/specs/phase-2-e2e-test-runner-and-recorder.md) |
-| **Phase 3 — Native WebKit** | `BrowserEngine` trait, `336 KB` Swift 6 helper, `12 ms` `takeSnapshot` + POSIX SHM capture, `isTrusted` `NSEvent`, `--engine both`, `diff-engines` | [phase-3-webkit-native-dual-engine.md](docs/specs/phase-3-webkit-native-dual-engine.md) |
+| **Phase 2 — `@crewkit/playright`** | Drop-in TS SDK (`0.72s` / 20 tests), `MutationObserver` waits, Rust YIQ `toMatchScreenshot`, Failure Capsules, `export-test`, `record` | [phase-2-e2e-test-runner-and-recorder.md](docs/specs/phase-2-e2e-test-runner-and-recorder.md) |
+| **Phase 3 — Native WebKit** | `BrowserEngine` trait, `456 KB` Swift 6 helper, `12 ms` `takeSnapshot` + POSIX SHM capture, `isTrusted` `NSEvent`, `--engine both`, `diff-engines` | [phase-3-webkit-native-dual-engine.md](docs/specs/phase-3-webkit-native-dual-engine.md) |
 | **Hardening Pass** | `umask 077` / `0600` locks, Shadow DOM & scoped `and`/`or`, `O_EXCL` SHM wraparound, UDS lease reaping, crash recovery | [hardening_acceptance.rs](crates/playright-cli/tests/hardening_acceptance.rs) |
-| **Phase 4 — DX, Watch & Install** | `--headed` Chromium/WebKit, `playright watch` Mission Control, `auth login` takeover, `init`/`migrate`, `dist/` + `.d.ts`, CI/Release | [phase4_acceptance.rs](crates/playright-cli/tests/phase4_acceptance.rs) |
-| **Phase 5 — Zero-Friction & Enterprise Parity** | `install`, `doctor`, `mcp install`, `Formula/playright.rb`, nested `frameLocator`, interactive `dialog`, `popup`/multi-page, `storageState`, `dragTo` on Chromium & WebKit | [phase5_acceptance.rs](crates/playright-cli/tests/phase5_acceptance.rs) |
-| **Phase 6 — Native NPM, Codemod & Hardening** | `@crewkit/playright` soft-resolve wrapper, `@crewkit/playright-*` binaries, `playright codemod`, pure Node `node_modules` runner, daemon handshake & `upgrade` | [phase6_acceptance.rs](crates/playright-cli/tests/phase6_acceptance.rs) |
+| **Phase 4 — DX, Watch & Install** | `--headed` Chromium/WebKit, `playright watch` Mission Control, `auth login` takeover, `init`/`migrate`, `dist/` + `.d.ts`, CI/Release | [phase4_acceptance.rs](crates/playright-cli/tests/browser_chromium/phase4_acceptance.rs) |
+| **Phase 5 — Zero-Friction & Enterprise Parity** | `install`, `doctor`, `mcp install`, `Formula/playright.rb`, nested `frameLocator`, interactive `dialog`, `popup`/multi-page, `storageState`, `dragTo` on Chromium & WebKit | [phase5_acceptance.rs](crates/playright-cli/tests/browser_chromium/phase5_acceptance.rs) |
+| **Phase 6 — Native NPM, Codemod & Hardening** | `@crewkit/playright` soft-resolve wrapper, `@crewkit/playright-*` binaries, `playright codemod`, pure Node `node_modules` runner, daemon handshake & `upgrade` | [phase6_acceptance.rs](crates/playright-cli/tests/browser_chromium/phase6_acceptance.rs) |
 | **v0.3.3 — Agent UX Field Hardening** | Raw frame twins, ref diagnostics, `wait <ms>`, secret redaction, Claude skill sync | [v0.3.3-agent-ux-field-hardening.md](docs/specs/v0.3.3-agent-ux-field-hardening.md) |
 | **v0.3.4 — Playwright Parity** | Parity defects found by migrating Playwright's TodoMVC suite (24 / 24), `toMatchAriaSnapshot` | [v0.3.4-playwright-parity.md](docs/specs/v0.3.4-playwright-parity.md) |
 | **v0.3.5 — Realistic Suite Parity** | `page.route` / `unrouteAll`, `page.clock`, `grantPermissions`, new matchers, measured against a realistic Playwright suite | [v0.3.5-playwright-parity-realistic-suite.md](docs/specs/v0.3.5-playwright-parity-realistic-suite.md) |
