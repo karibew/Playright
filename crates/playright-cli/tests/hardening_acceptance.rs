@@ -872,6 +872,9 @@ async fn h4_shadow_dom_scoped_combinators_and_autowait() {
                 flight_trace_path: None,
                 attempt: None,
                 dump_flight_record: None,
+                title: None,
+                failure_message: None,
+                failure_stack: None,
             },
         )
         .await;
@@ -1344,6 +1347,9 @@ async fn h7_leased_test_sessions_are_unguessable_and_isolated() {
             flight_trace_path: None,
             attempt: None,
             dump_flight_record: None,
+            title: None,
+            failure_message: None,
+            failure_stack: None,
         },
     )
     .await;

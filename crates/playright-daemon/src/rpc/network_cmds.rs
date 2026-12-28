@@ -709,10 +709,12 @@ pub(super) async fn dispatch(
                     None
                 }
             };
+            let browser_version = state.browser_version_for(engine).await;
             Ok(ResponsePayload::LeaseCreated {
                 session_id: child_sid,
                 viewport: Some(vp),
                 video_path,
+                browser_version,
             })
         }
         .await;
@@ -759,10 +761,12 @@ pub(super) async fn dispatch(
                                         None
                                     }
                                 };
+                                let browser_version = state.browser_version_for(engine).await;
                                 Ok(ResponsePayload::LeaseCreated {
                                     session_id: sid,
                                     viewport: Some(vp),
                                     video_path,
+                                    browser_version,
                                 })
                             }
                             Err(e) => Err(e),

@@ -153,8 +153,11 @@ struct TestArgs {
     config: Option<String>,
     #[arg(long)]
     workers: Option<usize>,
-    #[arg(long)]
+    #[arg(short = 'g', long)]
     grep: Option<String>,
+    /// Alias for --engine (Playwright compatibility: chromium, webkit, ios-safari)
+    #[arg(long = "browser", value_enum)]
+    browser: Option<EngineArg>,
     #[arg(long)]
     project: Option<String>,
     #[arg(long)]
@@ -1555,6 +1558,7 @@ async fn real_main(cli: Cli, paths: RuntimePaths, effective_headed: bool) -> any
             config,
             workers,
             grep,
+            browser,
             project,
             reporter,
             update_snapshots,
@@ -1602,7 +1606,7 @@ async fn real_main(cli: Cli, paths: RuntimePaths, effective_headed: bool) -> any
         if let Some(ref raw_base) = base {
             impact::validate_git_base_ref(raw_base)?;
         }
-        let engine_override = match cli.engine {
+        let engine_override = match browser.or(cli.engine) {
             Some(EngineArg::Chromium) => Some(EngineKind::Chromium),
             Some(EngineArg::Webkit) => Some(EngineKind::WebKit),
             Some(EngineArg::IosSafari) => Some(EngineKind::IosSafari),

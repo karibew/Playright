@@ -1309,6 +1309,38 @@ export interface WebSocketRoute {
   connectToServer(): WebSocketRoute;
 }
 
+export interface RequestTiming {
+  startTime: number;
+  domainLookupStart: number;
+  domainLookupEnd: number;
+  connectStart: number;
+  secureConnectionStart: number;
+  connectEnd: number;
+  requestStart: number;
+  responseStart: number;
+  responseEnd: number;
+}
+
+export interface RequestSizes {
+  requestBodySize: number;
+  requestHeadersSize: number;
+  responseBodySize: number;
+  responseHeadersSize: number;
+}
+
+export interface ResponseSecurityDetails {
+  issuer?: string;
+  protocol?: string;
+  subjectName?: string;
+  validFrom?: number;
+  validTo?: number;
+}
+
+export interface ResponseServerAddr {
+  ipAddress: string;
+  port: number;
+}
+
 export interface Request {
   url(): string;
   method(): string;
@@ -1319,10 +1351,18 @@ export interface Request {
   headerValue(name: string): Promise<string | null>;
   headerValues(name: string): Promise<string[]>;
   postData(): string | null;
+  postDataBuffer(): BinaryBuffer | null;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   postDataJSON(): any;
   resourceType(): string;
   isNavigationRequest(): boolean;
+  frame(): Frame;
+  redirectedFrom(): Request | null;
+  redirectedTo(): Request | null;
+  sizes(): Promise<RequestSizes>;
+  timing(): RequestTiming;
+  serviceWorker(): Worker | null;
+  existingResponse(): Response | null;
   response(): Promise<Response | null>;
   failure(): { errorText: string } | null;
 }
@@ -1338,6 +1378,12 @@ export interface Response {
   headerValue(name: string): Promise<string | null>;
   headerValues(name: string): Promise<string[]>;
   request(): Request;
+  frame(): Frame;
+  finished(): Promise<null | Error>;
+  securityDetails(): Promise<ResponseSecurityDetails | null>;
+  serverAddr(): Promise<ResponseServerAddr | null>;
+  fromServiceWorker(): boolean;
+  httpVersion(): Promise<string>;
   /** Raw response body. Rejects if the browser no longer holds it (e.g. after a navigation). */
   body(): Promise<Uint8Array>;
   text(): Promise<string>;
@@ -1689,6 +1735,24 @@ export interface Page {
     optionsOrPredicate?: WaitForEventOptions<Frame>
   ): Promise<Frame>;
   waitForEvent(event: string, options?: TimeoutOption): Promise<unknown>;
+  listenerCount(event: string): number;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  prependListener(event: string, listener: (...args: any[]) => unknown): this;
+  /** Returns recent console messages logged on this page. */
+  consoleMessages(): Promise<ConsoleMessage[]>;
+  /** Returns recent uncaught page errors thrown on this page. */
+  pageErrors(): Promise<Error[]>;
+  /** Returns recent network requests issued by this page. */
+  requests(): Promise<Request[]>;
+  /** Triggers garbage collection in the page's JavaScript engine (Chromium only; no-op on WebKit). */
+  requestGC(): Promise<void>;
+  /** Coverage API (unsupported on PlayRight; methods reject with a clear error). */
+  readonly coverage: {
+    startJSCoverage(options?: Record<string, unknown>): Promise<void>;
+    stopJSCoverage(): Promise<unknown[]>;
+    startCSSCoverage(options?: Record<string, unknown>): Promise<void>;
+    stopCSSCoverage(): Promise<unknown[]>;
+  };
   /** Brings page to front (activates tab). Chromium only. */
   bringToFront(): Promise<void>;
   /** Returns the opener for popup pages and `null` for others (or if the opener has been closed). */
@@ -1826,6 +1890,10 @@ export interface BrowserContext {
   removeListener(event: 'requestfailed', listener: (request: Request) => void | Promise<void>): this;
   removeListener(event: string, listener: (...args: unknown[]) => void): this;
   removeAllListeners(event?: string): this;
+  listenerCount(event: string): number;
+  backgroundPages(): Page[];
+  setStorageState(storageState: string | StorageState): Promise<void>;
+  browser(): Browser | null;
   waitForEvent(event: 'page', optionsOrPredicate?: WaitForEventOptions<Page>): Promise<Page>;
   waitForEvent(
     event: 'serviceworker',
@@ -2009,17 +2077,33 @@ export interface WorkerInfo {
   config: PlayRightConfig;
 }
 
+export interface TestInfoError {
+  message?: string;
+  stack?: string;
+  value?: string;
+}
+
 export interface TestInfo {
+  /** Stable unique identifier for this test (Playwright-compatible). */
+  testId: string;
   /** Elapsed milliseconds, available in afterEach and fixture teardown. */
   duration: number;
   skip(condition?: boolean, description?: string): void;
+  fail(condition?: boolean, description?: string): void;
+  fixme(condition?: boolean, description?: string): void;
+  slow(condition?: boolean, description?: string): void;
+  setTimeout(timeout: number): void;
   title: string;
   titlePath: string[];
   file: string;
   line: number;
+  column: number;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  fn: (...args: any[]) => any;
   retry: number;
   projectName: string;
   project: { name: string; use: PlayRightUseOptions };
+  config: PlayRightConfig;
   /** Active matrix cell metadata when running under `--matrix`. */
   matrixCell?: MatrixCellInfo;
   /** Unique index of the worker process running the test. */
@@ -2029,12 +2113,16 @@ export interface TestInfo {
   /** Which repetition of the test this is under `--repeat-each` / `repeatEach` (from 0). */
   repeatEachIndex: number;
   outputDir: string;
+  snapshotDir: string;
+  snapshotSuffix: string;
   snapshotPath(...segments: string[]): string;
   /** Milliseconds the current test may run (set by config, `test.setTimeout` or `test.slow`). */
   timeout: number;
-  /** Outcome so far; set before `afterEach` hooks and fixture teardowns run. */
+  /** Outcome so far; `'passed'` while running unless an error occurs. */
   status?: 'passed' | 'failed' | 'timedOut' | 'skipped' | 'interrupted';
   expectedStatus: 'passed' | 'failed' | 'timedOut' | 'skipped' | 'interrupted';
+  error?: TestInfoError;
+  errors: TestInfoError[];
   annotations: Array<{ type: string; description?: string }>;
   tags: string[];
   attachments: Array<{ name: string; contentType: string; path?: string; body?: BinaryBuffer }>;
@@ -2075,6 +2163,19 @@ export interface Browser {
   browserType(): { name(): EngineName };
   version(): string;
   isConnected(): boolean;
+  close(): Promise<void>;
+  on(event: 'disconnected', listener: (browser: Browser) => void | Promise<void>): this;
+  on(event: string, listener: (...args: unknown[]) => void): this;
+  once(event: 'disconnected', listener: (browser: Browser) => void | Promise<void>): this;
+  once(event: string, listener: (...args: unknown[]) => void): this;
+  off(event: 'disconnected', listener: (browser: Browser) => void | Promise<void>): this;
+  off(event: string, listener: (...args: unknown[]) => void): this;
+  addListener(event: 'disconnected', listener: (browser: Browser) => void | Promise<void>): this;
+  addListener(event: string, listener: (...args: unknown[]) => void): this;
+  removeListener(event: 'disconnected', listener: (browser: Browser) => void | Promise<void>): this;
+  removeListener(event: string, listener: (...args: unknown[]) => void): this;
+  removeAllListeners(event?: string): this;
+  listenerCount(event: string): number;
   /**
    * Creates a browser-level Chrome DevTools Protocol session (`sessionId: undefined`).
    * Chromium only; rejects with `UnsupportedByEngine` on WebKit.
@@ -2621,6 +2722,20 @@ export type MergedTestFixtures<T extends readonly TestType<any>[]> =
   T extends readonly [] ? BuiltinFixtures : MergeTestFixturesInner<T>;
 /* eslint-enable @typescript-eslint/no-explicit-any */
 
+export declare class TimeoutError extends Error {
+  constructor(message?: string);
+}
+export declare const errors: { readonly TimeoutError: typeof TimeoutError };
+export declare interface BrowserType {
+  name(): 'chromium' | 'webkit' | 'firefox';
+  launch(options?: Record<string, unknown>): Promise<never>;
+  connect(wsEndpoint: string, options?: Record<string, unknown>): Promise<never>;
+  connectOverCDP(endpointURL: string, options?: Record<string, unknown>): Promise<never>;
+  executablePath(): string;
+}
+export declare const chromium: BrowserType;
+export declare const webkit: BrowserType;
+export declare const firefox: BrowserType;
 export declare const expect: ExpectFn;
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export declare function mergeExpects<T extends readonly ExpectFn<any>[]>(...expects: T): ExpectFn<MergeExpectMatchers<T>>;

@@ -53,7 +53,7 @@ function runInlineTest(local, id, files, { reporter = 'list', ...options } = {})
   if (!existsSync(json) && !configFailure)
     throw Error('Missing JSON report: ' + text.slice(-1200));
   const report = existsSync(json) ? JSON.parse(readFileSync(json, 'utf8')) : {};
-  const run = local ? localReport(report.tests ?? [], text, files) : upstreamReport(report.suites ?? [], text);
+  const run = local ? localReport(report, text, files) : upstreamReport(report.suites ?? [], text);
   return {
     ...run, exitCode: child.status,
     outputLines: run.output.split('\n').filter(line => line.startsWith('%%')).map(line => line.slice(2).trim()),

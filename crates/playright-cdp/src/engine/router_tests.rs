@@ -24,6 +24,11 @@ fn track(st: &mut PageTelemetryState, id: &str, frame: &str, loader: &str) {
             frame_id: frame.into(),
             loader_id: loader.into(),
             rewritten_url: None,
+            active_hop_id: id.to_string(),
+            redirect_count: 0,
+            redirected_from_hop_id: None,
+            frame_url: None,
+            wall_time: None,
         },
     );
 }

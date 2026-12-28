@@ -7,6 +7,7 @@ import {
   getPageUrlIpcCount,
   isTestAbortedError,
   pageUrlListenerCount,
+  isPlayRightRpcError,
   PlayRightRpcError,
   refreshPageUrls,
 } from './ipc.ts';
@@ -81,13 +82,8 @@ function recordErrorMeta(err: unknown, locatorDesc?: string): never {
     if (locatorDesc) {
       ctx.lastFailedLocator = locatorDesc;
     }
-    if (
-      err instanceof PlayRightRpcError ||
-      (typeof err === 'object' &&
-        err !== null &&
-        (err as { name?: string }).name === 'PlayRightRpcError')
-    ) {
-      const rpc = err as PlayRightRpcError;
+    if (isPlayRightRpcError(err)) {
+      const rpc = err;
       if (rpc.expected !== undefined) ctx.lastExpected = rpc.expected;
       if (rpc.actual !== undefined) ctx.lastActual = rpc.actual;
       if (rpc.nearMatches) ctx.lastNearMatches = rpc.nearMatches;

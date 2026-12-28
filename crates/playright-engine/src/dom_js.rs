@@ -644,7 +644,7 @@ fn extract_interactive_fn_js() -> &'static str {
         format!(
             r#"function(FULL_PAGE, MAX_BADGES, ASSIGN_JS_NODE_IDS) {{
   const VW = window.innerWidth || 1280;
-  const VH = window.innerHeight || 800;
+  const VH = window.innerHeight || 720;
   const __prIsSecret = {SECRET_FIELD_FN_JS};
 
   const INTERACTIVE_TAGS = new Set(['BUTTON', 'INPUT', 'SELECT', 'TEXTAREA', 'SUMMARY']);

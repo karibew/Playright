@@ -181,6 +181,13 @@ export class SimpleEventEmitter {
     list.push(listener);
   }
 
+  prependEventListener(event: string, listener: EventListenerFn, once = false): void {
+    const store = once ? this.oneShot : this.persistent;
+    let list = store.get(event);
+    if (!list) store.set(event, (list = []));
+    list.unshift(listener);
+  }
+
   removeEventListener(event: string, listener: EventListenerFn): void {
     for (const store of [this.persistent, this.oneShot]) {
       const list = store.get(event);

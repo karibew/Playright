@@ -1715,11 +1715,25 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
           handleDesc.value = handle; handleDesc.enumerable = false; handleDesc.configurable = false; handleDesc.writable = false;
           defProp(window, BRIDGE_KEY, handleDesc);
 
-          const fmtArgs = (args) => Array.from(args).map(a => {
-            if (typeof a === 'string') return a;
-            if (a instanceof ErrorC) return a.stack || a.message;
-            try { return jsonStringify(a); } catch (_) { return Str(a); }
-          }).join(' ');
+          const fmtVal = (v, depth) => {
+            if (v === null) return 'null';
+            if (v === undefined) return 'undefined';
+            const t = typeof v;
+            if (t === 'string') return depth > 0 ? ("'" + v + "'") : v;
+            if (t !== 'object') return Str(v);
+            if (v instanceof ErrorC) return v.stack || v.message;
+            if (depth > 2) return Array.isArray(v) ? '[Array]' : '[Object]';
+            try {
+              if (Array.isArray(v)) {
+                return '[' + v.slice(0, 20).map(x => fmtVal(x, depth + 1)).join(', ') + (v.length > 20 ? ', …' : '') + ']';
+              }
+              const keys = Object.keys(v);
+              return '{' + keys.slice(0, 20).map(k => k + ': ' + fmtVal(v[k], depth + 1)).join(', ') + (keys.length > 20 ? ', …' : '') + '}';
+            } catch (_) {
+              try { return jsonStringify(v); } catch (_2) { return Str(v); }
+            }
+          };
+          const fmtArgs = (args) => Array.from(args).map(a => fmtVal(a, 0)).join(' ');
 
           const serializeConsoleArg = (a) => {
             if (a === undefined) {
@@ -2454,6 +2468,12 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
                         "url": url,
                         "status": http.statusCode,
                         "body_preview": NSNull()
+                    ]
+                ])
+                server?.emitEvent(event: "telemetry", pageId: pageId, payload: [
+                    "kind": [
+                        "type": "console_error",
+                        "message": "Failed to load resource: the server responded with a status of \(http.statusCode)"
                     ]
                 ])
             }
@@ -4629,7 +4649,7 @@ final class WebKitServer {
             let ctxId = "wk-ctx-\(idNum)"
             let pageId = "wk-page-\(idNum)"
             let w = (params["width"] as? NSNumber)?.intValue ?? 1280
-            let h = (params["height"] as? NSNumber)?.intValue ?? 800
+            let h = (params["height"] as? NSNumber)?.intValue ?? 720
             let dpr = (params["device_scale_factor"] as? NSNumber)?.doubleValue ?? 1.0
             let hdrs = params["extra_headers"] as? [String: String] ?? [:]
             let ignoreHttps = (params["ignore_https_errors"] as? Bool) ?? false

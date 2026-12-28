@@ -99,6 +99,14 @@ export async function refreshPageUrls(): Promise<void> {
   await Promise.all([...listeners.values()].map((w) => w.refresh().catch(() => undefined)));
 }
 
+/** Playwright-compatible `TimeoutError` class (`import { errors } from '@playwright/test'`). */
+export class TimeoutError extends Error {
+  constructor(message?: string) {
+    super(message);
+    this.name = 'TimeoutError';
+  }
+}
+
 export class PlayRightRpcError extends Error {
   code: string;
   expected?: string;
@@ -121,6 +129,67 @@ export class PlayRightRpcError extends Error {
     this.snapshotPath = err.snapshot_path;
     this.nearMatches = err.near_matches;
   }
+}
+
+export class PlayRightTimeoutError extends TimeoutError {
+  code: string;
+  expected?: string;
+  actual?: string;
+  snapshotPath?: string;
+  nearMatches?: Array<{
+    ref_id: number;
+    role: string;
+    name: string;
+    test_id?: string;
+    placeholder?: string;
+  }>;
+
+  constructor(err: RpcErrorPayload) {
+    super(err.message);
+    this.name = 'TimeoutError';
+    this.code = err.code;
+    this.expected = err.expected;
+    this.actual = err.actual;
+    this.snapshotPath = err.snapshot_path;
+    this.nearMatches = err.near_matches;
+  }
+}
+
+export function isPlayRightRpcError(err: unknown): err is PlayRightRpcError | PlayRightTimeoutError {
+  return (
+    err instanceof PlayRightRpcError ||
+    err instanceof PlayRightTimeoutError ||
+    (typeof err === 'object' &&
+      err !== null &&
+      typeof (err as { code?: unknown }).code === 'string' &&
+      ((err as { name?: string }).name === 'PlayRightRpcError' ||
+        (err as { name?: string }).name === 'TimeoutError'))
+  );
+}
+
+function isRpcTimeoutPayload(err: RpcErrorPayload): boolean {
+  if (err.code === 'ASSERTION_FAILED' || err.code === 'STRICT_MODE_VIOLATION') {
+    return false;
+  }
+  if (
+    err.code === 'NAVIGATION_TIMEOUT' ||
+    err.code === 'SETTLE_TIMEOUT' ||
+    err.code === 'ACTION_TIMEOUT' ||
+    err.code === 'TIMEOUT' ||
+    err.code === 'ELEMENT_NOT_FOUND' ||
+    err.code === 'ELEMENT_NOT_VISIBLE' ||
+    err.code === 'ELEMENT_DISABLED' ||
+    err.code === 'ELEMENT_OBSCURED' ||
+    err.code === 'ELEMENT_NOT_STABLE'
+  ) {
+    return true;
+  }
+  const msg = err.message ?? '';
+  return (
+    /\btimeout\s+\d+\s*ms\s+exceeded\b/i.test(msg) ||
+    /\btimed out\b/i.test(msg) ||
+    /\bwithin\s+\d+\s*ms\b/i.test(msg)
+  );
 }
 
 interface PendingCall {
@@ -935,7 +1004,9 @@ export class DaemonSocketClient {
     });
 
     if (resp.status === 'error' && resp.error) {
-      const err = new PlayRightRpcError(resp.error);
+      const err = isRpcTimeoutPayload(resp.error)
+        ? new PlayRightTimeoutError(resp.error)
+        : new PlayRightRpcError(resp.error);
       const rawStack = activeApiCall ? activeApiCall.stack : (callSite?.stack ?? '');
       const frames = rawStack ? rawStack.split('\n').slice(1).join('\n') : '';
       if (frames) err.stack = `${err.name}: ${err.message}\n${frames}`;

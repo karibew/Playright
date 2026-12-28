@@ -158,7 +158,13 @@ impl ChromiumContext {
             Arc::clone(&self.shutting_down),
         );
 
-        for domain in ["Page.enable", "Runtime.enable", "Network.enable", "DOM.enable"] {
+        for domain in [
+            "Page.enable",
+            "Runtime.enable",
+            "Network.enable",
+            "DOM.enable",
+            "Log.enable",
+        ] {
             if let Err(err) = self.conn.call(Some(&cdp_session_id), domain, None).await {
                 self.page_dispatchers.write().await.remove(&cdp_session_id);
                 self.context_sessions.lock().await.remove(&cdp_session_id);

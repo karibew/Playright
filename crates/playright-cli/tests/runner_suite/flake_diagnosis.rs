@@ -44,8 +44,8 @@ fn test_flake_diagnosis_in_json_agent_list_and_html_reporters() {
     let env = new_env("all");
     write_sample_suite(&env);
 
-    // 1. JSON reporter includes structured `diagnosis` on failed and flaky tests, omits on clean passes.
-    let out = env.run(&["test", "--reporter=json"]);
+    // 1. PlayRight JSON reporter includes structured `diagnosis` on failed and flaky tests, omits on clean passes.
+    let out = env.run(&["test", "--reporter=playright-json"]);
     assert_eq!(out.status.code(), Some(1), "{}", RunnerEnv::text(&out));
     let stdout = String::from_utf8_lossy(&out.stdout);
     let start = stdout.find("{\n  \"stats\"").expect("JSON report on stdout");

@@ -900,8 +900,8 @@ fn build_run_args(opts: &UiModeOpts, req: &RunRequestBody) -> Vec<String> {
         });
     }
     args.push("test".to_string());
-    // Stream live per-test completions on stderr via `list` while emitting full JSON on stdout!
-    args.push("--reporter=list,json".to_string());
+    // Stream live per-test completions on stderr via `list` while emitting PlayRight's flat JSON on stdout!
+    args.push("--reporter=list,playright-json".to_string());
     if let Some(ref cfg) = opts.config {
         args.push("--config".to_string());
         args.push(cfg.clone());
@@ -1676,7 +1676,7 @@ mod tests {
             ..RunRequestBody::default()
         };
         let run = build_run_args(&opts, &req);
-        assert!(run.contains(&"--reporter=list,json".to_string()));
+        assert!(run.contains(&"--reporter=list,playright-json".to_string()));
         assert!(run.contains(&"--headed".to_string()));
         assert!(run.contains(&"--update-snapshots".to_string()));
         assert!(run.contains(&"--project=chromium".to_string()));

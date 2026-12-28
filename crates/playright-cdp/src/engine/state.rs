@@ -222,6 +222,16 @@ pub(super) struct TrackedRequest {
     /// original one in `responseReceived`; Playwright reports this one. A redirect, which
     /// replaces the entry, drops it: the next hop has its own URL.
     pub(super) rewritten_url: Option<String>,
+    /// Stable hop identifier emitted to SDK telemetry (differs from CDP `requestId` on redirect hops).
+    pub(super) active_hop_id: String,
+    /// Number of redirects observed for this CDP `requestId` so far.
+    pub(super) redirect_count: u32,
+    /// Previous hop ID in a redirect chain, if this request was created by a 3xx redirect.
+    pub(super) redirected_from_hop_id: Option<String>,
+    /// URL of the frame that initiated this request, when known.
+    pub(super) frame_url: Option<String>,
+    /// Unix wall-clock timestamp (seconds) from `Network.requestWillBeSent.wallTime`.
+    pub(super) wall_time: Option<f64>,
 }
 
 pub(super) const MAX_HEADERS: usize = 100;

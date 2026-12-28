@@ -886,6 +886,26 @@ fn score_assertion_race(
     clean_err: &str,
     err_lower: &str,
 ) -> Option<Candidate> {
+    // Never misclassify syntax, module-load, runtime type/reference, or unsupported-API errors
+    // as assertion races (their code frame often contains `expect(`).
+    if contains_any(
+        err_lower,
+        &[
+            "syntaxerror",
+            "typeerror",
+            "referenceerror",
+            "err_unsupported_typescript_syntax",
+            "failed to load",
+            "cannot find module",
+            "cannot find package",
+            "unsupportedbyengine",
+            "is not a function",
+            "is not defined",
+        ],
+    ) {
+        return None;
+    }
+
     let mut score: f32 = 0.0;
     let mut evidence: Vec<String> = Vec::new();
 
@@ -895,6 +915,15 @@ fn score_assertion_race(
             dp.actual
         ));
         score = score.max(0.84);
+    }
+
+    // A plain deterministic mismatch on attempt 0 (without retry or visual diff) is usually a
+    // real value/assertion failure, not a race condition: stay quiet rather than misdiagnosing.
+    let has_race_signal = event.retry > 0
+        || event.diff_paths.is_some()
+        || event.status == "flaky";
+    if !has_race_signal {
+        return None;
     }
 
     match (&event.expected, &event.actual) {
@@ -1331,6 +1360,7 @@ mod tests {
     #[test]
     fn diagnoses_assertion_race_and_visual_diff() {
         let mut ev = base_event("failed");
+        ev.retry = 1;
         ev.error_message = Some("\x1b[31mexpect(received).toBe(expected)\x1b[39m".to_string());
         ev.expected = Some("\"Loaded\"".to_string());
         ev.actual = Some("\"Loading...\"".to_string());
@@ -1349,6 +1379,26 @@ mod tests {
         let d_vis = diagnose(&visual).expect("expected visual diagnosis");
         assert_eq!(d_vis.category, FlakeCategory::AssertionRace);
         assert!(d_vis.evidence.iter().any(|e| e.contains("Visual screenshot diff")));
+    }
+
+    #[test]
+    fn deterministic_mismatch_and_syntax_error_are_not_assertion_race() {
+        let mut det = base_event("failed");
+        det.retry = 0;
+        det.error_message = Some("expect(received).toBe(expected)".to_string());
+        det.expected = Some("\"string\"".to_string());
+        det.actual = Some("\"undefined\"".to_string());
+        let d1 = diagnose(&det).expect("fallback diagnosis");
+        assert_eq!(d1.category, FlakeCategory::Unknown);
+
+        let mut syn = base_event("failed");
+        syn.retry = 1;
+        syn.error_message = Some(
+            "SyntaxError [ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX]: TypeScript parameter property\ntest('x', () => expect(1).toBe(1));"
+                .to_string(),
+        );
+        let d2 = diagnose(&syn).expect("fallback diagnosis");
+        assert_eq!(d2.category, FlakeCategory::Unknown);
     }
 
     #[test]

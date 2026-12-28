@@ -1,6 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { abortableDelay, isTestAbortedError, type DaemonSocketClient } from './ipc.ts';
+import { abortableDelay, isTestAbortedError, TimeoutError, type DaemonSocketClient } from './ipc.ts';
 import { selectorToSteps } from './locator.ts';
 import { serializeEvaluateArg } from './serializeArg.ts';
 import { guessMimeType, normalizeFnSource } from './utils.ts';
@@ -819,7 +819,7 @@ export class ElementHandleImpl<T = any> extends RemoteJSHandleImpl<T> implements
         }
       }
       if (Date.now() >= deadline) {
-        throw new Error(`elementHandle.${method}: Timeout ${timeout}ms exceeded`);
+        throw new TimeoutError(`elementHandle.${method}: Timeout ${timeout}ms exceeded`);
       }
       await abortableDelay(Number.isFinite(deadline) ? Math.min(25, Math.max(1, deadline - Date.now())) : 25);
     }

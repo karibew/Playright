@@ -1034,13 +1034,11 @@ fn load_heal_report(report_path: &Path) -> anyhow::Result<HealReport> {
             return Ok(report);
         }
     }
-    // Also accept a `playright test --json` report containing `{ "tests": [...] }`.
-    #[derive(Deserialize)]
-    struct JsonTestReport {
-        tests: Vec<TestResultEvent>,
-    }
-    if let Ok(json_report) = serde_json::from_str::<JsonTestReport>(&raw) {
-        return Ok(build_heal_report(&json_report.tests));
+    // Also accept a `playright test --json` (`{ "tests": [...] }`) or Playwright JSON (`{ "suites": [...] }`) report.
+    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+        if let Some(tests) = crate::test_runner::parse_test_result_events_from_value(&val) {
+            return Ok(build_heal_report(&tests));
+        }
     }
     bail!(
         "could not parse {} as a PlayRight heal report or JSON test report",

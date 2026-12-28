@@ -38,6 +38,7 @@ import {
   toCdpFetchPattern,
   viewportOf,
   type InterceptPayload,
+  type ManagedRequest,
   type RouteEntry,
 } from './networkTypes.ts';
 import {
@@ -86,6 +87,7 @@ import {
   isTestAbortedError,
   onPageUrl,
   raceTestAbort,
+  TimeoutError,
 } from './ipc.ts';
 import { instrumentApi } from './apiCall.ts';
 import { serializeEvaluateArg } from './serializeArg.ts';
@@ -233,6 +235,11 @@ export class PageImpl implements Page {
   private bindingLoopActive = false;
   private knownWorkers: Map<string, WorkerImpl> = new Map();
   private readonly workerFeed: PollingFeed;
+  /** Per-request identity registry (`request_id -> ManagedRequest`), bounded to 4,000 entries. */
+  private readonly requestsById = new Map<string, ManagedRequest>();
+  private readonly recordedConsoleMessages: ConsoleMessage[] = [];
+  private readonly recordedPageErrors: Error[] = [];
+  private readonly recordedRequests: Request[] = [];
   private readonly openerPage: PageImpl | null = null;
   private popupClient: DaemonSocketClient | null = null;
   private popupLoopActive = false;
@@ -1127,9 +1134,14 @@ export class PageImpl implements Page {
             location: () => ({ ...location }),
             page: () => this,
           };
+          if (this.recordedConsoleMessages.length >= 500) this.recordedConsoleMessages.shift();
+          this.recordedConsoleMessages.push(message);
           this.emit('console', message);
         } else if (ev.kind.type === 'uncaught_error') {
-          this.emit('pageerror', pageErrorFrom(text));
+          const err = pageErrorFrom(text);
+          if (this.recordedPageErrors.length >= 500) this.recordedPageErrors.shift();
+          this.recordedPageErrors.push(err);
+          this.emit('pageerror', err);
         }
       }
     }
@@ -1192,20 +1204,9 @@ export class PageImpl implements Page {
         this.emit('response', resObj);
         this.emit('requestfinished', reqObj);
       } else if (k.type === 'request_failed') {
-        const method = String(k.method ?? 'GET');
-        const reqHeaders = headerRecord(k.request_headers);
         const errorText = String(k.error_text ?? 'failed');
-        const resourceType =
-          typeof k.resource_type === 'string' && k.resource_type ? k.resource_type : 'fetch';
-        const reqObj = makeRequest({
-          url: () => reqUrl,
-          method: () => method,
-          headers: () => reqHeaders,
-          postData: () => (typeof k.post_data === 'string' ? k.post_data : null),
-          resourceType: () => resourceType,
-          response: async () => null,
-          failure: () => ({ errorText }),
-        });
+        const reqObj = this.getOrCreateNetworkRequest(reqUrl, k);
+        reqObj._setFailure({ errorText });
         this.emit('requestfailed', reqObj);
       }
     }
@@ -1751,7 +1752,7 @@ ${rawExpr}
       await abortableDelay(hasTimeout ? Math.min(intervalMs, left) : intervalMs);
     }
 
-    throw new Error(`page.waitForFunction: Timeout ${timeoutLabel}ms exceeded.`);
+    throw new TimeoutError(`page.waitForFunction: Timeout ${timeoutLabel}ms exceeded.`);
   }
 
   async addInitScript<Arg = unknown>(
@@ -2462,31 +2463,113 @@ ${rawExpr}
     });
   }
 
-  /** Request emitted at request-start; `.response()` waits for its matching response or failure. */
-  private makeStartedRequest(
+  private resolveFrameForNetwork(frameId?: string | null, frameUrl?: string | null): Frame {
+    if (frameId || frameUrl) {
+      const all = this.frames();
+      if (frameId) {
+        const byId = all.find((f) => (f as { frameId?: string }).frameId === frameId);
+        if (byId) return byId;
+      }
+      if (frameUrl) {
+        const byUrl = all.find((f) => f.url() === frameUrl);
+        if (byUrl) return byUrl;
+      }
+    }
+    return this.mainFrame();
+  }
+
+  private rememberManagedRequest(requestId: string | undefined, req: ManagedRequest): ManagedRequest {
+    if (requestId) {
+      if (!this.requestsById.has(requestId)) {
+        if (this.requestsById.size >= 4000) {
+          const oldest = this.requestsById.keys().next().value;
+          if (oldest !== undefined) this.requestsById.delete(oldest);
+        }
+        this.requestsById.set(requestId, req);
+      }
+    }
+    if (!this.recordedRequests.includes(req)) {
+      if (this.recordedRequests.length >= 1000) this.recordedRequests.shift();
+      this.recordedRequests.push(req);
+    }
+    return req;
+  }
+
+  private getOrCreateNetworkRequest(
     reqUrl: string,
-    startedSeq: number,
-    kind: Record<string, unknown>
-  ): Request {
+    kind: Record<string, unknown>,
+    startedSeq?: number
+  ): ManagedRequest {
+    const requestId =
+      typeof kind.request_id === 'string' && kind.request_id ? kind.request_id : undefined;
+    const redirectedFromId =
+      typeof kind.redirected_from_request_id === 'string' && kind.redirected_from_request_id
+        ? kind.redirected_from_request_id
+        : undefined;
+    const frameId = typeof kind.frame_id === 'string' ? kind.frame_id : undefined;
+    const frameUrl = typeof kind.frame_url === 'string' ? kind.frame_url : undefined;
+    const existing = requestId ? this.requestsById.get(requestId) : undefined;
+    if (existing) {
+      existing._updateFromEvent(kind);
+      if (redirectedFromId && !existing.redirectedFrom()) {
+        const prev = this.requestsById.get(redirectedFromId) ?? null;
+        if (prev) {
+          existing._setRedirectedFrom(prev);
+          prev._setRedirectedTo(existing);
+        }
+      }
+      if (startedSeq !== undefined) {
+        let responsePromise: Promise<Response | null> | null = null;
+        existing._setResponseResolver(() => {
+          responsePromise ??= this.waitForRequestOutcome(
+            startedSeq,
+            reqUrl,
+            existing.method(),
+            requestId
+          );
+          return responsePromise;
+        });
+      }
+      return existing;
+    }
+
     const method = String(kind.method ?? 'GET');
     const reqHeaders = headerRecord(kind.request_headers);
-    const requestId = typeof kind.request_id === 'string' ? kind.request_id : undefined;
     const resourceType =
-      typeof kind.resource_type === 'string' && kind.resource_type ? kind.resource_type : 'fetch';
+      typeof kind.resource_type === 'string' && kind.resource_type
+        ? kind.resource_type.toLowerCase()
+        : 'fetch';
+    const prev = redirectedFromId ? (this.requestsById.get(redirectedFromId) ?? null) : null;
     let responsePromise: Promise<Response | null> | null = null;
-    const resolveResponse = (): Promise<Response | null> => {
-      responsePromise ??= this.waitForRequestOutcome(startedSeq, reqUrl, method, requestId);
-      return responsePromise;
-    };
-    return makeRequest({
+    const req = makeRequest({
       url: () => reqUrl,
       method: () => method,
       headers: () => reqHeaders,
       postData: () => (typeof kind.post_data === 'string' ? kind.post_data : null),
       resourceType: () => resourceType,
-      response: resolveResponse,
+      resolveFrame: () => this.resolveFrameForNetwork(frameId, frameUrl),
+      redirectedFrom: prev,
+      response:
+        startedSeq !== undefined
+          ? () => {
+              responsePromise ??= this.waitForRequestOutcome(startedSeq, reqUrl, method, requestId);
+              return responsePromise;
+            }
+          : undefined,
       failure: () => null,
     });
+    req._updateFromEvent(kind);
+    if (prev) prev._setRedirectedTo(req);
+    return this.rememberManagedRequest(requestId, req);
+  }
+
+  /** Request emitted at request-start; `.response()` waits for its matching response or failure. */
+  private makeStartedRequest(
+    reqUrl: string,
+    startedSeq: number,
+    kind: Record<string, unknown>
+  ): ManagedRequest {
+    return this.getOrCreateNetworkRequest(reqUrl, kind, startedSeq);
   }
 
   private async waitForRequestOutcome(
@@ -2539,16 +2622,37 @@ ${rawExpr}
 
   /** Response whose body is fetched from the browser on demand. */
   private makeNetworkResponse(reqUrl: string, status: number, kind: Record<string, unknown>): Response {
-    return buildNetworkResponse(this.client, this.sessionId, reqUrl, status, kind);
+    const req = this.getOrCreateNetworkRequest(reqUrl, kind);
+    const frameId = typeof kind.frame_id === 'string' ? kind.frame_id : undefined;
+    const frameUrl = typeof kind.frame_url === 'string' ? kind.frame_url : undefined;
+    return buildNetworkResponse(
+      this.client,
+      this.sessionId,
+      reqUrl,
+      status,
+      kind,
+      req,
+      () => this.resolveFrameForNetwork(frameId, frameUrl)
+    );
   }
 
   /** Response describing the main document after a navigation, or `null` for non-HTTP documents. */
   private makeDocumentResponse(reported: number | undefined): Response | null {
+    // Prefer the tracked document request in `requestsById` so `goto().request()` preserves
+    // `===` identity with `route.request()`, `page.on('request')`, and CDP timing metadata.
+    let existingReq: ManagedRequest | undefined;
+    for (const req of this.requestsById.values()) {
+      if (req.url() === this.currentUrl && req.resourceType().toLowerCase() === 'document') {
+        existingReq = req;
+      }
+    }
     return buildDocumentResponse(
       this.currentUrl,
       reported,
       () => this.content(),
-      () => this.evaluate(() => document.documentElement.innerText)
+      () => this.evaluate(() => document.documentElement.innerText),
+      () => this.mainFrame(),
+      existingReq
     );
   }
 
@@ -2563,9 +2667,9 @@ ${rawExpr}
       const resp = await this.client.send(this.sessionId, 'get_network', {
         errors_only: false,
         clear: false,
-        limit: 200,
+        limit: 1000,
         since_seq: startSeq,
-        include_started: false,
+        include_started: true,
       });
       const list =
         (resp.data?.payload as Array<{ seq?: number; kind: Record<string, unknown> }>) ?? [];
@@ -2574,9 +2678,13 @@ ${rawExpr}
         const seq = typeof ev.seq === 'number' ? ev.seq : 0;
         if (seq <= startSeq || this.claimedResponseSeqs.has(seq)) continue;
         const k = ev.kind;
-        if (k.type !== 'http_request' && k.type !== 'http_failure') continue;
         const reqUrl = String(k.url ?? '');
         if (!reqUrl) continue;
+        if (k.type === 'request_started') {
+          this.getOrCreateNetworkRequest(reqUrl, k, seq);
+          continue;
+        }
+        if (k.type !== 'http_request' && k.type !== 'http_failure') continue;
         const status = Number(k.status);
         const resObj = this.makeNetworkResponse(reqUrl, status, k);
         const matched =
@@ -2593,7 +2701,7 @@ ${rawExpr}
       }
       await this.waitForTimeout(30);
     }
-    throw new Error(`waitForResponse timed out after ${timeout}ms`);
+    throw new TimeoutError(`waitForResponse timed out after ${timeout}ms`);
   }
 
   async waitForRequest(
@@ -2607,7 +2715,7 @@ ${rawExpr}
       const resp = await this.client.send(this.sessionId, 'get_network', {
         errors_only: false,
         clear: false,
-        limit: 200,
+        limit: 1000,
         since_seq: startSeq,
         include_started: true,
       });
@@ -2636,7 +2744,7 @@ ${rawExpr}
       }
       await this.waitForTimeout(30);
     }
-    throw new Error(`waitForRequest timed out after ${timeout}ms`);
+    throw new TimeoutError(`waitForRequest timed out after ${timeout}ms`);
   }
 
   async flushNetworkNow(): Promise<void> {
@@ -2823,6 +2931,15 @@ ${rawExpr}
             sessionId: this.sessionId,
             browserContext: this.browserContext,
             handlerChain: (url) => this.handlerChain(url),
+            resolveFrame: (fid, furl) => this.resolveFrameForNetwork(fid, furl),
+            resolveRequest: (p, fallback) => {
+              const rid = typeof p.request_id === 'string' && p.request_id ? p.request_id : undefined;
+              if (rid) {
+                const existing = this.requestsById.get(rid);
+                if (existing) return existing;
+              }
+              return this.rememberManagedRequest(rid, fallback());
+            },
           },
           payload
         );
@@ -3323,6 +3440,91 @@ ${rawExpr}
     }
   }
 
+  listenerCount(event: string): number {
+    return this.emitter.listenerCount(event);
+  }
+
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  prependListener(event: string, listener: (...args: any[]) => unknown): this {
+    this.emitter.prependEventListener(event, listener, false);
+    if (event === 'console' || event === 'pageerror') this.ensureConsoleFeed(false);
+    else if (
+      event === 'request' ||
+      event === 'response' ||
+      event === 'requestfinished' ||
+      event === 'requestfailed'
+    ) {
+      this.ensureNetworkFeed(false);
+    } else if (event === 'download') this.downloadFeed.ensure();
+    else if (event === 'worker') this.ensureWorkerFeed();
+    else if (event === 'frameattached' || event === 'framenavigated' || event === 'framedetached') {
+      this.ensureFrameFeed();
+    } else if (event === 'dialog') void this.ensureDialogLoop();
+    else if (event === 'filechooser') void this.ensureFileChooserLoop();
+    else if (event === 'popup') this.ensurePopupLoop();
+    return this;
+  }
+
+  async consoleMessages(): Promise<ConsoleMessage[]> {
+    if (!this.closed) {
+      await this.deliverConsole(this.client).catch(() => undefined);
+    }
+    return [...this.recordedConsoleMessages];
+  }
+
+  async pageErrors(): Promise<Error[]> {
+    if (!this.closed) {
+      await this.deliverConsole(this.client).catch(() => undefined);
+    }
+    return [...this.recordedPageErrors];
+  }
+
+  async requests(): Promise<Request[]> {
+    if (!this.closed) {
+      await this.deliverNetwork(this.client).catch(() => undefined);
+    }
+    return [...this.recordedRequests];
+  }
+
+  async requestGC(): Promise<void> {
+    if (this.closed) return;
+    if (this.browserContext.engineName === 'chromium') {
+      try {
+        const cdp = await this.browserContext.newCDPSession(this);
+        try {
+          await cdp.send('HeapProfiler.collectGarbage');
+        } finally {
+          await cdp.detach().catch(() => undefined);
+        }
+      } catch {
+        // Best-effort GC trigger.
+      }
+    }
+  }
+
+  readonly coverage = {
+    startJSCoverage: async (): Promise<void> => {
+      throw new Error(
+        'UnsupportedByEngine: page.coverage.startJSCoverage() is not implemented in PlayRight yet'
+      );
+    },
+    stopJSCoverage: async (): Promise<unknown[]> => {
+      throw new Error(
+        'UnsupportedByEngine: page.coverage.stopJSCoverage() is not implemented in PlayRight yet'
+      );
+    },
+    startCSSCoverage: async (): Promise<void> => {
+      throw new Error(
+        'UnsupportedByEngine: page.coverage.startCSSCoverage() is not implemented in PlayRight yet'
+      );
+    },
+    stopCSSCoverage: async (): Promise<unknown[]> => {
+      throw new Error(
+        'UnsupportedByEngine: page.coverage.stopCSSCoverage() is not implemented in PlayRight yet'
+      );
+    },
+  };
+
   waitForEvent(event: 'popup', options?: TimeoutOption): Promise<Page>;
   waitForEvent(event: 'download', options?: TimeoutOption): Promise<Download>;
   waitForEvent(event: 'dialog', options?: TimeoutOption): Promise<Dialog>;
@@ -3381,7 +3583,7 @@ ${rawExpr}
             timeout === 0
               ? null
               : setTimeout(() => {
-                  fail(new Error(`waitForEvent('filechooser') timed out after ${timeout}ms`));
+                  fail(new TimeoutError(`waitForEvent('filechooser') timed out after ${timeout}ms`));
                 }, timeout);
           const waiter = async (fc: FileChooser) => {
             if (settled) return;
@@ -3412,7 +3614,7 @@ ${rawExpr}
                 if (settled) return;
                 settled = true;
                 this.dialogWaiters = this.dialogWaiters.filter((w) => w !== waiter);
-                reject(new Error(`waitForEvent('dialog') timed out after ${timeout}ms`));
+                reject(new TimeoutError(`waitForEvent('dialog') timed out after ${timeout}ms`));
               }, timeout);
         const waiter = (dialog: Dialog) => {
           if (settled) return;
@@ -3435,7 +3637,7 @@ ${rawExpr}
                 if (settled) return;
                 settled = true;
                 this.popupWaiters = this.popupWaiters.filter((w) => w !== waiter);
-                reject(new Error(`waitForEvent('popup') timed out after ${timeout}ms`));
+                reject(new TimeoutError(`waitForEvent('popup') timed out after ${timeout}ms`));
               }, timeout);
         const waiter = (popupPage: Page) => {
           if (settled) return;
@@ -3480,7 +3682,7 @@ ${rawExpr}
         timeout === 0
           ? null
           : setTimeout(() => {
-              fail(new Error(`waitForEvent('${event}') timed out after ${timeout}ms`));
+              fail(new TimeoutError(`waitForEvent('${event}') timed out after ${timeout}ms`));
             }, timeout);
       this.on(event, handler);
     }));

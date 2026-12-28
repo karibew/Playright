@@ -287,6 +287,7 @@ pub struct ElementBoundingBox {
 }
 
 #[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
 pub enum EngineRawEvent {
     Telemetry(TelemetryEventKind),
     FrameNavigated { url: String },
@@ -523,6 +524,9 @@ impl EngineError {
 pub trait BrowserEngine: Send + Sync {
     fn kind(&self) -> EngineKind;
     fn capabilities(&self) -> EngineCapabilities;
+    fn browser_version(&self) -> Option<String> {
+        None
+    }
     async fn health_check(&self) -> Result<EngineHealth, EngineError>;
     async fn claim_context(&self, opts: ContextOptions) -> Result<Box<dyn EngineContext>, EngineError>;
     async fn shutdown(&self) -> Result<(), EngineError>;

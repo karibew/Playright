@@ -146,8 +146,118 @@ pub(crate) fn is_failing_status(s: &str) -> bool {
     )
 }
 
+fn collect_playwright_suite_records(
+    suite: &Value,
+    parent_titles: &[String],
+    out: &mut Vec<RawTestRecord>,
+) {
+    let suite_title = suite
+        .get("title")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let suite_file = suite
+        .get("file")
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    let mut next_titles = parent_titles.to_vec();
+    if !suite_title.is_empty() && suite_title != suite_file {
+        next_titles.push(suite_title.to_string());
+    }
+
+    if let Some(specs) = suite.get("specs").and_then(Value::as_array) {
+        for spec in specs {
+            let spec_title = spec
+                .get("title")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_string();
+            let spec_file = spec
+                .get("file")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(suite_file)
+                .to_string();
+            let mut full_title_path = next_titles.clone();
+            if !spec_title.is_empty() {
+                full_title_path.push(spec_title.clone());
+            }
+            if let Some(tests) = spec.get("tests").and_then(Value::as_array) {
+                for t in tests {
+                    let project_name = t
+                        .get("projectName")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default()
+                        .to_string();
+                    let results = t.get("results").and_then(Value::as_array);
+                    let last_res = results.and_then(|arr| arr.last());
+                    let status = last_res
+                        .and_then(|r| r.get("status"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("skipped")
+                        .to_string();
+                    let retry = last_res
+                        .and_then(|r| r.get("retry"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0) as usize;
+                    let duration_ms = last_res
+                        .and_then(|r| r.get("duration"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0);
+                    let error_message = last_res.and_then(|r| {
+                        r.get("error")
+                            .and_then(|e| e.get("message"))
+                            .and_then(Value::as_str)
+                            .or_else(|| {
+                                r.get("errors")
+                                    .and_then(Value::as_array)
+                                    .and_then(|errs| errs.first())
+                                    .and_then(|e| e.get("message"))
+                                    .and_then(Value::as_str)
+                            })
+                            .map(ToString::to_string)
+                    });
+                    let attachments = last_res
+                        .and_then(|r| r.get("attachments"))
+                        .and_then(Value::as_array)
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|a| serde_json::from_value::<RawAttachment>(a.clone()).ok())
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    out.push(RawTestRecord {
+                        file: spec_file.clone(),
+                        title: spec_title.clone(),
+                        title_path: full_title_path.clone(),
+                        project_name,
+                        engine: String::new(),
+                        status,
+                        retry,
+                        duration_ms,
+                        error_message,
+                        attachments,
+                    });
+                }
+            }
+        }
+    }
+
+    if let Some(child_suites) = suite.get("suites").and_then(Value::as_array) {
+        for child in child_suites {
+            collect_playwright_suite_records(child, &next_titles, out);
+        }
+    }
+}
+
 pub(crate) fn parse_results_json(raw_bytes: &[u8]) -> Result<Vec<RawTestRecord>> {
     let val: Value = serde_json::from_slice(raw_bytes).context("invalid JSON in results file")?;
+    if let Some(suites) = val.get("suites").and_then(Value::as_array) {
+        let mut out = Vec::new();
+        for suite in suites {
+            collect_playwright_suite_records(suite, &[], &mut out);
+        }
+        return Ok(out);
+    }
     if let Some(arr) = val.get("tests").and_then(Value::as_array) {
         let mut out = Vec::with_capacity(arr.len());
         for item in arr {
@@ -162,5 +272,5 @@ pub(crate) fn parse_results_json(raw_bytes: &[u8]) -> Result<Vec<RawTestRecord>>
             serde_json::from_value(val).context("invalid test array in results file")?;
         return Ok(records);
     }
-    anyhow::bail!("results file must contain a `tests` array or be a JSON array of test records");
+    anyhow::bail!("results file must contain a `suites` or `tests` array, or be a JSON array of test records");
 }

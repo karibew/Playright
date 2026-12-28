@@ -348,7 +348,7 @@ async fn phase1_acceptance_concurrent_cold_boot_and_core_workflows() {
     let frame_bytes = std::fs::read(frame_path).expect("missing .webp screenshot on disk");
     let decoded = image::load_from_memory_with_format(&frame_bytes, ImageFormat::WebP)
         .expect("frame must decode cleanly as WebP");
-    assert_eq!((decoded.width(), decoded.height()), (1280, 800));
+    assert_eq!((decoded.width(), decoded.height()), (1280, 720));
 
     let delta_str = serde_json::to_string(&batch_resp["telemetry_delta"]).unwrap();
     assert!(

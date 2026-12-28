@@ -184,6 +184,272 @@ pub(super) fn extract_cdp_console_location(params: &Value) -> Option<ConsoleLoca
     })
 }
 
+const MAX_CONSOLE_TEXT_CHARS: usize = 16_384;
+const MAX_FRAME_URL_CHARS: usize = 4_096;
+const MAX_PREVIEW_DEPTH: usize = 4;
+const MAX_PREVIEW_BYTES: usize = 16_384;
+
+fn cap_chars(s: &str, max_chars: usize) -> String {
+    s.chars().take(max_chars).collect()
+}
+
+fn format_cdp_preview_prop_value(prop: &Value, depth: usize) -> String {
+    let ptype = prop["type"].as_str().unwrap_or("");
+    let subtype = prop["subtype"].as_str().unwrap_or("");
+    if subtype == "null" {
+        return "null".to_string();
+    }
+    if depth < MAX_PREVIEW_DEPTH {
+        if let Some(sub) = prop.get("valuePreview").filter(|v| v.is_object()) {
+            return format_cdp_object_preview(sub, depth + 1);
+        }
+    }
+    let val = prop["value"].as_str().unwrap_or("");
+    match ptype {
+        "string" => format!("'{}'", cap_chars(val, 512)),
+        "undefined" => "undefined".to_string(),
+        "object" if val.is_empty() => {
+            if subtype == "array" {
+                "Array".to_string()
+            } else {
+                "Object".to_string()
+            }
+        }
+        _ if !val.is_empty() => cap_chars(val, 512),
+        _ => ptype.to_string(),
+    }
+}
+
+fn format_cdp_object_preview(preview: &Value, depth: usize) -> String {
+    let subtype = preview["subtype"].as_str().unwrap_or("");
+    let desc = preview["description"].as_str().unwrap_or("Object");
+    let overflow = preview["overflow"].as_bool().unwrap_or(false);
+    if matches!(subtype, "regexp" | "date" | "error") {
+        return cap_chars(desc, 1024);
+    }
+    if subtype == "null" {
+        return "null".to_string();
+    }
+    if depth >= MAX_PREVIEW_DEPTH {
+        return if subtype == "array" {
+            "[Array]".to_string()
+        } else {
+            format!("[{}]", cap_chars(desc, 64))
+        };
+    }
+    let formatted = if subtype == "array" {
+        let mut items: Vec<String> = preview["properties"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .take(100)
+            .map(|p| format_cdp_preview_prop_value(p, depth + 1))
+            .collect();
+        if overflow {
+            items.push("…".to_string());
+        }
+        format!("[{}]", items.join(", "))
+    } else if let Some(entries) = preview["entries"].as_array() {
+        let mut parts: Vec<String> = entries
+            .iter()
+            .take(100)
+            .map(|e| {
+                let v = format_cdp_object_preview(&e["value"], depth + 1);
+                if let Some(k) = e.get("key").filter(|k| k.is_object()) {
+                    format!("{} => {v}", format_cdp_object_preview(k, depth + 1))
+                } else {
+                    v
+                }
+            })
+            .collect();
+        if overflow {
+            parts.push("…".to_string());
+        }
+        format!("{desc} {{{}}}", parts.join(", "))
+    } else if let Some(props) = preview["properties"].as_array() {
+        let mut parts: Vec<String> = props
+            .iter()
+            .take(100)
+            .map(|p| {
+                let name = cap_chars(p["name"].as_str().unwrap_or(""), 128);
+                let val = format_cdp_preview_prop_value(p, depth + 1);
+                format!("{name}: {val}")
+            })
+            .collect();
+        if overflow {
+            parts.push("…".to_string());
+        }
+        if desc == "Object" || desc.is_empty() {
+            format!("{{{}}}", parts.join(", "))
+        } else {
+            format!("{desc} {{{}}}", parts.join(", "))
+        }
+    } else {
+        desc.to_string()
+    };
+    if formatted.len() > MAX_PREVIEW_BYTES {
+        let mut end = MAX_PREVIEW_BYTES;
+        while !formatted.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}…", &formatted[..end])
+    } else {
+        formatted
+    }
+}
+
+pub(super) fn format_cdp_console_arg(a: &Value) -> String {
+    if a["type"].as_str() == Some("string") {
+        if let Some(s) = a["value"].as_str() {
+            return cap_chars(s, MAX_CONSOLE_TEXT_CHARS);
+        }
+    }
+    if let Some(preview) = a.get("preview").filter(|p| p.is_object()) {
+        return format_cdp_object_preview(preview, 0);
+    }
+    if let Some(s) = a["value"].as_str() {
+        return cap_chars(s, MAX_CONSOLE_TEXT_CHARS);
+    }
+    if let Some(d) = a["description"].as_str() {
+        return cap_chars(d, MAX_CONSOLE_TEXT_CHARS);
+    }
+    if let Some(u) = a["unserializableValue"].as_str() {
+        return cap_chars(u, MAX_CONSOLE_TEXT_CHARS);
+    }
+    if a.get("value").is_some_and(|v| !v.is_null()) {
+        return cap_chars(&a["value"].to_string(), MAX_CONSOLE_TEXT_CHARS);
+    }
+    if a["subtype"].as_str() == Some("null") {
+        return "null".to_string();
+    }
+    a["type"].as_str().unwrap_or("undefined").to_string()
+}
+
+fn normalize_http_version(proto: &str) -> String {
+    let lower = proto.trim().to_ascii_lowercase();
+    match lower.as_str() {
+        "h2" | "http/2" | "http/2.0" => "HTTP/2.0".to_string(),
+        "h3" | "http/3" | "http/3.0" => "HTTP/3.0".to_string(),
+        "http/1.1" => "HTTP/1.1".to_string(),
+        "http/1.0" => "HTTP/1.0".to_string(),
+        "" => "HTTP/1.1".to_string(),
+        _ => proto.trim().to_ascii_uppercase(),
+    }
+}
+
+fn parse_cdp_timing(resp: &Value, wall_time_secs: Option<f64>) -> Option<playright_protocol::NetworkTiming> {
+    let t = resp.get("timing")?.as_object()?;
+    let f = |k: &str| t.get(k).and_then(Value::as_f64).unwrap_or(-1.0);
+    let start_time = wall_time_secs
+        .filter(|w| w.is_finite() && *w > 0.0)
+        .map(|w| w * 1000.0)
+        .unwrap_or(-1.0);
+    Some(playright_protocol::NetworkTiming {
+        start_time,
+        domain_lookup_start: f("dnsStart"),
+        domain_lookup_end: f("dnsEnd"),
+        connect_start: f("connectStart"),
+        secure_connection_start: f("sslStart"),
+        connect_end: f("connectEnd"),
+        request_start: f("sendStart"),
+        response_start: f("receiveHeadersEnd"),
+        response_end: -1.0,
+    })
+}
+
+fn estimate_headers_bytes(headers: &BTreeMap<String, String>) -> u64 {
+    headers
+        .iter()
+        .map(|(k, v)| (k.len() + v.len() + 4) as u64)
+        .sum()
+}
+
+fn parse_cdp_sizes(
+    req_headers: &BTreeMap<String, String>,
+    resp_headers: &BTreeMap<String, String>,
+    post_data: Option<&str>,
+    resp: &Value,
+) -> playright_protocol::NetworkSizes {
+    let resp_headers_size = resp["headersText"]
+        .as_str()
+        .map(|s| s.len() as u64)
+        .unwrap_or_else(|| estimate_headers_bytes(resp_headers));
+    let req_headers_size = resp["requestHeadersText"]
+        .as_str()
+        .map(|s| s.len() as u64)
+        .unwrap_or_else(|| estimate_headers_bytes(req_headers));
+    let encoded_data_length = resp["encodedDataLength"].as_u64().unwrap_or(0);
+    let resp_body_size = resp_headers
+        .get("content-length")
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(encoded_data_length);
+    playright_protocol::NetworkSizes {
+        request_body_size: post_data.map(|s| s.len() as u64).unwrap_or(0),
+        request_headers_size: req_headers_size,
+        response_body_size: resp_body_size,
+        response_headers_size: resp_headers_size,
+    }
+}
+
+fn parse_cdp_security_details(resp: &Value) -> Option<playright_protocol::NetworkSecurityDetails> {
+    let s = resp.get("securityDetails")?.as_object()?;
+    Some(playright_protocol::NetworkSecurityDetails {
+        issuer: s.get("issuer").and_then(Value::as_str).map(ToString::to_string),
+        protocol: s.get("protocol").and_then(Value::as_str).map(ToString::to_string),
+        subject_name: s
+            .get("subjectName")
+            .and_then(Value::as_str)
+            .map(ToString::to_string),
+        valid_from: s.get("validFrom").and_then(Value::as_f64),
+        valid_to: s.get("validTo").and_then(Value::as_f64),
+    })
+}
+
+fn build_cdp_response_detail(
+    request_headers: BTreeMap<String, String>,
+    post_data: Option<String>,
+    frame_id: Option<String>,
+    frame_url: Option<String>,
+    redirected_from_request_id: Option<String>,
+    wall_time_secs: Option<f64>,
+    resp: &Value,
+) -> NetworkDetail {
+    let response_headers = cap_headers(&resp["headers"]);
+    let status_text = resp["statusText"].as_str().map(ToString::to_string);
+    let sizes = parse_cdp_sizes(&request_headers, &response_headers, post_data.as_deref(), resp);
+    let timing = parse_cdp_timing(resp, wall_time_secs);
+    let from_service_worker = resp["fromServiceWorker"].as_bool();
+    let http_version = resp["protocol"].as_str().map(normalize_http_version);
+    let remote_ip = resp["remoteIPAddress"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
+    let remote_port = resp["remotePort"]
+        .as_u64()
+        .and_then(|p| u16::try_from(p).ok())
+        .filter(|p| *p > 0);
+    let security_details = parse_cdp_security_details(resp);
+    NetworkDetail {
+        request_headers,
+        response_headers,
+        status_text,
+        post_data,
+        frame_origin: None,
+        extra: Some(Box::new(playright_protocol::NetworkDetailExtra {
+            frame_id,
+            frame_url,
+            redirected_from_request_id,
+            timing,
+            sizes: Some(sizes),
+            from_service_worker,
+            http_version,
+            remote_ip,
+            remote_port,
+            security_details,
+        })),
+    }
+}
+
 pub(super) async fn cdp_browser_event_router(
     mut rx: mpsc::UnboundedReceiver<CdpEvent>,
     dispatchers: TelemetryMap,
@@ -287,11 +553,12 @@ pub(super) async fn initialize_oopif_session(
     snap: OopifInitSnapshot,
 ) {
     let short = Duration::from_millis(1500);
-    let (_, _, _, _, _, _, auto_attach_res) = tokio::join!(
+    let (_, _, _, _, _, _, _, auto_attach_res) = tokio::join!(
         conn_f.call_with_timeout(Some(&fsid), "Page.enable", None, short),
         conn_f.call_with_timeout(Some(&fsid), "Runtime.enable", None, short),
         conn_f.call_with_timeout(Some(&fsid), "Network.enable", None, short),
         conn_f.call_with_timeout(Some(&fsid), "DOM.enable", None, short),
+        conn_f.call_with_timeout(Some(&fsid), "Log.enable", None, short),
         crate::isolated_world::register_target_bootstraps(&conn_f, &fsid),
         conn_f.call_with_timeout(
             Some(&fsid),
@@ -652,28 +919,102 @@ pub(super) async fn cdp_session_event_router(
                 let has_post_data = post_data.is_some() || ev.params["request"]["hasPostData"].as_bool().unwrap_or(false);
                 let frame_id = ev.params["frameId"].as_str().unwrap_or_default().to_string();
                 let loader_id = ev.params["loaderId"].as_str().unwrap_or_default().to_string();
+                let wall_time = ev.params["wallTime"].as_f64();
+                let is_redirect = !ev.params["redirectResponse"].is_null();
                 if !req_id.is_empty() {
                     let mut guard = state_arc.lock().await;
+                    let frame_url = if !frame_id.is_empty() {
+                        guard
+                            .frame_tree
+                            .get(&frame_id)
+                            .map(|f| cap_chars(&f.url, MAX_FRAME_URL_CHARS))
+                            .filter(|u| !u.is_empty())
+                    } else {
+                        None
+                    }
+                    .or_else(|| {
+                        ev.params["documentURL"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .map(|s| cap_chars(s, MAX_FRAME_URL_CHARS))
+                    });
                     if let Some(extra) = guard.early_request_headers.remove(&req_id) {
                         request_headers.extend(extra);
                     }
-                    let rewritten_url =
-                        guard.take_early_rewrite(&req_id, !ev.params["redirectResponse"].is_null());
+                    let rewritten_url = guard.take_early_rewrite(&req_id, is_redirect);
                     let emit_url = rewritten_url.as_ref().unwrap_or(&url).clone();
+
+                    // A redirect reuses the CDP `requestId`. Emit the 3xx response for the
+                    // previous hop and mint a distinct hop ID linked via `redirected_from_request_id`.
+                    let (active_hop_id, redirect_count, redirected_from_request_id) =
+                        if is_redirect {
+                            if let Some(prev) = guard.in_flight.get(&req_id) {
+                                let prev_hop = prev.active_hop_id.clone();
+                                let prev_method = prev.method.clone();
+                                let prev_url = prev
+                                    .rewritten_url
+                                    .clone()
+                                    .unwrap_or_else(|| prev.url.clone());
+                                let prev_headers = prev.request_headers.clone();
+                                let prev_post = prev.post_data.clone();
+                                let prev_fid = (!prev.frame_id.is_empty()).then(|| prev.frame_id.clone());
+                                let prev_furl = prev.frame_url.clone();
+                                let prev_redir_from = prev.redirected_from_hop_id.clone();
+                                let prev_wall_time = prev.wall_time;
+                                let next_count = prev.redirect_count + 1;
+                                let redir_resp = &ev.params["redirectResponse"];
+                                let redir_status =
+                                    redir_resp["status"].as_u64().unwrap_or(302) as u16;
+                                let redir_detail = build_cdp_response_detail(
+                                    prev_headers,
+                                    prev_post,
+                                    prev_fid,
+                                    prev_furl,
+                                    prev_redir_from,
+                                    prev_wall_time,
+                                    redir_resp,
+                                );
+                                let _ = guard.events_tx.send(EngineRawEvent::Telemetry(
+                                    TelemetryEventKind::HttpRequest {
+                                        method: prev_method,
+                                        url: prev_url,
+                                        status: redir_status,
+                                        request_id: Some(prev_hop.clone()),
+                                        detail: redir_detail,
+                                    },
+                                ));
+                                (
+                                    format!("{req_id}#r{next_count}"),
+                                    next_count,
+                                    Some(prev_hop),
+                                )
+                            } else {
+                                (req_id.clone(), 1, None)
+                            }
+                        } else {
+                            (req_id.clone(), 0, None)
+                        };
+
+                    let fid_opt = (!frame_id.is_empty()).then(|| frame_id.clone());
                     let _ = guard.events_tx.send(EngineRawEvent::Telemetry(
                         TelemetryEventKind::RequestStarted {
                             method: method.clone(),
                             url: emit_url,
-                            request_id: Some(req_id.clone()),
+                            request_id: Some(active_hop_id.clone()),
                             resource_type: Some(resource_type.to_ascii_lowercase()),
                             detail: NetworkDetail {
                                 request_headers: request_headers.clone(),
                                 post_data: post_data.clone(),
+                                extra: Some(Box::new(playright_protocol::NetworkDetailExtra {
+                                    frame_id: fid_opt,
+                                    frame_url: frame_url.clone(),
+                                    redirected_from_request_id: redirected_from_request_id.clone(),
+                                    ..playright_protocol::NetworkDetailExtra::default()
+                                })),
                                 ..NetworkDetail::default()
                             },
                         },
                     ));
-                    // A redirect re-uses the request id: the new hop replaces the old one.
                     guard.in_flight.insert(
                         req_id,
                         TrackedRequest {
@@ -687,6 +1028,11 @@ pub(super) async fn cdp_session_event_router(
                             frame_id,
                             loader_id,
                             rewritten_url,
+                            active_hop_id,
+                            redirect_count,
+                            redirected_from_hop_id: redirected_from_request_id,
+                            frame_url,
+                            wall_time,
                         },
                     );
                 }
@@ -707,28 +1053,65 @@ pub(super) async fn cdp_session_event_router(
             }
             "Network.responseReceived" => {
                 let req_id = ev.params["requestId"].as_str().unwrap_or_default().to_string();
-                let status = ev.params["response"]["status"].as_u64().unwrap_or(0) as u16;
-                let response_headers = cap_headers(&ev.params["response"]["headers"]);
-                let status_text = ev.params["response"]["statusText"].as_str().map(ToString::to_string);
+                let resp = &ev.params["response"];
+                let status = resp["status"].as_u64().unwrap_or(0) as u16;
                 // A body too large to be inlined in `requestWillBeSent` is fetched on demand,
                 // off the router loop (it would otherwise stall every other event for up to the
                 // timeout): errors fetch it when they finish, the others in a task.
                 let mut guard = state_arc.lock().await;
-                let (method, request_headers, post_data, has_post_data, rewritten_url) = match guard.in_flight.get(&req_id) {
-                    Some(r) => (r.method.clone(), r.request_headers.clone(), r.post_data.clone(), r.has_post_data, r.rewritten_url.clone()),
-                    None => ("GET".to_string(), BTreeMap::new(), None, false, None),
+                let (
+                    method,
+                    request_headers,
+                    post_data,
+                    has_post_data,
+                    rewritten_url,
+                    hop_id,
+                    frame_id,
+                    frame_url,
+                    redirected_from_hop_id,
+                    wall_time,
+                ) = match guard.in_flight.get(&req_id) {
+                    Some(r) => (
+                        r.method.clone(),
+                        r.request_headers.clone(),
+                        r.post_data.clone(),
+                        r.has_post_data,
+                        r.rewritten_url.clone(),
+                        r.active_hop_id.clone(),
+                        (!r.frame_id.is_empty()).then(|| r.frame_id.clone()),
+                        r.frame_url.clone(),
+                        r.redirected_from_hop_id.clone(),
+                        r.wall_time,
+                    ),
+                    None => (
+                        "GET".to_string(),
+                        BTreeMap::new(),
+                        None,
+                        false,
+                        None,
+                        req_id.clone(),
+                        ev.params["frameId"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string),
+                        None,
+                        None,
+                        None,
+                    ),
                 };
                 let url = rewritten_url
-                    .unwrap_or_else(|| ev.params["response"]["url"].as_str().unwrap_or_default().to_string());
+                    .unwrap_or_else(|| resp["url"].as_str().unwrap_or_default().to_string());
                 // Only a request that carries a body (not a GET/OPTIONS ...) has one to fetch.
                 let needs_post_data = post_data.is_none() && has_post_data;
-                let detail = NetworkDetail {
+                let detail = build_cdp_response_detail(
                     request_headers,
-                    response_headers,
-                    status_text,
                     post_data,
-                    frame_origin: None,
-                };
+                    frame_id,
+                    frame_url,
+                    redirected_from_hop_id,
+                    wall_time,
+                    resp,
+                );
                 if status >= 400 {
                     if let Some(req) = guard.in_flight.get_mut(&req_id) {
                         req.failed_status = Some(status);
@@ -747,7 +1130,7 @@ pub(super) async fn cdp_session_event_router(
                             method,
                             url,
                             status,
-                            request_id: (!req_id.is_empty()).then_some(req_id),
+                            request_id: (!hop_id.is_empty()).then_some(hop_id),
                             detail,
                         }));
                     });
@@ -757,7 +1140,7 @@ pub(super) async fn cdp_session_event_router(
                             method,
                             url,
                             status,
-                            request_id: (!req_id.is_empty()).then_some(req_id),
+                            request_id: (!hop_id.is_empty()).then_some(hop_id),
                             detail,
                         },
                     ));
@@ -766,9 +1149,15 @@ pub(super) async fn cdp_session_event_router(
             "Network.loadingFinished" => {
                 let req_id = ev.params["requestId"].as_str().unwrap_or_default().to_string();
                 let fetch_post;
+                let hop_id;
                 let maybe_err = {
                     let mut guard = state_arc.lock().await;
                     let err_info = guard.pending_error_bodies.remove(&req_id);
+                    hop_id = guard
+                        .in_flight
+                        .get(&req_id)
+                        .map(|r| r.active_hop_id.clone())
+                        .unwrap_or_else(|| req_id.clone());
                     fetch_post = err_info.is_some()
                         && guard.in_flight.get(&req_id).is_some_and(|r| r.has_post_data);
                     guard.early_request_headers.remove(&req_id);
@@ -825,7 +1214,7 @@ pub(super) async fn cdp_session_event_router(
                                 url,
                                 status,
                                 body_preview,
-                                request_id: Some(req_id.clone()),
+                                request_id: Some(hop_id),
                                 detail,
                             },
                         ));
@@ -846,32 +1235,111 @@ pub(super) async fn cdp_session_event_router(
                 guard.attempted_auth_requests.remove(&req_id);
                 let maybe_err = guard.pending_error_bodies.remove(&req_id);
                 if let Some((method, url, status, detail)) = maybe_err {
+                    let hop_id = removed
+                        .as_ref()
+                        .map(|r| r.active_hop_id.clone())
+                        .or_else(|| (!req_id.is_empty()).then_some(req_id));
                     let _ = guard.events_tx.send(EngineRawEvent::Telemetry(
                         TelemetryEventKind::HttpFailure {
                             method,
                             url,
                             status,
                             body_preview: None,
-                            request_id: None,
+                            request_id: hop_id,
                             detail,
                         },
                     ));
                 } else if let Some(req) = removed {
                     if !ev.params["canceled"].as_bool().unwrap_or(false) {
+                        let hop_id = req.active_hop_id;
+                        let fid_opt = (!req.frame_id.is_empty()).then_some(req.frame_id);
                         let _ = guard.events_tx.send(EngineRawEvent::Telemetry(
                             TelemetryEventKind::RequestFailed {
                                 method: req.method,
                                 url: req.rewritten_url.unwrap_or(req.url),
                                 error_text,
-                                request_id: (!req_id.is_empty()).then_some(req_id),
+                                request_id: (!hop_id.is_empty()).then_some(hop_id),
                                 detail: NetworkDetail {
                                     request_headers: req.request_headers,
                                     post_data: req.post_data,
+                                    extra: Some(Box::new(playright_protocol::NetworkDetailExtra {
+                                        frame_id: fid_opt,
+                                        frame_url: req.frame_url,
+                                        ..playright_protocol::NetworkDetailExtra::default()
+                                    })),
                                     ..NetworkDetail::default()
                                 },
                             },
                         ));
                     }
+                }
+            }
+            "Log.entryAdded" => {
+                let entry = &ev.params["entry"];
+                let message = cap_chars(
+                    entry["text"].as_str().unwrap_or_default(),
+                    MAX_CONSOLE_TEXT_CHARS,
+                );
+                if !message.is_empty() {
+                    let level_raw = entry["level"].as_str().unwrap_or("info");
+                    let url = entry["url"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .chars()
+                        .take(4096)
+                        .collect::<String>();
+                    let line_number = entry["lineNumber"].as_u64().unwrap_or(0) as u32;
+                    let location = (!url.is_empty() || line_number > 0).then_some(ConsoleLocation {
+                        url,
+                        line_number,
+                        column_number: 0,
+                    });
+                    let frame_origin = {
+                        let guard = state_arc.lock().await;
+                        if !guard.main_cdp_session_id.is_empty() && sid != guard.main_cdp_session_id
+                        {
+                            guard
+                                .oopif_sessions
+                                .get(&sid)
+                                .and_then(|fid| guard.frame_tree.get(fid))
+                                .and_then(|f| extract_url_origin(&f.url))
+                        } else {
+                            None
+                        }
+                    };
+                    let kind = match level_raw {
+                        "error" => TelemetryEventKind::ConsoleError {
+                            message,
+                            frame_origin,
+                            args: Vec::new(),
+                            location,
+                        },
+                        "warning" => TelemetryEventKind::ConsoleWarn {
+                            message,
+                            frame_origin,
+                            args: Vec::new(),
+                            location,
+                        },
+                        "verbose" => TelemetryEventKind::ConsoleInfo {
+                            level: "debug".to_string(),
+                            message,
+                            frame_origin,
+                            args: Vec::new(),
+                            location,
+                        },
+                        other => TelemetryEventKind::ConsoleInfo {
+                            level: other.to_string(),
+                            message,
+                            frame_origin,
+                            args: Vec::new(),
+                            location,
+                        },
+                    };
+                    let _ = state_arc
+                        .lock()
+                        .await
+                        .events_tx
+                        .send(EngineRawEvent::Telemetry(kind));
                 }
             }
             "Runtime.consoleAPICalled" => {
@@ -880,17 +1348,7 @@ pub(super) async fn cdp_session_event_router(
                 let args_txt = raw_args
                     .map(|arr| {
                         arr.iter()
-                            .map(|a| {
-                                a["value"]
-                                    .as_str()
-                                    .map(ToString::to_string)
-                                    .unwrap_or_else(|| {
-                                        a["description"]
-                                            .as_str()
-                                            .map(ToString::to_string)
-                                            .unwrap_or_else(|| a["value"].to_string())
-                                    })
-                            })
+                            .map(format_cdp_console_arg)
                             .collect::<Vec<_>>()
                             .join(" ")
                     })
@@ -1631,6 +2089,34 @@ pub(super) async fn cdp_session_event_router(
                         } else {
                             None
                         };
+                        let network_id = ev.params["networkId"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string);
+                        let req_frame_id = ev.params["frameId"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string);
+                        let req_frame_url = req_frame_id
+                            .as_deref()
+                            .and_then(|fid| guard.frame_tree.get(fid))
+                            .map(|f| cap_chars(&f.url, MAX_FRAME_URL_CHARS))
+                            .filter(|u| !u.is_empty());
+                        let effective_req_id = network_id.as_deref().and_then(|nid| {
+                            match guard.in_flight.get(nid) {
+                                Some(r) => {
+                                    // Avoid aliasing a new redirect hop paused before its
+                                    // `requestWillBeSent` arrives to the previous hop's ID.
+                                    let tracked_url = r.rewritten_url.as_deref().unwrap_or(&r.url);
+                                    if tracked_url == url {
+                                        Some(r.active_hop_id.clone())
+                                    } else {
+                                        None
+                                    }
+                                }
+                                None => Some(nid.to_string()),
+                            }
+                        });
                         let payload = InterceptedRequestPayload {
                             intercept_id,
                             url,
@@ -1639,14 +2125,17 @@ pub(super) async fn cdp_session_event_router(
                             headers,
                             post_data,
                             frame_origin,
+                            request_id: effective_req_id,
+                            frame_id: req_frame_id,
+                            frame_url: req_frame_url,
                         };
                         guard
                             .intercept_sessions
                             .insert(payload.intercept_id.clone(), sid.clone());
-                        if let Some(network_id) = ev.params["networkId"].as_str() {
+                        if let Some(nid) = network_id {
                             guard
                                 .intercept_network_ids
-                                .insert(payload.intercept_id.clone(), network_id.to_string());
+                                .insert(payload.intercept_id.clone(), nid);
                         }
                         guard.intercept_queue.push_back(payload);
                         guard.intercept_notify.notify_one();

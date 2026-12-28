@@ -12,18 +12,14 @@ import type {
   SecurityAuditResult,
 } from './types.ts';
 import { createStandaloneRequestContext } from './apiRequest.ts';
+import { TimeoutError } from './ipc.ts';
 
 export const request: APIRequest = {
   newContext: createStandaloneRequestContext,
 };
 
 /** Playwright-compatible `TimeoutError` class (`import { errors } from '@playwright/test'`). */
-export class TimeoutError extends Error {
-  constructor(message?: string) {
-    super(message);
-    this.name = 'TimeoutError';
-  }
-}
+export { TimeoutError };
 
 export const errors = { TimeoutError };
 

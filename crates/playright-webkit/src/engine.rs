@@ -273,6 +273,30 @@ impl BrowserEngine for WebKitEngine {
         }
     }
 
+    fn browser_version(&self) -> Option<String> {
+        static WK_VER: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        let v = WK_VER.get_or_init(|| {
+            if let Ok(raw) = std::fs::read_to_string(
+                "/System/Library/Frameworks/WebKit.framework/Versions/A/Resources/version.plist",
+            ) {
+                if let Some(pos) = raw.find("<key>CFBundleShortVersionString</key>") {
+                    let rest = &raw[pos..];
+                    if let Some(s) = rest.find("<string>") {
+                        let after = &rest[s + 8..];
+                        if let Some(e) = after.find("</string>") {
+                            let candidate = after[..e].trim();
+                            if !candidate.is_empty() {
+                                return candidate.to_string();
+                            }
+                        }
+                    }
+                }
+            }
+            "18.0".to_string()
+        });
+        Some(v.clone())
+    }
+
     async fn health_check(&self) -> Result<EngineHealth, EngineError> {
         let alive = self.transport.health_check();
         let pid = Some(self.transport.pid());

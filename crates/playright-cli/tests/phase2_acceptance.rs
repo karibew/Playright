@@ -430,8 +430,8 @@ test('surfaces HTTP 422 and console error in failure capsule', async ({ page }) 
     let fail_agent = env.run_in_project(&["test", "tests/agent_failure.spec.ts", "--reporter=agent"]);
     assert!(!fail_agent.status.success());
     let agent_out = String::from_utf8_lossy(&fail_agent.stdout);
-    assert!(agent_out.contains("Expected: Total: $39.00"), "missing Expected:\n{agent_out}");
-    assert!(agent_out.contains("Received: Total: $49.00"), "missing Received:\n{agent_out}");
+    assert!(agent_out.contains(r#"Expected: "Total: $39.00""#), "missing Expected:\n{agent_out}");
+    assert!(agent_out.contains(r#"Received: "Total: $49.00""#), "missing Received:\n{agent_out}");
     assert!(agent_out.contains("failure-som.webp"), "missing SoM frame:\n{agent_out}");
     assert!(agent_out.contains("COUPON_EXPIRED"), "missing HTTP 422 body:\n{agent_out}");
     assert!(agent_out.contains("CouponError"), "missing console.error:\n{agent_out}");

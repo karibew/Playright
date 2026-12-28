@@ -20,6 +20,7 @@ import {
   beginTestAbortScope,
   DaemonSocketClient,
   endTestAbortScope,
+  isPlayRightRpcError,
   liftTestAbort,
   PlayRightRpcError,
   raceTestAbort,
@@ -29,7 +30,7 @@ import {
 } from './ipc.ts';
 import { CookieJar, type StorageStateLike } from './cookieJar.ts';
 import { BrowserCDPSessionImpl } from './cdpSession.ts';
-import { warmEngine } from './warmup.ts';
+import { getCachedBrowserVersion, setCachedBrowserVersion, warmEngine } from './warmup.ts';
 import { BrowserContextImpl } from './browserContext.ts';
 import { PageImpl, viewportOf } from './page.ts';
 import {
@@ -43,7 +44,7 @@ import {
   type RegisteredFixture,
 } from './runner.ts';
 import { getTestIdAttribute, selectors } from './selectors.ts';
-import { sanitizeForFilePath } from './utils.ts';
+import { sanitizeForFilePath, SimpleEventEmitter } from './utils.ts';
 import type {
   AddCookieInput,
   APIRequestNewContextOptions,
@@ -71,7 +72,7 @@ interface WorkerJob {
   grep?: string | null;
   grepInvert?: string | null;
   lineFilter?: number | null;
-  lineFilters?: Record<string, number> | null;
+  lineFilters?: Record<string, number | number[]> | null;
   projectName?: string | null;
   projectIndex?: number;
   projectUse?: PlayRightUseOptions | null;
@@ -470,7 +471,11 @@ async function leaseBrowserContext(
     session_id: string;
     viewport?: unknown;
     video_path?: string | null;
+    browser_version?: string | null;
   };
+  if (leased.browser_version) {
+    setCachedBrowserVersion(engine, leased.browser_version);
+  }
   const sessionId = leased.session_id;
   const page = new PageImpl(client, socketPath, sessionId, {
     baseURL: useOpts.baseURL,
@@ -555,6 +560,8 @@ function makeBrowser(args: {
   onVisitedRoutes?: (routes: string[]) => void;
 }): Browser {
   let tracingPath: string | null = null;
+  let connected = true;
+  const emitter = new SimpleEventEmitter();
   const browser: Browser = {
     newContext: async (o: NewContextOptions = {}) => {
       if (args.ensureWarmed) await args.ensureWarmed();
@@ -575,6 +582,7 @@ function makeBrowser(args: {
         args.configDir,
         o.recordVideo
       );
+      extra.context.setBrowser(browser);
       extra.context.deferPrimaryPage();
       extra.context.onClose(async () => {
         try {
@@ -605,8 +613,46 @@ function makeBrowser(args: {
       return [...(main ? [main] : []), ...args.extraContexts].filter((c) => !c.isClosed());
     },
     browserType: () => ({ name: () => args.engine }),
-    version: () => '',
-    isConnected: () => true,
+    version: () => getCachedBrowserVersion(args.engine),
+    isConnected: () => connected,
+    close: async () => {
+      if (!connected) return;
+      connected = false;
+      const toClose = [...args.extraContexts];
+      for (const c of toClose) {
+        if (!c.isClosed()) {
+          await c.close().catch(() => undefined);
+        }
+      }
+      emitter.emitEvent('disconnected', [browser]);
+    },
+    on(event: string, listener: (...a: unknown[]) => unknown) {
+      emitter.addEventListener(event, listener, false);
+      return browser;
+    },
+    once(event: string, listener: (...a: unknown[]) => unknown) {
+      emitter.addEventListener(event, listener, true);
+      return browser;
+    },
+    off(event: string, listener: (...a: unknown[]) => unknown) {
+      emitter.removeEventListener(event, listener);
+      return browser;
+    },
+    addListener(event: string, listener: (...a: unknown[]) => unknown) {
+      emitter.addEventListener(event, listener, false);
+      return browser;
+    },
+    removeListener(event: string, listener: (...a: unknown[]) => unknown) {
+      emitter.removeEventListener(event, listener);
+      return browser;
+    },
+    removeAllListeners(event?: string) {
+      emitter.removeAllEventListeners(event);
+      return browser;
+    },
+    listenerCount(event: string) {
+      return emitter.listenerCount(event);
+    },
     newBrowserCDPSession: async (): Promise<CDPSession> => {
       if (args.ensureWarmed) await args.ensureWarmed();
       const session = await BrowserCDPSessionImpl.attach({
@@ -1076,6 +1122,13 @@ async function runWithFixtures(
         // A synchronous setup may call use() without returning its promise.
         await inner;
       } catch (err) {
+        if (!(err instanceof Error && err.message.startsWith('__PR_SKIP__:'))) {
+          testInfo.errors.push(
+            err instanceof Error
+              ? { message: err.message, stack: err.stack }
+              : { value: String(err), message: String(err) }
+          );
+        }
         if (primaryError === null) primaryError = err;
       }
       if (!used && primaryError === null) {
@@ -1160,6 +1213,15 @@ async function runWithFixtures(
           }
         }
       }
+      if (primaryError !== null && !isSkipped) {
+        const entry =
+          primaryError instanceof Error
+            ? { message: primaryError.message, stack: primaryError.stack }
+            : { value: String(primaryError), message: String(primaryError) };
+        if (!testInfo.errors.some((e) => e.message === entry.message)) {
+          testInfo.errors.push(entry);
+        }
+      }
       testInfo.duration = Math.max(1, Date.now() - startedAt);
       testInfo.status = timedOut
         ? 'timedOut'
@@ -1177,6 +1239,11 @@ async function runWithFixtures(
             if (timedOut) await running;
             else await Promise.race([running, timeoutRace]);
           } catch (hookErr) {
+            testInfo.errors.push(
+              hookErr instanceof Error
+                ? { message: hookErr.message, stack: hookErr.stack }
+                : { value: String(hookErr), message: String(hookErr) }
+            );
             if (primaryError === null || (primaryError instanceof Error && primaryError.message.startsWith('__PR_SKIP__:'))) {
               primaryError = hookErr instanceof Error && !timedOut
                 ? new Error(String(hookErr), { cause: hookErr })
@@ -1302,7 +1369,13 @@ function selectTests(
   const grepInvertList = job.grepInvert
     ? [new RegExp(job.grepInvert)]
     : toRegexList(projectCfg?.grepInvert ?? config.grepInvert);
-  const fileLineFilter = job.lineFilters?.[absFile] ?? job.lineFilters?.[rawFile] ?? job.lineFilter;
+  const rawLineFilter = job.lineFilters?.[absFile] ?? job.lineFilters?.[rawFile] ?? job.lineFilter;
+  const lineFiltersList: number[] | null =
+    typeof rawLineFilter === 'number'
+      ? [rawLineFilter]
+      : Array.isArray(rawLineFilter) && rawLineFilter.length > 0
+        ? rawLineFilter
+        : null;
   const hasOnly = reg.tests.some((t) => t.only);
   const excluded = (job.excludeTests ?? []).filter((e) => e.file === absFile);
   const included = job.includeTests && job.includeTests.length > 0 ? job.includeTests : null;
@@ -1334,8 +1407,10 @@ function selectTests(
     const fullTitle = t.titlePath.join(' ');
     if (grepList.length > 0 && !grepList.some((re) => re.test(fullTitle))) return false;
     if (grepInvertList.length > 0 && grepInvertList.some((re) => re.test(fullTitle))) return false;
-    if (typeof fileLineFilter === 'number' && Math.abs(t.line - fileLineFilter) > 3) {
-      return false;
+    if (lineFiltersList !== null) {
+      const exactHit = lineFiltersList.includes(t.line);
+      const describeHit = t.describeLines?.some((dl) => lineFiltersList.includes(dl)) ?? false;
+      if (!exactHit && !describeHit) return false;
     }
     return true;
   });
@@ -1806,7 +1881,7 @@ async function executeJob(
         line: 0,
         title: `${path.relative(process.cwd(), absFile)}: failed to load`,
         titlePath: [],
-        projectName: job.projectName ?? engine,
+        projectName: job.projectName ?? '',
         engine,
         status: 'failed',
         durationMs: 0,
@@ -1950,6 +2025,7 @@ async function executeJob(
           // Resolve any custom fixtures & option fixtures requested by `beforeAll`/`afterAll` (#218).
           const layers: Array<{ name: string; def: RegisteredFixture }> = [];
           let needsRequest = wanted === null || wanted.includes('request');
+          let needsBrowser = wanted === null || wanted.includes('browser');
           if (customDefs && Object.keys(customDefs).length > 0) {
             // Seed option fixtures (`isOption: true`) from `hookUse` or option defaults.
             for (const [name, def] of Object.entries(customDefs)) {
@@ -1971,6 +2047,7 @@ async function executeJob(
               for (let layer: RegisteredFixture | undefined = customDefs[name]; layer; layer = layer.parent) {
                 const deps = layer.deps ?? runnable;
                 if (layer.deps === null || deps.includes('request')) needsRequest = true;
+                if (layer.deps === null || deps.includes('browser')) needsBrowser = true;
                 for (const dep of deps) {
                   if (dep !== name) visit(dep);
                 }
@@ -2001,6 +2078,9 @@ async function executeJob(
                 }
               }
             }
+          }
+          if (needsBrowser && !getCachedBrowserVersion(fileEngine)) {
+            await ensureEngineWarmed(runtime, job.socketPath, fileEngine, hookTimeoutMs);
           }
           if (!hookRequest && needsRequest) {
             hookRequest = await hookResources.builtins.playwright.request.newContext();
@@ -2134,7 +2214,7 @@ async function executeJob(
             useOpts.baseURL = resolveBaseURL(useOpts.baseURL, serverOrigin);
           }
           const engine = job.engineOverride ?? job.matrixCell?.engine ?? useOpts.engine ?? 'chromium';
-          const projectName = job.projectName ?? engine;
+          const projectName = job.projectName ?? '';
 
           if (t.skip || t.scopes.some(scope => failedScopeErrors.has(scope.id)) || (t.serialScopeId !== undefined && failedSerial.has(t.serialScopeId))) {
             emitEvent({
@@ -2262,7 +2342,20 @@ async function executeJob(
             const resolvedSnapshotDir = rawSnapshotDir
               ? path.resolve(fileConfigDir, rawSnapshotDir)
               : resolvedTestDir;
+            const rawRelFile = path.relative(resolvedTestDir, absFile).split(path.sep).join('/');
+            const relSpecFile =
+              rawRelFile && !rawRelFile.startsWith('..') && !path.isAbsolute(rawRelFile)
+                ? rawRelFile
+                : path.basename(absFile);
+            const fullTitlePath = [relSpecFile, ...t.titlePath];
+            const fileHash = createHash('sha1').update(relSpecFile).digest('hex').slice(0, 20);
+            const testHash = createHash('sha1')
+              .update(`${projectName}\0${fullTitlePath.join('\0')}`)
+              .digest('hex')
+              .slice(0, 20);
+            const testId = `${fileHash}-${testHash}`;
             const testInfo: TestInfo = {
+              testId,
               duration: 0,
               skip(condition = true, description) {
                 if (!condition) return;
@@ -2270,18 +2363,53 @@ async function executeJob(
                 testInfo.annotations.push({ type: 'skip', description });
                 throw new Error(`__PR_SKIP__:${description ?? ''}`);
               },
+              fail(condition = true, description) {
+                if (!condition) return;
+                (globalThis as Record<string, unknown>).__playrightActiveTestExpectedFail = {
+                  reason: description ?? '',
+                };
+                testInfo.expectedStatus = 'failed';
+                testInfo.annotations.push({ type: 'fail', description });
+              },
+              fixme(condition = true, description) {
+                if (!condition) return;
+                testInfo.expectedStatus = 'skipped';
+                testInfo.annotations.push({ type: 'fixme', description });
+                throw new Error(`__PR_SKIP__:${description ?? ''}`);
+              },
+              slow(condition = true, description) {
+                if (!condition) return;
+                const holder = testInfo as TestInfo & { __slowApplied?: boolean };
+                if (!holder.__slowApplied) {
+                  holder.__slowApplied = true;
+                  testInfo.setTimeout(testInfo.timeout * 3);
+                }
+                testInfo.annotations.push({ type: 'slow', description });
+              },
+              setTimeout(ms: number) {
+                testInfo.timeout = ms;
+                const setter = (globalThis as Record<string, unknown>).__playrightSetActiveTestTimeout as
+                  | ((v: number) => void)
+                  | undefined;
+                setter?.(ms);
+              },
               title: t.title,
-              titlePath: t.titlePath,
+              titlePath: fullTitlePath,
               file: absFile,
               line: t.line,
+              column: t.column ?? 1,
+              fn: t.fn,
               retry: attempt,
               projectName,
               project: { name: projectName, use: { ...useOpts } },
+              config,
               ...(job.matrixCell ? { matrixCell: { ...job.matrixCell } } : {}),
               workerIndex: workerInfo.workerIndex,
               parallelIndex: job.parallelIndex ?? 0,
               repeatEachIndex: job.repeatEachIndex ?? 0,
               outputDir,
+              snapshotDir: resolvedSnapshotDir,
+              snapshotSuffix: process.platform,
               snapshotPath: (...segments: string[]) => {
                 if (snapshotPathTemplate) {
                   return expandSnapshotPathTemplate({
@@ -2339,7 +2467,12 @@ async function executeJob(
                 return defaultPath;
               },
               timeout: t.timeoutMs ?? job.timeoutMs ?? config.timeout ?? 30_000,
+              status: 'passed',
               expectedStatus: 'passed',
+              get error() {
+                return testInfo.errors[0];
+              },
+              errors: [],
               annotations: [...t.annotations],
               tags: [...t.tags],
               attachments: [],
@@ -2600,6 +2733,7 @@ async function executeJob(
                     });
                     autoTracingStarted = true;
                   }
+                  leased.context.setBrowser(browser);
                   made.page = leased.page;
                   made.context = leased.context;
                 }
@@ -2826,10 +2960,26 @@ async function executeJob(
                     failureSomPath = candidate;
                   }
                 }
+                const failMsgForRelease =
+                  !skippedDynamic && failedErr
+                    ? failedErr instanceof Error
+                      ? failedErr.message
+                      : String(failedErr)
+                    : undefined;
+                const failStackForRelease =
+                  !skippedDynamic && failedErr instanceof Error ? failedErr.stack : undefined;
                 const relResp = await client.send(
                   sessionId,
                   'release_test_context',
-                  { capture_failure_snap: failureSomPath },
+                  {
+                    capture_failure_snap: failureSomPath,
+                    failed: !skippedDynamic && !!failedErr,
+                    ...(!skippedDynamic && !!failedErr ? { flight_output_dir: outputDir } : {}),
+                    attempt,
+                    title: t.titlePath.join(' › '),
+                    ...(failMsgForRelease ? { failure_message: failMsgForRelease } : {}),
+                    ...(failStackForRelease ? { failure_stack: failStackForRelease } : {}),
+                  },
                   { privileged: true }
                 );
                 telemetryEvents =
@@ -2934,13 +3084,7 @@ async function executeJob(
 
             const errMsg =
               failedErr instanceof Error ? failedErr.message : String(failedErr);
-            const rpcErr =
-              failedErr instanceof PlayRightRpcError ||
-              (typeof failedErr === 'object' &&
-                failedErr !== null &&
-                (failedErr as { name?: string }).name === 'PlayRightRpcError')
-                ? (failedErr as PlayRightRpcError)
-                : null;
+            const rpcErr = isPlayRightRpcError(failedErr) ? failedErr : null;
 
             finalEvent = {
               type: 'test_result',

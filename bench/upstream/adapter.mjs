@@ -22,18 +22,30 @@ export function prepareSource(source, name, id) {
   return code;
 }
 
-export function localReport(tests, text, files = {}) {
+export function localReport(reportOrTests, text, files = {}) {
   const observations = [];
   const output = text.split('\n').filter(line => {
     if (!line.startsWith(marker)) return true;
     observations.push(JSON.parse(line.slice(marker.length)));
     return false;
   }).join('\n');
-  const results = tests.map((r, index) => ({
+  let rawResults;
+  if (Array.isArray(reportOrTests)) {
+    rawResults = reportOrTests;
+  } else if (Array.isArray(reportOrTests?.suites)) {
+    rawResults = flatten(reportOrTests.suites).map(r => ({
+      ...r,
+      errorMessage: r.error?.message ?? r.errors?.[0]?.message ?? '',
+      durationMs: r.duration ?? 0,
+    }));
+  } else {
+    rawResults = reportOrTests?.tests ?? [];
+  }
+  const results = rawResults.map((r, index) => ({
     ...r,
-    status: r.status === 'failed' && /^(?:Test|"(?:beforeAll|afterAll)" hook) timeout of \d+ms exceeded/.test(r.errorMessage)
+    status: r.status === 'failed' && /^(?:Test|"(?:beforeAll|afterAll)" hook) timeout of \d+ms exceeded/.test(r.errorMessage ?? '')
       ? 'timedOut' : r.status,
-    error: { message: r.errorMessage },
+    error: { message: r.errorMessage ?? '' },
     ...observations[index],
   }));
   const count = status => results.filter(r => r.status === status).length;
@@ -41,13 +53,14 @@ export function localReport(tests, text, files = {}) {
   // PlayRight marks tests blocked by beforeAll as zero-duration skips.
   // These inline suites never mix explicit skips with blocked tests.
   const blocked = results.filter((r, i) => {
-    if (r.status !== 'skipped' || r.durationMs !== 0) return false;
-    const source = files[r.file.split('/').at(-1)] ?? '';
+    if (r.status !== 'skipped' || (r.durationMs ?? r.duration ?? 0) !== 0) return false;
+    const fileKey = (r.file ?? '').split('/').at(-1);
+    const source = files[fileKey] ?? '';
     return source.includes('test.beforeAll(') && !source.includes('.skip(') &&
       results.slice(0, i).some(other => other.file === r.file && ['failed', 'timedOut'].includes(other.status));
   }).length;
   return {
-    results, output: output + '\n' + results.map(r => r.errorMessage).join('\n'),
+    results, output: output + '\n' + results.map(r => r.errorMessage ?? '').join('\n'),
     passed: count('passed') - flaky, flaky,
     failed: count('failed') + count('timedOut'),
     skipped: count('skipped') - blocked, didNotRun: count('interrupted') + blocked +
@@ -57,7 +70,7 @@ export function localReport(tests, text, files = {}) {
 
 function flatten(suites) {
   return suites.flatMap(s => [
-    ...s.specs.flatMap(spec => spec.tests.flatMap(t => t.results.map((result, i) => ({ ...result, line: spec.line, superseded: i < t.results.length - 1 })))),
+    ...s.specs.flatMap(spec => spec.tests.flatMap(t => t.results.map((result, i) => ({ ...result, file: spec.file ?? s.file, line: spec.line, superseded: i < t.results.length - 1 })))),
     ...flatten(s.suites ?? []),
   ]);
 }

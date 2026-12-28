@@ -744,12 +744,8 @@ pub(crate) fn load_visual_manifest(
         return Ok((manifest, input_path.to_path_buf()));
     }
 
-    #[derive(Deserialize)]
-    struct JsonTestReport {
-        tests: Vec<TestResultEvent>,
-    }
-    if let Ok(report) = serde_json::from_value::<JsonTestReport>(parsed_val) {
-        let manifest = build_visual_manifest(&cwd_canon, &report.tests);
+    if let Some(tests) = crate::test_runner::parse_test_result_events_from_value(&parsed_val) {
+        let manifest = build_visual_manifest(&cwd_canon, &tests);
         let persist_path = input_path
             .parent()
             .filter(|p| !p.as_os_str().is_empty())

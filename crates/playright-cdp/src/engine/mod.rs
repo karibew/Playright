@@ -91,6 +91,7 @@ struct ActiveBrowserTrace {
 pub struct ChromiumEngine {
     launch_cfg: ChromiumLaunchConfig,
     conn: Arc<CdpConnection>,
+    browser_version: Option<String>,
     prewarmed: Arc<Mutex<VecDeque<PrewarmedSlot>>>,
     prewarmed_target: usize,
     inflight_replenishing: Arc<AtomicUsize>,
@@ -157,13 +158,22 @@ impl ChromiumEngine {
             .launch_timeout_ms
             .map(|ms| Duration::from_millis(ms.max(1000)))
             .unwrap_or(Duration::from_secs(10));
-        if let Err(err) = conn
+        let version_res = match conn
             .call_with_timeout(None, "Browser.getVersion", None, handshake_timeout)
             .await
         {
-            conn.shutdown().await;
-            return Err(err);
-        }
+            Ok(v) => v,
+            Err(err) => {
+                conn.shutdown().await;
+                return Err(err);
+            }
+        };
+        let browser_version = version_res["product"]
+            .as_str()
+            .and_then(|p| p.split('/').nth(1).or(Some(p)))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
         let page_dispatchers: TelemetryMap = Arc::new(RwLock::new(HashMap::new()));
         let download_retry_notify = Arc::new(Notify::new());
         let shutting_down = Arc::new(AtomicBool::new(false));
@@ -172,6 +182,7 @@ impl ChromiumEngine {
         let engine = Arc::new(Self {
             launch_cfg,
             conn: conn.clone(),
+            browser_version,
             prewarmed: Arc::new(Mutex::new(VecDeque::new())),
             prewarmed_target: prewarmed_target.max(1),
             inflight_replenishing: Arc::new(AtomicUsize::new(0)),
@@ -249,6 +260,10 @@ impl BrowserEngine for ChromiumEngine {
             supports_network_body: true,
             supports_network_interception: true,
         }
+    }
+
+    fn browser_version(&self) -> Option<String> {
+        self.browser_version.clone()
     }
 
     async fn health_check(&self) -> Result<EngineHealth, EngineError> {
@@ -804,11 +819,12 @@ async fn create_slot_standalone(
     );
 
     let sid = Some(cdp_session_id.as_str());
-    let (page, runtime, network, dom, bootstrap, ()) = tokio::join!(
+    let (page, runtime, network, dom, log_dom, bootstrap, ()) = tokio::join!(
         conn.call(sid, "Page.enable", None),
         conn.call(sid, "Runtime.enable", None),
         conn.call(sid, "Network.enable", None),
         conn.call(sid, "DOM.enable", None),
+        conn.call(sid, "Log.enable", None),
         crate::isolated_world::register_target_bootstraps(conn, &cdp_session_id),
         prime_target_activity(conn, &cdp_session_id),
     );
@@ -816,6 +832,7 @@ async fn create_slot_standalone(
         .and(runtime)
         .and(network)
         .and(dom)
+        .and(log_dom)
         .and(bootstrap);
     if let Err(err) = init_res {
         dispatchers.write().await.remove(&cdp_session_id);

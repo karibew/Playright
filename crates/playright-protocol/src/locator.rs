@@ -600,6 +600,15 @@ pub struct InterceptedRequestPayload {
     /// Origin of the frame that issued the request, when it is not the main frame (WebKit).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frame_origin: Option<String>,
+    /// Network request ID (CDP `networkId`) linking `route.request()` with `page.on('request')`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+    /// Frame ID that issued the intercepted request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_id: Option<String>,
+    /// URL of the frame that issued the intercepted request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -101,7 +101,7 @@ impl Default for ViewportConfig {
     fn default() -> Self {
         Self {
             width: 1280,
-            height: 800,
+            height: 720,
             device_scale_factor: 1.0,
         }
     }
@@ -305,6 +305,15 @@ pub enum Command {
         /// flight recorder materialization on release.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         dump_flight_record: Option<bool>,
+        /// Optional test title for Attempt-0 flight recorder materialization.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        title: Option<String>,
+        /// Optional test or fixture failure message when the failure occurred outside a daemon RPC.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        failure_message: Option<String>,
+        /// Optional stack trace for the test or fixture failure.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        failure_stack: Option<String>,
     },
     LocatorAction {
         locator: LocatorChain,
@@ -755,6 +764,9 @@ pub struct ExportFlightRecordOpts {
     /// Optional failure summary when the failure originated outside a daemon RPC error.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure_message: Option<String>,
+    /// Optional stack trace when the failure originated outside a daemon RPC error.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_stack: Option<String>,
     /// Capture a live bounded DOM/ARIA/WebP snapshot from the HOT page if available (default `true`).
     #[serde(default = "default_true")]
     pub capture_final_state: bool,
@@ -769,6 +781,7 @@ impl Default for ExportFlightRecordOpts {
             title: None,
             attempt: 0,
             failure_message: None,
+            failure_stack: None,
             capture_final_state: true,
         }
     }
@@ -1104,6 +1117,9 @@ pub enum ResponsePayload {
         /// Target `.webm` video file path when `record_video` is enabled for this page.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         video_path: Option<String>,
+        /// Browser engine version string (e.g. `"134.0.6998.35"`), used by `browser.version()`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        browser_version: Option<String>,
     },
     QueryResult(serde_json::Value),
     RouteIntercepted(Option<InterceptedRequestPayload>),
@@ -1236,6 +1252,83 @@ impl TelemetryEvent {
     }
 }
 
+/// Timing breakdown for a network request, matching Playwright's `request.timing()`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct NetworkTiming {
+    pub start_time: f64,
+    pub domain_lookup_start: f64,
+    pub domain_lookup_end: f64,
+    pub connect_start: f64,
+    pub secure_connection_start: f64,
+    pub connect_end: f64,
+    pub request_start: f64,
+    pub response_start: f64,
+    pub response_end: f64,
+}
+
+/// Byte size breakdown for a network request/response, matching Playwright's `request.sizes()`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct NetworkSizes {
+    pub request_body_size: u64,
+    pub request_headers_size: u64,
+    pub response_body_size: u64,
+    pub response_headers_size: u64,
+}
+
+/// TLS security details for an HTTPS response, matching Playwright's `response.securityDetails()`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct NetworkSecurityDetails {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub issuer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocol: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subject_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_from: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_to: Option<f64>,
+}
+
+/// Extended Playwright network metadata (`frame`, redirect chain, timing, sizes, TLS, serverAddr).
+/// Stored behind `Option<Box<...>>` on [`NetworkDetail`] so non-network telemetry enum variants stay small.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct NetworkDetailExtra {
+    /// Engine frame identifier that initiated the request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_id: Option<String>,
+    /// URL of the frame that initiated the request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_url: Option<String>,
+    /// Previous request ID in a redirect chain (`request.redirectedFrom()`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub redirected_from_request_id: Option<String>,
+    /// Timing breakdown (`request.timing()`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timing: Option<NetworkTiming>,
+    /// Size breakdown (`request.sizes()`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sizes: Option<NetworkSizes>,
+    /// True if served from a Service Worker (`response.fromServiceWorker()`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_service_worker: Option<bool>,
+    /// Negotiated HTTP protocol version (e.g. `"HTTP/1.1"`, `"HTTP/2.0"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub http_version: Option<String>,
+    /// Remote server IP address (`response.serverAddr()`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_ip: Option<String>,
+    /// Remote server TCP port (`response.serverAddr()`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remote_port: Option<u16>,
+    /// TLS certificate/protocol details (`response.securityDetails()`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub security_details: Option<NetworkSecurityDetails>,
+}
+
 /// Request/response details of a network telemetry event, bounded by the engines (at most 100
 /// headers, 4 KB per value, 64 KB of post data): what `request.headers()`, `request.postData()`,
 /// `response.headers()` and `response.statusText()` read.
@@ -1252,6 +1345,9 @@ pub struct NetworkDetail {
     /// Origin of the (sub)frame that reported the request; absent for the main frame.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub frame_origin: Option<String>,
+    /// Extended network metadata (`frame`, redirect chain, timing, sizes, TLS, serverAddr).
+    #[serde(flatten, default, skip_serializing_if = "Option::is_none")]
+    pub extra: Option<Box<NetworkDetailExtra>>,
 }
 
 fn is_false(v: &bool) -> bool {
@@ -1838,6 +1934,9 @@ mod frame_origin_tests {
                 flight_trace_path: None,
                 attempt: None,
                 dump_flight_record: None,
+                title: None,
+                failure_message: None,
+                failure_stack: None,
             }
         ));
 

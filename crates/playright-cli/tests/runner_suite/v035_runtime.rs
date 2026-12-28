@@ -590,12 +590,12 @@ test('page.viewportSize', async ({ page }) => {
   expect(page.viewportSize()).toEqual({ width: 800, height: 600 });
 });
 
-// No `viewport` in the config: the daemon still emulates its 1280x800 default, so that is the
-// size there is to report (Playwright returns `null` only when emulation is off).
+// No `viewport` in the config: the daemon still emulates its 1280x720 default (matching Playwright),
+// so that is the size there is to report (Playwright returns `null` only when emulation is off).
 test('without a configured viewport, the emulated size', async ({ page }) => {
   await page.goto('/');
-  expect(page.viewportSize()).toEqual({ width: 1280, height: 800 });
-  expect(await page.evaluate(() => [innerWidth, innerHeight])).toEqual([1280, 800]);
+  expect(page.viewportSize()).toEqual({ width: 1280, height: 720 });
+  expect(await page.evaluate(() => [innerWidth, innerHeight])).toEqual([1280, 720]);
 });
 
 test("pages opened later take their opener's viewport", async ({ page, context }) => {
@@ -968,7 +968,7 @@ fn test_v035_github_reporter_annotations() {
             .expect("failed to execute playright")
     };
     let expected = "::error file=crash-specs/b.spec.ts,line=8,col=13,\
-                    title=[chromium] › crash-specs/b.spec.ts%3A7 › b2 fails::";
+                    title=crash-specs/b.spec.ts%3A7 › b2 fails::";
 
     let out = run(&["test", "--config", "annotations.config.ts"]);
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -1000,9 +1000,9 @@ fn test_v035_github_reporter_annotations() {
         "{}",
         RunnerEnv::text(&out)
     );
-    let start = stdout.find("{\n  \"stats\"").expect("JSON report on stdout");
+    let start = stdout.find("{\n  \"config\"").expect("Playwright JSON report on stdout");
     let report: Value = serde_json::from_str(&stdout[start..]).expect("valid JSON report");
-    assert_eq!(report["stats"]["failed"], 1);
+    assert_eq!(report["stats"]["unexpected"], 1);
 }
 
 #[test]
