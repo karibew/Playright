@@ -60,12 +60,33 @@
   const seenShadows = new WeakSet();
 
   const trackShadowRoot = (sr) => {
-    if (!sr || seenShadows.has(sr)) return;
-    seenShadows.add(sr);
-    if (typeof WeakRef === 'function') {
-      trackedShadows.push(new WeakRef(sr));
-    }
-    syncRoot(sr);
+    try {
+      if (!sr || seenShadows.has(sr)) return;
+      seenShadows.add(sr);
+      if (typeof WeakRef === 'function') {
+        trackedShadows.push(new WeakRef(sr));
+      }
+      syncRoot(sr);
+    } catch (_) {}
+  };
+
+  const scanShadowRootsUnder = (root) => {
+    if (!root || typeof G.document === 'undefined' || !G.document) return;
+    try {
+      if (root.shadowRoot) {
+        trackShadowRoot(root.shadowRoot);
+        scanShadowRootsUnder(root.shadowRoot);
+      }
+      if (typeof G.document.createTreeWalker === 'function') {
+        const walker = G.document.createTreeWalker(root, 1);
+        for (let el = walker.nextNode(); el; el = walker.nextNode()) {
+          if (el.shadowRoot) {
+            trackShadowRoot(el.shadowRoot);
+            scanShadowRootsUnder(el.shadowRoot);
+          }
+        }
+      }
+    } catch (_) {}
   };
 
   // Track dynamically attached open shadow roots without walking the full DOM.
@@ -140,6 +161,9 @@
       for (let i = trackedShadows.length - 1; i >= 0; i--) {
         const sr = trackedShadows[i].deref();
         if (!sr || (sr.host && !sr.host.isConnected)) {
+          if (sr) {
+            try { seenShadows.delete(sr); } catch (_) {}
+          }
           trackedShadows.splice(i, 1);
           continue;
         }
@@ -212,9 +236,11 @@
     }
   };
 
-  // Watch for stylesheets added after document-start.
+  // Watch for stylesheets and shadow roots added after document-start.
   if (typeof G.document !== 'undefined' && G.document) {
     const startObserver = () => {
+      // Discover any pre-existing open shadow roots (including Declarative Shadow DOM) once.
+      scanShadowRootsUnder(G.document);
       syncAllStylesheets();
       const target = G.document.documentElement || G.document;
       if (!target || typeof MutationObserver !== 'function') return;
@@ -225,18 +251,23 @@
             if (rec.type === 'childList') {
               for (const n of rec.addedNodes) {
                 if (!n || n.nodeType !== 1) continue;
-                if (n.shadowRoot) trackShadowRoot(n.shadowRoot);
+                if (n.shadowRoot) {
+                  trackShadowRoot(n.shadowRoot);
+                  scanShadowRootsUnder(n.shadowRoot);
+                }
+                if (n.firstElementChild) {
+                  scanShadowRootsUnder(n);
+                }
                 if (n.tagName === 'STYLE' || n.tagName === 'LINK') {
                   if (n.tagName === 'LINK') observeLink(n);
                   needsSync = true;
-                } else if (n.querySelector && n.querySelector('style,link[rel~="stylesheet" i]')) {
+                } else if (!needsSync && n.querySelector && n.querySelector('style,link[rel~="stylesheet" i]')) {
                   needsSync = true;
                 }
               }
             } else if (rec.target && rec.target.parentNode && rec.target.parentNode.tagName === 'STYLE') {
               needsSync = true;
             }
-            if (needsSync) break;
           }
           if (needsSync) syncAllStylesheets();
         }).observe(target, { childList: true, subtree: true, characterData: true });

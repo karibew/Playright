@@ -2695,7 +2695,11 @@ impl EnginePage for ChromiumPage {
                         .await
                 }
                 Ok(v) if v["count"].as_u64().is_some_and(|n| n <= 64) => {
-                    const EVAL_ALL_MAIN_GROUP: &str = "playright-eval-all";
+                    static EVAL_ALL_GROUP_SEQ: AtomicU64 = AtomicU64::new(1);
+                    let eval_all_group = format!(
+                        "playright-eval-all-{}",
+                        EVAL_ALL_GROUP_SEQ.fetch_add(1, Ordering::Relaxed)
+                    );
                     let bridged =
                         crate::isolated_world::bridge_playright_nodes_array_expr_to_main_world(
                             &self.conn,
@@ -2703,7 +2707,7 @@ impl EnginePage for ChromiumPage {
                             &self.cdp_session_id,
                             &self.target_id,
                             "window.__pr_eval_targets || []",
-                            Some(EVAL_ALL_MAIN_GROUP),
+                            Some(eval_all_group.as_str()),
                             rpc_timeout,
                         )
                         .await;
@@ -2714,7 +2718,7 @@ impl EnginePage for ChromiumPage {
                             "Runtime.evaluate",
                             Some(json!({
                                 "expression": "globalThis",
-                                "objectGroup": EVAL_ALL_MAIN_GROUP,
+                                "objectGroup": &eval_all_group,
                                 "returnByValue": false,
                             })),
                             rpc_timeout,
@@ -2779,7 +2783,7 @@ impl EnginePage for ChromiumPage {
                     self.conn.send_fire_and_forget(
                         Some(&self.cdp_session_id),
                         "Runtime.releaseObjectGroup",
-                        Some(json!({ "objectGroup": EVAL_ALL_MAIN_GROUP })),
+                        Some(json!({ "objectGroup": eval_all_group })),
                     );
                     outcome
                 }

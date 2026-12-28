@@ -1,5 +1,5 @@
 use std::ffi::CString;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use playright_engine::EngineError;
@@ -7,6 +7,14 @@ use tokio::sync::{Mutex, MutexGuard, OwnedMutexGuard};
 
 pub const SHM_SLOT_COUNT: usize = 4;
 pub const SHM_SLOT_BYTES: usize = 32 * 1024 * 1024;
+const SHM_NAME_PREFIX: &str = "/prwk_";
+
+fn is_valid_shm_name(shm_name: &str) -> bool {
+    shm_name.starts_with(SHM_NAME_PREFIX)
+        && shm_name.len() > SHM_NAME_PREFIX.len()
+        && !shm_name[1..].contains('/')
+        && !shm_name.contains("..")
+}
 
 pub struct MappedSlot {
     ptr: *mut libc::c_void,
@@ -40,6 +48,7 @@ impl Drop for MappedSlot {
 
 pub struct ShmRingReader {
     slots: [Arc<Mutex<Option<MappedSlot>>>; SHM_SLOT_COUNT],
+    retired: [AtomicBool; SHM_SLOT_COUNT],
     next_slot: AtomicUsize,
 }
 
@@ -58,8 +67,24 @@ impl ShmRingReader {
                 Arc::new(Mutex::new(None)),
                 Arc::new(Mutex::new(None)),
             ],
+            retired: [
+                AtomicBool::new(false),
+                AtomicBool::new(false),
+                AtomicBool::new(false),
+                AtomicBool::new(false),
+            ],
             next_slot: AtomicUsize::new(0),
         }
+    }
+
+    /// Permanently retires `slot_idx` so a late/cancelled helper snapshot callback can never
+    /// race against a subsequent zero-copy `&[u8]` borrow of that ring slot.
+    pub fn retire_slot(&self, slot_idx: usize) {
+        self.retired[slot_idx % SHM_SLOT_COUNT].store(true, Ordering::Release);
+    }
+
+    pub fn is_slot_retired(&self, slot_idx: usize) -> bool {
+        self.retired[slot_idx % SHM_SLOT_COUNT].load(Ordering::Acquire)
     }
 
     /// Selects the next ring slot in round-robin order (`0..SHM_SLOT_COUNT`).
@@ -80,6 +105,25 @@ impl ShmRingReader {
             .await
     }
 
+    /// Acquires an owned exclusive lock on the next non-retired SHM slot, returning `None` if
+    /// all slots have been retired due to prior cancelled/timed-out snapshot calls.
+    pub async fn lock_unretired_slot_owned(
+        &self,
+    ) -> Option<(usize, OwnedMutexGuard<Option<MappedSlot>>)> {
+        let start = self.next_slot.fetch_add(1, Ordering::Relaxed) % SHM_SLOT_COUNT;
+        for offset in 0..SHM_SLOT_COUNT {
+            let idx = (start + offset) % SHM_SLOT_COUNT;
+            if self.is_slot_retired(idx) {
+                continue;
+            }
+            let guard = self.lock_slot_owned(idx).await;
+            if !self.is_slot_retired(idx) {
+                return Some((idx, guard));
+            }
+        }
+        None
+    }
+
     fn ensure_mapped_slot<'a>(
         slot_guard: &'a mut Option<MappedSlot>,
         shm_name: &str,
@@ -92,6 +136,11 @@ impl ShmRingReader {
         }
 
         if slot_guard.is_none() {
+            if !is_valid_shm_name(shm_name) {
+                return Err(EngineError::Internal(format!(
+                    "refusing invalid shm name `{shm_name}` (must start with `{SHM_NAME_PREFIX}`)"
+                )));
+            }
             let cname = CString::new(shm_name)
                 .map_err(|_| EngineError::Internal("invalid shm name".into()))?;
             let fd = unsafe { libc::shm_open(cname.as_ptr(), libc::O_RDONLY, 0) };
@@ -99,6 +148,18 @@ impl ShmRingReader {
                 return Err(EngineError::Internal(format!(
                     "shm_open({shm_name}) failed: {}",
                     std::io::Error::last_os_error()
+                )));
+            }
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            let fstat_rc = unsafe { libc::fstat(fd, &mut st) };
+            if fstat_rc != 0 || st.st_size < SHM_SLOT_BYTES as libc::off_t {
+                let err = std::io::Error::last_os_error();
+                let actual_size = st.st_size;
+                unsafe {
+                    libc::close(fd);
+                }
+                return Err(EngineError::Internal(format!(
+                    "shm segment {shm_name} size {actual_size} below required {SHM_SLOT_BYTES} (fstat rc={fstat_rc}, err={err})"
                 )));
             }
             let ptr = unsafe {
@@ -294,5 +355,68 @@ mod tests {
         unsafe {
             libc::munmap(writer_ptr, SHM_SLOT_BYTES);
         }
+    }
+
+    #[tokio::test]
+    async fn non_prwk_shm_name_is_rejected_without_unlinking() {
+        let reader = ShmRingReader::new();
+        let mut guard = reader.lock_slot(0).await;
+        for bad in ["/other_shm", "/prwk_", "/prwk_a/b", "/prwk_..foo", "prwk_noslash"] {
+            let err = ShmRingReader::borrow_locked_slot(&mut guard, bad, 8)
+                .expect_err("non-/prwk_ shm name must be rejected");
+            assert!(err.to_string().contains("refusing invalid shm name"), "{err}");
+        }
+    }
+
+    #[tokio::test]
+    async fn short_shm_segment_is_rejected_by_fstat_before_mmap() {
+        let name = format!("/prwk_sh_{}", std::process::id());
+        let cname = CString::new(name.as_str()).unwrap();
+        unsafe {
+            libc::shm_unlink(cname.as_ptr());
+        }
+        let writer_fd = unsafe {
+            libc::shm_open(
+                cname.as_ptr(),
+                libc::O_CREAT | libc::O_EXCL | libc::O_RDWR,
+                0o600,
+            )
+        };
+        assert!(writer_fd >= 0);
+        assert_eq!(unsafe { libc::ftruncate(writer_fd, 64) }, 0);
+        unsafe {
+            libc::close(writer_fd);
+        }
+
+        let reader = ShmRingReader::new();
+        let mut guard = reader.lock_slot(2).await;
+        let err = ShmRingReader::borrow_locked_slot(&mut guard, &name, 8)
+            .expect_err("short SHM segment must be rejected before mmap");
+        assert!(err.to_string().contains("below required"), "{err}");
+        assert!(guard.is_none(), "short segment must never be stored as mapped");
+
+        unsafe {
+            libc::shm_unlink(cname.as_ptr());
+        }
+    }
+
+    #[tokio::test]
+    async fn retired_slots_are_skipped_by_lock_unretired_slot_owned() {
+        let reader = ShmRingReader::new();
+        reader.retire_slot(0);
+        reader.retire_slot(1);
+        reader.retire_slot(2);
+        let (idx, guard) = reader
+            .lock_unretired_slot_owned()
+            .await
+            .expect("slot 3 should remain available");
+        assert_eq!(idx, 3);
+        drop(guard);
+
+        reader.retire_slot(3);
+        assert!(
+            reader.lock_unretired_slot_owned().await.is_none(),
+            "all retired slots must return None"
+        );
     }
 }

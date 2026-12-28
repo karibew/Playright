@@ -93,6 +93,7 @@ pub struct WebKitEngine {
     prewarmed: Arc<Mutex<Option<PrewarmedWebKitSlot>>>,
     live_contexts: Arc<AtomicUsize>,
     replenishing: Arc<AtomicBool>,
+    shutting_down: Arc<AtomicBool>,
 }
 
 impl WebKitEngine {
@@ -111,6 +112,7 @@ impl WebKitEngine {
             prewarmed: Arc::new(Mutex::new(None)),
             live_contexts: Arc::new(AtomicUsize::new(0)),
             replenishing: Arc::new(AtomicBool::new(false)),
+            shutting_down: Arc::new(AtomicBool::new(false)),
         }))
     }
 
@@ -209,7 +211,7 @@ impl WebKitEngine {
     }
 
     fn maybe_spawn_replenish(&self) {
-        if !self.transport.is_alive() {
+        if self.shutting_down.load(Ordering::Acquire) || !self.transport.is_alive() {
             return;
         }
         if self.live_contexts.load(Ordering::Acquire) > WEBKIT_PREWARM_MAX_LIVE_CONTEXTS {
@@ -226,23 +228,26 @@ impl WebKitEngine {
         let prewarmed = Arc::clone(&self.prewarmed);
         let live_contexts = Arc::clone(&self.live_contexts);
         let replenishing = Arc::clone(&self.replenishing);
+        let shutting_down = Arc::clone(&self.shutting_down);
         tokio::spawn(async move {
             let _reset = ReplenishResetGuard(replenishing);
-            if !transport.is_alive()
+            if shutting_down.load(Ordering::Acquire)
+                || !transport.is_alive()
                 || live_contexts.load(Ordering::Acquire) > WEBKIT_PREWARM_MAX_LIVE_CONTEXTS
                 || prewarmed.lock().await.is_some()
             {
                 return;
             }
             if let Ok(slot) = Self::create_prewarmed_slot(&transport).await {
-                if !transport.is_alive()
+                if shutting_down.load(Ordering::Acquire)
+                    || !transport.is_alive()
                     || live_contexts.load(Ordering::Acquire) > WEBKIT_PREWARM_MAX_LIVE_CONTEXTS
                 {
                     Self::dispose_prewarmed_slot(&transport, slot).await;
                     return;
                 }
                 let mut guard = prewarmed.lock().await;
-                if guard.is_none() {
+                if !shutting_down.load(Ordering::Acquire) && guard.is_none() {
                     *guard = Some(slot);
                 } else {
                     drop(guard);
@@ -311,11 +316,14 @@ impl BrowserEngine for WebKitEngine {
         }
 
         // Fast-path: claim the 1-slot prewarmed standby context for default options.
-        if Self::can_use_prewarmed(&opts) && self.transport.is_alive() {
+        if !self.shutting_down.load(Ordering::Acquire)
+            && Self::can_use_prewarmed(&opts)
+            && self.transport.is_alive()
+        {
             let standby = self.prewarmed.lock().await.take();
             if let Some(slot) = standby {
                 if slot.viewport != opts.viewport {
-                    let _ = self
+                    if let Err(err) = self
                         .transport
                         .call(
                             "set_viewport",
@@ -326,7 +334,11 @@ impl BrowserEngine for WebKitEngine {
                                 "device_scale_factor": opts.viewport.device_scale_factor,
                             }),
                         )
-                        .await;
+                        .await
+                    {
+                        Self::dispose_prewarmed_slot(&self.transport, slot).await;
+                        return Err(err);
+                    }
                 }
                 self.live_contexts.fetch_add(1, Ordering::AcqRel);
                 self.maybe_spawn_replenish();
@@ -343,6 +355,7 @@ impl BrowserEngine for WebKitEngine {
                     proxy: slot.proxy,
                     is_root: true,
                     live_contexts: Arc::clone(&self.live_contexts),
+                    disposed: AtomicBool::new(false),
                 }));
             }
         }
@@ -450,10 +463,12 @@ impl BrowserEngine for WebKitEngine {
             proxy,
             is_root: true,
             live_contexts: Arc::clone(&self.live_contexts),
+            disposed: AtomicBool::new(false),
         }))
     }
 
     async fn shutdown(&self) -> Result<(), EngineError> {
+        self.shutting_down.store(true, Ordering::Release);
         if let Some(slot) = self.prewarmed.lock().await.take() {
             Self::dispose_prewarmed_slot(&self.transport, slot).await;
         }
@@ -475,6 +490,17 @@ pub struct WebKitContext {
     proxy: Arc<ContextProxy>,
     is_root: bool,
     live_contexts: Arc<AtomicUsize>,
+    disposed: AtomicBool,
+}
+
+impl Drop for WebKitContext {
+    fn drop(&mut self) {
+        if self.is_root && !self.disposed.swap(true, Ordering::AcqRel) {
+            let _ = self
+                .live_contexts
+                .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| Some(n.saturating_sub(1)));
+        }
+    }
 }
 
 #[async_trait]
@@ -707,6 +733,7 @@ impl EngineContext for WebKitContext {
             proxy: Arc::clone(&self.proxy),
             is_root: false,
             live_contexts: Arc::clone(&self.live_contexts),
+            disposed: AtomicBool::new(false),
         }))
     }
 
@@ -764,6 +791,7 @@ impl EngineContext for WebKitContext {
                     proxy: Arc::clone(&self.proxy),
                     is_root: false,
                     live_contexts: Arc::clone(&self.live_contexts),
+                    disposed: AtomicBool::new(false),
                 };
                 let nav_deadline = tokio::time::Instant::now() + Duration::from_millis(1500);
                 loop {
@@ -793,6 +821,9 @@ impl EngineContext for WebKitContext {
     }
 
     async fn dispose(&self) -> Result<(), EngineError> {
+        if self.disposed.swap(true, Ordering::AcqRel) {
+            return Ok(());
+        }
         if self.is_root {
             let _ = self
                 .live_contexts
@@ -2206,12 +2237,34 @@ impl EnginePage for WebKitPage {
         let shm_name = info["shm_name"]
             .as_str()
             .ok_or_else(|| EngineError::Internal("missing shm_name from webkit helper".into()))?;
-        let width = info["width"].as_u64().unwrap_or(1) as u32;
-        let height = info["height"].as_u64().unwrap_or(1) as u32;
-        let stride = info["stride"].as_u64().unwrap_or((width * 4) as u64) as usize;
-        let css_width = info["css_width"].as_u64().unwrap_or(width as u64) as u32;
-        let css_height = info["css_height"].as_u64().unwrap_or(height as u64) as u32;
-        let byte_len = (height as usize) * stride;
+        let width = info["width"]
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok())
+            .filter(|&v| v > 0)
+            .ok_or_else(|| EngineError::Internal("invalid webkit snapshot width".into()))?;
+        let height = info["height"]
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok())
+            .filter(|&v| v > 0)
+            .ok_or_else(|| EngineError::Internal("invalid webkit snapshot height".into()))?;
+        let default_stride = u64::from(width)
+            .checked_mul(4)
+            .ok_or_else(|| EngineError::Internal("webkit snapshot stride overflow".into()))?;
+        let stride = usize::try_from(info["stride"].as_u64().unwrap_or(default_stride))
+            .map_err(|_| EngineError::Internal("webkit snapshot stride overflow".into()))?;
+        let css_width = info["css_width"]
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(width);
+        let css_height = info["css_height"]
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(height);
+        let byte_len = (height as usize)
+            .checked_mul(stride)
+            .ok_or_else(|| EngineError::Internal("webkit snapshot size overflow".into()))?;
 
         let pixels = ShmRingReader::read_locked_slot(&mut slot_guard, shm_name, byte_len)?;
         drop(slot_guard);
@@ -2229,8 +2282,32 @@ impl EnginePage for WebKitPage {
         opts: CaptureOptions,
         visitor: BorrowedRgbaVisitor,
     ) -> Result<bool, EngineError> {
-        let slot_idx = self.shm_reader.next_slot_index();
-        let mut slot_guard = self.shm_reader.lock_slot_owned(slot_idx).await;
+        let Some((slot_idx, mut slot_guard)) = self.shm_reader.lock_unretired_slot_owned().await
+        else {
+            return Ok(false);
+        };
+
+        // Fence slot reuse against async cancellation/timeout: if this future is dropped or
+        // errors before the Swift helper replies `Ok`, permanently retire `slot_idx` so a late
+        // `takeSnapshot` callback can never mutate memory behind an active `&[u8]` borrow.
+        struct SlotRetireGuard<'a> {
+            reader: &'a ShmRingReader,
+            slot_idx: usize,
+            armed: bool,
+        }
+        impl Drop for SlotRetireGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.reader.retire_slot(self.slot_idx);
+                }
+            }
+        }
+
+        let mut retire_guard = SlotRetireGuard {
+            reader: &self.shm_reader,
+            slot_idx,
+            armed: true,
+        };
         let info = self
             .transport
             .call(
@@ -2243,15 +2320,38 @@ impl EnginePage for WebKitPage {
                 }),
             )
             .await?;
+        retire_guard.armed = false;
+        drop(retire_guard);
+
         let shm_name = info["shm_name"]
             .as_str()
             .ok_or_else(|| EngineError::Internal("missing shm_name from webkit helper".into()))?
             .to_string();
-        let width = info["width"].as_u64().unwrap_or(1) as u32;
-        let height = info["height"].as_u64().unwrap_or(1) as u32;
-        let stride = info["stride"].as_u64().unwrap_or((width * 4) as u64) as usize;
-        let css_width = info["css_width"].as_u64().unwrap_or(width as u64) as u32;
-        let css_height = info["css_height"].as_u64().unwrap_or(height as u64) as u32;
+        let width = info["width"]
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok())
+            .filter(|&v| v > 0)
+            .ok_or_else(|| EngineError::Internal("invalid webkit snapshot width".into()))?;
+        let height = info["height"]
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok())
+            .filter(|&v| v > 0)
+            .ok_or_else(|| EngineError::Internal("invalid webkit snapshot height".into()))?;
+        let default_stride = u64::from(width)
+            .checked_mul(4)
+            .ok_or_else(|| EngineError::Internal("webkit snapshot stride overflow".into()))?;
+        let stride = usize::try_from(info["stride"].as_u64().unwrap_or(default_stride))
+            .map_err(|_| EngineError::Internal("webkit snapshot stride overflow".into()))?;
+        let css_width = info["css_width"]
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(width);
+        let css_height = info["css_height"]
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(height);
         let byte_len = (height as usize)
             .checked_mul(stride)
             .ok_or_else(|| EngineError::Internal("webkit snapshot size overflow".into()))?;
@@ -3616,6 +3716,144 @@ mod shim_tests {
         assert_eq!(out, "a=\"x__PR_TZ__y\";b=\"Europe/Paris\";");
         let none = fill_emulation_shim("a=__PR_LOCALE__;b=__PR_TZ__;", None, None);
         assert_eq!(none, "a=null;b=null;");
+    }
+
+    #[test]
+    fn media_emulation_shim_discovers_preexisting_and_reconnected_shadow_roots() {
+        let shim = include_str!("media_emulation_shim.js")
+            .replace("__PR_REDUCED_MOTION__", "\"reduce\"")
+            .replace("__PR_FORCED_COLORS__", "null")
+            .replace("__PR_CONTRAST__", "null");
+
+        let harness = format!(
+            r#"
+const observers = [];
+class FakeMutationObserver {{
+  constructor(cb) {{ this.cb = cb; observers.push(this); }}
+  observe() {{}}
+}}
+const makeRule = (mediaText) => ({{ media: {{ mediaText }} }});
+const makeShadow = (host, mediaText) => {{
+  const rule = makeRule(mediaText);
+  return {{
+    host,
+    rule,
+    styleSheets: [{{ cssRules: [rule] }}],
+    adoptedStyleSheets: [],
+    children: [],
+  }};
+}};
+const makeEl = (tag, children = []) => ({{
+  nodeType: 1,
+  tagName: tag.toUpperCase(),
+  children,
+  isConnected: true,
+  shadowRoot: null,
+  get firstElementChild() {{ return this.children.find(c => c.nodeType === 1) || null; }},
+  querySelector() {{ return null; }},
+}});
+
+// 1. Pre-existing open shadow root present BEFORE shim runs.
+const preHost = makeEl('x-preexisting');
+preHost.shadowRoot = makeShadow(preHost, '(prefers-reduced-motion: reduce)');
+const docEl = makeEl('html', [preHost]);
+
+// 2. Web component that will attach, detach (pruned), and reconnect later.
+const reHost = makeEl('x-reconnect');
+reHost.shadowRoot = makeShadow(reHost, '(prefers-reduced-motion: reduce)');
+const reWrapper = makeEl('div', [reHost]);
+
+let qsaStarCalls = 0;
+globalThis.MutationObserver = FakeMutationObserver;
+globalThis.Element = function Element() {{}};
+globalThis.Element.prototype = {{ attachShadow() {{ return null; }} }};
+globalThis.document = {{
+  readyState: 'complete',
+  documentElement: docEl,
+  styleSheets: [],
+  adoptedStyleSheets: [],
+  children: [docEl],
+  querySelectorAll(sel) {{
+    if (sel === '*') qsaStarCalls++;
+    return [];
+  }},
+  createTreeWalker(root) {{
+    const flat = [];
+    const walk = (n) => {{
+      for (const c of (n.children || [])) {{
+        if (c.nodeType === 1) flat.push(c);
+        walk(c);
+      }}
+    }};
+    walk(root);
+    let idx = 0;
+    return {{ nextNode() {{ return idx < flat.length ? flat[idx++] : null; }} }};
+  }},
+}};
+
+{shim}
+
+if (qsaStarCalls !== 0) {{
+  console.error('Unexpected querySelectorAll("*") calls:', qsaStarCalls);
+  process.exit(1);
+}}
+if (preHost.shadowRoot.rule.media.mediaText !== '(min-width: 0px)') {{
+  console.error('Pre-existing shadow root not rewritten:', preHost.shadowRoot.rule.media.mediaText);
+  process.exit(1);
+}}
+
+// Connect reWrapper (containing nested reHost) via MutationObserver along with a style record first.
+const obs = observers[0];
+const styleEl = makeEl('style');
+obs.cb([
+  {{ type: 'childList', addedNodes: [styleEl] }},
+  {{ type: 'childList', addedNodes: [reWrapper] }},
+]);
+if (reHost.shadowRoot.rule.media.mediaText !== '(min-width: 0px)') {{
+  console.error('Nested added shadow root not rewritten after style record:', reHost.shadowRoot.rule.media.mediaText);
+  process.exit(1);
+}}
+
+// Detach reHost and trigger a sync so it gets pruned from trackedShadows AND seenShadows.
+reHost.isConnected = false;
+const reg = globalThis[Symbol.for('playright.mediaEmulation')];
+reg.set('no-preference', null, null);
+// While detached it was pruned (not updated).
+if (reHost.shadowRoot.rule.media.mediaText !== '(min-width: 0px)') {{
+  console.error('Detached shadow root should have been pruned');
+  process.exit(1);
+}}
+
+// Re-connect reHost via MutationObserver and verify it is re-tracked & updated to match current state!
+reHost.isConnected = true;
+obs.cb([{{ type: 'childList', addedNodes: [reWrapper] }}]);
+if (reHost.shadowRoot.rule.media.mediaText !== '(max-width: 0px)') {{
+  console.error('Reconnected shadow root not re-tracked/rewritten:', reHost.shadowRoot.rule.media.mediaText);
+  process.exit(1);
+}}
+
+// Toggle back to reduce and confirm reconnected shadow root stays tracked.
+reg.set('reduce', null, null);
+if (reHost.shadowRoot.rule.media.mediaText !== '(min-width: 0px)') {{
+  console.error('Reconnected shadow root did not update on subsequent set():', reHost.shadowRoot.rule.media.mediaText);
+  process.exit(1);
+}}
+console.log('ok');
+"#
+        );
+
+        let output = std::process::Command::new("node")
+            .arg("-e")
+            .arg(&harness)
+            .output()
+            .expect("node must be available to test media_emulation_shim.js");
+        assert!(
+            output.status.success(),
+            "media_emulation_shim node harness failed: stdout={}, stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "ok");
     }
 }
 

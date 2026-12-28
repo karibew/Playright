@@ -2171,12 +2171,14 @@ pub async fn run_test_command(paths: &RuntimePaths, mut opts: TestCmdOpts) -> an
     let config_path = find_config_path(&cwd, opts.config.as_deref())?;
     let (cfg_meta, prematched_projects) = if let Some(ref cp) = config_path {
         let config_dir_hint = cp.parent().unwrap_or(&cwd);
-        let extra_targets = if opts.targets.is_empty() {
-            Vec::new()
+        let explicit_targets = if opts.targets.is_empty() {
+            None
         } else {
-            discover_specs(&cwd, config_dir_hint, &opts.targets, None, true)
-                .map(|(files, _)| files)
-                .unwrap_or_default()
+            Some(
+                discover_specs(&cwd, config_dir_hint, &opts.targets, None, true)
+                    .map(|(files, _)| files)
+                    .unwrap_or_default(),
+            )
         };
         load_config_and_match_metadata(
             paths,
@@ -2186,7 +2188,7 @@ pub async fn run_test_command(paths: &RuntimePaths, mut opts: TestCmdOpts) -> an
             &node_modules_root,
             &pkg_dir,
             &cwd,
-            &extra_targets,
+            explicit_targets.as_deref(),
         )
         .await?
     } else {
@@ -5856,7 +5858,8 @@ const selectFiles = (files, project) => {
 "#;
 
 /// Loads config metadata AND (when the config declares `testMatch`/`testIgnore`) pre-matches
-/// all candidate project files in a single JS runtime invocation, avoiding a second cold-start.
+/// candidate project files in a single JS runtime invocation, avoiding a second cold-start.
+/// When `explicit_targets` is `Some`, skips walking `baseDir` and matches only the targeted files.
 #[allow(clippy::too_many_arguments)]
 async fn load_config_and_match_metadata(
     paths: &RuntimePaths,
@@ -5866,7 +5869,7 @@ async fn load_config_and_match_metadata(
     node_modules_root: &Path,
     pkg_dir: &Path,
     cwd: &Path,
-    extra_targets: &[PathBuf],
+    explicit_targets: Option<&[PathBuf]>,
 ) -> anyhow::Result<(LoadedConfigMeta, Option<PreMatchedProjectFiles>)> {
     let mut cmd = TokioCommand::new(runtime_bin);
     cmd.env("NODE_PATH", build_node_path_env(node_modules_root));
@@ -5880,7 +5883,9 @@ async fn load_config_and_match_metadata(
         cmd.arg(build_node_register_hooks_import_arg(&pkg_index, None));
     }
 
-    let extra_files: Vec<String> = extra_targets
+    let skip_base_walk = explicit_targets.is_some();
+    let extra_files: Vec<String> = explicit_targets
+        .unwrap_or(&[])
         .iter()
         .map(|f| f.to_string_lossy().to_string())
         .collect();
@@ -5899,6 +5904,7 @@ async fn load_config_and_match_metadata(
         &serde_json::to_vec(&serde_json::json!({
             "configPath": config_path.to_string_lossy(),
             "cwd": cwd.to_string_lossy(),
+            "skipBaseWalk": skip_base_walk,
             "extraFiles": extra_files,
         }))?,
     )?;
@@ -5924,8 +5930,13 @@ if (cfg.__hasMatchers) {{
   const SRC_EXTS = ['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs'];
   const isSource = (n) => !n.endsWith('.d.ts') && SRC_EXTS.some((e) => n.endsWith(e));
   const seen = new Set();
+  const visitedDirs = new Set();
   const candidates = [];
   const walk = (dir) => {{
+    let realDir = dir;
+    try {{ realDir = fs.realpathSync(dir); }} catch {{ return; }}
+    if (visitedDirs.has(realDir)) return;
+    visitedDirs.add(realDir);
     let entries;
     try {{ entries = fs.readdirSync(dir, {{ withFileTypes: true }}); }} catch {{ return; }}
     for (const ent of entries) {{
@@ -5943,14 +5954,18 @@ if (cfg.__hasMatchers) {{
       }}
     }}
   }};
-  const baseDir = typeof cfg.testDir === 'string' && cfg.testDir
-    ? (path.isAbsolute(cfg.testDir) ? cfg.testDir : path.join(configDir, cfg.testDir))
-    : fs.existsSync(path.join(configDir, 'tests')) ? path.join(configDir, 'tests')
-    : fs.existsSync(path.join(configDir, 'e2e')) ? path.join(configDir, 'e2e')
-    : fs.existsSync(path.join(cwd, 'tests')) ? path.join(cwd, 'tests')
-    : fs.existsSync(path.join(cwd, 'e2e')) ? path.join(cwd, 'e2e')
-    : configDir;
-  walk(baseDir);
+  if (!input.skipBaseWalk) {{
+    try {{
+      const baseDir = typeof cfg.testDir === 'string' && cfg.testDir
+        ? (path.isAbsolute(cfg.testDir) ? cfg.testDir : path.join(configDir, cfg.testDir))
+        : fs.existsSync(path.join(configDir, 'tests')) ? path.join(configDir, 'tests')
+        : fs.existsSync(path.join(configDir, 'e2e')) ? path.join(configDir, 'e2e')
+        : fs.existsSync(path.join(cwd, 'tests')) ? path.join(cwd, 'tests')
+        : fs.existsSync(path.join(cwd, 'e2e')) ? path.join(cwd, 'e2e')
+        : configDir;
+      walk(baseDir);
+    }} catch {{}}
+  }}
   for (const f of input.extraFiles ?? []) {{
     if (!seen.has(f)) {{ seen.add(f); candidates.push(f); }}
   }}
@@ -8425,5 +8440,86 @@ mod tests {
             error: Some("unbalanced '{'".to_string()),
         };
         assert!(resolve_prematched_files(&pre_err, &subset, cfg).is_err());
+    }
+
+    #[tokio::test]
+    async fn load_config_and_match_metadata_survives_symlink_cycle_and_skips_walk_for_explicit_targets()
+    {
+        let Ok((runtime_bin, is_bun)) = detect_js_runtime() else {
+            return;
+        };
+        let ws = std::env::temp_dir().join(format!(
+            "pr-cfg-loop-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&ws);
+        let tests_dir = ws.join("tests");
+        let pkg_dir = ws.join("pkg");
+        let nm_root = ws.join("nm");
+        let rt_dir = ws.join("rt");
+        std::fs::create_dir_all(&tests_dir).unwrap();
+        std::fs::create_dir_all(pkg_dir.join("dist")).unwrap();
+        std::fs::create_dir_all(&nm_root).unwrap();
+        std::fs::write(pkg_dir.join("dist/index.js"), "export {};\n").unwrap();
+        let spec_a = tests_dir.join("a.spec.ts");
+        let spec_b = tests_dir.join("b.spec.ts");
+        std::fs::write(&spec_a, "// a\n").unwrap();
+        std::fs::write(&spec_b, "// b\n").unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&tests_dir, tests_dir.join("loop")).unwrap();
+        }
+        let cfg_path = ws.join("playright.config.mjs");
+        std::fs::write(
+            &cfg_path,
+            "export default { testDir: './tests', testMatch: '**/*.spec.ts' };\n",
+        )
+        .unwrap();
+
+        let paths = RuntimePaths::from_root(rt_dir);
+        paths.ensure_dirs().unwrap();
+
+        // Full walk must terminate cleanly even with a `tests/loop -> tests` symlink cycle.
+        let (meta, pre_opt) = load_config_and_match_metadata(
+            &paths,
+            &runtime_bin,
+            is_bun,
+            &cfg_path,
+            &nm_root,
+            &pkg_dir,
+            &ws,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(meta.has_matchers);
+        let pre = pre_opt.expect("prematched project files");
+        assert!(pre.error.is_none());
+        let canon_a = spec_a.canonicalize().unwrap();
+        let canon_b = spec_b.canonicalize().unwrap();
+        let canon_a_str = canon_a.to_string_lossy().to_string();
+        let canon_b_str = canon_b.to_string_lossy().to_string();
+        assert!(pre.candidates.contains(&canon_a_str));
+        assert!(pre.candidates.contains(&canon_b_str));
+
+        // Explicit target list must skip walking `baseDir` and evaluate only the targeted file.
+        let (_, pre_explicit_opt) = load_config_and_match_metadata(
+            &paths,
+            &runtime_bin,
+            is_bun,
+            &cfg_path,
+            &nm_root,
+            &pkg_dir,
+            &ws,
+            Some(std::slice::from_ref(&canon_a)),
+        )
+        .await
+        .unwrap();
+        let pre_explicit = pre_explicit_opt.expect("prematched explicit target");
+        assert_eq!(pre_explicit.candidates.len(), 1);
+        assert!(pre_explicit.candidates.contains(&canon_a_str));
+        assert!(!pre_explicit.candidates.contains(&canon_b_str));
+
+        let _ = std::fs::remove_dir_all(&ws);
     }
 }

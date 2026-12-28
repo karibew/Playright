@@ -7,6 +7,8 @@ import path from 'node:path';
 import { describe, it } from 'node:test';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { DaemonSocketClient, onPageUrl } from '../src/ipc.ts';
+import { ClockImpl } from '../src/clock.ts';
+import { BrowserContextImpl, PageImpl } from '../src/page.ts';
 import { redactBodyTextCanonical, redactSecrets, redactUrl } from '../src/audits/redact.ts';
 import { expect, test } from '../src/index.ts';
 
@@ -925,5 +927,124 @@ test('passes body before worker teardown fails', ({ explosive }) => {
     assert.strictEqual(a.toEqual, b.toEqual);
     assert.throws(() => expect(42, 'custom-msg').not.toBe(42), /custom-msg/);
     expect(42, 'custom-msg').not.toBe(43);
+  });
+
+  it('deduplicates concurrent lazy-import init in routeWebSocket (page & context) and ClockImpl (Qual S-2 / M-7)', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pr-lazy-race-'));
+    const sockPath = path.join(tmpDir, 'race.sock');
+    const commands: RecordedRpc[] = [];
+    let initScriptCompleted = false;
+    const server = net.createServer((socket) => {
+      socket.on('error', () => {});
+      let buf = Buffer.alloc(0);
+      let handshook = false;
+      socket.on('data', (chunk) => {
+        buf = Buffer.concat([buf, chunk]);
+        if (!handshook && buf.length >= 1) {
+          if (buf[0] === 0x4a) buf = buf.subarray(1);
+          handshook = true;
+        }
+        while (buf.length >= 4) {
+          const len = buf.readUInt32LE(0);
+          if (buf.length < 4 + len) break;
+          const req = JSON.parse(buf.subarray(4, 4 + len).toString('utf8'));
+          buf = buf.subarray(4 + len);
+          const cmdType = String(req.command?.type ?? '');
+          commands.push({ type: cmdType, args: req.command?.args });
+          const respond = () => {
+            if (socket.destroyed || !socket.writable) return;
+            const respObj = {
+              protocol_version: 1,
+              request_id: req.request_id,
+              session_id: req.session_id ?? 'ws-sess',
+              status: 'ok',
+              elapsed_ms: 0,
+              data: { kind: 'ack', payload: cmdType === 'poll_binding_call' ? null : {} },
+            };
+            const body = Buffer.from(JSON.stringify(respObj), 'utf8');
+            const hdr = Buffer.alloc(4);
+            hdr.writeUInt32LE(body.length, 0);
+            socket.write(Buffer.concat([hdr, body]));
+          };
+          if (cmdType === 'context_add_init_script') {
+            setTimeout(() => {
+              initScriptCompleted = true;
+              respond();
+            }, 35);
+          } else if (cmdType === 'poll_binding_call') {
+            setTimeout(respond, 20);
+          } else {
+            respond();
+          }
+        }
+      });
+    });
+    await new Promise<void>((resolve) => server.listen(sockPath, resolve));
+    const client = new DaemonSocketClient(sockPath);
+    const page = new PageImpl(client, sockPath, 'ws-sess', { ownsClient: false, isPrimary: true });
+    const ctx = new BrowserContextImpl(page);
+    try {
+      const seen: string[] = [];
+      const resolvedBeforeInit: boolean[] = [];
+      const p1 = page
+        .routeWebSocket(/\/ws1/, () => {
+          seen.push('ws1');
+        })
+        .then(() => {
+          resolvedBeforeInit.push(!initScriptCompleted);
+        });
+      const p2 = page
+        .routeWebSocket(/\/ws2/, () => {
+          seen.push('ws2');
+        })
+        .then(() => {
+          resolvedBeforeInit.push(!initScriptCompleted);
+        });
+      await Promise.all([p1, p2]);
+
+      // Neither concurrent caller resolved before `context_add_init_script` finished.
+      assert.deepEqual(resolvedBeforeInit, [false, false]);
+      // Binding + page init script were each installed exactly once.
+      assert.equal(commands.filter((c) => c.type === 'expose_binding').length, 1);
+      assert.equal(commands.filter((c) => c.type === 'context_add_init_script').length, 1);
+
+      // Both handlers MUST be registered on the single shared WsRouteManager!
+      const manager = (page as unknown as { wsRouteManager: { handleBridgeCall: (a: string, p: Record<string, unknown>) => Promise<unknown> } }).wsRouteManager;
+      assert.ok(manager, 'wsRouteManager must be initialized');
+      const r1 = (await manager.handleBridgeCall('open', { id: 'c1', url: 'wss://example.test/ws1' })) as { matched?: boolean };
+      const r2 = (await manager.handleBridgeCall('open', { id: 'c2', url: 'wss://example.test/ws2' })) as { matched?: boolean };
+      assert.equal(r1.matched, true);
+      assert.equal(r2.matched, true);
+      assert.deepEqual(seen.sort(), ['ws1', 'ws2']);
+
+      // Concurrent context.routeWebSocket also deduplicates context-level init script.
+      const beforeCtxInit = commands.filter((c) => c.type === 'context_add_init_script').length;
+      await Promise.all([
+        ctx.routeWebSocket(/\/cws1/, () => {}),
+        ctx.routeWebSocket(/\/cws2/, () => {}),
+      ]);
+      const afterCtxInit = commands.filter((c) => c.type === 'context_add_init_script').length;
+      assert.equal(afterCtxInit - beforeCtxInit, 1);
+
+      // Concurrent ClockImpl calls deduplicate lazy CLOCK_SOURCE installation.
+      let clockInitScripts = 0;
+      const clock = new ClockImpl({
+        addInitScript: async (script: string) => {
+          if (script.includes('__prClock = module.exports.inject')) {
+            clockInitScripts++;
+            await new Promise((r) => setTimeout(r, 20));
+          }
+        },
+        pages: () => [{ evaluate: async () => undefined }],
+        browserName: () => 'chromium',
+      });
+      await Promise.all([clock.setFixedTime(1000), clock.pauseAt(2000)]);
+      assert.equal(clockInitScripts, 1);
+    } finally {
+      await ctx.close().catch(() => undefined);
+      client.close();
+      server.close();
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 });

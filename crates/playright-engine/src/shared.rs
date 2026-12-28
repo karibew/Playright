@@ -148,7 +148,10 @@ impl std::fmt::Display for GlobError {
 
 impl std::error::Error for GlobError {}
 
+const MAX_GLOB_PATTERN_BYTES: usize = 4096;
+const MAX_GLOB_BRACE_DEPTH: usize = 16;
 const MAX_GLOB_BRACE_EXPANSIONS: usize = 256;
+const MAX_GLOB_TOKENS: usize = 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum GlobToken {
@@ -159,8 +162,6 @@ enum GlobToken {
     SlashStarSlash,
     /// Matches empty or `.../` (leading `**/`).
     LeadingStarSlash,
-    /// Matches empty or `/...` (trailing `/**`).
-    TrailingSlashStar,
     Class {
         negated: bool,
         ranges: Vec<(char, char)>,
@@ -176,10 +177,24 @@ pub struct GlobMatcher {
 
 impl GlobMatcher {
     pub fn new(pattern: &str) -> Result<Self, GlobError> {
-        let expanded = expand_glob_braces(pattern)?;
+        if pattern.len() > MAX_GLOB_PATTERN_BYTES {
+            return Err(GlobError(format!(
+                "glob pattern exceeds maximum length ({MAX_GLOB_PATTERN_BYTES} bytes)"
+            )));
+        }
+        let expanded = expand_glob_braces_bounded(pattern, 0)?;
         let mut variants = Vec::with_capacity(expanded.len());
+        let mut total_tokens = 0usize;
         for pat in expanded {
-            variants.push(compile_glob_tokens(&pat)?);
+            let toks = compile_glob_tokens(&pat)?;
+            total_tokens = total_tokens.saturating_add(toks.len());
+            if total_tokens > MAX_GLOB_TOKENS * 8 {
+                return Err(GlobError(format!(
+                    "glob pattern exceeds maximum compiled complexity ({} tokens)",
+                    MAX_GLOB_TOKENS * 8
+                )));
+            }
+            variants.push(toks);
         }
         Ok(Self { variants })
     }
@@ -239,96 +254,219 @@ impl GlobSetMatcher {
     }
 }
 
-fn expand_glob_braces(pattern: &str) -> Result<Vec<String>, GlobError> {
-    // Find the first unescaped `{` (not inside `[...]`) and validate balanced braces.
-    let chars: Vec<char> = pattern.chars().collect();
-    let mut in_class = false;
-    let mut escaped = false;
-    let mut open_idx: Option<usize> = None;
-    let mut depth = 0usize;
-    let mut close_idx: Option<usize> = None;
-    let mut commas: Vec<usize> = Vec::new();
+fn expand_glob_braces_bounded(pattern: &str, brace_depth: usize) -> Result<Vec<String>, GlobError> {
+    if brace_depth > MAX_GLOB_BRACE_DEPTH {
+        return Err(GlobError(format!(
+            "glob pattern exceeds maximum brace nesting depth ({MAX_GLOB_BRACE_DEPTH})"
+        )));
+    }
+    if pattern.len() > MAX_GLOB_PATTERN_BYTES {
+        return Err(GlobError(format!(
+            "glob pattern exceeds maximum length ({MAX_GLOB_PATTERN_BYTES} bytes)"
+        )));
+    }
 
-    for (i, &ch) in chars.iter().enumerate() {
-        if escaped {
-            escaped = false;
-            continue;
+    // Iteratively scan sibling top-level literal segments and `{a,b}` groups so wide patterns
+    // like `{a}{b}{c}...` never recurse on `&suffix` (only nested `{a,{b,c}}` recurses, bounded
+    // by `MAX_GLOB_BRACE_DEPTH`).
+    let chars: Vec<char> = pattern.chars().collect();
+    let len = chars.len();
+    let mut acc: Vec<String> = vec![String::new()];
+    let mut lit_buf = String::new();
+    let mut i = 0usize;
+    let mut in_class = false;
+    let mut class_first = false;
+    let mut class_neg_checked = false;
+
+    let flush_lit = |acc: &mut [String], lit: &mut String| -> Result<(), GlobError> {
+        if lit.is_empty() {
+            return Ok(());
         }
+        for s in acc.iter_mut() {
+            if s.len().saturating_add(lit.len()) > MAX_GLOB_PATTERN_BYTES {
+                return Err(GlobError(format!(
+                    "expanded glob pattern exceeds maximum length ({MAX_GLOB_PATTERN_BYTES} bytes)"
+                )));
+            }
+            s.push_str(lit);
+        }
+        lit.clear();
+        Ok(())
+    };
+
+    while i < len {
+        let ch = chars[i];
         if ch == '\\' {
-            escaped = true;
+            lit_buf.push('\\');
+            if i + 1 < len {
+                lit_buf.push(chars[i + 1]);
+                i += 2;
+            } else {
+                i += 1;
+            }
+            if in_class {
+                class_first = false;
+                class_neg_checked = true;
+            }
             continue;
         }
         if in_class {
-            if ch == ']' {
+            lit_buf.push(ch);
+            if !class_neg_checked && (ch == '!' || ch == '^') {
+                class_neg_checked = true;
+                // Leading `]` right after `[!` / `[^` is still a literal `]`.
+                class_first = true;
+            } else if ch == ']' && !class_first {
                 in_class = false;
+                class_first = false;
+                class_neg_checked = false;
+            } else {
+                class_first = false;
+                class_neg_checked = true;
             }
+            i += 1;
             continue;
         }
         match ch {
-            '[' => in_class = true,
-            '{' => {
-                if depth == 0 {
-                    open_idx = Some(i);
-                    commas.clear();
-                }
-                depth += 1;
-            }
-            ',' if depth == 1 => {
-                commas.push(i);
+            '[' => {
+                in_class = true;
+                class_first = true;
+                class_neg_checked = false;
+                lit_buf.push('[');
+                i += 1;
             }
             '}' => {
-                if depth == 0 {
-                    return Err(GlobError(format!("unmatched '}}' in glob pattern `{pattern}`")));
-                }
-                depth -= 1;
-                if depth == 0 {
-                    close_idx = Some(i);
-                    break;
-                }
+                return Err(GlobError(format!(
+                    "unmatched '}}' in glob pattern `{pattern}`"
+                )));
             }
-            _ => {}
-        }
-    }
+            '{' => {
+                flush_lit(&mut acc, &mut lit_buf)?;
+                // Locate matching `}` while splitting top-level commas inside this group.
+                let group_start = i + 1;
+                let mut depth = 1usize;
+                let mut j = group_start;
+                let mut sub_in_class = false;
+                let mut sub_class_first = false;
+                let mut sub_class_neg_checked = false;
+                let mut commas: Vec<usize> = Vec::new();
+                let mut close_idx: Option<usize> = None;
 
-    if depth > 0 {
-        return Err(GlobError(format!("unclosed '{{' in glob pattern `{pattern}`")));
-    }
+                while j < len {
+                    let c = chars[j];
+                    if c == '\\' {
+                        j = (j + 2).min(len);
+                        if sub_in_class {
+                            sub_class_first = false;
+                            sub_class_neg_checked = true;
+                        }
+                        continue;
+                    }
+                    if sub_in_class {
+                        if !sub_class_neg_checked && (c == '!' || c == '^') {
+                            sub_class_neg_checked = true;
+                            sub_class_first = true;
+                        } else if c == ']' && !sub_class_first {
+                            sub_in_class = false;
+                            sub_class_first = false;
+                            sub_class_neg_checked = false;
+                        } else {
+                            sub_class_first = false;
+                            sub_class_neg_checked = true;
+                        }
+                        j += 1;
+                        continue;
+                    }
+                    match c {
+                        '[' => {
+                            sub_in_class = true;
+                            sub_class_first = true;
+                            sub_class_neg_checked = false;
+                        }
+                        '{' => {
+                            depth += 1;
+                            if brace_depth + depth > MAX_GLOB_BRACE_DEPTH {
+                                return Err(GlobError(format!(
+                                    "glob pattern exceeds maximum brace nesting depth ({MAX_GLOB_BRACE_DEPTH})"
+                                )));
+                            }
+                        }
+                        ',' if depth == 1 => commas.push(j),
+                        '}' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                close_idx = Some(j);
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                    j += 1;
+                }
 
-    let (Some(start), Some(end)) = (open_idx, close_idx) else {
-        return Ok(vec![pattern.to_string()]);
-    };
+                let Some(end) = close_idx else {
+                    return Err(GlobError(format!(
+                        "unclosed '{{' in glob pattern `{pattern}`"
+                    )));
+                };
 
-    let prefix: String = chars[..start].iter().collect();
-    let suffix: String = chars[end + 1..].iter().collect();
-    let suffix_variants = expand_glob_braces(&suffix)?;
-
-    let mut alt_parts: Vec<String> = Vec::new();
-    let mut seg_start = start + 1;
-    for comma in commas {
-        alt_parts.push(chars[seg_start..comma].iter().collect());
-        seg_start = comma + 1;
-    }
-    alt_parts.push(chars[seg_start..end].iter().collect());
-
-    let mut out = Vec::new();
-    for part in alt_parts {
-        let part_variants = expand_glob_braces(&part)?;
-        for pv in &part_variants {
-            for sv in &suffix_variants {
-                if out.len() >= MAX_GLOB_BRACE_EXPANSIONS {
+                let mut alt_variants: Vec<String> = Vec::new();
+                let mut seg_start = group_start;
+                for comma in commas {
+                    let part: String = chars[seg_start..comma].iter().collect();
+                    let expanded_part = expand_glob_braces_bounded(&part, brace_depth + 1)?;
+                    if alt_variants.len().saturating_add(expanded_part.len())
+                        > MAX_GLOB_BRACE_EXPANSIONS
+                    {
+                        return Err(GlobError(format!(
+                            "glob pattern `{pattern}` exceeds maximum brace expansions ({MAX_GLOB_BRACE_EXPANSIONS})"
+                        )));
+                    }
+                    alt_variants.extend(expanded_part);
+                    seg_start = comma + 1;
+                }
+                let last_part: String = chars[seg_start..end].iter().collect();
+                let expanded_last = expand_glob_braces_bounded(&last_part, brace_depth + 1)?;
+                if alt_variants.len().saturating_add(expanded_last.len()) > MAX_GLOB_BRACE_EXPANSIONS
+                {
                     return Err(GlobError(format!(
                         "glob pattern `{pattern}` exceeds maximum brace expansions ({MAX_GLOB_BRACE_EXPANSIONS})"
                     )));
                 }
-                let mut combined = String::with_capacity(prefix.len() + pv.len() + sv.len());
-                combined.push_str(&prefix);
-                combined.push_str(pv);
-                combined.push_str(sv);
-                out.push(combined);
+                alt_variants.extend(expanded_last);
+
+                let next_cap = acc.len().saturating_mul(alt_variants.len());
+                if next_cap > MAX_GLOB_BRACE_EXPANSIONS {
+                    return Err(GlobError(format!(
+                        "glob pattern `{pattern}` exceeds maximum brace expansions ({MAX_GLOB_BRACE_EXPANSIONS})"
+                    )));
+                }
+                let mut next_acc = Vec::with_capacity(next_cap);
+                for prefix in &acc {
+                    for alt in &alt_variants {
+                        if prefix.len().saturating_add(alt.len()) > MAX_GLOB_PATTERN_BYTES {
+                            return Err(GlobError(format!(
+                                "expanded glob pattern exceeds maximum length ({MAX_GLOB_PATTERN_BYTES} bytes)"
+                            )));
+                        }
+                        let mut combined = String::with_capacity(prefix.len() + alt.len());
+                        combined.push_str(prefix);
+                        combined.push_str(alt);
+                        next_acc.push(combined);
+                    }
+                }
+                acc = next_acc;
+                i = end + 1;
+            }
+            _ => {
+                lit_buf.push(ch);
+                i += 1;
             }
         }
     }
-    Ok(out)
+
+    flush_lit(&mut acc, &mut lit_buf)?;
+    Ok(acc)
 }
 
 fn compile_glob_tokens(pattern: &str) -> Result<Vec<GlobToken>, GlobError> {
@@ -370,7 +508,9 @@ fn compile_glob_tokens(pattern: &str) -> Result<Vec<GlobToken>, GlobError> {
                 i = next;
             }
             '/' if i + 3 == len && chars[i + 1] == '*' && chars[i + 2] == '*' => {
-                tokens.push(GlobToken::TrailingSlashStar);
+                // `/**` requires the leading `/` before matching the remainder (matching `globset`).
+                tokens.push(GlobToken::Literal('/'));
+                tokens.push(GlobToken::AnySeq);
                 i = len;
             }
             '*' => {
@@ -469,6 +609,11 @@ fn compile_glob_tokens(pattern: &str) -> Result<Vec<GlobToken>, GlobError> {
                 i += 1;
             }
         }
+        if tokens.len() > MAX_GLOB_TOKENS {
+            return Err(GlobError(format!(
+                "glob pattern exceeds maximum token count ({MAX_GLOB_TOKENS})"
+            )));
+        }
     }
 
     Ok(tokens)
@@ -540,17 +685,6 @@ fn match_glob_tokens(tokens: &[GlobToken], chars: &[char]) -> bool {
                         seen_slash = true;
                     } else if seen_slash && chars[j] == '/' {
                         next[j + 1] = true;
-                    }
-                }
-            }
-            GlobToken::TrailingSlashStar => {
-                let mut seen_slash = false;
-                for j in 0..=n {
-                    if dp[j] || seen_slash {
-                        next[j] = true;
-                    }
-                    if j < n && dp[j] && chars[j] == '/' {
-                        seen_slash = true;
                     }
                 }
             }
@@ -1223,10 +1357,20 @@ mod tests {
         assert!(!lead.is_match("https://app.test/my-dashboard"));
 
         let trail = GlobMatcher::new("/api/**").unwrap();
-        assert!(trail.is_match("/api"));
+        assert!(!trail.is_match("/api"));
         assert!(trail.is_match("/api/"));
         assert!(trail.is_match("/api/v1/users"));
         assert!(!trail.is_match("/apiv1"));
+
+        let root_star = GlobMatcher::new("/**").unwrap();
+        assert!(!root_star.is_match(""));
+        assert!(root_star.is_match("/"));
+        assert!(root_star.is_match("/anything/here"));
+
+        let leading_rbracket = GlobMatcher::new("[]}]").unwrap();
+        assert!(leading_rbracket.is_match("]"));
+        assert!(leading_rbracket.is_match("}"));
+        assert!(!leading_rbracket.is_match("a"));
 
         let braces = GlobMatcher::new("https://example.com/{login,auth/{ok,done}}?x=?").unwrap();
         assert!(braces.is_match("https://example.com/login?x=1"));
@@ -1244,17 +1388,22 @@ mod tests {
         assert!(escaped.is_match("a*b?c"));
         assert!(!escaped.is_match("axbyc"));
 
-        // Invalid syntax returns Err.
+        // Invalid syntax & DoS/stack-overflow bounds return Err cleanly.
         assert!(GlobMatcher::new("[unclosed").is_err());
         assert!(GlobMatcher::new("[z-a]").is_err());
         assert!(GlobMatcher::new("{unclosed").is_err());
         assert!(GlobMatcher::new("extra}").is_err());
         assert!(GlobMatcher::new("trailing\\").is_err());
+        assert!(GlobMatcher::new(&"{".repeat(5000)).is_err());
+        assert!(GlobMatcher::new(&"{a}".repeat(5000)).is_err());
+        assert!(GlobMatcher::new(&format!("{}{}", "{".repeat(20), "}".repeat(20))).is_err());
+        assert!(GlobMatcher::new(&"{a,b}".repeat(10)).is_err());
 
         // Set matcher & lossy set matcher.
         let set = GlobSetMatcher::from_patterns(&["/a/*", "/b/**"]).unwrap();
         assert!(set.is_match("/a/1"));
-        assert!(set.is_match("/b"));
+        assert!(!set.is_match("/b"));
+        assert!(set.is_match("/b/"));
         assert!(set.is_match("/b/c/d"));
         assert!(!set.is_match("/c/1"));
 

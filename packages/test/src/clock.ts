@@ -11,6 +11,7 @@ export interface ClockHost {
  */
 export class ClockImpl {
   private installed = false;
+  private installPromise: Promise<void> | null = null;
   private readonly host: ClockHost;
 
   constructor(host: ClockHost) {
@@ -64,16 +65,24 @@ export class ClockImpl {
 
   private async installIfNeeded(): Promise<void> {
     if (this.installed) return;
-    const { CLOCK_SOURCE } = await import('./clockSource.ts');
-    const script = `(() => {
+    if (!this.installPromise) {
+      this.installPromise = (async () => {
+        const { CLOCK_SOURCE } = await import('./clockSource.ts');
+        const script = `(() => {
       const module = {};
       ${CLOCK_SOURCE}
       if (!globalThis.__prClock)
         globalThis.__prClock = module.exports.inject(globalThis, ${JSON.stringify(this.host.browserName())});
     })();`;
-    await this.host.addInitScript(script);
-    await this.evaluateInPages(script);
-    this.installed = true;
+        await this.host.addInitScript(script);
+        await this.evaluateInPages(script);
+        this.installed = true;
+      })().catch((err) => {
+        this.installPromise = null;
+        throw err;
+      });
+    }
+    await this.installPromise;
   }
 
   private async evaluateInPages(script: string): Promise<void> {

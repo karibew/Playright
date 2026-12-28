@@ -225,7 +225,11 @@ export class PageImpl implements Page {
   private bindingPollClient: DaemonSocketClient | null = null;
   private bindingControlClient: DaemonSocketClient | null = null;
   private wsRouteManager: WsRouteManager | null = null;
+  private wsRouteManagerPromise: Promise<WsRouteManager> | null = null;
   private wsRouteInstalled = false;
+  private wsRouteInstallPromise: Promise<void> | null = null;
+  private wsRouteInitScriptAdded = false;
+  private wsRouteInitScriptPromise: Promise<void> | null = null;
   private bindingLoopActive = false;
   private knownWorkers: Map<string, WorkerImpl> = new Map();
   private readonly workerFeed: PollingFeed;
@@ -2678,39 +2682,74 @@ ${rawExpr}
     await this.route(pattern, (route, request) => router.handleRoute(route, request));
   }
 
-  private async getOrCreateWsRouteManager(): Promise<WsRouteManager> {
-    if (!this.wsRouteManager) {
-      const { WsRouteManager } = await import('./ws_route.ts');
-      this.wsRouteManager = new WsRouteManager(
-        () => this.browserContext?.wsRouteEntries() ?? [],
-        matchesUrlPattern
-      );
+  private getOrCreateWsRouteManager(): Promise<WsRouteManager> {
+    if (this.wsRouteManager) return Promise.resolve(this.wsRouteManager);
+    if (!this.wsRouteManagerPromise) {
+      this.wsRouteManagerPromise = import('./ws_route.ts')
+        .then(({ WsRouteManager }) => {
+          const manager = new WsRouteManager(
+            () => this.browserContext?.wsRouteEntries() ?? [],
+            matchesUrlPattern
+          );
+          this.wsRouteManager = manager;
+          return manager;
+        })
+        .catch((err) => {
+          this.wsRouteManagerPromise = null;
+          throw err;
+        });
     }
-    return this.wsRouteManager;
+    return this.wsRouteManagerPromise;
+  }
+
+  private ensureWsRouteInitScript(): Promise<void> {
+    if (this.wsRouteInitScriptAdded) return Promise.resolve();
+    if (!this.wsRouteInitScriptPromise) {
+      this.wsRouteInitScriptPromise = (async () => {
+        const { WS_ROUTE_INIT_SCRIPT } = await import('./ws_route.ts');
+        await this.addInitScript(WS_ROUTE_INIT_SCRIPT);
+        this.wsRouteInitScriptAdded = true;
+      })().catch((err) => {
+        this.wsRouteInitScriptPromise = null;
+        throw err;
+      });
+    }
+    return this.wsRouteInitScriptPromise;
   }
 
   async ensureWsRouteInstalled(skipInitScript = false): Promise<void> {
-    if (this.wsRouteInstalled) return;
-    this.wsRouteInstalled = true;
-    try {
-      const { WS_ROUTE_BINDING_NAME, WS_ROUTE_INIT_SCRIPT } = await import('./ws_route.ts');
-      const manager = await this.getOrCreateWsRouteManager();
-      if (!this.hasExposedBinding(WS_ROUTE_BINDING_NAME)) {
-        await this.registerExposedBinding(
-          WS_ROUTE_BINDING_NAME,
-          (_source, action: string, payload: Record<string, unknown>) =>
-            manager.handleBridgeCall(action, payload ?? {}),
-          false,
-          false
-        );
+    if (this.wsRouteInstalled) {
+      if (!skipInitScript && !this.wsRouteInitScriptAdded) {
+        await this.ensureWsRouteInitScript();
       }
-      if (!skipInitScript) {
-        await this.addInitScript(WS_ROUTE_INIT_SCRIPT);
-      }
-      await this.evaluate(WS_ROUTE_INIT_SCRIPT).catch(() => undefined);
-    } catch (err) {
-      this.wsRouteInstalled = false;
-      throw err;
+      return;
+    }
+    if (!this.wsRouteInstallPromise) {
+      this.wsRouteInstallPromise = (async () => {
+        const { WS_ROUTE_BINDING_NAME, WS_ROUTE_INIT_SCRIPT } = await import('./ws_route.ts');
+        const manager = await this.getOrCreateWsRouteManager();
+        if (!this.hasExposedBinding(WS_ROUTE_BINDING_NAME)) {
+          await this.registerExposedBinding(
+            WS_ROUTE_BINDING_NAME,
+            (_source, action: string, payload: Record<string, unknown>) =>
+              manager.handleBridgeCall(action, payload ?? {}),
+            false,
+            false
+          );
+        }
+        if (!skipInitScript) {
+          await this.ensureWsRouteInitScript();
+        }
+        await this.evaluate(WS_ROUTE_INIT_SCRIPT).catch(() => undefined);
+        this.wsRouteInstalled = true;
+      })().catch((err) => {
+        this.wsRouteInstallPromise = null;
+        throw err;
+      });
+    }
+    await this.wsRouteInstallPromise;
+    if (!skipInitScript && !this.wsRouteInitScriptAdded) {
+      await this.ensureWsRouteInitScript();
     }
   }
 
@@ -2860,6 +2899,11 @@ ${rawExpr}
     fcp?.close();
     this.wsRouteManager?.dispose();
     this.wsRouteManager = null;
+    this.wsRouteManagerPromise = null;
+    this.wsRouteInstalled = false;
+    this.wsRouteInstallPromise = null;
+    this.wsRouteInitScriptAdded = false;
+    this.wsRouteInitScriptPromise = null;
     this.stopBindingLoop();
     this.stopWorkerFeed();
     for (const w of this.knownWorkers.values()) {
@@ -2932,6 +2976,11 @@ ${rawExpr}
     this.stopFileChooserLoop();
     this.wsRouteManager?.dispose();
     this.wsRouteManager = null;
+    this.wsRouteManagerPromise = null;
+    this.wsRouteInstalled = false;
+    this.wsRouteInstallPromise = null;
+    this.wsRouteInitScriptAdded = false;
+    this.wsRouteInitScriptPromise = null;
     this.stopBindingLoop();
     this.stopWorkerFeed();
     for (const w of this.knownWorkers.values()) {

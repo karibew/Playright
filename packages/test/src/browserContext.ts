@@ -149,6 +149,7 @@ export class BrowserContextImpl implements BrowserContext {
   private harRecorders: HarRecorder[] = [];
   private contextWsRoutes: WsRouteEntry[] = [];
   private contextWsInitScriptAdded = false;
+  private contextWsInitScriptPromise: Promise<void> | null = null;
   private contextBindings: Map<
     string,
     {
@@ -299,11 +300,19 @@ export class BrowserContextImpl implements BrowserContext {
     if (typeof handler !== 'function') {
       throw new Error('browserContext.routeWebSocket: handler must be a function');
     }
-    const { WS_ROUTE_INIT_SCRIPT } = await import('./ws_route.ts');
     this.contextWsRoutes.push({ matcher: url, handler });
     if (!this.contextWsInitScriptAdded) {
-      this.contextWsInitScriptAdded = true;
-      await this.addInitScript(WS_ROUTE_INIT_SCRIPT);
+      if (!this.contextWsInitScriptPromise) {
+        this.contextWsInitScriptPromise = (async () => {
+          const { WS_ROUTE_INIT_SCRIPT } = await import('./ws_route.ts');
+          await this.addInitScript(WS_ROUTE_INIT_SCRIPT);
+          this.contextWsInitScriptAdded = true;
+        })().catch((err) => {
+          this.contextWsInitScriptPromise = null;
+          throw err;
+        });
+      }
+      await this.contextWsInitScriptPromise;
     }
     for (const p of this.openPages) {
       if (!p.isClosed()) {
@@ -1018,6 +1027,7 @@ export class BrowserContextImpl implements BrowserContext {
       this.detachForwarderFromAllPages(forwarded);
     }
     this.contextWsRoutes = [];
+    this.contextWsInitScriptPromise = null;
     const children = this.openPages.filter((p) => p !== this.primaryPage);
     for (const child of children) {
       await child.close();
