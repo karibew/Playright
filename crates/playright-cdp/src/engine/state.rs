@@ -232,6 +232,27 @@ pub(super) struct TrackedRequest {
     pub(super) frame_url: Option<String>,
     /// Unix wall-clock timestamp (seconds) from `Network.requestWillBeSent.wallTime`.
     pub(super) wall_time: Option<f64>,
+    /// True once `Network.requestWillBeSentExtraInfo` has been merged into `request_headers`.
+    pub(super) has_request_extra_info: bool,
+    /// True once `Network.responseReceivedExtraInfo` has been merged into `response_extra_headers`.
+    pub(super) has_response_extra_info: bool,
+    /// Authoritative wire response headers from `Network.responseReceivedExtraInfo`.
+    pub(super) response_extra_headers: BTreeMap<String, String>,
+}
+
+/// A `Network.responseReceived(hasExtraInfo=true)` waiting briefly for late
+/// `Network.requestWillBeSentExtraInfo` and/or `Network.responseReceivedExtraInfo`
+/// before emitting `TelemetryEventKind::HttpRequest`.
+#[derive(Debug)]
+pub(super) struct PendingExtraInfoResponse {
+    pub(super) method: String,
+    pub(super) url: String,
+    pub(super) status: u16,
+    pub(super) hop_id: String,
+    pub(super) detail: NetworkDetail,
+    pub(super) needs_post_data: bool,
+    pub(super) got_request_extra: bool,
+    pub(super) got_response_extra: bool,
 }
 
 pub(super) const MAX_HEADERS: usize = 100;
@@ -296,6 +317,12 @@ pub(super) struct PageTelemetryState {
     pub(super) early_request_headers: HashMap<String, BTreeMap<String, String>>,
     /// Arrival order of `early_request_headers` keys (may hold keys already removed).
     pub(super) early_order: VecDeque<String>,
+    /// `responseReceivedExtraInfo` headers that arrived before their `requestWillBeSent` / `responseReceived`.
+    pub(super) early_response_headers: HashMap<String, BTreeMap<String, String>>,
+    pub(super) early_response_order: VecDeque<String>,
+    /// Responses with `hasExtraInfo: true` waiting briefly for late `*ExtraInfo` CDP events.
+    pub(super) pending_extra_info: HashMap<String, PendingExtraInfoResponse>,
+    pub(super) pending_extra_info_order: VecDeque<String>,
     pub(super) events_tx: broadcast::Sender<EngineRawEvent>,
     pub(super) intercept_queue: VecDeque<InterceptedRequestPayload>,
     pub(super) intercept_notify: Arc<Notify>,
@@ -441,7 +468,19 @@ impl PageTelemetryState {
         for id in gone {
             self.in_flight.remove(&id);
             self.early_request_headers.remove(&id);
+            self.early_response_headers.remove(&id);
             self.attempted_auth_requests.remove(&id);
+            if let Some(pending) = self.pending_extra_info.remove(&id) {
+                let _ = self.events_tx.send(EngineRawEvent::Telemetry(
+                    TelemetryEventKind::HttpRequest {
+                        method: pending.method,
+                        url: pending.url,
+                        status: pending.status,
+                        request_id: (!pending.hop_id.is_empty()).then_some(pending.hop_id),
+                        detail: pending.detail,
+                    },
+                ));
+            }
             if let Some((method, url, status, detail)) = self.pending_error_bodies.remove(&id) {
                 let _ = self.events_tx.send(EngineRawEvent::Telemetry(TelemetryEventKind::HttpFailure {
                     method,
@@ -514,6 +553,59 @@ impl PageTelemetryState {
         self.early_request_headers.entry(req_id).or_default().extend(headers);
     }
 
+    pub(super) fn stash_early_response_headers(
+        &mut self,
+        req_id: String,
+        headers: BTreeMap<String, String>,
+    ) {
+        if !self.early_response_headers.contains_key(&req_id) {
+            while self.early_response_headers.len() >= EARLY_HEADERS_MAX {
+                match self.early_response_order.pop_front() {
+                    Some(old) => {
+                        self.early_response_headers.remove(&old);
+                    }
+                    None => break,
+                }
+            }
+            self.early_response_order.push_back(req_id.clone());
+            if self.early_response_order.len() > EARLY_HEADERS_MAX * 4 {
+                let live: HashSet<String> = self.early_response_headers.keys().cloned().collect();
+                self.early_response_order.retain(|k| live.contains(k));
+            }
+        }
+        self.early_response_headers.entry(req_id).or_default().extend(headers);
+    }
+
+    /// Stores a `hasExtraInfo: true` response waiting for late `*ExtraInfo` events.
+    /// Bounded to `EARLY_HEADERS_MAX`; returns any evicted oldest entry so the caller can flush it.
+    pub(super) fn stash_pending_extra_info(
+        &mut self,
+        req_id: String,
+        entry: PendingExtraInfoResponse,
+    ) -> Option<(String, PendingExtraInfoResponse)> {
+        let mut evicted = None;
+        if !self.pending_extra_info.contains_key(&req_id) {
+            while self.pending_extra_info.len() >= EARLY_HEADERS_MAX {
+                match self.pending_extra_info_order.pop_front() {
+                    Some(old_id) => {
+                        if let Some(old_entry) = self.pending_extra_info.remove(&old_id) {
+                            evicted = Some((old_id, old_entry));
+                            break;
+                        }
+                    }
+                    None => break,
+                }
+            }
+            self.pending_extra_info_order.push_back(req_id.clone());
+            if self.pending_extra_info_order.len() > EARLY_HEADERS_MAX * 4 {
+                let live: HashSet<String> = self.pending_extra_info.keys().cloned().collect();
+                self.pending_extra_info_order.retain(|k| live.contains(k));
+            }
+        }
+        self.pending_extra_info.insert(req_id, entry);
+        evicted
+    }
+
     pub(super) fn mark_ignored_request(&mut self, req_id: String) {
         if req_id.is_empty() || self.ignored_requests.contains(&req_id) {
             return;
@@ -543,6 +635,10 @@ impl PageTelemetryState {
             pending_error_bodies: HashMap::new(),
             early_request_headers: HashMap::new(),
             early_order: VecDeque::new(),
+            early_response_headers: HashMap::new(),
+            early_response_order: VecDeque::new(),
+            pending_extra_info: HashMap::new(),
+            pending_extra_info_order: VecDeque::new(),
             events_tx,
             intercept_queue: VecDeque::new(),
             intercept_notify: Arc::new(Notify::new()),

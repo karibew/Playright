@@ -173,6 +173,7 @@ export function makeRequest(parts: {
   let timingVal: RequestTiming = parts.timing ? { ...parts.timing } : { ...DEFAULT_TIMING };
   let sizesVal: RequestSizes | null = parts.sizes ? { ...parts.sizes } : null;
   let latestHeaders: Record<string, string> | null = null;
+  let headersSettled = false;
   let latestPostData: string | null | undefined = undefined;
   let overrideUrl: string | undefined = undefined;
   let overrideMethod: string | undefined = undefined;
@@ -195,10 +196,13 @@ export function makeRequest(parts: {
         ? latestPostData
         : parts.postData();
   const loadAllHeaders = async (): Promise<Record<string, string>> => {
-    if (!overrideHeaders && parts.refreshHeaders) {
+    if (!overrideHeaders && !headersSettled && parts.refreshHeaders) {
       const refreshed = await parts.refreshHeaders().catch(() => null);
-      if (refreshed && Object.keys(refreshed).length > 0) {
-        latestHeaders = { ...(latestHeaders ?? parts.headers()), ...refreshed };
+      if (refreshed) {
+        headersSettled = true;
+        if (Object.keys(refreshed).length > 0) {
+          latestHeaders = { ...(latestHeaders ?? parts.headers()), ...refreshed };
+        }
       }
     }
     return { ...getHeaders() };
@@ -209,25 +213,21 @@ export function makeRequest(parts: {
     method: getMethod,
     headers: getHeaders,
     ...headerHelpers(getHeaders),
-    allHeaders: loadAllHeaders,
-    headersArray: async () =>
-      Object.entries(await loadAllHeaders()).map(([name, value]) => ({ name, value })),
-    headerValue: async (name: string) => {
-      const target = name.toLowerCase();
+    allHeaders: async () => {
       const hdrs = await loadAllHeaders();
-      for (const [k, v] of Object.entries(hdrs)) {
-        if (k.toLowerCase() === target) return v;
-      }
-      return null;
+      return headerHelpers(() => hdrs).allHeaders();
+    },
+    headersArray: async () => {
+      const hdrs = await loadAllHeaders();
+      return headerHelpers(() => hdrs).headersArray();
+    },
+    headerValue: async (name: string) => {
+      const hdrs = await loadAllHeaders();
+      return headerHelpers(() => hdrs).headerValue(name);
     },
     headerValues: async (name: string) => {
-      const target = name.toLowerCase();
       const hdrs = await loadAllHeaders();
-      const out: string[] = [];
-      for (const [k, v] of Object.entries(hdrs)) {
-        if (k.toLowerCase() === target) out.push(v);
-      }
-      return out;
+      return headerHelpers(() => hdrs).headerValues(name);
     },
     postData: getPostData,
     postDataBuffer: () => {
@@ -402,7 +402,9 @@ export function buildDocumentResponse(
   readContent: () => Promise<string>,
   readInnerText: () => Promise<string>,
   resolveFrame?: () => Frame,
-  existingRequest?: ManagedRequest
+  existingRequest?: ManagedRequest,
+  refreshResponseHeaders?: () => Promise<Record<string, string> | null>,
+  refreshRequestHeaders?: () => Promise<Record<string, string> | null>
 ): Response | null {
   // An HTTP document always has a response, also when the engine could not read its status
   // in time: report 200 then, as before, rather than hand back `null`.
@@ -417,16 +419,46 @@ export function buildDocumentResponse(
       postData: () => null,
       resourceType: () => 'document',
       resolveFrame,
+      refreshHeaders: refreshRequestHeaders,
     });
   const trackedResp = existingRequest?.existingResponse() ?? null;
-  const getHeaders = () => trackedResp?.headers() ?? {};
+  let latestResHeaders: Record<string, string> | null = null;
+  let resHeadersSettled = trackedResp !== null && Object.keys(trackedResp.headers()).length > 0;
+  const getHeaders = () => latestResHeaders ?? trackedResp?.headers() ?? {};
+  const loadAllResHeaders = async (): Promise<Record<string, string>> => {
+    if (!resHeadersSettled && refreshResponseHeaders) {
+      const refreshed = await refreshResponseHeaders().catch(() => null);
+      if (refreshed) {
+        resHeadersSettled = true;
+        if (Object.keys(refreshed).length > 0) {
+          latestResHeaders = { ...getHeaders(), ...refreshed };
+        }
+      }
+    }
+    return { ...getHeaders() };
+  };
   const docResponse: Response = {
     url: () => url,
     status: () => status,
     statusText: () => trackedResp?.statusText() ?? '',
     ok: () => status >= 200 && status < 300,
     headers: getHeaders,
-    ...headerHelpers(getHeaders),
+    allHeaders: async () => {
+      const hdrs = await loadAllResHeaders();
+      return headerHelpers(() => hdrs).allHeaders();
+    },
+    headersArray: async () => {
+      const hdrs = await loadAllResHeaders();
+      return headerHelpers(() => hdrs).headersArray();
+    },
+    headerValue: async (name: string) => {
+      const hdrs = await loadAllResHeaders();
+      return headerHelpers(() => hdrs).headerValue(name);
+    },
+    headerValues: async (name: string) => {
+      const hdrs = await loadAllResHeaders();
+      return headerHelpers(() => hdrs).headerValues(name);
+    },
     request: () => request,
     frame: () => request.frame(),
     finished: async () => (trackedResp ? trackedResp.finished() : null),

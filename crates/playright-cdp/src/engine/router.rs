@@ -450,6 +450,46 @@ fn build_cdp_response_detail(
     }
 }
 
+/// Emits a finalized `HttpRequest` telemetry event, fetching large non-inlined POST bodies
+/// asynchronously off the router loop when needed.
+async fn emit_http_request_event(
+    conn: &Arc<CdpConnection>,
+    sid: &str,
+    state_arc: &Arc<Mutex<PageTelemetryState>>,
+    req_id: String,
+    pending: PendingExtraInfoResponse,
+) {
+    if pending.needs_post_data {
+        let (conn_clone, sid_clone, state_clone) =
+            (Arc::clone(conn), sid.to_string(), Arc::clone(state_arc));
+        tokio::spawn(async move {
+            let mut detail = pending.detail;
+            detail.post_data = fetch_request_post_data(&conn_clone, &sid_clone, &req_id).await;
+            let guard = state_clone.lock().await;
+            let _ = guard.events_tx.send(EngineRawEvent::Telemetry(
+                TelemetryEventKind::HttpRequest {
+                    method: pending.method,
+                    url: pending.url,
+                    status: pending.status,
+                    request_id: (!pending.hop_id.is_empty()).then_some(pending.hop_id),
+                    detail,
+                },
+            ));
+        });
+    } else {
+        let guard = state_arc.lock().await;
+        let _ = guard.events_tx.send(EngineRawEvent::Telemetry(
+            TelemetryEventKind::HttpRequest {
+                method: pending.method,
+                url: pending.url,
+                status: pending.status,
+                request_id: (!pending.hop_id.is_empty()).then_some(pending.hop_id),
+                detail: pending.detail,
+            },
+        ));
+    }
+}
+
 pub(super) async fn cdp_browser_event_router(
     mut rx: mpsc::UnboundedReceiver<CdpEvent>,
     dispatchers: TelemetryMap,
@@ -956,8 +996,18 @@ pub(super) async fn cdp_session_event_router(
                             .filter(|s| !s.is_empty())
                             .map(|s| cap_chars(s, MAX_FRAME_URL_CHARS))
                     });
-                    if let Some(extra) = guard.early_request_headers.remove(&req_id) {
-                        request_headers.extend(extra);
+                    let mut has_request_extra_info = false;
+                    let mut has_response_extra_info = false;
+                    let mut response_extra_headers = BTreeMap::new();
+                    if !is_redirect {
+                        if let Some(extra) = guard.early_request_headers.remove(&req_id) {
+                            request_headers.extend(extra);
+                            has_request_extra_info = true;
+                        }
+                        if let Some(extra_resp) = guard.early_response_headers.remove(&req_id) {
+                            response_extra_headers.extend(extra_resp);
+                            has_response_extra_info = true;
+                        }
                     }
                     let rewritten_url = guard.take_early_rewrite(&req_id, is_redirect);
                     let emit_url = rewritten_url.as_ref().unwrap_or(&url).clone();
@@ -966,6 +1016,18 @@ pub(super) async fn cdp_session_event_router(
                     // previous hop and mint a distinct hop ID linked via `redirected_from_request_id`.
                     let (active_hop_id, redirect_count, redirected_from_request_id) =
                         if is_redirect {
+                            if let Some(prev_pending) = guard.pending_extra_info.remove(&req_id) {
+                                let _ = guard.events_tx.send(EngineRawEvent::Telemetry(
+                                    TelemetryEventKind::HttpRequest {
+                                        method: prev_pending.method,
+                                        url: prev_pending.url,
+                                        status: prev_pending.status,
+                                        request_id: (!prev_pending.hop_id.is_empty())
+                                            .then_some(prev_pending.hop_id),
+                                        detail: prev_pending.detail,
+                                    },
+                                ));
+                            }
                             if let Some(prev) = guard.in_flight.get(&req_id) {
                                 let prev_hop = prev.active_hop_id.clone();
                                 let prev_method = prev.method.clone();
@@ -974,6 +1036,7 @@ pub(super) async fn cdp_session_event_router(
                                     .clone()
                                     .unwrap_or_else(|| prev.url.clone());
                                 let prev_headers = prev.request_headers.clone();
+                                let prev_resp_extra = prev.response_extra_headers.clone();
                                 let prev_post = prev.post_data.clone();
                                 let prev_fid = (!prev.frame_id.is_empty()).then(|| prev.frame_id.clone());
                                 let prev_furl = prev.frame_url.clone();
@@ -983,7 +1046,7 @@ pub(super) async fn cdp_session_event_router(
                                 let redir_resp = &ev.params["redirectResponse"];
                                 let redir_status =
                                     redir_resp["status"].as_u64().unwrap_or(302) as u16;
-                                let redir_detail = build_cdp_response_detail(
+                                let mut redir_detail = build_cdp_response_detail(
                                     prev_headers,
                                     prev_post,
                                     prev_fid,
@@ -992,6 +1055,7 @@ pub(super) async fn cdp_session_event_router(
                                     prev_wall_time,
                                     redir_resp,
                                 );
+                                redir_detail.response_headers.extend(prev_resp_extra);
                                 let _ = guard.events_tx.send(EngineRawEvent::Telemetry(
                                     TelemetryEventKind::HttpRequest {
                                         method: prev_method,
@@ -1051,6 +1115,9 @@ pub(super) async fn cdp_session_event_router(
                             redirected_from_hop_id: redirected_from_request_id,
                             frame_url,
                             wall_time,
+                            has_request_extra_info,
+                            has_response_extra_info,
+                            response_extra_headers,
                         },
                     );
                 }
@@ -1088,11 +1155,69 @@ pub(super) async fn cdp_session_event_router(
                         }
                     }
                 }
-                let mut guard = state_arc.lock().await;
-                if let Some(req) = guard.in_flight.get_mut(&req_id) {
-                    req.request_headers.extend(headers);
-                } else {
-                    guard.stash_early_headers(req_id, headers);
+                let ready_to_emit = {
+                    let mut guard = state_arc.lock().await;
+                    if let Some(pending) = guard.pending_extra_info.get_mut(&req_id) {
+                        pending.detail.request_headers.extend(headers);
+                        pending.got_request_extra = true;
+                        if pending.got_request_extra && pending.got_response_extra {
+                            guard.pending_extra_info.remove(&req_id)
+                        } else {
+                            None
+                        }
+                    } else {
+                        if let Some((_, _, _, err_detail)) =
+                            guard.pending_error_bodies.get_mut(&req_id)
+                        {
+                            err_detail.request_headers.extend(headers.clone());
+                        }
+                        if let Some(req) = guard.in_flight.get_mut(&req_id) {
+                            req.request_headers.extend(headers);
+                            req.has_request_extra_info = true;
+                        } else {
+                            guard.stash_early_headers(req_id.clone(), headers);
+                        }
+                        None
+                    }
+                };
+                if let Some(pending) = ready_to_emit {
+                    emit_http_request_event(&conn, &sid, &state_arc, req_id, pending).await;
+                }
+            }
+            "Network.responseReceivedExtraInfo" => {
+                // Authoritative wire response headers (including `Set-Cookie` and raw headers).
+                let req_id = ev.params["requestId"].as_str().unwrap_or_default().to_string();
+                if req_id.is_empty() {
+                    continue;
+                }
+                let headers = cap_headers(&ev.params["headers"]);
+                let ready_to_emit = {
+                    let mut guard = state_arc.lock().await;
+                    if let Some(pending) = guard.pending_extra_info.get_mut(&req_id) {
+                        pending.detail.response_headers.extend(headers);
+                        pending.got_response_extra = true;
+                        if pending.got_request_extra && pending.got_response_extra {
+                            guard.pending_extra_info.remove(&req_id)
+                        } else {
+                            None
+                        }
+                    } else {
+                        if let Some((_, _, _, err_detail)) =
+                            guard.pending_error_bodies.get_mut(&req_id)
+                        {
+                            err_detail.response_headers.extend(headers.clone());
+                        }
+                        if let Some(req) = guard.in_flight.get_mut(&req_id) {
+                            req.response_extra_headers.extend(headers);
+                            req.has_response_extra_info = true;
+                        } else {
+                            guard.stash_early_response_headers(req_id.clone(), headers);
+                        }
+                        None
+                    }
+                };
+                if let Some(pending) = ready_to_emit {
+                    emit_http_request_event(&conn, &sid, &state_arc, req_id, pending).await;
                 }
             }
             "Network.responseReceived" => {
@@ -1102,6 +1227,7 @@ pub(super) async fn cdp_session_event_router(
                 if resp_url.len() >= 5 && resp_url[..5].eq_ignore_ascii_case("data:") {
                     continue;
                 }
+                let has_extra_info = ev.params["hasExtraInfo"].as_bool().unwrap_or(false);
                 let status = resp["status"].as_u64().unwrap_or(0) as u16;
                 // A body too large to be inlined in `requestWillBeSent` is fetched on demand,
                 // off the router loop (it would otherwise stall every other event for up to the
@@ -1112,7 +1238,7 @@ pub(super) async fn cdp_session_event_router(
                 }
                 let (
                     method,
-                    request_headers,
+                    mut request_headers,
                     post_data,
                     has_post_data,
                     rewritten_url,
@@ -1121,6 +1247,9 @@ pub(super) async fn cdp_session_event_router(
                     frame_url,
                     redirected_from_hop_id,
                     wall_time,
+                    mut got_request_extra,
+                    mut got_response_extra,
+                    mut response_extra_headers,
                 ) = match guard.in_flight.get(&req_id) {
                     Some(r) => (
                         r.method.clone(),
@@ -1133,6 +1262,9 @@ pub(super) async fn cdp_session_event_router(
                         r.frame_url.clone(),
                         r.redirected_from_hop_id.clone(),
                         r.wall_time,
+                        r.has_request_extra_info,
+                        r.has_response_extra_info,
+                        r.response_extra_headers.clone(),
                     ),
                     None => (
                         "GET".to_string(),
@@ -1148,13 +1280,24 @@ pub(super) async fn cdp_session_event_router(
                         None,
                         None,
                         None,
+                        false,
+                        false,
+                        BTreeMap::new(),
                     ),
                 };
+                if let Some(extra_req) = guard.early_request_headers.remove(&req_id) {
+                    request_headers.extend(extra_req);
+                    got_request_extra = true;
+                }
+                if let Some(extra_resp) = guard.early_response_headers.remove(&req_id) {
+                    response_extra_headers.extend(extra_resp);
+                    got_response_extra = true;
+                }
                 let url = rewritten_url
                     .unwrap_or_else(|| resp["url"].as_str().unwrap_or_default().to_string());
                 // Only a request that carries a body (not a GET/OPTIONS ...) has one to fetch.
                 let needs_post_data = post_data.is_none() && has_post_data;
-                let detail = build_cdp_response_detail(
+                let mut detail = build_cdp_response_detail(
                     request_headers,
                     post_data,
                     frame_id,
@@ -1163,6 +1306,7 @@ pub(super) async fn cdp_session_event_router(
                     wall_time,
                     resp,
                 );
+                detail.response_headers.extend(response_extra_headers);
                 if status >= 400 {
                     if let Some(req) = guard.in_flight.get_mut(&req_id) {
                         req.failed_status = Some(status);
@@ -1170,31 +1314,59 @@ pub(super) async fn cdp_session_event_router(
                     guard
                         .pending_error_bodies
                         .insert(req_id, (method, url, status, detail));
-                } else if needs_post_data {
+                } else if has_extra_info && (!got_request_extra || !got_response_extra) {
+                    // Chromium announced `hasExtraInfo: true` but one or both `*ExtraInfo`
+                    // events have not arrived yet (common on fast localhost). Defer emitting
+                    // `HttpRequest` until they arrive, with a short bounded fallback so no
+                    // request can ever stall.
+                    let pending = PendingExtraInfoResponse {
+                        method,
+                        url,
+                        status,
+                        hop_id,
+                        detail,
+                        needs_post_data,
+                        got_request_extra,
+                        got_response_extra,
+                    };
+                    let evicted = guard.stash_pending_extra_info(req_id.clone(), pending);
                     drop(guard);
-                    let (conn_clone, sid_clone, state_clone) = (conn.clone(), sid.clone(), state_arc.clone());
+                    if let Some((old_id, old_pending)) = evicted {
+                        emit_http_request_event(&conn, &sid, &state_arc, old_id, old_pending).await;
+                    }
+                    let (conn_fb, sid_fb, state_fb, req_id_fb) = (
+                        Arc::clone(&conn),
+                        sid.clone(),
+                        Arc::clone(&state_arc),
+                        req_id,
+                    );
                     tokio::spawn(async move {
-                        let mut detail = detail;
-                        detail.post_data = fetch_request_post_data(&conn_clone, &sid_clone, &req_id).await;
-                        let guard = state_clone.lock().await;
-                        let _ = guard.events_tx.send(EngineRawEvent::Telemetry(TelemetryEventKind::HttpRequest {
-                            method,
-                            url,
-                            status,
-                            request_id: (!hop_id.is_empty()).then_some(hop_id),
-                            detail,
-                        }));
+                        tokio::time::sleep(Duration::from_millis(150)).await;
+                        let maybe = state_fb.lock().await.pending_extra_info.remove(&req_id_fb);
+                        if let Some(still_pending) = maybe {
+                            emit_http_request_event(
+                                &conn_fb,
+                                &sid_fb,
+                                &state_fb,
+                                req_id_fb,
+                                still_pending,
+                            )
+                            .await;
+                        }
                     });
                 } else {
-                    let _ = guard.events_tx.send(EngineRawEvent::Telemetry(
-                        TelemetryEventKind::HttpRequest {
-                            method,
-                            url,
-                            status,
-                            request_id: (!hop_id.is_empty()).then_some(hop_id),
-                            detail,
-                        },
-                    ));
+                    drop(guard);
+                    let pending = PendingExtraInfoResponse {
+                        method,
+                        url,
+                        status,
+                        hop_id,
+                        detail,
+                        needs_post_data,
+                        got_request_extra: true,
+                        got_response_extra: true,
+                    };
+                    emit_http_request_event(&conn, &sid, &state_arc, req_id, pending).await;
                 }
             }
             "Network.loadingFinished" => {
@@ -1205,6 +1377,7 @@ pub(super) async fn cdp_session_event_router(
                     let mut guard = state_arc.lock().await;
                     if guard.ignored_requests.remove(&req_id) {
                         guard.early_request_headers.remove(&req_id);
+                        guard.early_response_headers.remove(&req_id);
                         continue;
                     }
                     let err_info = guard.pending_error_bodies.remove(&req_id);
@@ -1216,6 +1389,7 @@ pub(super) async fn cdp_session_event_router(
                     fetch_post = err_info.is_some()
                         && guard.in_flight.get(&req_id).is_some_and(|r| r.has_post_data);
                     guard.early_request_headers.remove(&req_id);
+                    guard.early_response_headers.remove(&req_id);
                     guard.early_rewrites.remove(&req_id);
                     guard.attempted_auth_requests.remove(&req_id);
                     if err_info.is_none() {
@@ -1286,10 +1460,23 @@ pub(super) async fn cdp_session_event_router(
                 let mut guard = state_arc.lock().await;
                 if guard.ignored_requests.remove(&req_id) {
                     guard.early_request_headers.remove(&req_id);
+                    guard.early_response_headers.remove(&req_id);
                     continue;
+                }
+                if let Some(pending) = guard.pending_extra_info.remove(&req_id) {
+                    let _ = guard.events_tx.send(EngineRawEvent::Telemetry(
+                        TelemetryEventKind::HttpRequest {
+                            method: pending.method,
+                            url: pending.url,
+                            status: pending.status,
+                            request_id: (!pending.hop_id.is_empty()).then_some(pending.hop_id),
+                            detail: pending.detail,
+                        },
+                    ));
                 }
                 let removed = guard.in_flight.remove(&req_id);
                 guard.early_request_headers.remove(&req_id);
+                guard.early_response_headers.remove(&req_id);
                 guard.early_rewrites.remove(&req_id);
                 guard.attempted_auth_requests.remove(&req_id);
                 let maybe_err = guard.pending_error_bodies.remove(&req_id);

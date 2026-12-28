@@ -1442,6 +1442,7 @@ export class PageImpl implements Page {
     assertSupportedOptions('page.goto', options);
     await this.waitDialogReady();
     await this.syncTelemetryWatermark();
+    const navSinceSeq = this.lastWaitResponseSeq;
     const resolved = this.resolveUrl(url);
     const resp = await this.client.send(this.sessionId, 'open', {
       url: resolved,
@@ -1457,7 +1458,7 @@ export class PageImpl implements Page {
       this.currentUrl = resolved;
     }
     await this.refreshFramesAfterNavigation();
-    return this.makeDocumentResponse(cap?.http_status);
+    return this.makeDocumentResponse(cap?.http_status, navSinceSeq);
   }
 
   async reload(options?: {
@@ -1465,6 +1466,7 @@ export class PageImpl implements Page {
     timeout?: number;
   }): Promise<Response | null> {
     assertSupportedOptions('page.reload', options);
+    const navSinceSeq = this.lastWaitResponseSeq;
     const resp = await this.client.send(this.sessionId, 'navigate_history', {
       direction: 'reload',
       snap: false,
@@ -1475,7 +1477,7 @@ export class PageImpl implements Page {
     const cap = resp.data?.payload as { url?: string; http_status?: number } | undefined;
     if (cap?.url) this.currentUrl = cap.url;
     await this.refreshFramesAfterNavigation();
-    return this.makeDocumentResponse(cap?.http_status);
+    return this.makeDocumentResponse(cap?.http_status, navSinceSeq);
   }
 
   async goBack(options?: {
@@ -2591,39 +2593,13 @@ ${rawExpr}
       postData: () => (typeof kind.post_data === 'string' ? kind.post_data : null),
       resourceType: () => resourceType,
       resolveFrame: () => this.resolveFrameForNetwork(frameId, frameUrl),
-      refreshHeaders: async () => {
-        if (this.closed) return null;
-        let merged: Record<string, string> = {};
-        try {
-          const resp = await this.client.send(
-            this.sessionId,
-            'get_network',
-            { errors_only: false, clear: false, limit: 200, include_started: false },
-            { privileged: true }
-          );
-          const list = (resp.data?.payload ?? []) as Array<{ kind?: Record<string, unknown> }>;
-          for (let i = list.length - 1; i >= 0; i--) {
-            const evKind = list[i]?.kind;
-            if (!evKind) continue;
-            const evRid = typeof evKind.request_id === 'string' ? evKind.request_id : undefined;
-            if (requestId !== undefined && evRid !== undefined) {
-              if (evRid !== requestId) continue;
-            } else {
-              const matchUrl =
-                String(evKind.url ?? '') === reqUrl && String(evKind.method ?? 'GET') === method;
-              if (!matchUrl) continue;
-            }
-            const latest = headerRecord(evKind.request_headers);
-            if (Object.keys(latest).length > 0) {
-              merged = { ...latest };
-              break;
-            }
-          }
-        } catch {
-          // Best-effort refresh from telemetry buffer
-        }
-        return Object.keys(merged).length > 0 ? merged : null;
-      },
+      refreshHeaders: () =>
+        this.pollTerminalNetworkHeaders({
+          requestId,
+          url: reqUrl,
+          method,
+          field: 'request_headers',
+        }),
       redirectedFrom: prev,
       response:
         startedSeq !== undefined
@@ -2712,23 +2688,104 @@ ${rawExpr}
     );
   }
 
+  /**
+   * Waits briefly (bounded at `maxWaitMs`) for the terminal network telemetry event
+   * (`http_request`, `http_failure`, or `request_failed`) carrying authoritative wire headers
+   * (including CDP `requestWillBeSentExtraInfo` / `responseReceivedExtraInfo`).
+   * Returns immediately on the first poll when the event is already buffered.
+   */
+  private async pollTerminalNetworkHeaders(opts: {
+    requestId?: string;
+    url: string;
+    method: string;
+    sinceSeq?: number;
+    field: 'request_headers' | 'response_headers';
+    maxWaitMs?: number;
+  }): Promise<Record<string, string> | null> {
+    if (this.closed) return null;
+    const deadline = Date.now() + (opts.maxWaitMs ?? 500);
+    while (!this.closed) {
+      try {
+        const resp = await this.client.send(
+          this.sessionId,
+          'get_network',
+          {
+            errors_only: false,
+            clear: false,
+            limit: 200,
+            include_started: false,
+            ...(opts.sinceSeq !== undefined ? { since_seq: opts.sinceSeq } : {}),
+          },
+          { privileged: true }
+        );
+        const list = (resp.data?.payload ?? []) as Array<{ kind?: Record<string, unknown> }>;
+        for (let i = list.length - 1; i >= 0; i--) {
+          const evKind = list[i]?.kind;
+          if (!evKind) continue;
+          const evType = String(evKind.type ?? '');
+          if (
+            evType !== 'http_request' &&
+            evType !== 'http_failure' &&
+            evType !== 'request_failed'
+          ) {
+            continue;
+          }
+          const evRid = typeof evKind.request_id === 'string' ? evKind.request_id : undefined;
+          if (opts.requestId !== undefined && evRid !== undefined) {
+            if (evRid !== opts.requestId) continue;
+          } else {
+            const matchUrl =
+              String(evKind.url ?? '') === opts.url &&
+              String(evKind.method ?? 'GET') === opts.method;
+            if (!matchUrl) continue;
+          }
+          return headerRecord(evKind[opts.field]);
+        }
+      } catch {
+        return null;
+      }
+      if (Date.now() >= deadline) break;
+      await abortableDelay(Math.min(15, Math.max(1, deadline - Date.now())));
+    }
+    return null;
+  }
+
   /** Response describing the main document after a navigation, or `null` for non-HTTP documents. */
-  private makeDocumentResponse(reported: number | undefined): Response | null {
+  private makeDocumentResponse(reported: number | undefined, navSinceSeq?: number): Response | null {
     // Prefer the tracked document request in `requestsById` so `goto().request()` preserves
     // `===` identity with `route.request()`, `page.on('request')`, and CDP timing metadata.
     let existingReq: ManagedRequest | undefined;
-    for (const req of this.requestsById.values()) {
+    let existingReqId: string | undefined;
+    for (const [rid, req] of this.requestsById.entries()) {
       if (req.url() === this.currentUrl && req.resourceType().toLowerCase() === 'document') {
         existingReq = req;
+        existingReqId = rid;
       }
     }
+    const docUrl = this.currentUrl;
     return buildDocumentResponse(
-      this.currentUrl,
+      docUrl,
       reported,
       () => this.content(),
       () => this.evaluate(() => document.documentElement.innerText),
       () => this.mainFrame(),
-      existingReq
+      existingReq,
+      () =>
+        this.pollTerminalNetworkHeaders({
+          requestId: existingReqId,
+          url: docUrl,
+          method: 'GET',
+          sinceSeq: existingReqId ? undefined : navSinceSeq,
+          field: 'response_headers',
+        }),
+      () =>
+        this.pollTerminalNetworkHeaders({
+          requestId: existingReqId,
+          url: docUrl,
+          method: 'GET',
+          sinceSeq: existingReqId ? undefined : navSinceSeq,
+          field: 'request_headers',
+        })
     );
   }
 

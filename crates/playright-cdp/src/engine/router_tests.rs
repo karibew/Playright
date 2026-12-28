@@ -29,6 +29,9 @@ fn track(st: &mut PageTelemetryState, id: &str, frame: &str, loader: &str) {
             redirected_from_hop_id: None,
             frame_url: None,
             wall_time: None,
+            has_request_extra_info: false,
+            has_response_extra_info: false,
+            response_extra_headers: BTreeMap::new(),
         },
     );
 }
@@ -1416,4 +1419,158 @@ fn chain_has_enter_frame_detects_direct_and_nested_steps() {
         }],
     };
     assert!(chain_has_enter_frame(&nested));
+}
+
+#[tokio::test]
+async fn extra_info_race_waits_for_late_request_and_response_extra_info_and_skips_when_false() {
+    let (conn, _cmd_rx, msg_tx) = CdpConnection::spawn_mock_for_test();
+    let dispatchers: TelemetryMap = Arc::new(RwLock::new(HashMap::new()));
+    let download_notify = Arc::new(Notify::new());
+    let shutting_down = Arc::new(AtomicBool::new(false));
+
+    let mut st = PageTelemetryState::new();
+    st.init_main_frame("main-f".into(), "main-s".into());
+    let mut rx = st.events_tx.subscribe();
+    let telemetry = Arc::new(Mutex::new(st));
+    dispatchers
+        .write()
+        .await
+        .insert("main-s".to_string(), Arc::clone(&telemetry));
+
+    let session_rx = conn.subscribe_session("main-s");
+    spawn_cdp_session_event_router(
+        "main-s".to_string(),
+        session_rx,
+        Arc::clone(&conn),
+        Arc::clone(&telemetry),
+        dispatchers,
+        download_notify,
+        shutting_down,
+    );
+
+    // Case 1: `responseReceived(hasExtraInfo: true)` + `loadingFinished` arrive BEFORE
+    // `requestWillBeSentExtraInfo` and `responseReceivedExtraInfo` (fast localhost race).
+    msg_tx
+        .send(json!({
+            "sessionId": "main-s",
+            "method": "Network.requestWillBeSent",
+            "params": {
+                "requestId": "req-late",
+                "type": "Document",
+                "request": { "url": "http://127.0.0.1:39978/", "method": "GET", "headers": { "User-Agent": "pr" } }
+            }
+        }))
+        .unwrap();
+    msg_tx
+        .send(json!({
+            "sessionId": "main-s",
+            "method": "Network.responseReceived",
+            "params": {
+                "requestId": "req-late",
+                "hasExtraInfo": true,
+                "response": { "url": "http://127.0.0.1:39978/", "status": 200, "statusText": "OK", "headers": { "Content-Type": "text/html" } }
+            }
+        }))
+        .unwrap();
+    msg_tx
+        .send(json!({
+            "sessionId": "main-s",
+            "method": "Network.loadingFinished",
+            "params": { "requestId": "req-late" }
+        }))
+        .unwrap();
+
+    // Wait briefly and send the late `*ExtraInfo` events.
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    msg_tx
+        .send(json!({
+            "sessionId": "main-s",
+            "method": "Network.requestWillBeSentExtraInfo",
+            "params": {
+                "requestId": "req-late",
+                "headers": { "Cookie": "a=1; b=2" }
+            }
+        }))
+        .unwrap();
+    msg_tx
+        .send(json!({
+            "sessionId": "main-s",
+            "method": "Network.responseReceivedExtraInfo",
+            "params": {
+                "requestId": "req-late",
+                "headers": { "set-cookie": "s=1\nt=2" }
+            }
+        }))
+        .unwrap();
+
+    // Case 2: `hasExtraInfo: false` (cache / route.fulfill / SW) emits immediately without waiting.
+    msg_tx
+        .send(json!({
+            "sessionId": "main-s",
+            "method": "Network.requestWillBeSent",
+            "params": {
+                "requestId": "req-cached",
+                "type": "Fetch",
+                "request": { "url": "http://127.0.0.1:39978/cached", "method": "GET", "headers": {} }
+            }
+        }))
+        .unwrap();
+    msg_tx
+        .send(json!({
+            "sessionId": "main-s",
+            "method": "Network.responseReceived",
+            "params": {
+                "requestId": "req-cached",
+                "hasExtraInfo": false,
+                "response": { "url": "http://127.0.0.1:39978/cached", "status": 200, "statusText": "OK", "headers": { "x-cache": "hit" } }
+            }
+        }))
+        .unwrap();
+
+    // Case 3: `hasExtraInfo: true` where Chromium never sends `*ExtraInfo` flushes cleanly at ~150ms.
+    msg_tx
+        .send(json!({
+            "sessionId": "main-s",
+            "method": "Network.requestWillBeSent",
+            "params": {
+                "requestId": "req-timeout",
+                "type": "Fetch",
+                "request": { "url": "http://127.0.0.1:39978/dropped-extra", "method": "GET", "headers": { "x-init": "1" } }
+            }
+        }))
+        .unwrap();
+    msg_tx
+        .send(json!({
+            "sessionId": "main-s",
+            "method": "Network.responseReceived",
+            "params": {
+                "requestId": "req-timeout",
+                "hasExtraInfo": true,
+                "response": { "url": "http://127.0.0.1:39978/dropped-extra", "status": 200, "statusText": "OK", "headers": {} }
+            }
+        }))
+        .unwrap();
+
+    let mut seen: HashMap<String, NetworkDetail> = HashMap::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while seen.len() < 3 && tokio::time::Instant::now() < deadline {
+        if let Ok(Ok(EngineRawEvent::Telemetry(TelemetryEventKind::HttpRequest {
+            request_id: Some(rid),
+            detail,
+            ..
+        }))) = tokio::time::timeout(Duration::from_millis(500), rx.recv()).await
+        {
+            seen.insert(rid, detail);
+        }
+    }
+
+    let late = seen.get("req-late").expect("req-late HttpRequest emitted");
+    assert_eq!(late.request_headers.get("cookie").map(String::as_str), Some("a=1; b=2"));
+    assert_eq!(late.response_headers.get("set-cookie").map(String::as_str), Some("s=1\nt=2"));
+
+    let cached = seen.get("req-cached").expect("req-cached HttpRequest emitted");
+    assert_eq!(cached.response_headers.get("x-cache").map(String::as_str), Some("hit"));
+
+    let timed_out = seen.get("req-timeout").expect("req-timeout fallback HttpRequest emitted");
+    assert_eq!(timed_out.request_headers.get("x-init").map(String::as_str), Some("1"));
 }

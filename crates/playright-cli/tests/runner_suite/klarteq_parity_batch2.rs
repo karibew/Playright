@@ -481,3 +481,124 @@ test('#26 deviceScaleFactor on WebKit newContext + atomic clearCookies filter', 
 
     stop.store(true, Ordering::Relaxed);
 }
+
+#[test]
+fn klarteq_point30_all_headers_cookie_50x_warm_daemon_bun_and_node() {
+    let env = RunnerEnv::with_shared_daemon("pr-klarteq-p30", "cookie50x");
+    let (port, stop) = spawn_batch2_server();
+    let work = &env.project_dir;
+    let base_url = format!("http://127.0.0.1:{port}");
+
+    std::fs::write(
+        work.join("playwright.config.ts"),
+        format!(
+            "import {{ defineConfig }} from '@playwright/test';\n\
+             export default defineConfig({{\n\
+               testDir: '.',\n\
+               workers: 1,\n\
+               use: {{ baseURL: '{base_url}', screenshot: 'off' }},\n\
+             }});\n"
+        ),
+    )
+    .unwrap();
+
+    // 50 consecutive tests on the SAME warm daemon, matching `scope.spec.ts` "request headers carry the cookie"
+    // plus response allHeaders/headersArray/headerValue/headerValues and non-extra-info (route.fulfill) fast path.
+    std::fs::write(
+        work.join("point30-50x.spec.ts"),
+        format!(
+            r#"import {{ test, expect }} from '@playwright/test';
+const u = '{base_url}';
+const fill = (c: any) => c.addCookies([
+  {{ name: 'a', value: '1', url: u }},
+  {{ name: 'b', value: '2', url: u }},
+  {{ name: 'p', value: '3', domain: '127.0.0.1', path: '/api' }},
+  {{ name: 'o', value: '4', domain: 'example.com', path: '/' }},
+]);
+
+for (let i = 1; i <= 50; i++) {{
+  test(`request headers carry the cookie #${{i}}`, async ({{ context }}) => {{
+    await fill(context);
+    const p = await context.newPage();
+    const [r, resp] = await Promise.all([p.waitForRequest(u + '/'), p.goto(u)]);
+    const hdrs = await r.allHeaders();
+    expect(hdrs.cookie).toBe('a=1; b=2');
+    expect(await r.headerValue('cookie')).toBe('a=1; b=2');
+    expect(await r.headerValues('cookie')).toEqual(['a=1; b=2']);
+    expect((await r.headersArray()).some((h) => h.name.toLowerCase() === 'cookie' && h.value === 'a=1; b=2')).toBe(true);
+    expect(resp).not.toBeNull();
+    const resHdrs = await resp!.allHeaders();
+    expect(resHdrs['content-type']).toContain('text/html');
+    expect(await resp!.headerValue('content-type')).toContain('text/html');
+    expect((await resp!.headerValues('content-type')).length).toBeGreaterThanOrEqual(1);
+    expect((await resp!.headersArray()).some((h) => h.name.toLowerCase() === 'content-type')).toBe(true);
+  }});
+}}
+
+test('route.fulfill and credentials:omit never stall allHeaders and never fabricate cookies', async ({{ context, page }}) => {{
+  await fill(context);
+  await page.route('**/mocked', (route) => route.fulfill({{ status: 200, headers: {{ 'x-mock': 'yes' }}, body: 'ok' }}));
+  await page.goto(u);
+
+  const t0 = Date.now();
+  const [mockReq, mockRes] = await Promise.all([
+    page.waitForRequest('**/mocked'),
+    page.waitForResponse('**/mocked'),
+    page.evaluate(() => fetch('/mocked').then((r) => r.text())),
+  ]);
+  const mockReqHdrs = await mockReq.allHeaders();
+  const mockResHdrs = await mockRes.allHeaders();
+  expect(Date.now() - t0).toBeLessThan(3000);
+  expect(mockReqHdrs).toBeTruthy();
+  expect(mockResHdrs['x-mock']).toBe('yes');
+
+  const [omitReq] = await Promise.all([
+    page.waitForRequest('**/api'),
+    page.evaluate(() => fetch('/api', {{ credentials: 'omit' }}).then((r) => r.text())),
+  ]);
+  expect((await omitReq.allHeaders()).cookie).toBeUndefined();
+
+  // Calling goto().request().allHeaders() without waitForRequest/on('request') also works.
+  const docResp = await page.goto(u);
+  expect(docResp).not.toBeNull();
+  expect((await docResp!.request().allHeaders()).cookie).toBe('a=1; b=2');
+  expect((await docResp!.allHeaders())['content-type']).toContain('text/html');
+}});
+"#
+        ),
+    )
+    .unwrap();
+
+    // 1. Run 50x under Bun on the warm shared daemon.
+    let out_bun = Command::new(playright_bin())
+        .current_dir(work)
+        .env("PLAYRIGHT_RUNTIME_DIR", &env.runtime_dir)
+        .env("PLAYRIGHT_TEST_PKG_DIR", sdk_dir())
+        .args(["test", "--workers=1", "point30-50x.spec.ts"])
+        .output()
+        .expect("run point30-50x under bun");
+    let bun_text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out_bun.stdout),
+        String::from_utf8_lossy(&out_bun.stderr)
+    );
+    assert!(out_bun.status.success(), "point30-50x failed under Bun:\n{bun_text}");
+
+    // 2. Run 50x under Node on the SAME warm shared daemon.
+    let out_node = Command::new(playright_bin())
+        .current_dir(work)
+        .env("PLAYRIGHT_RUNTIME_DIR", &env.runtime_dir)
+        .env("PLAYRIGHT_TEST_PKG_DIR", sdk_dir())
+        .env("PLAYRIGHT_JS_RUNTIME", "node")
+        .args(["test", "--workers=1", "point30-50x.spec.ts"])
+        .output()
+        .expect("run point30-50x under node");
+    let node_text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out_node.stdout),
+        String::from_utf8_lossy(&out_node.stderr)
+    );
+    assert!(out_node.status.success(), "point30-50x failed under Node:\n{node_text}");
+
+    stop.store(true, Ordering::Relaxed);
+}
