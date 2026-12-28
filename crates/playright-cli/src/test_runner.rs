@@ -3206,7 +3206,7 @@ pub async fn run_test_command(paths: &RuntimePaths, mut opts: TestCmdOpts) -> an
     let elapsed_ms = suite_started.elapsed().as_millis() as u64;
     let needs_rss = reporters
         .iter()
-        .any(|r| matches!(r.name.as_str(), "json" | "blob" | "html"));
+        .any(|r| matches!(r.name.as_str(), "json" | "playright-json" | "blob" | "html"));
     let total_rss_mb = if needs_rss {
         match send_command(paths, "default", Command::Status, false).await {
             Ok(resp) => match resp.data {
@@ -3609,8 +3609,9 @@ function desugarTsFallback(src) {
                 const body = src.slice(k + 1, closeBrace);
                 const assigns = paramProps.map((n) => `this.${n} = ${n};`).join(' ');
                 const superEnd = findTopLevelSuperCallEnd(body);
+                const superSep = superEnd > 0 && body[superEnd - 1] === ';' ? ' ' : '; ';
                 const patchedBody = superEnd !== -1
-                  ? `${body.slice(0, superEnd)} ${assigns}${body.slice(superEnd)}`
+                  ? `${body.slice(0, superEnd)}${superSep}${assigns}${body.slice(superEnd)}`
                   : ` ${assigns}${body}`;
                 out += src.slice(lastEmit, j + 1) + cleaned + src.slice(closeParen, k + 1) + patchedBody + '}';
                 lastEmit = closeBrace + 1;

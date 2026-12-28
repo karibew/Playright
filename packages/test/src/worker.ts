@@ -2079,8 +2079,8 @@ async function executeJob(
               }
             }
           }
-          if (needsBrowser && !getCachedBrowserVersion(engine)) {
-            await ensureEngineWarmed(runtime, job.socketPath, engine, hookTimeoutMs);
+          if (needsBrowser && !getCachedBrowserVersion(fileEngine)) {
+            await ensureEngineWarmed(runtime, job.socketPath, fileEngine, hookTimeoutMs);
           }
           if (!hookRequest && needsRequest) {
             hookRequest = await hookResources.builtins.playwright.request.newContext();

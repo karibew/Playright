@@ -1082,7 +1082,7 @@ test('unrelated locator', async ({{ page }}) => {{
     // Wrong text / wrong value: expected and received.
     assert!(text.contains(&format!("{spec}:9:")), "{text}");
     assert!(text.contains(r##"Locator:  locator("#h")"##), "{text}");
-    assert!(text.contains("Expected: Wrong") && text.contains("Received: Fixture"), "{text}");
+    assert!(text.contains(r#"Expected: "Wrong""#) && text.contains(r#"Received: "Fixture""#), "{text}");
     assert!(text.contains(&format!("{spec}:13:")), "{text}");
     assert!(text.contains(r#"Expected: "Other""#) && text.contains(r#"Received: "Fixture""#), "{text}");
 

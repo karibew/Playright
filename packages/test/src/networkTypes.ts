@@ -231,6 +231,8 @@ export function makeRequest(parts: {
     },
     failure: () => (hasExplicitFailure ? failureVal : (parts.failure ? parts.failure() : null)),
     _updateFromEvent(kind: Record<string, unknown>) {
+      if (typeof kind.url === 'string' && kind.url) overrideUrl = kind.url;
+      if (typeof kind.method === 'string' && kind.method) overrideMethod = kind.method;
       const hdrs = headerRecord(kind.request_headers);
       if (Object.keys(hdrs).length > 0) latestHeaders = hdrs;
       if (typeof kind.post_data === 'string') latestPostData = kind.post_data;
@@ -627,6 +629,7 @@ export function dispatchRouteIntercept(
     continue: async (opts) => {
       markHandled(true);
       opts = { ...overrides, ...(opts ?? {}) };
+      reqObj._applyRouteOverrides(opts);
       const postDataBase64 =
         opts?.postData !== undefined
           ? opts.postData instanceof Uint8Array
