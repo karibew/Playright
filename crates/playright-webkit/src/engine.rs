@@ -1358,6 +1358,118 @@ impl WebKitPage {
     }
 }
 
+struct CapturedShmSlot {
+    slot_guard: tokio::sync::OwnedMutexGuard<Option<crate::shm::MappedSlot>>,
+    shm_name: String,
+    width: u32,
+    height: u32,
+    css_width: u32,
+    css_height: u32,
+    byte_len: usize,
+}
+
+impl WebKitPage {
+    /// Captures an RGBA8 snapshot into an exclusively locked, unretired SHM ring slot.
+    /// Returns `Ok(None)` if all ring slots were previously retired due to timed-out/cancelled
+    /// snapshot requests.
+    async fn capture_rgba_into_locked_slot(
+        &self,
+        opts: CaptureOptions,
+    ) -> Result<Option<CapturedShmSlot>, EngineError> {
+        let Some((slot_idx, slot_guard)) = self.shm_reader.lock_unretired_slot_owned().await
+        else {
+            return Ok(None);
+        };
+
+        // Fence slot reuse against async cancellation/timeout: if this future is dropped or
+        // errors before the Swift helper replies `Ok`, permanently retire `slot_idx` so a late
+        // `takeSnapshot` callback can never mutate memory behind an active `&[u8]` borrow.
+        struct SlotRetireGuard<'a> {
+            reader: &'a ShmRingReader,
+            slot_idx: usize,
+            armed: bool,
+        }
+        impl Drop for SlotRetireGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.reader.retire_slot(self.slot_idx);
+                }
+            }
+        }
+
+        let mut retire_guard = SlotRetireGuard {
+            reader: &self.shm_reader,
+            slot_idx,
+            armed: true,
+        };
+        let info = self
+            .transport
+            .call(
+                "capture_rgba",
+                json!({
+                    "page_id": self.page_id,
+                    "full_page": opts.full_page,
+                    "omit_background": opts.omit_background,
+                    "slot": slot_idx,
+                }),
+            )
+            .await?;
+        retire_guard.armed = false;
+        drop(retire_guard);
+
+        let shm_name = info["shm_name"]
+            .as_str()
+            .ok_or_else(|| EngineError::Internal("missing shm_name from webkit helper".into()))?
+            .to_string();
+        let width = info["width"]
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok())
+            .filter(|&v| v > 0)
+            .ok_or_else(|| EngineError::Internal("invalid webkit snapshot width".into()))?;
+        let height = info["height"]
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok())
+            .filter(|&v| v > 0)
+            .ok_or_else(|| EngineError::Internal("invalid webkit snapshot height".into()))?;
+        let default_stride = u64::from(width)
+            .checked_mul(4)
+            .ok_or_else(|| EngineError::Internal("webkit snapshot stride overflow".into()))?;
+        let stride = usize::try_from(info["stride"].as_u64().unwrap_or(default_stride))
+            .map_err(|_| EngineError::Internal("webkit snapshot stride overflow".into()))?;
+        let css_width = info["css_width"]
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(width);
+        let css_height = info["css_height"]
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(height);
+        let byte_len = (height as usize)
+            .checked_mul(stride)
+            .ok_or_else(|| EngineError::Internal("webkit snapshot size overflow".into()))?;
+        let expected_packed = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|px| px.checked_mul(4));
+        if expected_packed != Some(byte_len) {
+            return Err(EngineError::Internal(format!(
+                "webkit snapshot stride mismatch: {width}x{height} stride={stride} byte_len={byte_len}"
+            )));
+        }
+
+        Ok(Some(CapturedShmSlot {
+            slot_guard,
+            shm_name,
+            width,
+            height,
+            css_width,
+            css_height,
+            byte_len,
+        }))
+    }
+}
+
 #[async_trait]
 impl EnginePage for WebKitPage {
     fn page_id(&self) -> &str {
@@ -2220,60 +2332,22 @@ impl EnginePage for WebKitPage {
     }
 
     async fn capture_frame(&self, opts: CaptureOptions) -> Result<CapturedFrame, EngineError> {
-        let slot_idx = self.shm_reader.next_slot_index();
-        let mut slot_guard = self.shm_reader.lock_slot(slot_idx).await;
-        let info = self
-            .transport
-            .call(
-                "capture_rgba",
-                json!({
-                    "page_id": self.page_id,
-                    "full_page": opts.full_page,
-                    "omit_background": opts.omit_background,
-                    "slot": slot_idx,
-                }),
-            )
-            .await?;
-        let shm_name = info["shm_name"]
-            .as_str()
-            .ok_or_else(|| EngineError::Internal("missing shm_name from webkit helper".into()))?;
-        let width = info["width"]
-            .as_u64()
-            .and_then(|v| u32::try_from(v).ok())
-            .filter(|&v| v > 0)
-            .ok_or_else(|| EngineError::Internal("invalid webkit snapshot width".into()))?;
-        let height = info["height"]
-            .as_u64()
-            .and_then(|v| u32::try_from(v).ok())
-            .filter(|&v| v > 0)
-            .ok_or_else(|| EngineError::Internal("invalid webkit snapshot height".into()))?;
-        let default_stride = u64::from(width)
-            .checked_mul(4)
-            .ok_or_else(|| EngineError::Internal("webkit snapshot stride overflow".into()))?;
-        let stride = usize::try_from(info["stride"].as_u64().unwrap_or(default_stride))
-            .map_err(|_| EngineError::Internal("webkit snapshot stride overflow".into()))?;
-        let css_width = info["css_width"]
-            .as_u64()
-            .and_then(|v| u32::try_from(v).ok())
-            .filter(|&v| v > 0)
-            .unwrap_or(width);
-        let css_height = info["css_height"]
-            .as_u64()
-            .and_then(|v| u32::try_from(v).ok())
-            .filter(|&v| v > 0)
-            .unwrap_or(height);
-        let byte_len = (height as usize)
-            .checked_mul(stride)
-            .ok_or_else(|| EngineError::Internal("webkit snapshot size overflow".into()))?;
-
-        let pixels = ShmRingReader::read_locked_slot(&mut slot_guard, shm_name, byte_len)?;
-        drop(slot_guard);
+        let Some(mut cap) = self.capture_rgba_into_locked_slot(opts).await? else {
+            return Err(EngineError::coded(
+                ErrorCode::EngineUnavailable,
+                "all WebKit SHM snapshot slots retired after prior timeouts".to_string(),
+                true,
+            ));
+        };
+        let pixels =
+            ShmRingReader::read_locked_slot(&mut cap.slot_guard, &cap.shm_name, cap.byte_len)?;
+        drop(cap.slot_guard);
         Ok(CapturedFrame::Rgba8 {
             pixels,
-            width,
-            height,
-            css_width,
-            css_height,
+            width: cap.width,
+            height: cap.height,
+            css_width: cap.css_width,
+            css_height: cap.css_height,
         })
     }
 
@@ -2282,96 +2356,18 @@ impl EnginePage for WebKitPage {
         opts: CaptureOptions,
         visitor: BorrowedRgbaVisitor,
     ) -> Result<bool, EngineError> {
-        let Some((slot_idx, mut slot_guard)) = self.shm_reader.lock_unretired_slot_owned().await
-        else {
+        let Some(mut cap) = self.capture_rgba_into_locked_slot(opts).await? else {
             return Ok(false);
         };
-
-        // Fence slot reuse against async cancellation/timeout: if this future is dropped or
-        // errors before the Swift helper replies `Ok`, permanently retire `slot_idx` so a late
-        // `takeSnapshot` callback can never mutate memory behind an active `&[u8]` borrow.
-        struct SlotRetireGuard<'a> {
-            reader: &'a ShmRingReader,
-            slot_idx: usize,
-            armed: bool,
-        }
-        impl Drop for SlotRetireGuard<'_> {
-            fn drop(&mut self) {
-                if self.armed {
-                    self.reader.retire_slot(self.slot_idx);
-                }
-            }
-        }
-
-        let mut retire_guard = SlotRetireGuard {
-            reader: &self.shm_reader,
-            slot_idx,
-            armed: true,
-        };
-        let info = self
-            .transport
-            .call(
-                "capture_rgba",
-                json!({
-                    "page_id": self.page_id,
-                    "full_page": opts.full_page,
-                    "omit_background": opts.omit_background,
-                    "slot": slot_idx,
-                }),
-            )
-            .await?;
-        retire_guard.armed = false;
-        drop(retire_guard);
-
-        let shm_name = info["shm_name"]
-            .as_str()
-            .ok_or_else(|| EngineError::Internal("missing shm_name from webkit helper".into()))?
-            .to_string();
-        let width = info["width"]
-            .as_u64()
-            .and_then(|v| u32::try_from(v).ok())
-            .filter(|&v| v > 0)
-            .ok_or_else(|| EngineError::Internal("invalid webkit snapshot width".into()))?;
-        let height = info["height"]
-            .as_u64()
-            .and_then(|v| u32::try_from(v).ok())
-            .filter(|&v| v > 0)
-            .ok_or_else(|| EngineError::Internal("invalid webkit snapshot height".into()))?;
-        let default_stride = u64::from(width)
-            .checked_mul(4)
-            .ok_or_else(|| EngineError::Internal("webkit snapshot stride overflow".into()))?;
-        let stride = usize::try_from(info["stride"].as_u64().unwrap_or(default_stride))
-            .map_err(|_| EngineError::Internal("webkit snapshot stride overflow".into()))?;
-        let css_width = info["css_width"]
-            .as_u64()
-            .and_then(|v| u32::try_from(v).ok())
-            .filter(|&v| v > 0)
-            .unwrap_or(width);
-        let css_height = info["css_height"]
-            .as_u64()
-            .and_then(|v| u32::try_from(v).ok())
-            .filter(|&v| v > 0)
-            .unwrap_or(height);
-        let byte_len = (height as usize)
-            .checked_mul(stride)
-            .ok_or_else(|| EngineError::Internal("webkit snapshot size overflow".into()))?;
-        let expected_packed = (width as usize)
-            .checked_mul(height as usize)
-            .and_then(|px| px.checked_mul(4));
-        if expected_packed != Some(byte_len) {
-            return Err(EngineError::Internal(format!(
-                "webkit snapshot stride mismatch: {width}x{height} stride={stride} byte_len={byte_len}"
-            )));
-        }
-
         tokio::task::spawn_blocking(move || {
-            let pixels = ShmRingReader::borrow_locked_slot(&mut slot_guard, &shm_name, byte_len)?;
+            let pixels =
+                ShmRingReader::borrow_locked_slot(&mut cap.slot_guard, &cap.shm_name, cap.byte_len)?;
             visitor(BorrowedRgbaFrame {
                 pixels,
-                width,
-                height,
-                css_width,
-                css_height,
+                width: cap.width,
+                height: cap.height,
+                css_width: cap.css_width,
+                css_height: cap.css_height,
             })
         })
         .await

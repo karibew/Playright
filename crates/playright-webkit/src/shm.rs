@@ -3,7 +3,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use playright_engine::EngineError;
-use tokio::sync::{Mutex, MutexGuard, OwnedMutexGuard};
+#[cfg(test)]
+use tokio::sync::MutexGuard;
+use tokio::sync::{Mutex, OwnedMutexGuard};
 
 pub const SHM_SLOT_COUNT: usize = 4;
 pub const SHM_SLOT_BYTES: usize = 32 * 1024 * 1024;
@@ -93,6 +95,7 @@ impl ShmRingReader {
     }
 
     /// Acquires the exclusive lock for a specific SHM slot BEFORE requesting a write into it.
+    #[cfg(test)]
     pub async fn lock_slot(&self, slot_idx: usize) -> MutexGuard<'_, Option<MappedSlot>> {
         self.slots[slot_idx % SHM_SLOT_COUNT].lock().await
     }
@@ -110,7 +113,7 @@ impl ShmRingReader {
     pub async fn lock_unretired_slot_owned(
         &self,
     ) -> Option<(usize, OwnedMutexGuard<Option<MappedSlot>>)> {
-        let start = self.next_slot.fetch_add(1, Ordering::Relaxed) % SHM_SLOT_COUNT;
+        let start = self.next_slot_index();
         for offset in 0..SHM_SLOT_COUNT {
             let idx = (start + offset) % SHM_SLOT_COUNT;
             if self.is_slot_retired(idx) {
