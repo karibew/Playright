@@ -144,6 +144,8 @@ export interface ManagedRequest extends Request {
   _setRedirectedFrom(prev: ManagedRequest | null): void;
   _setRedirectedTo(next: ManagedRequest | null): void;
   _setResponseResolver(fn: () => Promise<Response | null>): void;
+  _setRefreshHeaders(fn: () => Promise<Record<string, string> | null>): void;
+  _setPausedInRoute(paused: boolean): void;
   _markFinished(err: Error | null): void;
   _waitFinished(): Promise<null | Error>;
 }
@@ -173,12 +175,16 @@ export function makeRequest(parts: {
   let timingVal: RequestTiming = parts.timing ? { ...parts.timing } : { ...DEFAULT_TIMING };
   let sizesVal: RequestSizes | null = parts.sizes ? { ...parts.sizes } : null;
   let latestHeaders: Record<string, string> | null = null;
+  let headersSettled = false;
+  let pausedInRoute = false;
+  let inflightRefresh: Promise<Record<string, string> | null> | null = null;
   let latestPostData: string | null | undefined = undefined;
   let overrideUrl: string | undefined = undefined;
   let overrideMethod: string | undefined = undefined;
   let overrideHeaders: Record<string, string> | undefined = undefined;
   let overridePostData: string | null | undefined = undefined;
   let responseResolver = parts.response ?? (async () => cachedResponse);
+  let refreshHeadersFn = parts.refreshHeaders;
   let resolveFinished!: (val: null | Error) => void;
   let isFinished = false;
   const finishedPromise = new Promise<null | Error>((resolve) => {
@@ -195,10 +201,22 @@ export function makeRequest(parts: {
         ? latestPostData
         : parts.postData();
   const loadAllHeaders = async (): Promise<Record<string, string>> => {
-    if (!overrideHeaders && parts.refreshHeaders) {
-      const refreshed = await parts.refreshHeaders().catch(() => null);
-      if (refreshed && Object.keys(refreshed).length > 0) {
-        latestHeaders = { ...(latestHeaders ?? parts.headers()), ...refreshed };
+    if (!overrideHeaders && !headersSettled && !pausedInRoute && refreshHeadersFn) {
+      inflightRefresh ??= refreshHeadersFn()
+        .catch(() => null)
+        .finally(() => {
+          inflightRefresh = null;
+        });
+      const refreshed = await inflightRefresh;
+      if (refreshed) {
+        headersSettled = true;
+        if (Object.keys(refreshed).length > 0) {
+          latestHeaders = { ...(latestHeaders ?? parts.headers()), ...refreshed };
+        }
+      } else if (!pausedInRoute) {
+        // Request reached a terminal/aborted/evicted state without extra telemetry;
+        // latch so subsequent allHeaders()/headerValue()/headersArray() calls do not re-stall.
+        headersSettled = true;
       }
     }
     return { ...getHeaders() };
@@ -208,26 +226,21 @@ export function makeRequest(parts: {
     url: getUrl,
     method: getMethod,
     headers: getHeaders,
-    ...headerHelpers(getHeaders),
-    allHeaders: loadAllHeaders,
-    headersArray: async () =>
-      Object.entries(await loadAllHeaders()).map(([name, value]) => ({ name, value })),
-    headerValue: async (name: string) => {
-      const target = name.toLowerCase();
+    allHeaders: async () => {
       const hdrs = await loadAllHeaders();
-      for (const [k, v] of Object.entries(hdrs)) {
-        if (k.toLowerCase() === target) return v;
-      }
-      return null;
+      return headerHelpers(() => hdrs).allHeaders();
+    },
+    headersArray: async () => {
+      const hdrs = await loadAllHeaders();
+      return headerHelpers(() => hdrs).headersArray();
+    },
+    headerValue: async (name: string) => {
+      const hdrs = await loadAllHeaders();
+      return headerHelpers(() => hdrs).headerValue(name);
     },
     headerValues: async (name: string) => {
-      const target = name.toLowerCase();
       const hdrs = await loadAllHeaders();
-      const out: string[] = [];
-      for (const [k, v] of Object.entries(hdrs)) {
-        if (k.toLowerCase() === target) out.push(v);
-      }
-      return out;
+      return headerHelpers(() => hdrs).headerValues(name);
     },
     postData: getPostData,
     postDataBuffer: () => {
@@ -264,8 +277,22 @@ export function makeRequest(parts: {
     _updateFromEvent(kind: Record<string, unknown>) {
       if (typeof kind.url === 'string' && kind.url) overrideUrl = kind.url;
       if (typeof kind.method === 'string' && kind.method) overrideMethod = kind.method;
+      const evType = typeof kind.type === 'string' ? kind.type : '';
+      const isComplete =
+        evType === 'http_request' ||
+        evType === 'http_failure' ||
+        evType === 'request_failed' ||
+        (evType === 'request_started' && kind.request_headers_complete === true);
       const hdrs = headerRecord(kind.request_headers);
-      if (Object.keys(hdrs).length > 0) latestHeaders = hdrs;
+      if (
+        Object.keys(hdrs).length > 0 &&
+        !(headersSettled && evType === 'request_started' && !isComplete)
+      ) {
+        latestHeaders = hdrs;
+      }
+      if (isComplete) {
+        headersSettled = true;
+      }
       if (typeof kind.post_data === 'string') latestPostData = kind.post_data;
       if (kind.timing) timingVal = parseTiming(kind.timing);
       if (kind.sizes) sizesVal = parseSizes(kind.sizes, getHeaders(), getPostData());
@@ -292,6 +319,7 @@ export function makeRequest(parts: {
     _setFailure(err: { errorText: string }) {
       hasExplicitFailure = true;
       failureVal = err;
+      headersSettled = true;
       if (!isFinished) {
         isFinished = true;
         resolveFinished(new Error(err.errorText));
@@ -306,7 +334,16 @@ export function makeRequest(parts: {
     _setResponseResolver(fn: () => Promise<Response | null>) {
       responseResolver = fn;
     },
+    _setRefreshHeaders(fn: () => Promise<Record<string, string> | null>) {
+      refreshHeadersFn ??= fn;
+    },
+    _setPausedInRoute(paused: boolean) {
+      pausedInRoute = paused;
+    },
     _markFinished(err: Error | null) {
+      if (err !== null) {
+        headersSettled = true;
+      }
       if (!isFinished) {
         isFinished = true;
         resolveFinished(err);
@@ -402,12 +439,17 @@ export function buildDocumentResponse(
   readContent: () => Promise<string>,
   readInnerText: () => Promise<string>,
   resolveFrame?: () => Frame,
-  existingRequest?: ManagedRequest
+  existingRequest?: ManagedRequest,
+  refreshResponseHeaders?: () => Promise<Record<string, string> | null>,
+  refreshRequestHeaders?: () => Promise<Record<string, string> | null>
 ): Response | null {
   // An HTTP document always has a response, also when the engine could not read its status
   // in time: report 200 then, as before, rather than hand back `null`.
   if (typeof reported !== 'number' && !/^https?:/i.test(url)) return null;
   const status = typeof reported === 'number' ? reported : 200;
+  if (existingRequest && refreshRequestHeaders) {
+    existingRequest._setRefreshHeaders(refreshRequestHeaders);
+  }
   const request =
     existingRequest ??
     makeRequest({
@@ -417,16 +459,56 @@ export function buildDocumentResponse(
       postData: () => null,
       resourceType: () => 'document',
       resolveFrame,
+      refreshHeaders: refreshRequestHeaders,
     });
   const trackedResp = existingRequest?.existingResponse() ?? null;
-  const getHeaders = () => trackedResp?.headers() ?? {};
+  let latestResHeaders: Record<string, string> | null = null;
+  let resHeadersSettled = trackedResp !== null && Object.keys(trackedResp.headers()).length > 0;
+  let inflightResRefresh: Promise<Record<string, string> | null> | null = null;
+  const getHeaders = () => latestResHeaders ?? trackedResp?.headers() ?? {};
+  const loadAllResHeaders = async (): Promise<Record<string, string>> => {
+    if (!resHeadersSettled && refreshResponseHeaders) {
+      inflightResRefresh ??= refreshResponseHeaders()
+        .catch(() => null)
+        .finally(() => {
+          inflightResRefresh = null;
+        });
+      const refreshed = await inflightResRefresh;
+      if (refreshed) {
+        resHeadersSettled = true;
+        if (Object.keys(refreshed).length > 0) {
+          latestResHeaders = { ...getHeaders(), ...refreshed };
+        }
+      } else {
+        // Document telemetry timed out or rolled off the buffer; latch so repeated
+        // headerValue()/headersArray() calls do not re-stall 500ms each.
+        resHeadersSettled = true;
+      }
+    }
+    return { ...getHeaders() };
+  };
   const docResponse: Response = {
     url: () => url,
     status: () => status,
     statusText: () => trackedResp?.statusText() ?? '',
     ok: () => status >= 200 && status < 300,
     headers: getHeaders,
-    ...headerHelpers(getHeaders),
+    allHeaders: async () => {
+      const hdrs = await loadAllResHeaders();
+      return headerHelpers(() => hdrs).allHeaders();
+    },
+    headersArray: async () => {
+      const hdrs = await loadAllResHeaders();
+      return headerHelpers(() => hdrs).headersArray();
+    },
+    headerValue: async (name: string) => {
+      const hdrs = await loadAllResHeaders();
+      return headerHelpers(() => hdrs).headerValue(name);
+    },
+    headerValues: async (name: string) => {
+      const hdrs = await loadAllResHeaders();
+      return headerHelpers(() => hdrs).headerValues(name);
+    },
     request: () => request,
     frame: () => request.frame(),
     finished: async () => (trackedResp ? trackedResp.finished() : null),
@@ -662,6 +744,7 @@ export function dispatchRouteIntercept(
           error_reason: reason,
         },
       });
+      reqObj._markFinished(new Error(reason));
     },
     continue: async (opts) => {
       assertSupportedOptions('route.continue', opts);
@@ -689,6 +772,7 @@ export function dispatchRouteIntercept(
 
   void (async () => {
     const postSyncs: Array<() => Promise<void> | void> = [];
+    reqObj._setPausedInRoute(true);
     try {
       // Page routes before context routes, the latest registered first; a handler that
       // calls `route.fallback()` passes the request on to the next one, as in Playwright.
@@ -724,6 +808,7 @@ export function dispatchRouteIntercept(
         }
       }
     } finally {
+      reqObj._setPausedInRoute(false);
       for (const sync of postSyncs) {
         try {
           await sync();

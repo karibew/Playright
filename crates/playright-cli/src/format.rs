@@ -338,6 +338,9 @@ fn format_telemetry_line(ev: &TelemetryEvent) -> String {
         TelemetryEventKind::RequestStarted { method, url, .. } => {
             format!("REQUEST {method} {url}")
         }
+        TelemetryEventKind::RequestHeadersUpdated { request_id, .. } => {
+            format!("REQUEST HEADERS UPDATED ({request_id})")
+        }
         TelemetryEventKind::RequestFailed {
             method,
             url,

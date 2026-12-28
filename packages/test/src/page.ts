@@ -243,6 +243,8 @@ export class PageImpl implements Page {
   private readonly workerFeed: PollingFeed;
   /** Per-request identity registry (`request_id -> ManagedRequest`), bounded to 4,000 entries. */
   private readonly requestsById = new Map<string, ManagedRequest>();
+  private readonly requestNavEpochById = new Map<string, number>();
+  private navEpoch = 0;
   private readonly recordedConsoleMessages: ConsoleMessage[] = [];
   private readonly recordedPageErrors: Error[] = [];
   private readonly recordedRequests: Request[] = [];
@@ -1318,13 +1320,14 @@ export class PageImpl implements Page {
     });
   }
 
-  private async syncTelemetryWatermark(): Promise<void> {
+  private async currentNetworkSeq(): Promise<number> {
     try {
-      const resp = await this.client.send(this.sessionId, 'get_network', {
-        errors_only: false,
-        clear: false,
-        limit: 200,
-      });
+      const resp = await this.client.send(
+        this.sessionId,
+        'get_network',
+        { errors_only: false, clear: false, limit: 200, include_started: true },
+        { privileged: true }
+      );
       const list = (resp.data?.payload as Array<{ seq?: number }>) ?? [];
       let maxSeq = 0;
       for (const ev of list) {
@@ -1332,13 +1335,19 @@ export class PageImpl implements Page {
           maxSeq = ev.seq;
         }
       }
-      this.lastWaitResponseSeq = maxSeq;
-      this.lastWaitRequestSeq = maxSeq;
-      this.claimedResponseSeqs.clear();
-      this.claimedRequestSeqs.clear();
+      return maxSeq;
     } catch {
-      // Best-effort watermark reset before initial open
+      return 0;
     }
+  }
+
+  private async syncTelemetryWatermark(): Promise<number> {
+    const maxSeq = await this.currentNetworkSeq();
+    this.lastWaitResponseSeq = maxSeq;
+    this.lastWaitRequestSeq = maxSeq;
+    this.claimedResponseSeqs.clear();
+    this.claimedRequestSeqs.clear();
+    return maxSeq;
   }
 
   get defaultTimeout(): number {
@@ -1441,7 +1450,8 @@ export class PageImpl implements Page {
   ): Promise<Response | null> {
     assertSupportedOptions('page.goto', options);
     await this.waitDialogReady();
-    await this.syncTelemetryWatermark();
+    const navSinceSeq = await this.syncTelemetryWatermark();
+    const navEpoch = ++this.navEpoch;
     const resolved = this.resolveUrl(url);
     const resp = await this.client.send(this.sessionId, 'open', {
       url: resolved,
@@ -1457,7 +1467,7 @@ export class PageImpl implements Page {
       this.currentUrl = resolved;
     }
     await this.refreshFramesAfterNavigation();
-    return this.makeDocumentResponse(cap?.http_status);
+    return this.makeDocumentResponse(cap?.http_status, navSinceSeq, navEpoch);
   }
 
   async reload(options?: {
@@ -1465,6 +1475,8 @@ export class PageImpl implements Page {
     timeout?: number;
   }): Promise<Response | null> {
     assertSupportedOptions('page.reload', options);
+    const navSinceSeq = await this.currentNetworkSeq();
+    const navEpoch = ++this.navEpoch;
     const resp = await this.client.send(this.sessionId, 'navigate_history', {
       direction: 'reload',
       snap: false,
@@ -1475,7 +1487,7 @@ export class PageImpl implements Page {
     const cap = resp.data?.payload as { url?: string; http_status?: number } | undefined;
     if (cap?.url) this.currentUrl = cap.url;
     await this.refreshFramesAfterNavigation();
-    return this.makeDocumentResponse(cap?.http_status);
+    return this.makeDocumentResponse(cap?.http_status, navSinceSeq, navEpoch);
   }
 
   async goBack(options?: {
@@ -2521,14 +2533,21 @@ ${rawExpr}
     return this.mainFrame();
   }
 
-  private rememberManagedRequest(requestId: string | undefined, req: ManagedRequest): ManagedRequest {
+  private rememberManagedRequest(
+    requestId: string | undefined,
+    req: ManagedRequest
+  ): ManagedRequest {
     if (requestId) {
       if (!this.requestsById.has(requestId)) {
         if (this.requestsById.size >= 4000) {
           const oldest = this.requestsById.keys().next().value;
-          if (oldest !== undefined) this.requestsById.delete(oldest);
+          if (oldest !== undefined) {
+            this.requestsById.delete(oldest);
+            this.requestNavEpochById.delete(oldest);
+          }
         }
         this.requestsById.set(requestId, req);
+        this.requestNavEpochById.set(requestId, this.navEpoch);
       }
     }
     if (!this.recordedRequests.includes(req)) {
@@ -2553,6 +2572,15 @@ ${rawExpr}
     const frameUrl = typeof kind.frame_url === 'string' ? kind.frame_url : undefined;
     const existing = requestId ? this.requestsById.get(requestId) : undefined;
     if (existing) {
+      existing._setRefreshHeaders(() =>
+        this.pollTerminalNetworkHeaders({
+          requestId,
+          url: existing.url(),
+          method: existing.method(),
+          sinceSeq: startedSeq !== undefined ? Math.max(0, startedSeq - 1) : undefined,
+          field: 'request_headers',
+        })
+      );
       existing._updateFromEvent(kind);
       if (redirectedFromId && !existing.redirectedFrom()) {
         const prev = this.requestsById.get(redirectedFromId) ?? null;
@@ -2591,39 +2619,14 @@ ${rawExpr}
       postData: () => (typeof kind.post_data === 'string' ? kind.post_data : null),
       resourceType: () => resourceType,
       resolveFrame: () => this.resolveFrameForNetwork(frameId, frameUrl),
-      refreshHeaders: async () => {
-        if (this.closed) return null;
-        let merged: Record<string, string> = {};
-        try {
-          const resp = await this.client.send(
-            this.sessionId,
-            'get_network',
-            { errors_only: false, clear: false, limit: 200, include_started: false },
-            { privileged: true }
-          );
-          const list = (resp.data?.payload ?? []) as Array<{ kind?: Record<string, unknown> }>;
-          for (let i = list.length - 1; i >= 0; i--) {
-            const evKind = list[i]?.kind;
-            if (!evKind) continue;
-            const evRid = typeof evKind.request_id === 'string' ? evKind.request_id : undefined;
-            if (requestId !== undefined && evRid !== undefined) {
-              if (evRid !== requestId) continue;
-            } else {
-              const matchUrl =
-                String(evKind.url ?? '') === reqUrl && String(evKind.method ?? 'GET') === method;
-              if (!matchUrl) continue;
-            }
-            const latest = headerRecord(evKind.request_headers);
-            if (Object.keys(latest).length > 0) {
-              merged = { ...latest };
-              break;
-            }
-          }
-        } catch {
-          // Best-effort refresh from telemetry buffer
-        }
-        return Object.keys(merged).length > 0 ? merged : null;
-      },
+      refreshHeaders: () =>
+        this.pollTerminalNetworkHeaders({
+          requestId,
+          url: reqUrl,
+          method,
+          sinceSeq: startedSeq !== undefined ? Math.max(0, startedSeq - 1) : undefined,
+          field: 'request_headers',
+        }),
       redirectedFrom: prev,
       response:
         startedSeq !== undefined
@@ -2712,23 +2715,141 @@ ${rawExpr}
     );
   }
 
+  private stripUrlHash(url: string): string {
+    const idx = url.indexOf('#');
+    return idx >= 0 ? url.slice(0, idx) : url;
+  }
+
+  /**
+   * Waits briefly (bounded at `maxWaitMs`) for authoritative wire headers from the daemon
+   * telemetry buffer: either a terminal event (`http_request`, `http_failure`, `request_failed`)
+   * or, for `request_headers`, an in-place updated `request_started` with
+   * `request_headers_complete === true` (so slow servers still expose `cookie` immediately).
+   * Returns immediately on the first poll when the event is already buffered.
+   */
+  private async pollTerminalNetworkHeaders(opts: {
+    requestId?: string;
+    url: string;
+    method: string;
+    sinceSeq?: number;
+    field: 'request_headers' | 'response_headers';
+    maxWaitMs?: number;
+  }): Promise<Record<string, string> | null> {
+    if (this.closed) return null;
+    const targetUrl = this.stripUrlHash(opts.url);
+    const includeStarted = opts.field === 'request_headers';
+    const filterByStartedSince = opts.requestId === undefined && opts.sinceSeq !== undefined;
+    const deadline = Date.now() + (opts.maxWaitMs ?? 500);
+    while (!this.closed) {
+      try {
+        const resp = await this.client.send(
+          this.sessionId,
+          'get_network',
+          {
+            errors_only: false,
+            clear: false,
+            limit: 1000,
+            include_started: includeStarted || filterByStartedSince,
+            ...(opts.sinceSeq !== undefined ? { since_seq: opts.sinceSeq } : {}),
+          },
+          { privileged: true }
+        );
+        const list = (resp.data?.payload ?? []) as Array<{ kind?: Record<string, unknown> }>;
+        let startedIdsSince: Set<string> | undefined;
+        if (filterByStartedSince) {
+          for (const entry of list) {
+            const k = entry?.kind;
+            if (k && String(k.type ?? '') === 'request_started' && typeof k.request_id === 'string' && k.request_id) {
+              startedIdsSince ??= new Set();
+              startedIdsSince.add(k.request_id);
+            }
+          }
+        }
+        for (let i = list.length - 1; i >= 0; i--) {
+          const evKind = list[i]?.kind;
+          if (!evKind) continue;
+          const evType = String(evKind.type ?? '');
+          const isTerminal =
+            evType === 'http_request' ||
+            evType === 'http_failure' ||
+            evType === 'request_failed';
+          const isCompleteStarted =
+            includeStarted &&
+            evType === 'request_started' &&
+            evKind.request_headers_complete === true;
+          if (!isTerminal && !isCompleteStarted) continue;
+          const evRid = typeof evKind.request_id === 'string' ? evKind.request_id : undefined;
+          if (opts.requestId !== undefined) {
+            if (evRid !== opts.requestId) continue;
+          } else {
+            if (startedIdsSince && evRid && !startedIdsSince.has(evRid)) continue;
+            const matchUrl =
+              this.stripUrlHash(String(evKind.url ?? '')) === targetUrl &&
+              String(evKind.method ?? 'GET') === opts.method;
+            if (!matchUrl) continue;
+          }
+          return headerRecord(evKind[opts.field]);
+        }
+      } catch {
+        return null;
+      }
+      if (Date.now() >= deadline) break;
+      await abortableDelay(Math.min(15, Math.max(1, deadline - Date.now())));
+    }
+    return null;
+  }
+
   /** Response describing the main document after a navigation, or `null` for non-HTTP documents. */
-  private makeDocumentResponse(reported: number | undefined): Response | null {
-    // Prefer the tracked document request in `requestsById` so `goto().request()` preserves
-    // `===` identity with `route.request()`, `page.on('request')`, and CDP timing metadata.
+  private makeDocumentResponse(
+    reported: number | undefined,
+    navSinceSeq?: number,
+    expectedNavEpoch?: number
+  ): Response | null {
+    // Prefer the tracked document request from THIS navigation epoch so `goto().request()`
+    // preserves `===` identity with `route.request()` and `waitForRequest()` without ever
+    // binding to an older navigation's request or headers.
+    const docUrl = this.currentUrl;
+    const docUrlNoHash = this.stripUrlHash(docUrl);
     let existingReq: ManagedRequest | undefined;
-    for (const req of this.requestsById.values()) {
-      if (req.url() === this.currentUrl && req.resourceType().toLowerCase() === 'document') {
+    let existingReqId: string | undefined;
+    for (const [rid, req] of this.requestsById.entries()) {
+      if (
+        expectedNavEpoch !== undefined &&
+        this.requestNavEpochById.get(rid) !== expectedNavEpoch
+      ) {
+        continue;
+      }
+      if (
+        this.stripUrlHash(req.url()) === docUrlNoHash &&
+        req.resourceType().toLowerCase() === 'document'
+      ) {
         existingReq = req;
+        existingReqId = rid;
       }
     }
     return buildDocumentResponse(
-      this.currentUrl,
+      docUrl,
       reported,
       () => this.content(),
       () => this.evaluate(() => document.documentElement.innerText),
       () => this.mainFrame(),
-      existingReq
+      existingReq,
+      () =>
+        this.pollTerminalNetworkHeaders({
+          requestId: existingReqId,
+          url: docUrl,
+          method: 'GET',
+          sinceSeq: navSinceSeq,
+          field: 'response_headers',
+        }),
+      () =>
+        this.pollTerminalNetworkHeaders({
+          requestId: existingReqId,
+          url: docUrl,
+          method: 'GET',
+          sinceSeq: navSinceSeq,
+          field: 'request_headers',
+        })
     );
   }
 
@@ -3037,7 +3158,16 @@ ${rawExpr}
                 const existing = this.requestsById.get(rid);
                 if (existing) return existing;
               }
-              return this.rememberManagedRequest(rid, fallback());
+              const req = fallback();
+              req._setRefreshHeaders(() =>
+                this.pollTerminalNetworkHeaders({
+                  requestId: rid,
+                  url: req.url(),
+                  method: req.method(),
+                  field: 'request_headers',
+                })
+              );
+              return this.rememberManagedRequest(rid, req);
             },
           },
           payload
@@ -4016,6 +4146,8 @@ instrumentApi(PageImpl.prototype, 'page', undefined, [
   'flushFrames',
   'deliverFrames',
   'syncTelemetryWatermark',
+  'currentNetworkSeq',
+  'pollTerminalNetworkHeaders',
   'runRouteLoop',
   'syncFetchPatterns',
   'ensureWsRouteInstalled',

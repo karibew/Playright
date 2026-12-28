@@ -446,7 +446,111 @@ fn build_cdp_response_detail(
             remote_ip,
             remote_port,
             security_details,
+            request_headers_complete: None,
         })),
+    }
+}
+
+/// Emits a finalized `HttpRequest` or `HttpFailure` telemetry event, fetching large non-inlined
+/// POST bodies or 4xx/5xx error bodies asynchronously off the router loop when needed.
+async fn emit_http_request_event(
+    conn: &Arc<CdpConnection>,
+    sid: &str,
+    state_arc: &Arc<Mutex<PageTelemetryState>>,
+    req_id: String,
+    pending: PendingExtraInfoResponse,
+) {
+    let effective_sid = if pending.cdp_session_id.is_empty() {
+        sid
+    } else {
+        pending.cdp_session_id.as_str()
+    };
+    if pending.is_error {
+        let (conn_clone, sid_clone, state_clone) = (
+            Arc::clone(conn),
+            effective_sid.to_string(),
+            Arc::clone(state_arc),
+        );
+        tokio::spawn(async move {
+            let mut detail = pending.detail;
+            if detail.post_data.is_none() && pending.needs_post_data {
+                detail.post_data = fetch_request_post_data(&conn_clone, &sid_clone, &req_id).await;
+            }
+            let body_preview = match tokio::time::timeout(
+                Duration::from_millis(500),
+                conn_clone.call(
+                    Some(&sid_clone),
+                    "Network.getResponseBody",
+                    Some(json!({ "requestId": req_id })),
+                ),
+            )
+            .await
+            {
+                Ok(Ok(v)) => {
+                    if v["base64Encoded"].as_bool().unwrap_or(false) {
+                        v["body"].as_str().and_then(|s| {
+                            base64::engine::general_purpose::STANDARD
+                                .decode(s)
+                                .ok()
+                                .map(|raw| {
+                                    String::from_utf8_lossy(&raw)
+                                        .chars()
+                                        .take(512)
+                                        .collect::<String>()
+                                })
+                        })
+                    } else {
+                        v["body"]
+                            .as_str()
+                            .map(|s| s.chars().take(512).collect::<String>())
+                    }
+                }
+                _ => None,
+            };
+            let mut guard = state_clone.lock().await;
+            let _ = guard.events_tx.send(EngineRawEvent::Telemetry(
+                TelemetryEventKind::HttpFailure {
+                    method: pending.method,
+                    url: pending.url,
+                    status: pending.status,
+                    body_preview,
+                    request_id: (!pending.hop_id.is_empty()).then_some(pending.hop_id),
+                    detail,
+                },
+            ));
+            guard.in_flight.remove(&req_id);
+        });
+    } else if pending.needs_post_data {
+        let (conn_clone, sid_clone, state_clone) = (
+            Arc::clone(conn),
+            effective_sid.to_string(),
+            Arc::clone(state_arc),
+        );
+        tokio::spawn(async move {
+            let mut detail = pending.detail;
+            detail.post_data = fetch_request_post_data(&conn_clone, &sid_clone, &req_id).await;
+            let guard = state_clone.lock().await;
+            let _ = guard.events_tx.send(EngineRawEvent::Telemetry(
+                TelemetryEventKind::HttpRequest {
+                    method: pending.method,
+                    url: pending.url,
+                    status: pending.status,
+                    request_id: (!pending.hop_id.is_empty()).then_some(pending.hop_id),
+                    detail,
+                },
+            ));
+        });
+    } else {
+        let guard = state_arc.lock().await;
+        let _ = guard.events_tx.send(EngineRawEvent::Telemetry(
+            TelemetryEventKind::HttpRequest {
+                method: pending.method,
+                url: pending.url,
+                status: pending.status,
+                request_id: (!pending.hop_id.is_empty()).then_some(pending.hop_id),
+                detail: pending.detail,
+            },
+        ));
     }
 }
 
@@ -875,7 +979,32 @@ pub(super) async fn cdp_session_event_router(
     download_retry_notify: Arc<Notify>,
     shutting_down: Arc<AtomicBool>,
 ) {
-    while let Some(ev) = rx.recv().await {
+    loop {
+        let next_deadline = state_arc.lock().await.next_pending_extra_info_deadline();
+        let ev = match next_deadline {
+            Some(dl) => {
+                tokio::select! {
+                    maybe_ev = rx.recv() => match maybe_ev {
+                        Some(ev) => ev,
+                        None => break,
+                    },
+                    _ = tokio::time::sleep_until(dl) => {
+                        let expired = state_arc
+                            .lock()
+                            .await
+                            .take_expired_pending_extra_info(tokio::time::Instant::now());
+                        for (req_id, entry) in expired {
+                            emit_http_request_event(&conn, &sid, &state_arc, req_id, entry).await;
+                        }
+                        continue;
+                    }
+                }
+            }
+            None => match rx.recv().await {
+                Some(ev) => ev,
+                None => break,
+            },
+        };
         if shutting_down.load(Ordering::Relaxed) {
             break;
         }
@@ -939,6 +1068,8 @@ pub(super) async fn cdp_session_event_router(
                 let loader_id = ev.params["loaderId"].as_str().unwrap_or_default().to_string();
                 let wall_time = ev.params["wallTime"].as_f64();
                 let is_redirect = !ev.params["redirectResponse"].is_null();
+                let redirect_has_extra_info =
+                    ev.params["redirectHasExtraInfo"].as_bool().unwrap_or(false);
                 if !req_id.is_empty() {
                     let mut guard = state_arc.lock().await;
                     let frame_url = if !frame_id.is_empty() {
@@ -956,62 +1087,90 @@ pub(super) async fn cdp_session_event_router(
                             .filter(|s| !s.is_empty())
                             .map(|s| cap_chars(s, MAX_FRAME_URL_CHARS))
                     });
-                    if let Some(extra) = guard.early_request_headers.remove(&req_id) {
-                        request_headers.extend(extra);
+                    let mut has_request_extra_info = false;
+                    let mut has_response_extra_info = false;
+                    let mut response_extra_headers = BTreeMap::new();
+                    if !is_redirect {
+                        if let Some(extra) = guard.early_request_headers.remove(&req_id) {
+                            request_headers.extend(extra);
+                            has_request_extra_info = true;
+                        }
+                        if let Some(extra_resp) = guard.early_response_headers.remove(&req_id) {
+                            response_extra_headers.extend(extra_resp);
+                            has_response_extra_info = true;
+                        }
                     }
                     let rewritten_url = guard.take_early_rewrite(&req_id, is_redirect);
                     let emit_url = rewritten_url.as_ref().unwrap_or(&url).clone();
 
                     // A redirect reuses the CDP `requestId`. Emit the 3xx response for the
                     // previous hop and mint a distinct hop ID linked via `redirected_from_request_id`.
-                    let (active_hop_id, redirect_count, redirected_from_request_id) =
-                        if is_redirect {
-                            if let Some(prev) = guard.in_flight.get(&req_id) {
-                                let prev_hop = prev.active_hop_id.clone();
-                                let prev_method = prev.method.clone();
-                                let prev_url = prev
-                                    .rewritten_url
-                                    .clone()
-                                    .unwrap_or_else(|| prev.url.clone());
-                                let prev_headers = prev.request_headers.clone();
-                                let prev_post = prev.post_data.clone();
-                                let prev_fid = (!prev.frame_id.is_empty()).then(|| prev.frame_id.clone());
-                                let prev_furl = prev.frame_url.clone();
-                                let prev_redir_from = prev.redirected_from_hop_id.clone();
-                                let prev_wall_time = prev.wall_time;
-                                let next_count = prev.redirect_count.saturating_add(1);
-                                let redir_resp = &ev.params["redirectResponse"];
-                                let redir_status =
-                                    redir_resp["status"].as_u64().unwrap_or(302) as u16;
-                                let redir_detail = build_cdp_response_detail(
-                                    prev_headers,
-                                    prev_post,
-                                    prev_fid,
-                                    prev_furl,
-                                    prev_redir_from,
-                                    prev_wall_time,
-                                    redir_resp,
-                                );
-                                let _ = guard.events_tx.send(EngineRawEvent::Telemetry(
-                                    TelemetryEventKind::HttpRequest {
-                                        method: prev_method,
-                                        url: prev_url,
-                                        status: redir_status,
-                                        request_id: Some(prev_hop.clone()),
-                                        detail: redir_detail,
-                                    },
-                                ));
-                                (
-                                    format!("{req_id}#r{next_count}"),
-                                    next_count,
-                                    Some(prev_hop),
-                                )
-                            } else {
-                                (req_id.clone(), 1, None)
-                            }
+                    let (
+                        active_hop_id,
+                        redirect_count,
+                        redirected_from_request_id,
+                        pending_skipped_request_extra,
+                        pending_skipped_response_extra,
+                    ) = if is_redirect {
+                        if let Some(prev_pending) = guard.pending_extra_info.remove(&req_id) {
+                            let _ = guard.events_tx.send(EngineRawEvent::Telemetry(
+                                prev_pending.into_telemetry_event(),
+                            ));
+                        }
+                        if let Some(prev) = guard.in_flight.get(&req_id) {
+                            let prev_hop = prev.active_hop_id.clone();
+                            let prev_method = prev.method.clone();
+                            let prev_url = prev
+                                .rewritten_url
+                                .clone()
+                                .unwrap_or_else(|| prev.url.clone());
+                            let prev_headers = prev.request_headers.clone();
+                            let prev_resp_extra = prev.response_extra_headers.clone();
+                            let prev_post = prev.post_data.clone();
+                            let prev_fid = (!prev.frame_id.is_empty()).then(|| prev.frame_id.clone());
+                            let prev_furl = prev.frame_url.clone();
+                            let prev_redir_from = prev.redirected_from_hop_id.clone();
+                            let prev_wall_time = prev.wall_time;
+                            let next_count = prev.redirect_count.saturating_add(1);
+                            let skip_req = prev.pending_skipped_request_extra
+                                + u32::from(redirect_has_extra_info && !prev.has_request_extra_info);
+                            let skip_resp = prev.pending_skipped_response_extra
+                                + u32::from(redirect_has_extra_info && !prev.has_response_extra_info);
+                            let redir_resp = &ev.params["redirectResponse"];
+                            let redir_status =
+                                redir_resp["status"].as_u64().unwrap_or(302) as u16;
+                            let mut redir_detail = build_cdp_response_detail(
+                                prev_headers,
+                                prev_post,
+                                prev_fid,
+                                prev_furl,
+                                prev_redir_from,
+                                prev_wall_time,
+                                redir_resp,
+                            );
+                            redir_detail.response_headers.extend(prev_resp_extra);
+                            let _ = guard.events_tx.send(EngineRawEvent::Telemetry(
+                                TelemetryEventKind::HttpRequest {
+                                    method: prev_method,
+                                    url: prev_url,
+                                    status: redir_status,
+                                    request_id: Some(prev_hop.clone()),
+                                    detail: redir_detail,
+                                },
+                            ));
+                            (
+                                format!("{req_id}#r{next_count}"),
+                                next_count,
+                                Some(prev_hop),
+                                skip_req,
+                                skip_resp,
+                            )
                         } else {
-                            (req_id.clone(), 0, None)
-                        };
+                            (req_id.clone(), 1, None, 0, 0)
+                        }
+                    } else {
+                        (req_id.clone(), 0, None, 0, 0)
+                    };
 
                     let fid_opt = (!frame_id.is_empty()).then(|| frame_id.clone());
                     let _ = guard.events_tx.send(EngineRawEvent::Telemetry(
@@ -1027,6 +1186,7 @@ pub(super) async fn cdp_session_event_router(
                                     frame_id: fid_opt,
                                     frame_url: frame_url.clone(),
                                     redirected_from_request_id: redirected_from_request_id.clone(),
+                                    request_headers_complete: has_request_extra_info.then_some(true),
                                     ..playright_protocol::NetworkDetailExtra::default()
                                 })),
                                 ..NetworkDetail::default()
@@ -1051,6 +1211,11 @@ pub(super) async fn cdp_session_event_router(
                             redirected_from_hop_id: redirected_from_request_id,
                             frame_url,
                             wall_time,
+                            has_request_extra_info,
+                            has_response_extra_info,
+                            response_extra_headers,
+                            pending_skipped_request_extra,
+                            pending_skipped_response_extra,
                         },
                     );
                 }
@@ -1088,11 +1253,129 @@ pub(super) async fn cdp_session_event_router(
                         }
                     }
                 }
-                let mut guard = state_arc.lock().await;
-                if let Some(req) = guard.in_flight.get_mut(&req_id) {
-                    req.request_headers.extend(headers);
-                } else {
-                    guard.stash_early_headers(req_id, headers);
+                let ready_to_emit = {
+                    let mut guard = state_arc.lock().await;
+                    if guard.ignored_requests.contains(&req_id) {
+                        continue;
+                    }
+                    if let Some(pending) = guard.pending_extra_info.get_mut(&req_id) {
+                        // Discard late `requestWillBeSentExtraInfo` belonging to an earlier
+                        // redirect hop even if `loadingFinished` already removed `in_flight`.
+                        if pending.pending_skipped_request_extra > 0 {
+                            pending.pending_skipped_request_extra -= 1;
+                            continue;
+                        }
+                        pending.detail.request_headers.extend(headers.clone());
+                        pending.got_request_extra = true;
+                        let hop_id = pending.hop_id.clone();
+                        let ready = if pending.got_request_extra && pending.got_response_extra {
+                            guard.pending_extra_info.remove(&req_id)
+                        } else {
+                            None
+                        };
+                        let _ = guard.events_tx.send(EngineRawEvent::Telemetry(
+                            TelemetryEventKind::RequestHeadersUpdated {
+                                request_id: hop_id,
+                                request_headers: headers,
+                            },
+                        ));
+                        ready
+                    } else if let Some(req) = guard.in_flight.get_mut(&req_id) {
+                        if req.pending_skipped_request_extra > 0 {
+                            req.pending_skipped_request_extra -= 1;
+                            continue;
+                        }
+                        req.request_headers.extend(headers.clone());
+                        req.has_request_extra_info = true;
+                        let hop_id = req.active_hop_id.clone();
+                        if let Some(err) = guard.pending_error_bodies.get_mut(&req_id) {
+                            err.detail.request_headers.extend(headers.clone());
+                            err.got_request_extra = true;
+                        }
+                        let _ = guard.events_tx.send(EngineRawEvent::Telemetry(
+                            TelemetryEventKind::RequestHeadersUpdated {
+                                request_id: hop_id,
+                                request_headers: headers,
+                            },
+                        ));
+                        None
+                    } else if let Some(err) = guard.pending_error_bodies.get_mut(&req_id) {
+                        err.detail.request_headers.extend(headers);
+                        err.got_request_extra = true;
+                        None
+                    } else {
+                        guard.stash_early_headers(req_id.clone(), headers);
+                        None
+                    }
+                };
+                if let Some(pending) = ready_to_emit {
+                    emit_http_request_event(&conn, &sid, &state_arc, req_id, pending).await;
+                }
+            }
+            "Network.responseReceivedExtraInfo" => {
+                // Authoritative wire response headers (including `Set-Cookie` and raw headers).
+                let req_id = ev.params["requestId"].as_str().unwrap_or_default().to_string();
+                if req_id.is_empty() {
+                    continue;
+                }
+                let extra_status = ev.params["statusCode"].as_u64().map(|s| s as u16);
+                // Ignore 1xx informational responses (e.g. 100 Continue, 103 Early Hints) so they
+                // neither consume redirect skip counters nor satisfy final response ExtraInfo gates.
+                if extra_status.is_some_and(|s| (100..200).contains(&s)) {
+                    continue;
+                }
+                let headers = cap_headers(&ev.params["headers"]);
+                let ready_to_emit = {
+                    let mut guard = state_arc.lock().await;
+                    if guard.ignored_requests.contains(&req_id) {
+                        continue;
+                    }
+                    if let Some(pending) = guard.pending_extra_info.get_mut(&req_id) {
+                        // Discard late `responseReceivedExtraInfo` belonging to an earlier
+                        // redirect hop even if `loadingFinished` already removed `in_flight`.
+                        if pending.pending_skipped_response_extra > 0 {
+                            pending.pending_skipped_response_extra -= 1;
+                            continue;
+                        }
+                        if extra_status.is_some_and(|s| {
+                            s != pending.status && !(pending.status == 200 && s == 304)
+                        }) {
+                            continue;
+                        }
+                        pending.detail.response_headers.extend(headers);
+                        pending.got_response_extra = true;
+                        if pending.got_request_extra && pending.got_response_extra {
+                            guard.pending_extra_info.remove(&req_id)
+                        } else {
+                            None
+                        }
+                    } else if let Some(req) = guard.in_flight.get_mut(&req_id) {
+                        if req.pending_skipped_response_extra > 0 {
+                            req.pending_skipped_response_extra -= 1;
+                            continue;
+                        }
+                        req.response_extra_headers.extend(headers.clone());
+                        req.has_response_extra_info = true;
+                        if let Some(err) = guard.pending_error_bodies.get_mut(&req_id) {
+                            if extra_status.is_none_or(|s| s == err.status) {
+                                err.detail.response_headers.extend(headers);
+                                err.got_response_extra = true;
+                            }
+                        }
+                        None
+                    } else if let Some(err) = guard.pending_error_bodies.get_mut(&req_id) {
+                        if extra_status.is_none_or(|s| s == err.status) {
+                            err.detail.response_headers.extend(headers);
+                            err.got_response_extra = true;
+                        }
+                        None
+                    } else {
+                        guard.stash_early_response_headers(req_id.clone(), headers);
+                        None
+                    }
+                };
+                if let Some(pending) = ready_to_emit {
+                    emit_http_request_event(&conn, &sid, &state_arc, req_id, pending).await;
                 }
             }
             "Network.responseReceived" => {
@@ -1102,6 +1385,7 @@ pub(super) async fn cdp_session_event_router(
                 if resp_url.len() >= 5 && resp_url[..5].eq_ignore_ascii_case("data:") {
                     continue;
                 }
+                let has_extra_info = ev.params["hasExtraInfo"].as_bool().unwrap_or(false);
                 let status = resp["status"].as_u64().unwrap_or(0) as u16;
                 // A body too large to be inlined in `requestWillBeSent` is fetched on demand,
                 // off the router loop (it would otherwise stall every other event for up to the
@@ -1112,7 +1396,7 @@ pub(super) async fn cdp_session_event_router(
                 }
                 let (
                     method,
-                    request_headers,
+                    mut request_headers,
                     post_data,
                     has_post_data,
                     rewritten_url,
@@ -1121,6 +1405,9 @@ pub(super) async fn cdp_session_event_router(
                     frame_url,
                     redirected_from_hop_id,
                     wall_time,
+                    mut got_request_extra,
+                    mut got_response_extra,
+                    mut response_extra_headers,
                 ) = match guard.in_flight.get(&req_id) {
                     Some(r) => (
                         r.method.clone(),
@@ -1133,6 +1420,9 @@ pub(super) async fn cdp_session_event_router(
                         r.frame_url.clone(),
                         r.redirected_from_hop_id.clone(),
                         r.wall_time,
+                        r.has_request_extra_info,
+                        r.has_response_extra_info,
+                        r.response_extra_headers.clone(),
                     ),
                     None => (
                         "GET".to_string(),
@@ -1148,13 +1438,24 @@ pub(super) async fn cdp_session_event_router(
                         None,
                         None,
                         None,
+                        false,
+                        false,
+                        BTreeMap::new(),
                     ),
                 };
+                if let Some(extra_req) = guard.early_request_headers.remove(&req_id) {
+                    request_headers.extend(extra_req);
+                    got_request_extra = true;
+                }
+                if let Some(extra_resp) = guard.early_response_headers.remove(&req_id) {
+                    response_extra_headers.extend(extra_resp);
+                    got_response_extra = true;
+                }
                 let url = rewritten_url
                     .unwrap_or_else(|| resp["url"].as_str().unwrap_or_default().to_string());
                 // Only a request that carries a body (not a GET/OPTIONS ...) has one to fetch.
                 let needs_post_data = post_data.is_none() && has_post_data;
-                let detail = build_cdp_response_detail(
+                let mut detail = build_cdp_response_detail(
                     request_headers,
                     post_data,
                     frame_id,
@@ -1163,118 +1464,151 @@ pub(super) async fn cdp_session_event_router(
                     wall_time,
                     resp,
                 );
+                detail.response_headers.extend(response_extra_headers);
                 if status >= 400 {
                     if let Some(req) = guard.in_flight.get_mut(&req_id) {
                         req.failed_status = Some(status);
                     }
-                    guard
-                        .pending_error_bodies
-                        .insert(req_id, (method, url, status, detail));
-                } else if needs_post_data {
-                    drop(guard);
-                    let (conn_clone, sid_clone, state_clone) = (conn.clone(), sid.clone(), state_arc.clone());
-                    tokio::spawn(async move {
-                        let mut detail = detail;
-                        detail.post_data = fetch_request_post_data(&conn_clone, &sid_clone, &req_id).await;
-                        let guard = state_clone.lock().await;
-                        let _ = guard.events_tx.send(EngineRawEvent::Telemetry(TelemetryEventKind::HttpRequest {
+                    guard.pending_error_bodies.insert(
+                        req_id,
+                        PendingErrorBody {
                             method,
                             url,
                             status,
-                            request_id: (!hop_id.is_empty()).then_some(hop_id),
+                            hop_id,
                             detail,
-                        }));
-                    });
-                } else {
-                    let _ = guard.events_tx.send(EngineRawEvent::Telemetry(
-                        TelemetryEventKind::HttpRequest {
-                            method,
-                            url,
-                            status,
-                            request_id: (!hop_id.is_empty()).then_some(hop_id),
-                            detail,
+                            has_extra_info,
+                            got_request_extra,
+                            got_response_extra,
                         },
-                    ));
+                    );
+                } else if has_extra_info && (!got_request_extra || !got_response_extra) {
+                    // Chromium announced `hasExtraInfo: true` but one or both `*ExtraInfo`
+                    // events have not arrived yet (common on fast localhost). Move any
+                    // remaining redirect skip counters from `in_flight` into `pending_extra_info`
+                    // so `loadingFinished` removing `in_flight` never drops them, and defer
+                    // emitting `HttpRequest` until they arrive or the 150ms deadline elapses.
+                    let (pending_skipped_request_extra, pending_skipped_response_extra) =
+                        if let Some(req) = guard.in_flight.get_mut(&req_id) {
+                            let s_req = std::mem::take(&mut req.pending_skipped_request_extra);
+                            let s_resp = std::mem::take(&mut req.pending_skipped_response_extra);
+                            (s_req, s_resp)
+                        } else {
+                            (0, 0)
+                        };
+                    let pending = PendingExtraInfoResponse {
+                        cdp_session_id: sid.clone(),
+                        method,
+                        url,
+                        status,
+                        hop_id,
+                        detail,
+                        needs_post_data,
+                        is_error: false,
+                        got_request_extra,
+                        got_response_extra,
+                        pending_skipped_request_extra,
+                        pending_skipped_response_extra,
+                        deadline: tokio::time::Instant::now() + Duration::from_millis(150),
+                    };
+                    let evicted = guard.stash_pending_extra_info(req_id, pending);
+                    drop(guard);
+                    if let Some((old_id, old_pending)) = evicted {
+                        emit_http_request_event(&conn, &sid, &state_arc, old_id, old_pending).await;
+                    }
+                } else {
+                    drop(guard);
+                    let pending = PendingExtraInfoResponse {
+                        cdp_session_id: sid.clone(),
+                        method,
+                        url,
+                        status,
+                        hop_id,
+                        detail,
+                        needs_post_data,
+                        is_error: false,
+                        got_request_extra: true,
+                        got_response_extra: true,
+                        pending_skipped_request_extra: 0,
+                        pending_skipped_response_extra: 0,
+                        deadline: tokio::time::Instant::now(),
+                    };
+                    emit_http_request_event(&conn, &sid, &state_arc, req_id, pending).await;
                 }
             }
             "Network.loadingFinished" => {
                 let req_id = ev.params["requestId"].as_str().unwrap_or_default().to_string();
-                let fetch_post;
-                let hop_id;
-                let maybe_err = {
+                let (ready_err, evicted_pending) = {
                     let mut guard = state_arc.lock().await;
                     if guard.ignored_requests.remove(&req_id) {
                         guard.early_request_headers.remove(&req_id);
+                        guard.early_response_headers.remove(&req_id);
                         continue;
                     }
                     let err_info = guard.pending_error_bodies.remove(&req_id);
-                    hop_id = guard
-                        .in_flight
-                        .get(&req_id)
-                        .map(|r| r.active_hop_id.clone())
-                        .unwrap_or_else(|| req_id.clone());
-                    fetch_post = err_info.is_some()
+                    let fetch_post = err_info.is_some()
                         && guard.in_flight.get(&req_id).is_some_and(|r| r.has_post_data);
                     guard.early_request_headers.remove(&req_id);
+                    guard.early_response_headers.remove(&req_id);
                     guard.early_rewrites.remove(&req_id);
                     guard.attempted_auth_requests.remove(&req_id);
-                    if err_info.is_none() {
-                        guard.in_flight.remove(&req_id);
-                    }
-                    err_info
-                };
-                if let Some((method, url, status, mut detail)) = maybe_err {
-                    let conn_clone = conn.clone();
-                    let sid_clone = sid.clone();
-                    let state_clone = state_arc.clone();
-                    tokio::spawn(async move {
-                        if detail.post_data.is_none() && fetch_post {
-                            detail.post_data = fetch_request_post_data(&conn_clone, &sid_clone, &req_id).await;
-                        }
-                        let body_preview = match tokio::time::timeout(
-                            Duration::from_millis(500),
-                            conn_clone.call(
-                                Some(&sid_clone),
-                                "Network.getResponseBody",
-                                Some(json!({ "requestId": req_id })),
-                            ),
-                        )
-                        .await
+                    if let Some(err) = err_info {
+                        if err.has_extra_info && (!err.got_request_extra || !err.got_response_extra)
                         {
-                            Ok(Ok(v)) => {
-                                if v["base64Encoded"].as_bool().unwrap_or(false) {
-                                    v["body"].as_str().and_then(|s| {
-                                        base64::engine::general_purpose::STANDARD
-                                            .decode(s)
-                                            .ok()
-                                            .map(|raw| {
-                                                String::from_utf8_lossy(&raw)
-                                                    .chars()
-                                                    .take(512)
-                                                    .collect::<String>()
-                                            })
-                                    })
+                            let (pending_skipped_request_extra, pending_skipped_response_extra) =
+                                if let Some(req) = guard.in_flight.get_mut(&req_id) {
+                                    (
+                                        std::mem::take(&mut req.pending_skipped_request_extra),
+                                        std::mem::take(&mut req.pending_skipped_response_extra),
+                                    )
                                 } else {
-                                    v["body"]
-                                        .as_str()
-                                        .map(|s| s.chars().take(512).collect::<String>())
-                                }
-                            }
-                            _ => None,
-                        };
-                        let mut guard = state_clone.lock().await;
-                        let _ = guard.events_tx.send(EngineRawEvent::Telemetry(
-                            TelemetryEventKind::HttpFailure {
-                                method,
-                                url,
-                                status,
-                                body_preview,
-                                request_id: Some(hop_id),
-                                detail,
-                            },
-                        ));
+                                    (0, 0)
+                                };
+                            let pending = PendingExtraInfoResponse {
+                                cdp_session_id: sid.clone(),
+                                method: err.method,
+                                url: err.url,
+                                status: err.status,
+                                hop_id: err.hop_id,
+                                detail: err.detail,
+                                needs_post_data: fetch_post,
+                                is_error: true,
+                                got_request_extra: err.got_request_extra,
+                                got_response_extra: err.got_response_extra,
+                                pending_skipped_request_extra,
+                                pending_skipped_response_extra,
+                                deadline: tokio::time::Instant::now() + Duration::from_millis(150),
+                            };
+                            let evicted = guard.stash_pending_extra_info(req_id.clone(), pending);
+                            (None, evicted)
+                        } else {
+                            let ready = PendingExtraInfoResponse {
+                                cdp_session_id: sid.clone(),
+                                method: err.method,
+                                url: err.url,
+                                status: err.status,
+                                hop_id: err.hop_id,
+                                detail: err.detail,
+                                needs_post_data: fetch_post,
+                                is_error: true,
+                                got_request_extra: true,
+                                got_response_extra: true,
+                                pending_skipped_request_extra: 0,
+                                pending_skipped_response_extra: 0,
+                                deadline: tokio::time::Instant::now(),
+                            };
+                            (Some(ready), None)
+                        }
+                    } else {
                         guard.in_flight.remove(&req_id);
-                    });
+                        (None, None)
+                    }
+                };
+                if let Some((old_id, old_pending)) = evicted_pending {
+                    emit_http_request_event(&conn, &sid, &state_arc, old_id, old_pending).await;
+                }
+                if let Some(err_pending) = ready_err {
+                    emit_http_request_event(&conn, &sid, &state_arc, req_id, err_pending).await;
                 }
             }
             "Network.loadingFailed" => {
@@ -1286,31 +1620,38 @@ pub(super) async fn cdp_session_event_router(
                 let mut guard = state_arc.lock().await;
                 if guard.ignored_requests.remove(&req_id) {
                     guard.early_request_headers.remove(&req_id);
+                    guard.early_response_headers.remove(&req_id);
                     continue;
+                }
+                if let Some(pending) = guard.pending_extra_info.remove(&req_id) {
+                    let _ = guard.events_tx.send(EngineRawEvent::Telemetry(
+                        pending.into_telemetry_event(),
+                    ));
                 }
                 let removed = guard.in_flight.remove(&req_id);
                 guard.early_request_headers.remove(&req_id);
+                guard.early_response_headers.remove(&req_id);
                 guard.early_rewrites.remove(&req_id);
                 guard.attempted_auth_requests.remove(&req_id);
                 let maybe_err = guard.pending_error_bodies.remove(&req_id);
-                if let Some((method, url, status, detail)) = maybe_err {
+                if let Some(err) = maybe_err {
                     let hop_id = removed
                         .as_ref()
                         .map(|r| r.active_hop_id.clone())
-                        .or_else(|| (!req_id.is_empty()).then_some(req_id));
+                        .unwrap_or(err.hop_id);
                     let _ = guard.events_tx.send(EngineRawEvent::Telemetry(
                         TelemetryEventKind::HttpFailure {
-                            method,
-                            url,
-                            status,
+                            method: err.method,
+                            url: err.url,
+                            status: err.status,
                             body_preview: None,
-                            request_id: hop_id,
-                            detail,
+                            request_id: (!hop_id.is_empty()).then_some(hop_id),
+                            detail: err.detail,
                         },
                     ));
                 } else if let Some(req) = removed {
+                    let hop_id = req.active_hop_id;
                     if !ev.params["canceled"].as_bool().unwrap_or(false) {
-                        let hop_id = req.active_hop_id;
                         let fid_opt = (!req.frame_id.is_empty()).then_some(req.frame_id);
                         let _ = guard.events_tx.send(EngineRawEvent::Telemetry(
                             TelemetryEventKind::RequestFailed {
@@ -1328,6 +1669,17 @@ pub(super) async fn cdp_session_event_router(
                                     })),
                                     ..NetworkDetail::default()
                                 },
+                            },
+                        ));
+                    } else if !req.has_request_extra_info && !hop_id.is_empty() {
+                        // Canceled (e.g. `AbortController.abort()` or `route.abort('aborted')`)
+                        // before `requestWillBeSentExtraInfo` arrived: mark the buffered
+                        // `RequestStarted` headers complete in-place without emitting a noisy
+                        // `RequestFailed`, so `request.allHeaders()` resolves without stalling.
+                        let _ = guard.events_tx.send(EngineRawEvent::Telemetry(
+                            TelemetryEventKind::RequestHeadersUpdated {
+                                request_id: hop_id,
+                                request_headers: BTreeMap::new(),
                             },
                         ));
                     }

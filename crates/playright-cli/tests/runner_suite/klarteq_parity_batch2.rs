@@ -30,8 +30,17 @@ fn spawn_batch2_server() -> (u16, Arc<AtomicBool>) {
                         .next()
                         .and_then(|l| l.split_whitespace().nth(1))
                         .unwrap_or("/");
-                    let resp = if path.starts_with("/api") {
+                    let resp = if path.starts_with("/slow-api") {
+                        thread::sleep(std::time::Duration::from_millis(700));
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 13\r\nConnection: close\r\n\r\n{\"slow\":true}"
+                    } else if path.starts_with("/api") {
                         "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}"
+                    } else if path.starts_with("/redir-h0") {
+                        "HTTP/1.1 302 Found\r\nLocation: /redir-h1\r\nSet-Cookie: h0=1; Path=/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    } else if path.starts_with("/redir-h1") {
+                        "HTTP/1.1 302 Found\r\nLocation: /redir-h2\r\nSet-Cookie: h1=2; Path=/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    } else if path.starts_with("/redir-h2") {
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nSet-Cookie: h2=3; Path=/\r\nContent-Length: 4\r\nConnection: close\r\n\r\ndone"
                     } else if path.starts_with("/redir") {
                         "HTTP/1.1 302 Found\r\nLocation: /api\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                     } else if path.starts_with("/500") {
@@ -478,6 +487,221 @@ test('#26 deviceScaleFactor on WebKit newContext + atomic clearCookies filter', 
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(out.status.success(), "webkit-b2.spec.ts failed:\n{text}");
+
+    stop.store(true, Ordering::Relaxed);
+}
+
+#[test]
+fn klarteq_point30_all_headers_cookie_50x_warm_daemon_bun_and_node() {
+    let env = RunnerEnv::with_shared_daemon("pr-klarteq-p30", "cookie50x");
+    let (port, stop) = spawn_batch2_server();
+    let work = &env.project_dir;
+    let base_url = format!("http://127.0.0.1:{port}");
+
+    std::fs::write(
+        work.join("playwright.config.ts"),
+        format!(
+            "import {{ defineConfig }} from '@playwright/test';\n\
+             export default defineConfig({{\n\
+               testDir: '.',\n\
+               workers: 1,\n\
+               use: {{ baseURL: '{base_url}', screenshot: 'off' }},\n\
+             }});\n"
+        ),
+    )
+    .unwrap();
+
+    // 50 consecutive tests on the SAME warm daemon, matching `scope.spec.ts` "request headers carry the cookie"
+    // plus response allHeaders/headersArray/headerValue/headerValues and non-extra-info (route.fulfill) fast path.
+    std::fs::write(
+        work.join("point30-50x.spec.ts"),
+        format!(
+            r#"import {{ test, expect }} from '@playwright/test';
+const u = '{base_url}';
+const fill = (c: any) => c.addCookies([
+  {{ name: 'a', value: '1', url: u }},
+  {{ name: 'b', value: '2', url: u }},
+  {{ name: 'p', value: '3', domain: '127.0.0.1', path: '/api' }},
+  {{ name: 'o', value: '4', domain: 'example.com', path: '/' }},
+]);
+
+for (let i = 1; i <= 50; i++) {{
+  test(`request headers carry the cookie #${{i}}`, async ({{ context }}) => {{
+    await fill(context);
+    const p = await context.newPage();
+    const [r, resp] = await Promise.all([p.waitForRequest(u + '/'), p.goto(u)]);
+    const hdrs = await r.allHeaders();
+    expect(hdrs.cookie).toBe('a=1; b=2');
+    expect(await r.headerValue('cookie')).toBe('a=1; b=2');
+    expect(await r.headerValues('cookie')).toEqual(['a=1; b=2']);
+    expect((await r.headersArray()).some((h) => h.name.toLowerCase() === 'cookie' && h.value === 'a=1; b=2')).toBe(true);
+    expect(resp).not.toBeNull();
+    const resHdrs = await resp!.allHeaders();
+    expect(resHdrs['content-type']).toContain('text/html');
+    expect(await resp!.headerValue('content-type')).toContain('text/html');
+    expect((await resp!.headerValues('content-type')).length).toBeGreaterThanOrEqual(1);
+    expect((await resp!.headersArray()).some((h) => h.name.toLowerCase() === 'content-type')).toBe(true);
+  }});
+}}
+
+test('route.fulfill and credentials:omit never stall allHeaders and never fabricate cookies', async ({{ context, page }}) => {{
+  await fill(context);
+  await page.route('**/mocked', (route) => route.fulfill({{ status: 200, headers: {{ 'x-mock': 'yes' }}, body: 'ok' }}));
+  await page.goto(u);
+
+  const t0 = Date.now();
+  const [mockReq, mockRes] = await Promise.all([
+    page.waitForRequest('**/mocked'),
+    page.waitForResponse('**/mocked'),
+    page.evaluate(() => fetch('/mocked').then((r) => r.text())),
+  ]);
+  const mockReqHdrs = await mockReq.allHeaders();
+  const mockResHdrs = await mockRes.allHeaders();
+  expect(Date.now() - t0).toBeLessThan(3000);
+  expect(mockReqHdrs).toBeTruthy();
+  expect(mockResHdrs['x-mock']).toBe('yes');
+
+  const [omitReq] = await Promise.all([
+    page.waitForRequest('**/api'),
+    page.evaluate(() => fetch('/api', {{ credentials: 'omit' }}).then((r) => r.text())),
+  ]);
+  expect((await omitReq.allHeaders()).cookie).toBeUndefined();
+
+  // Calling goto().request().allHeaders() without waitForRequest/on('request') also works.
+  const docResp = await page.goto(u);
+  expect(docResp).not.toBeNull();
+  expect((await docResp!.request().allHeaders()).cookie).toBe('a=1; b=2');
+  expect((await docResp!.allHeaders())['content-type']).toContain('text/html');
+
+  // Fragment URL (`#hash`) on a real navigation still matches CDP telemetry without stalling.
+  const tHash = Date.now();
+  const hashResp = await page.goto(u + '/api#section');
+  expect(hashResp).not.toBeNull();
+  expect((await hashResp!.allHeaders())['content-type']).toContain('application/json');
+  expect((await hashResp!.request().allHeaders()).cookie).toContain('a=1');
+  expect(Date.now() - tHash).toBeLessThan(2000);
+
+  // Security & parity: waitForRequest(u)+goto(u) -> clearCookies() -> goto(u) / reload() must NEVER leak Nav 1's cookie!
+  await Promise.all([page.waitForRequest(u + '/'), page.goto(u)]);
+  await context.clearCookies();
+  const nav2Resp = await page.goto(u);
+  expect((await nav2Resp!.request().allHeaders()).cookie).toBeUndefined();
+  const reloadResp = await page.reload();
+  expect((await reloadResp!.request().allHeaders()).cookie).toBeUndefined();
+
+  // route.request().allHeaders() inside page.route() must NOT stall 500ms.
+  let routeHdrMs = -1;
+  await page.route('**/route-fast', async (route) => {{
+    const t0 = Date.now();
+    await route.request().allHeaders();
+    routeHdrMs = Date.now() - t0;
+    await route.fulfill({{ status: 200, body: 'fast' }});
+  }});
+  await page.evaluate(() => fetch('/route-fast').then((r) => r.text()));
+  expect(routeHdrMs).toBeGreaterThanOrEqual(0);
+  expect(routeHdrMs).toBeLessThan(250);
+
+  // Slow (>700ms) server: request.allHeaders() returns cookie immediately once requestWillBeSentExtraInfo arrives.
+  await fill(context);
+  const slowFetch = page.evaluate(() => fetch('/slow-api').then((r) => r.text()));
+  const slowReq = await page.waitForRequest('**/slow-api');
+  const tSlow = Date.now();
+  const slowHdrs = await slowReq.allHeaders();
+  expect(Date.now() - tSlow).toBeLessThan(400);
+  expect(slowHdrs.cookie).toBe('a=1; b=2');
+  await slowFetch;
+
+  // B1: 2-hop HTTP redirect (302 -> 302 -> 200) keeps cookies & set-cookie on destination without stalling.
+  const redirResp = await page.goto(u + '/redir-h0');
+  expect(redirResp).not.toBeNull();
+  const redirReqHdrs = await redirResp!.request().allHeaders();
+  const redirResHdrs = await redirResp!.allHeaders();
+  expect(redirReqHdrs.cookie).toContain('h0=1');
+  expect(redirReqHdrs.cookie).toContain('h1=2');
+  expect(redirResHdrs['set-cookie']).toContain('h2=3');
+
+  // B2: route.fulfill({{ status: 302 }}) (`redirectHasExtraInfo: false`) keeps destination cookie & response headers.
+  await page.route('**/fulfill-302', (route) =>
+    route.fulfill({{ status: 302, headers: {{ location: u + '/api' }} }})
+  );
+  const fulfillRedirResp = await page.goto(u + '/fulfill-302');
+  expect(fulfillRedirResp).not.toBeNull();
+  expect((await fulfillRedirResp!.request().allHeaders()).cookie).toContain('a=1');
+  expect((await fulfillRedirResp!.allHeaders())['content-type']).toContain('application/json');
+
+  // S1a: route.abort('aborted') settles headers immediately so repeated calls do not stall 500ms each.
+  await page.goto(u);
+  await page.route('**/abort-route', (route) => route.abort('aborted'));
+  const [abortedRouteReq] = await Promise.all([
+    page.waitForRequest('**/abort-route'),
+    page.evaluate(() => fetch('/abort-route').catch(() => {{}})),
+  ]);
+  const tAbortRoute = Date.now();
+  await abortedRouteReq.allHeaders();
+  await abortedRouteReq.headerValue('user-agent');
+  await abortedRouteReq.headersArray();
+  expect(Date.now() - tAbortRoute).toBeLessThan(350);
+
+  // S1b: AbortController.abort() settles headers immediately without 500ms-per-call stall.
+  const [abortedCtrlReq] = await Promise.all([
+    page.waitForRequest('**/slow-api?abort=1'),
+    page.evaluate(() => {{
+      const c = new AbortController();
+      const p = fetch('/slow-api?abort=1', {{ signal: c.signal }}).catch(() => {{}});
+      c.abort();
+      return p;
+    }}),
+  ]);
+  const tAbortCtrl = Date.now();
+  await abortedCtrlReq.allHeaders();
+  await abortedCtrlReq.headerValue('cookie');
+  await abortedCtrlReq.headersArray();
+  expect(Date.now() - tAbortCtrl).toBeLessThan(350);
+
+  // Pass-through page.route(..., r => r.continue()) keeps browser-attached cookie on goto().request().allHeaders().
+  await page.route('**/passthrough-doc', (route) => route.continue());
+  const passResp = await page.goto(u + '/passthrough-doc');
+  expect(passResp).not.toBeNull();
+  const passReqHdrs = await passResp!.request().allHeaders();
+  expect(passReqHdrs.cookie).toContain('a=1');
+  expect(passReqHdrs.cookie).toContain('b=2');
+  expect(await passResp!.request().headerValue('cookie')).toContain('a=1');
+}});
+"#
+        ),
+    )
+    .unwrap();
+
+    // 1. Run 50x under Bun on the warm shared daemon.
+    let out_bun = Command::new(playright_bin())
+        .current_dir(work)
+        .env("PLAYRIGHT_RUNTIME_DIR", &env.runtime_dir)
+        .env("PLAYRIGHT_TEST_PKG_DIR", sdk_dir())
+        .args(["test", "--workers=1", "point30-50x.spec.ts"])
+        .output()
+        .expect("run point30-50x under bun");
+    let bun_text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out_bun.stdout),
+        String::from_utf8_lossy(&out_bun.stderr)
+    );
+    assert!(out_bun.status.success(), "point30-50x failed under Bun:\n{bun_text}");
+
+    // 2. Run 50x under Node on the SAME warm shared daemon.
+    let out_node = Command::new(playright_bin())
+        .current_dir(work)
+        .env("PLAYRIGHT_RUNTIME_DIR", &env.runtime_dir)
+        .env("PLAYRIGHT_TEST_PKG_DIR", sdk_dir())
+        .env("PLAYRIGHT_JS_RUNTIME", "node")
+        .args(["test", "--workers=1", "point30-50x.spec.ts"])
+        .output()
+        .expect("run point30-50x under node");
+    let node_text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out_node.stdout),
+        String::from_utf8_lossy(&out_node.stderr)
+    );
+    assert!(out_node.status.success(), "point30-50x failed under Node:\n{node_text}");
 
     stop.store(true, Ordering::Relaxed);
 }

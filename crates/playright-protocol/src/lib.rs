@@ -1249,6 +1249,11 @@ impl TelemetryEvent {
                 detail.response_headers.clear();
                 detail.post_data = None;
             }
+            TelemetryEventKind::RequestHeadersUpdated {
+                request_headers, ..
+            } => {
+                request_headers.clear();
+            }
             _ => {}
         }
         self
@@ -1330,6 +1335,10 @@ pub struct NetworkDetailExtra {
     /// TLS certificate/protocol details (`response.securityDetails()`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub security_details: Option<NetworkSecurityDetails>,
+    /// True once authoritative wire request headers (e.g. CDP `requestWillBeSentExtraInfo`)
+    /// have been merged into `detail.request_headers`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_headers_complete: Option<bool>,
 }
 
 /// Request/response details of a network telemetry event, bounded by the engines (at most 100
@@ -1466,6 +1475,13 @@ pub enum TelemetryEventKind {
         resource_type: Option<String>,
         #[serde(flatten, default)]
         detail: NetworkDetail,
+    },
+    /// Internal in-place update carrying authoritative wire request headers from CDP
+    /// `Network.requestWillBeSentExtraInfo` so slow requests expose `cookie` before response arrival.
+    RequestHeadersUpdated {
+        request_id: String,
+        #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+        request_headers: std::collections::BTreeMap<String, String>,
     },
     RequestFailed {
         method: String,

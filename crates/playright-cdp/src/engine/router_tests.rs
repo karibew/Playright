@@ -29,6 +29,11 @@ fn track(st: &mut PageTelemetryState, id: &str, frame: &str, loader: &str) {
             redirected_from_hop_id: None,
             frame_url: None,
             wall_time: None,
+            has_request_extra_info: false,
+            has_response_extra_info: false,
+            response_extra_headers: BTreeMap::new(),
+            pending_skipped_request_extra: 0,
+            pending_skipped_response_extra: 0,
         },
     );
 }
@@ -92,8 +97,19 @@ fn main_frame_navigation_forgets_the_old_document_and_its_iframes() {
     track(&mut st, "new-main", "MAIN", "L2");
     track(&mut st, "no-loader", "MAIN", "");
     track(&mut st, "worker", "", "");
-    st.pending_error_bodies
-        .insert("old-main".into(), ("GET".into(), "http://x/old-main".into(), 500, NetworkDetail::default()));
+    st.pending_error_bodies.insert(
+        "old-main".into(),
+        PendingErrorBody {
+            method: "GET".into(),
+            url: "http://x/old-main".into(),
+            status: 500,
+            hop_id: "old-main".into(),
+            detail: NetworkDetail::default(),
+            has_extra_info: false,
+            got_request_extra: true,
+            got_response_extra: true,
+        },
+    );
     let mut rx = st.events_tx.subscribe();
 
     st.forget_requests_of_gone_documents("MAIN", Some("L2"), true);
@@ -1416,4 +1432,1011 @@ fn chain_has_enter_frame_detects_direct_and_nested_steps() {
         }],
     };
     assert!(chain_has_enter_frame(&nested));
+}
+
+#[tokio::test]
+async fn extra_info_race_waits_for_late_request_and_response_extra_info_and_skips_when_false() {
+    let (conn, _cmd_rx, msg_tx) = CdpConnection::spawn_mock_for_test();
+    let dispatchers: TelemetryMap = Arc::new(RwLock::new(HashMap::new()));
+    let download_notify = Arc::new(Notify::new());
+    let shutting_down = Arc::new(AtomicBool::new(false));
+
+    let mut st = PageTelemetryState::new();
+    st.init_main_frame("main-f".into(), "main-s".into());
+    let mut rx = st.events_tx.subscribe();
+    let telemetry = Arc::new(Mutex::new(st));
+    dispatchers
+        .write()
+        .await
+        .insert("main-s".to_string(), Arc::clone(&telemetry));
+
+    let session_rx = conn.subscribe_session("main-s");
+    spawn_cdp_session_event_router(
+        "main-s".to_string(),
+        session_rx,
+        Arc::clone(&conn),
+        Arc::clone(&telemetry),
+        dispatchers,
+        download_notify,
+        shutting_down,
+    );
+
+    // Case 1: `responseReceived(hasExtraInfo: true)` + `loadingFinished` arrive BEFORE
+    // `requestWillBeSentExtraInfo` and `responseReceivedExtraInfo` (fast localhost race).
+    msg_tx
+        .send(json!({
+            "sessionId": "main-s",
+            "method": "Network.requestWillBeSent",
+            "params": {
+                "requestId": "req-late",
+                "type": "Document",
+                "request": { "url": "http://127.0.0.1:39978/", "method": "GET", "headers": { "User-Agent": "pr" } }
+            }
+        }))
+        .unwrap();
+    msg_tx
+        .send(json!({
+            "sessionId": "main-s",
+            "method": "Network.responseReceived",
+            "params": {
+                "requestId": "req-late",
+                "hasExtraInfo": true,
+                "response": { "url": "http://127.0.0.1:39978/", "status": 200, "statusText": "OK", "headers": { "Content-Type": "text/html" } }
+            }
+        }))
+        .unwrap();
+    msg_tx
+        .send(json!({
+            "sessionId": "main-s",
+            "method": "Network.loadingFinished",
+            "params": { "requestId": "req-late" }
+        }))
+        .unwrap();
+
+    // Wait briefly and send the late `*ExtraInfo` events.
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    msg_tx
+        .send(json!({
+            "sessionId": "main-s",
+            "method": "Network.requestWillBeSentExtraInfo",
+            "params": {
+                "requestId": "req-late",
+                "headers": { "Cookie": "a=1; b=2" }
+            }
+        }))
+        .unwrap();
+    msg_tx
+        .send(json!({
+            "sessionId": "main-s",
+            "method": "Network.responseReceivedExtraInfo",
+            "params": {
+                "requestId": "req-late",
+                "headers": { "set-cookie": "s=1\nt=2" }
+            }
+        }))
+        .unwrap();
+
+    // Case 2: `hasExtraInfo: false` (cache / route.fulfill / SW) emits immediately without waiting.
+    let cached_start = tokio::time::Instant::now();
+    msg_tx
+        .send(json!({
+            "sessionId": "main-s",
+            "method": "Network.requestWillBeSent",
+            "params": {
+                "requestId": "req-cached",
+                "type": "Fetch",
+                "request": { "url": "http://127.0.0.1:39978/cached", "method": "GET", "headers": {} }
+            }
+        }))
+        .unwrap();
+    msg_tx
+        .send(json!({
+            "sessionId": "main-s",
+            "method": "Network.responseReceived",
+            "params": {
+                "requestId": "req-cached",
+                "hasExtraInfo": false,
+                "response": { "url": "http://127.0.0.1:39978/cached", "status": 200, "statusText": "OK", "headers": { "x-cache": "hit" } }
+            }
+        }))
+        .unwrap();
+
+    // Case 3: `hasExtraInfo: true` where Chromium never sends `*ExtraInfo` flushes cleanly at ~150ms.
+    msg_tx
+        .send(json!({
+            "sessionId": "main-s",
+            "method": "Network.requestWillBeSent",
+            "params": {
+                "requestId": "req-timeout",
+                "type": "Fetch",
+                "request": { "url": "http://127.0.0.1:39978/dropped-extra", "method": "GET", "headers": { "x-init": "1" } }
+            }
+        }))
+        .unwrap();
+    msg_tx
+        .send(json!({
+            "sessionId": "main-s",
+            "method": "Network.responseReceived",
+            "params": {
+                "requestId": "req-timeout",
+                "hasExtraInfo": true,
+                "response": { "url": "http://127.0.0.1:39978/dropped-extra", "status": 200, "statusText": "OK", "headers": {} }
+            }
+        }))
+        .unwrap();
+
+    let mut seen: HashMap<String, NetworkDetail> = HashMap::new();
+    let mut cached_elapsed: Option<Duration> = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while seen.len() < 3 && tokio::time::Instant::now() < deadline {
+        if let Ok(Ok(EngineRawEvent::Telemetry(TelemetryEventKind::HttpRequest {
+            request_id: Some(rid),
+            detail,
+            ..
+        }))) = tokio::time::timeout(Duration::from_millis(500), rx.recv()).await
+        {
+            if rid == "req-cached" {
+                cached_elapsed = Some(cached_start.elapsed());
+            }
+            seen.insert(rid, detail);
+        }
+    }
+
+    let late = seen.get("req-late").expect("req-late HttpRequest emitted");
+    assert_eq!(late.request_headers.get("cookie").map(String::as_str), Some("a=1; b=2"));
+    assert_eq!(late.response_headers.get("set-cookie").map(String::as_str), Some("s=1\nt=2"));
+
+    let cached = seen.get("req-cached").expect("req-cached HttpRequest emitted");
+    assert_eq!(cached.response_headers.get("x-cache").map(String::as_str), Some("hit"));
+    assert!(
+        cached_elapsed.expect("req-cached elapsed") < Duration::from_millis(80),
+        "hasExtraInfo: false must emit immediately without waiting for the 150ms fallback"
+    );
+
+    let timed_out = seen.get("req-timeout").expect("req-timeout fallback HttpRequest emitted");
+    assert_eq!(timed_out.request_headers.get("x-init").map(String::as_str), Some("1"));
+
+    // Case 4: Redirect hop 0 late `*ExtraInfo` arriving AFTER hop 1 starts must NOT contaminate hop 1.
+    msg_tx
+        .send(json!({
+            "sessionId": "main-s",
+            "method": "Network.requestWillBeSent",
+            "params": {
+                "requestId": "req-redir",
+                "type": "Document",
+                "request": { "url": "http://127.0.0.1:39978/step1", "method": "GET", "headers": {} }
+            }
+        }))
+        .unwrap();
+    msg_tx
+        .send(json!({
+            "sessionId": "main-s",
+            "method": "Network.requestWillBeSent",
+            "params": {
+                "requestId": "req-redir",
+                "type": "Document",
+                "request": { "url": "http://127.0.0.1:39978/step2", "method": "GET", "headers": {} },
+                "redirectHasExtraInfo": true,
+                "redirectResponse": { "url": "http://127.0.0.1:39978/step1", "status": 302, "statusText": "Found", "headers": { "location": "/step2" } }
+            }
+        }))
+        .unwrap();
+    // Late hop-0 extraInfo (must be skipped!)
+    msg_tx
+        .send(json!({
+            "sessionId": "main-s",
+            "method": "Network.requestWillBeSentExtraInfo",
+            "params": { "requestId": "req-redir", "headers": { "cookie": "hop0=stale" } }
+        }))
+        .unwrap();
+    msg_tx
+        .send(json!({
+            "sessionId": "main-s",
+            "method": "Network.responseReceivedExtraInfo",
+            "params": { "requestId": "req-redir", "statusCode": 302, "headers": { "set-cookie": "hop0=302" } }
+        }))
+        .unwrap();
+    // Now hop-1 responseReceived + hop-1 extraInfo
+    msg_tx
+        .send(json!({
+            "sessionId": "main-s",
+            "method": "Network.responseReceived",
+            "params": {
+                "requestId": "req-redir",
+                "hasExtraInfo": true,
+                "response": { "url": "http://127.0.0.1:39978/step2", "status": 200, "statusText": "OK", "headers": {} }
+            }
+        }))
+        .unwrap();
+    msg_tx
+        .send(json!({
+            "sessionId": "main-s",
+            "method": "Network.requestWillBeSentExtraInfo",
+            "params": { "requestId": "req-redir", "headers": { "cookie": "hop1=fresh" } }
+        }))
+        .unwrap();
+    msg_tx
+        .send(json!({
+            "sessionId": "main-s",
+            "method": "Network.responseReceivedExtraInfo",
+            "params": { "requestId": "req-redir", "statusCode": 200, "headers": { "set-cookie": "hop1=200" } }
+        }))
+        .unwrap();
+
+    let mut hop1_detail: Option<NetworkDetail> = None;
+    let deadline2 = tokio::time::Instant::now() + Duration::from_secs(2);
+    while hop1_detail.is_none() && tokio::time::Instant::now() < deadline2 {
+        if let Ok(Ok(EngineRawEvent::Telemetry(TelemetryEventKind::HttpRequest {
+            request_id: Some(rid),
+            detail,
+            ..
+        }))) = tokio::time::timeout(Duration::from_millis(500), rx.recv()).await
+        {
+            if rid == "req-redir#r1" {
+                hop1_detail = Some(detail);
+            }
+        }
+    }
+    let hop1 = hop1_detail.expect("hop-1 HttpRequest emitted");
+    assert_eq!(hop1.request_headers.get("cookie").map(String::as_str), Some("hop1=fresh"));
+    assert_eq!(hop1.response_headers.get("set-cookie").map(String::as_str), Some("hop1=200"));
+}
+
+#[tokio::test]
+async fn extra_info_redirect_chains_304_false_extra_and_loading_finished_race() {
+    let (conn, _cmd_rx, msg_tx) = CdpConnection::spawn_mock_for_test();
+    let dispatchers: TelemetryMap = Arc::new(RwLock::new(HashMap::new()));
+    let download_notify = Arc::new(Notify::new());
+    let shutting_down = Arc::new(AtomicBool::new(false));
+
+    let mut st = PageTelemetryState::new();
+    st.init_main_frame("main-f".into(), "main-s".into());
+    let mut rx = st.events_tx.subscribe();
+    let telemetry = Arc::new(Mutex::new(st));
+    dispatchers
+        .write()
+        .await
+        .insert("main-s".to_string(), Arc::clone(&telemetry));
+
+    let session_rx = conn.subscribe_session("main-s");
+    spawn_cdp_session_event_router(
+        "main-s".to_string(),
+        session_rx,
+        Arc::clone(&conn),
+        Arc::clone(&telemetry),
+        dispatchers,
+        download_notify,
+        shutting_down,
+    );
+
+    // B1a: In-order 2-hop redirect `302 -> 302 -> 200` preserves hop 1 & hop 2 set-cookie without 150ms stall.
+    let multi_start = tokio::time::Instant::now();
+    msg_tx
+        .send(json!({
+            "sessionId": "main-s",
+            "method": "Network.requestWillBeSent",
+            "params": {
+                "requestId": "req-multi",
+                "type": "Document",
+                "request": { "url": "http://127.0.0.1:39978/h0", "method": "GET", "headers": {} }
+            }
+        }))
+        .unwrap();
+    msg_tx
+        .send(json!({
+            "sessionId": "main-s",
+            "method": "Network.requestWillBeSentExtraInfo",
+            "params": { "requestId": "req-multi", "headers": { "cookie": "h0=1" } }
+        }))
+        .unwrap();
+    msg_tx
+        .send(json!({
+            "sessionId": "main-s",
+            "method": "Network.responseReceivedExtraInfo",
+            "params": { "requestId": "req-multi", "statusCode": 302, "headers": { "set-cookie": "h0=302" } }
+        }))
+        .unwrap();
+    msg_tx
+        .send(json!({
+            "sessionId": "main-s",
+            "method": "Network.requestWillBeSent",
+            "params": {
+                "requestId": "req-multi",
+                "type": "Document",
+                "request": { "url": "http://127.0.0.1:39978/h1", "method": "GET", "headers": {} },
+                "redirectHasExtraInfo": true,
+                "redirectResponse": { "url": "http://127.0.0.1:39978/h0", "status": 302, "statusText": "Found", "headers": { "location": "/h1" } }
+            }
+        }))
+        .unwrap();
+    msg_tx
+        .send(json!({
+            "sessionId": "main-s",
+            "method": "Network.requestWillBeSentExtraInfo",
+            "params": { "requestId": "req-multi", "headers": { "cookie": "h1=1" } }
+        }))
+        .unwrap();
+    msg_tx
+        .send(json!({
+            "sessionId": "main-s",
+            "method": "Network.responseReceivedExtraInfo",
+            "params": { "requestId": "req-multi", "statusCode": 302, "headers": { "set-cookie": "h1=302" } }
+        }))
+        .unwrap();
+    msg_tx
+        .send(json!({
+            "sessionId": "main-s",
+            "method": "Network.requestWillBeSent",
+            "params": {
+                "requestId": "req-multi",
+                "type": "Document",
+                "request": { "url": "http://127.0.0.1:39978/h2", "method": "GET", "headers": {} },
+                "redirectHasExtraInfo": true,
+                "redirectResponse": { "url": "http://127.0.0.1:39978/h1", "status": 302, "statusText": "Found", "headers": { "location": "/h2" } }
+            }
+        }))
+        .unwrap();
+    msg_tx
+        .send(json!({
+            "sessionId": "main-s",
+            "method": "Network.requestWillBeSentExtraInfo",
+            "params": { "requestId": "req-multi", "headers": { "cookie": "h2=1" } }
+        }))
+        .unwrap();
+    msg_tx
+        .send(json!({
+            "sessionId": "main-s",
+            "method": "Network.responseReceivedExtraInfo",
+            "params": { "requestId": "req-multi", "statusCode": 200, "headers": { "set-cookie": "h2=200" } }
+        }))
+        .unwrap();
+    msg_tx
+        .send(json!({
+            "sessionId": "main-s",
+            "method": "Network.responseReceived",
+            "params": {
+                "requestId": "req-multi",
+                "hasExtraInfo": true,
+                "response": { "url": "http://127.0.0.1:39978/h2", "status": 200, "statusText": "OK", "headers": {} }
+            }
+        }))
+        .unwrap();
+
+    // B1b: Redirect ending in `304 Not Modified` keeps its `responseReceivedExtraInfo` without stalling.
+    let r304_start = tokio::time::Instant::now();
+    msg_tx
+        .send(json!({
+            "sessionId": "main-s",
+            "method": "Network.requestWillBeSent",
+            "params": {
+                "requestId": "req-304",
+                "type": "Document",
+                "request": { "url": "http://127.0.0.1:39978/old", "method": "GET", "headers": {} }
+            }
+        }))
+        .unwrap();
+    msg_tx
+        .send(json!({
+            "sessionId": "main-s",
+            "method": "Network.requestWillBeSentExtraInfo",
+            "params": { "requestId": "req-304", "headers": { "cookie": "c=1" } }
+        }))
+        .unwrap();
+    msg_tx
+        .send(json!({
+            "sessionId": "main-s",
+            "method": "Network.responseReceivedExtraInfo",
+            "params": { "requestId": "req-304", "statusCode": 302, "headers": { "location": "/etag" } }
+        }))
+        .unwrap();
+    msg_tx
+        .send(json!({
+            "sessionId": "main-s",
+            "method": "Network.requestWillBeSent",
+            "params": {
+                "requestId": "req-304",
+                "type": "Document",
+                "request": { "url": "http://127.0.0.1:39978/etag", "method": "GET", "headers": {} },
+                "redirectHasExtraInfo": true,
+                "redirectResponse": { "url": "http://127.0.0.1:39978/old", "status": 302, "statusText": "Found", "headers": { "location": "/etag" } }
+            }
+        }))
+        .unwrap();
+    msg_tx
+        .send(json!({
+            "sessionId": "main-s",
+            "method": "Network.requestWillBeSentExtraInfo",
+            "params": { "requestId": "req-304", "headers": { "cookie": "c=1" } }
+        }))
+        .unwrap();
+    msg_tx
+        .send(json!({
+            "sessionId": "main-s",
+            "method": "Network.responseReceivedExtraInfo",
+            "params": { "requestId": "req-304", "statusCode": 304, "headers": { "etag": "\"v1\"", "set-cookie": "r304=ok" } }
+        }))
+        .unwrap();
+    msg_tx
+        .send(json!({
+            "sessionId": "main-s",
+            "method": "Network.responseReceived",
+            "params": {
+                "requestId": "req-304",
+                "hasExtraInfo": true,
+                "response": { "url": "http://127.0.0.1:39978/etag", "status": 304, "statusText": "Not Modified", "headers": {} }
+            }
+        }))
+        .unwrap();
+
+    // B2: Redirect with `redirectHasExtraInfo: false` (route.fulfill 302 / cached 301 / HSTS 307 / SW)
+    // must NOT drop destination `cookie` / `set-cookie` or stall 150ms.
+    let no_extra_start = tokio::time::Instant::now();
+    msg_tx
+        .send(json!({
+            "sessionId": "main-s",
+            "method": "Network.requestWillBeSent",
+            "params": {
+                "requestId": "req-fulfill-302",
+                "type": "Document",
+                "request": { "url": "http://127.0.0.1:39978/start", "method": "GET", "headers": {} }
+            }
+        }))
+        .unwrap();
+    msg_tx
+        .send(json!({
+            "sessionId": "main-s",
+            "method": "Network.requestWillBeSent",
+            "params": {
+                "requestId": "req-fulfill-302",
+                "type": "Document",
+                "request": { "url": "http://127.0.0.1:39978/dest", "method": "GET", "headers": {} },
+                "redirectHasExtraInfo": false,
+                "redirectResponse": { "url": "http://127.0.0.1:39978/start", "status": 302, "statusText": "Found", "headers": { "location": "/dest" } }
+            }
+        }))
+        .unwrap();
+    msg_tx
+        .send(json!({
+            "sessionId": "main-s",
+            "method": "Network.requestWillBeSentExtraInfo",
+            "params": { "requestId": "req-fulfill-302", "headers": { "cookie": "dest=1" } }
+        }))
+        .unwrap();
+    msg_tx
+        .send(json!({
+            "sessionId": "main-s",
+            "method": "Network.responseReceivedExtraInfo",
+            "params": { "requestId": "req-fulfill-302", "statusCode": 200, "headers": { "set-cookie": "dest=200" } }
+        }))
+        .unwrap();
+    msg_tx
+        .send(json!({
+            "sessionId": "main-s",
+            "method": "Network.responseReceived",
+            "params": {
+                "requestId": "req-fulfill-302",
+                "hasExtraInfo": true,
+                "response": { "url": "http://127.0.0.1:39978/dest", "status": 200, "statusText": "OK", "headers": {} }
+            }
+        }))
+        .unwrap();
+
+    // S2: Fast-localhost redirect where hop 1's `responseReceived` AND `loadingFinished` arrive
+    // BEFORE hop 0's late `*ExtraInfo` must still drop hop 0's stale cookie and keep hop 1's fresh cookie.
+    msg_tx
+        .send(json!({
+            "sessionId": "main-s",
+            "method": "Network.requestWillBeSent",
+            "params": {
+                "requestId": "req-s2",
+                "type": "Document",
+                "request": { "url": "http://127.0.0.1:39978/s2-a", "method": "GET", "headers": {} }
+            }
+        }))
+        .unwrap();
+    msg_tx
+        .send(json!({
+            "sessionId": "main-s",
+            "method": "Network.requestWillBeSent",
+            "params": {
+                "requestId": "req-s2",
+                "type": "Document",
+                "request": { "url": "http://127.0.0.1:39978/s2-b", "method": "GET", "headers": {} },
+                "redirectHasExtraInfo": true,
+                "redirectResponse": { "url": "http://127.0.0.1:39978/s2-a", "status": 302, "statusText": "Found", "headers": { "location": "/s2-b" } }
+            }
+        }))
+        .unwrap();
+    msg_tx
+        .send(json!({
+            "sessionId": "main-s",
+            "method": "Network.responseReceived",
+            "params": {
+                "requestId": "req-s2",
+                "hasExtraInfo": true,
+                "response": { "url": "http://127.0.0.1:39978/s2-b", "status": 200, "statusText": "OK", "headers": {} }
+            }
+        }))
+        .unwrap();
+    msg_tx
+        .send(json!({
+            "sessionId": "main-s",
+            "method": "Network.loadingFinished",
+            "params": { "requestId": "req-s2" }
+        }))
+        .unwrap();
+    // Late hop-0 extraInfo arriving AFTER hop 1's loadingFinished (must be skipped!)
+    msg_tx
+        .send(json!({
+            "sessionId": "main-s",
+            "method": "Network.requestWillBeSentExtraInfo",
+            "params": { "requestId": "req-s2", "headers": { "cookie": "hop0=stale" } }
+        }))
+        .unwrap();
+    msg_tx
+        .send(json!({
+            "sessionId": "main-s",
+            "method": "Network.responseReceivedExtraInfo",
+            "params": { "requestId": "req-s2", "statusCode": 302, "headers": { "set-cookie": "hop0=302" } }
+        }))
+        .unwrap();
+    // Hop-1's own extraInfo arrives right after.
+    msg_tx
+        .send(json!({
+            "sessionId": "main-s",
+            "method": "Network.requestWillBeSentExtraInfo",
+            "params": { "requestId": "req-s2", "headers": { "cookie": "hop1=fresh" } }
+        }))
+        .unwrap();
+    msg_tx
+        .send(json!({
+            "sessionId": "main-s",
+            "method": "Network.responseReceivedExtraInfo",
+            "params": { "requestId": "req-s2", "statusCode": 200, "headers": { "set-cookie": "hop1=200" } }
+        }))
+        .unwrap();
+
+    let mut seen: HashMap<String, (NetworkDetail, Duration)> = HashMap::new();
+    let mut s2_header_updates: Vec<BTreeMap<String, String>> = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while (!seen.contains_key("req-multi#r1")
+        || !seen.contains_key("req-multi#r2")
+        || !seen.contains_key("req-304#r1")
+        || !seen.contains_key("req-fulfill-302#r1")
+        || !seen.contains_key("req-s2#r1"))
+        && tokio::time::Instant::now() < deadline
+    {
+        match tokio::time::timeout(Duration::from_millis(500), rx.recv()).await {
+            Ok(Ok(EngineRawEvent::Telemetry(TelemetryEventKind::HttpRequest {
+                request_id: Some(rid),
+                detail,
+                ..
+            }))) => {
+                let elapsed = match rid.as_str() {
+                    "req-multi#r2" => multi_start.elapsed(),
+                    "req-304#r1" => r304_start.elapsed(),
+                    "req-fulfill-302#r1" => no_extra_start.elapsed(),
+                    _ => Duration::ZERO,
+                };
+                seen.insert(rid, (detail, elapsed));
+            }
+            Ok(Ok(EngineRawEvent::Telemetry(TelemetryEventKind::RequestHeadersUpdated {
+                request_id,
+                request_headers,
+            }))) if request_id == "req-s2#r1" => {
+                s2_header_updates.push(request_headers);
+            }
+            _ => {}
+        }
+    }
+
+    // B1a assertions
+    let (h1, _) = seen.get("req-multi#r1").expect("hop 1 emitted");
+    assert_eq!(h1.response_headers.get("set-cookie").map(String::as_str), Some("h1=302"));
+    let (h2, h2_elapsed) = seen.get("req-multi#r2").expect("hop 2 emitted");
+    assert_eq!(h2.request_headers.get("cookie").map(String::as_str), Some("h2=1"));
+    assert_eq!(h2.response_headers.get("set-cookie").map(String::as_str), Some("h2=200"));
+    assert!(*h2_elapsed < Duration::from_millis(80), "2-hop redirect stalled: {h2_elapsed:?}");
+
+    // B1b assertions
+    let (r304, r304_elapsed) = seen.get("req-304#r1").expect("304 hop emitted");
+    assert_eq!(r304.response_headers.get("etag").map(String::as_str), Some("\"v1\""));
+    assert_eq!(r304.response_headers.get("set-cookie").map(String::as_str), Some("r304=ok"));
+    assert!(*r304_elapsed < Duration::from_millis(80), "302->304 stalled: {r304_elapsed:?}");
+
+    // B2 assertions
+    let (dest, dest_elapsed) = seen.get("req-fulfill-302#r1").expect("redirectHasExtraInfo=false dest emitted");
+    assert_eq!(dest.request_headers.get("cookie").map(String::as_str), Some("dest=1"));
+    assert_eq!(dest.response_headers.get("set-cookie").map(String::as_str), Some("dest=200"));
+    assert!(*dest_elapsed < Duration::from_millis(80), "redirectHasExtraInfo=false stalled: {dest_elapsed:?}");
+
+    // S2 assertions
+    let (s2, _) = seen.get("req-s2#r1").expect("S2 hop 1 emitted");
+    assert_eq!(s2.request_headers.get("cookie").map(String::as_str), Some("hop1=fresh"));
+    assert_eq!(s2.response_headers.get("set-cookie").map(String::as_str), Some("hop1=200"));
+    assert!(
+        !s2_header_updates
+            .iter()
+            .any(|h| h.get("cookie").map(String::as_str) == Some("hop0=stale")),
+        "S2 leaked hop-0 stale cookie via RequestHeadersUpdated: {s2_header_updates:?}"
+    );
+}
+
+#[tokio::test]
+async fn extra_info_4xx_late_and_canceled_request_headers_complete() {
+    let (conn, mut cmd_rx, msg_tx) = CdpConnection::spawn_mock_for_test();
+    let dispatchers: TelemetryMap = Arc::new(RwLock::new(HashMap::new()));
+    let download_notify = Arc::new(Notify::new());
+    let shutting_down = Arc::new(AtomicBool::new(false));
+
+    let mut st = PageTelemetryState::new();
+    st.init_main_frame("main-f".into(), "main-s".into());
+    let mut rx = st.events_tx.subscribe();
+    let telemetry = Arc::new(Mutex::new(st));
+    dispatchers
+        .write()
+        .await
+        .insert("main-s".to_string(), Arc::clone(&telemetry));
+
+    let session_rx = conn.subscribe_session("main-s");
+    spawn_cdp_session_event_router(
+        "main-s".to_string(),
+        session_rx,
+        Arc::clone(&conn),
+        Arc::clone(&telemetry),
+        dispatchers,
+        download_notify,
+        shutting_down,
+    );
+
+    // Respond to `Network.getResponseBody` for the 401 request so `HttpFailure` completes immediately.
+    let msg_tx_reply = msg_tx.clone();
+    tokio::spawn(async move {
+        while let Some(cmd) = cmd_rx.recv().await {
+            if cmd["method"].as_str() == Some("Network.getResponseBody") {
+                let id = cmd["id"].as_u64().unwrap_or(0);
+                let _ = msg_tx_reply.send(json!({
+                    "id": id,
+                    "result": { "body": "unauthorized", "base64Encoded": false }
+                }));
+            }
+        }
+    });
+
+    // Minor 4a: 401 where `loadingFinished` arrives BEFORE late `*ExtraInfo`.
+    msg_tx
+        .send(json!({
+            "sessionId": "main-s",
+            "method": "Network.requestWillBeSent",
+            "params": {
+                "requestId": "req-401",
+                "type": "Fetch",
+                "request": { "url": "http://127.0.0.1:39978/auth", "method": "GET", "headers": {} }
+            }
+        }))
+        .unwrap();
+    msg_tx
+        .send(json!({
+            "sessionId": "main-s",
+            "method": "Network.responseReceived",
+            "params": {
+                "requestId": "req-401",
+                "hasExtraInfo": true,
+                "response": { "url": "http://127.0.0.1:39978/auth", "status": 401, "statusText": "Unauthorized", "headers": {} }
+            }
+        }))
+        .unwrap();
+    msg_tx
+        .send(json!({
+            "sessionId": "main-s",
+            "method": "Network.loadingFinished",
+            "params": { "requestId": "req-401" }
+        }))
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    msg_tx
+        .send(json!({
+            "sessionId": "main-s",
+            "method": "Network.requestWillBeSentExtraInfo",
+            "params": { "requestId": "req-401", "headers": { "cookie": "auth=1" } }
+        }))
+        .unwrap();
+    msg_tx
+        .send(json!({
+            "sessionId": "main-s",
+            "method": "Network.responseReceivedExtraInfo",
+            "params": { "requestId": "req-401", "statusCode": 401, "headers": { "set-cookie": "err=401" } }
+        }))
+        .unwrap();
+
+    // S1 (Rust side): `loadingFailed` with `canceled: true` before `*ExtraInfo` marks headers complete
+    // via `RequestHeadersUpdated` without emitting a noisy `RequestFailed`.
+    msg_tx
+        .send(json!({
+            "sessionId": "main-s",
+            "method": "Network.requestWillBeSent",
+            "params": {
+                "requestId": "req-canceled",
+                "type": "Fetch",
+                "request": { "url": "http://127.0.0.1:39978/aborted", "method": "GET", "headers": { "x-init": "1" } }
+            }
+        }))
+        .unwrap();
+    msg_tx
+        .send(json!({
+            "sessionId": "main-s",
+            "method": "Network.loadingFailed",
+            "params": {
+                "requestId": "req-canceled",
+                "errorText": "net::ERR_ABORTED",
+                "canceled": true
+            }
+        }))
+        .unwrap();
+
+    // Minor 3: `loadingFailed` while a 4xx `PendingExtraInfoResponse` is waiting flushes `HttpFailure`, not `HttpRequest`.
+    msg_tx
+        .send(json!({
+            "sessionId": "main-s",
+            "method": "Network.requestWillBeSent",
+            "params": {
+                "requestId": "req-500-fail",
+                "type": "Fetch",
+                "request": { "url": "http://127.0.0.1:39978/err500", "method": "GET", "headers": {} }
+            }
+        }))
+        .unwrap();
+    msg_tx
+        .send(json!({
+            "sessionId": "main-s",
+            "method": "Network.responseReceived",
+            "params": {
+                "requestId": "req-500-fail",
+                "hasExtraInfo": true,
+                "response": { "url": "http://127.0.0.1:39978/err500", "status": 500, "statusText": "Err", "headers": {} }
+            }
+        }))
+        .unwrap();
+    msg_tx
+        .send(json!({
+            "sessionId": "main-s",
+            "method": "Network.loadingFinished",
+            "params": { "requestId": "req-500-fail" }
+        }))
+        .unwrap();
+    msg_tx
+        .send(json!({
+            "sessionId": "main-s",
+            "method": "Network.loadingFailed",
+            "params": {
+                "requestId": "req-500-fail",
+                "errorText": "net::ERR_ABORTED",
+                "canceled": true
+            }
+        }))
+        .unwrap();
+
+    let mut got_401: Option<(u16, NetworkDetail)> = None;
+    let mut got_500_failure = false;
+    let mut got_500_as_http_request = false;
+    let mut got_canceled_headers_complete = false;
+    let mut got_canceled_request_failed = false;
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while (got_401.is_none() || !got_canceled_headers_complete || !got_500_failure)
+        && tokio::time::Instant::now() < deadline
+    {
+        match tokio::time::timeout(Duration::from_millis(250), rx.recv()).await {
+            Ok(Ok(EngineRawEvent::Telemetry(TelemetryEventKind::HttpFailure {
+                request_id: Some(rid),
+                status,
+                detail,
+                ..
+            }))) => {
+                if rid == "req-401" {
+                    got_401 = Some((status, detail));
+                } else if rid == "req-500-fail" {
+                    got_500_failure = true;
+                }
+            }
+            Ok(Ok(EngineRawEvent::Telemetry(TelemetryEventKind::HttpRequest {
+                request_id: Some(rid),
+                ..
+            }))) if rid == "req-500-fail" => {
+                got_500_as_http_request = true;
+            }
+            Ok(Ok(EngineRawEvent::Telemetry(TelemetryEventKind::RequestHeadersUpdated {
+                request_id,
+                ..
+            }))) if request_id == "req-canceled" => {
+                got_canceled_headers_complete = true;
+            }
+            Ok(Ok(EngineRawEvent::Telemetry(TelemetryEventKind::RequestFailed {
+                request_id: Some(rid),
+                ..
+            }))) if rid == "req-canceled" => {
+                got_canceled_request_failed = true;
+            }
+            _ => {}
+        }
+    }
+
+    let (status_401, detail_401) = got_401.expect("401 HttpFailure emitted");
+    assert_eq!(status_401, 401);
+    assert_eq!(detail_401.request_headers.get("cookie").map(String::as_str), Some("auth=1"));
+    assert_eq!(detail_401.response_headers.get("set-cookie").map(String::as_str), Some("err=401"));
+    assert!(got_canceled_headers_complete, "canceled loadingFailed must emit RequestHeadersUpdated");
+    assert!(!got_canceled_request_failed, "canceled loadingFailed must not emit noisy RequestFailed");
+    assert!(got_500_failure, "500 pending_extra_info flushed on loadingFailed must emit HttpFailure");
+    assert!(!got_500_as_http_request, "500 pending_extra_info must not flush as HttpRequest");
+}
+
+#[tokio::test]
+async fn extra_info_timeout_restores_redirect_skip_counters_and_304_revalidation_matches_200() {
+    let (conn, _cmd_rx, msg_tx) = CdpConnection::spawn_mock_for_test();
+    let dispatchers: TelemetryMap = Arc::new(RwLock::new(HashMap::new()));
+    let download_retry = Arc::new(Notify::new());
+    let shutting_down = Arc::new(AtomicBool::new(false));
+
+    let mut st = PageTelemetryState::new();
+    st.init_main_frame("main-f".into(), "main-s".into());
+    let mut rx = st.events_tx.subscribe();
+    let state = Arc::new(Mutex::new(st));
+    dispatchers
+        .write()
+        .await
+        .insert("main-s".to_string(), Arc::clone(&state));
+
+    let ev_rx = conn.subscribe_session("main-s");
+    spawn_cdp_session_event_router(
+        "main-s".into(),
+        ev_rx,
+        Arc::clone(&conn),
+        Arc::clone(&state),
+        dispatchers,
+        download_retry,
+        Arc::clone(&shutting_down),
+    );
+    tokio::task::yield_now().await;
+
+    // Case 1 (Part 2 Serious #1): Slow-body redirect where pending_extra_info expires at 150ms
+    // while in_flight is still open. Late Hop-0 requestWillBeSentExtraInfo must still be skipped
+    // and NEVER leak Hop-0 cookies into Hop-1 via RequestHeadersUpdated.
+    msg_tx
+        .send(json!({
+            "sessionId": "main-s",
+            "method": "Network.requestWillBeSent",
+            "params": {
+                "requestId": "req-timeout-skip",
+                "type": "Document",
+                "request": { "url": "http://origin-a.test/auth", "method": "GET", "headers": {} }
+            }
+        }))
+        .unwrap();
+    msg_tx
+        .send(json!({
+            "sessionId": "main-s",
+            "method": "Network.requestWillBeSent",
+            "params": {
+                "requestId": "req-timeout-skip",
+                "type": "Document",
+                "redirectHasExtraInfo": true,
+                "redirectResponse": { "url": "http://origin-a.test/auth", "status": 302, "statusText": "Found", "headers": { "location": "http://origin-b.test/stream" } },
+                "request": { "url": "http://origin-b.test/stream", "method": "GET", "headers": {} }
+            }
+        }))
+        .unwrap();
+    msg_tx
+        .send(json!({
+            "sessionId": "main-s",
+            "method": "Network.responseReceived",
+            "params": {
+                "requestId": "req-timeout-skip",
+                "hasExtraInfo": true,
+                "response": { "url": "http://origin-b.test/stream", "status": 200, "statusText": "OK", "headers": {} }
+            }
+        }))
+        .unwrap();
+
+    // Wait past the 150ms pending_extra_info deadline (no loadingFinished sent, so in_flight stays open).
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    // Now Hop-0's very late requestWillBeSentExtraInfo arrives carrying origin-a's secret cookie.
+    msg_tx
+        .send(json!({
+            "sessionId": "main-s",
+            "method": "Network.requestWillBeSentExtraInfo",
+            "params": {
+                "requestId": "req-timeout-skip",
+                "headers": { "cookie": "origin_a_secret=leak" }
+            }
+        }))
+        .unwrap();
+
+    // Case 2 (Part 1 Minor #3): Conditional 304 cache revalidation — Chromium emits
+    // responseReceived(status: 200, hasExtraInfo: true) followed by responseReceivedExtraInfo(statusCode: 304).
+    let t_304_start = tokio::time::Instant::now();
+    msg_tx
+        .send(json!({
+            "sessionId": "main-s",
+            "method": "Network.requestWillBeSent",
+            "params": {
+                "requestId": "req-reval-304",
+                "type": "Fetch",
+                "request": { "url": "http://127.0.0.1:39978/cached", "method": "GET", "headers": {} }
+            }
+        }))
+        .unwrap();
+    msg_tx
+        .send(json!({
+            "sessionId": "main-s",
+            "method": "Network.responseReceived",
+            "params": {
+                "requestId": "req-reval-304",
+                "hasExtraInfo": true,
+                "response": { "url": "http://127.0.0.1:39978/cached", "status": 200, "statusText": "OK", "headers": {} }
+            }
+        }))
+        .unwrap();
+    msg_tx
+        .send(json!({
+            "sessionId": "main-s",
+            "method": "Network.requestWillBeSentExtraInfo",
+            "params": {
+                "requestId": "req-reval-304",
+                "headers": { "cookie": "reval=1" }
+            }
+        }))
+        .unwrap();
+    msg_tx
+        .send(json!({
+            "sessionId": "main-s",
+            "method": "Network.responseReceivedExtraInfo",
+            "params": {
+                "requestId": "req-reval-304",
+                "statusCode": 304,
+                "headers": { "etag": "\"v2\"", "set-cookie": "refreshed=1" }
+            }
+        }))
+        .unwrap();
+
+    let mut leaked_hop0_cookie = false;
+    let mut got_reval: Option<(Duration, NetworkDetail)> = None;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_millis(80), rx.recv()).await {
+            Ok(Ok(EngineRawEvent::Telemetry(TelemetryEventKind::RequestHeadersUpdated {
+                request_id,
+                request_headers,
+            }))) if request_id == "req-timeout-skip#r1"
+                && request_headers.get("cookie").map(String::as_str)
+                    == Some("origin_a_secret=leak") =>
+            {
+                leaked_hop0_cookie = true;
+            }
+            Ok(Ok(EngineRawEvent::Telemetry(TelemetryEventKind::HttpRequest {
+                request_id: Some(rid),
+                detail,
+                ..
+            }))) if rid == "req-reval-304" => {
+                got_reval = Some((t_304_start.elapsed(), detail));
+                break;
+            }
+            Err(_) if got_reval.is_some() => break,
+            _ => {}
+        }
+    }
+
+    assert!(
+        !leaked_hop0_cookie,
+        "expired pending_extra_info must restore pending_skipped_request_extra onto in_flight"
+    );
+    let (elapsed_304, detail_304) = got_reval.expect("304 cache revalidation HttpRequest emitted");
+    assert!(
+        elapsed_304 < Duration::from_millis(120),
+        "304 cache revalidation must emit immediately without 150ms stall (took {elapsed_304:?})"
+    );
+    assert_eq!(detail_304.request_headers.get("cookie").map(String::as_str), Some("reval=1"));
+    assert_eq!(detail_304.response_headers.get("set-cookie").map(String::as_str), Some("refreshed=1"));
+    assert_eq!(detail_304.response_headers.get("etag").map(String::as_str), Some("\"v2\""));
 }
