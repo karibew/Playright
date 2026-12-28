@@ -8,6 +8,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { BrowserContextImpl } from '../src/browserContext.ts';
+import { expect } from '../src/expect.ts';
 import { FrameLocatorImpl, LocatorImpl } from '../src/locator.ts';
 import { dispatchRouteIntercept, makeRequest } from '../src/networkTypes.ts';
 import type { ManagedRequest } from '../src/networkTypes.ts';
@@ -43,7 +44,7 @@ function createFakeClient(
 
 describe('T3A-1 Locator.describe(), _describe(), and frameLocator()', () => {
   it('Locator.describe(description) clones locator, surfaces description in errors/toString, and keeps _describe() internal', async () => {
-    const { client } = createFakeClient(({ cmd }) => {
+    const { client } = createFakeClient(({ cmd, args }) => {
       if (cmd === 'assert_locator') {
         throw new PlayRightRpcError({
           code: 'ASSERTION_FAILED',
@@ -51,7 +52,32 @@ describe('T3A-1 Locator.describe(), _describe(), and frameLocator()', () => {
           retryable: false,
         });
       }
+      if (cmd === 'locator_action') {
+        const action = (args.action as { action?: string } | undefined)?.action;
+        if (action === 'click') {
+          throw new PlayRightRpcError({
+            code: 'ELEMENT_NOT_FOUND',
+            message: 'Element not found',
+            retryable: true,
+          });
+        }
+        if (action === 'hover') {
+          throw new PlayRightRpcError({
+            code: 'STRICT_MODE_VIOLATION',
+            message: 'Strict mode violation: resolved to 2 elements',
+            retryable: false,
+          });
+        }
+      }
       if (cmd === 'locator_query') {
+        const q = (args.query as { query?: string } | undefined)?.query;
+        if (q === 'text_content') {
+          throw new PlayRightRpcError({
+            code: 'TIMEOUT',
+            message: 'Timed out waiting for element',
+            retryable: false,
+          });
+        }
         return { __pr_eval_error: 'boom' };
       }
       return {};
@@ -76,13 +102,29 @@ describe('T3A-1 Locator.describe(), _describe(), and frameLocator()', () => {
     const child = described.locator('span.label') as LocatorImpl;
     assert.equal(child._describe(), 'locator("button.submit").locator("span.label")');
 
-    // Error messages surface custom description.
+    // Error messages surface custom description across actions, queries, waitFor, evaluate, and expect assertions.
+    await assert.rejects(
+      () => described.click({ timeout: 250 }),
+      /Submit order button/
+    );
+    await assert.rejects(
+      () => described.hover({ timeout: 250 }),
+      /Submit order button/
+    );
+    await assert.rejects(
+      () => described.textContent({ timeout: 250 }),
+      /Submit order button/
+    );
     await assert.rejects(
       () => described.waitFor({ state: 'visible', timeout: 50 }),
       /Submit order button/
     );
     await assert.rejects(
       () => described.evaluate('(el) => el.textContent'),
+      /Submit order button/
+    );
+    await assert.rejects(
+      () => expect(described).toBeVisible({ timeout: 50 }),
       /Submit order button/
     );
   });

@@ -77,7 +77,22 @@ function clearTransientErrorMeta(ctx: ActiveExpectContext | null): void {
   ctx.lastNearMatches = undefined;
 }
 
-function recordErrorMeta(err: unknown, locatorDesc?: string): never {
+function enrichErrorWithLocator(err: unknown, loc?: LocatorImpl): void {
+  if (!loc?.customDescription || !(err instanceof Error) || isTestAbortedError(err)) return;
+  if (err.message.includes(loc.customDescription)) return;
+  const orig = err.message;
+  const enriched = `${orig}\nLocator: ${loc.toString()}`;
+  err.message = enriched;
+  if (typeof err.stack === 'string') {
+    const idx = err.stack.indexOf(orig);
+    if (idx >= 0) {
+      err.stack = `${err.stack.slice(0, idx)}${enriched}${err.stack.slice(idx + orig.length)}`;
+    }
+  }
+}
+
+function recordErrorMeta(err: unknown, locatorDesc?: string, loc?: LocatorImpl): never {
+  enrichErrorWithLocator(err, loc);
   const ctx = getActiveExpectContext();
   if (ctx) {
     if (locatorDesc) {
@@ -1675,7 +1690,7 @@ class LocatorAssertionsImpl extends BaseValueAssertions implements LocatorAssert
         }
       }
       try {
-        recordErrorMeta(err, this.loc._describe());
+        recordErrorMeta(err, this.loc._describe(), this.loc);
       } catch (recorded) {
         handleSoftOrThrow(recorded, this.soft);
       }
@@ -1708,7 +1723,7 @@ class LocatorAssertionsImpl extends BaseValueAssertions implements LocatorAssert
         const code = (err as { code?: string }).code;
         if (code !== 'ELEMENT_NOT_FOUND') {
           try {
-            recordErrorMeta(err, this.loc._describe());
+            recordErrorMeta(err, this.loc._describe(), this.loc);
           } catch (recorded) {
             handleSoftOrThrow(recorded, this.soft);
             return;
@@ -1730,9 +1745,10 @@ class LocatorAssertionsImpl extends BaseValueAssertions implements LocatorAssert
       ctx.lastExpected = this.negate ? `not ${expectedDesc}` : expectedDesc;
       ctx.lastActual = received;
     }
+    const locLine = this.loc.customDescription ? `\nLocator: ${this.loc.toString()}` : '';
     handleSoftOrThrow(
       new Error(
-        `expect(locator).${this.negate ? 'not.' : ''}${label} failed after ${budget}ms\n\nExpected: ${this.negate ? 'not ' : ''}${expectedDesc}\nReceived: ${received}`
+        `expect(locator).${this.negate ? 'not.' : ''}${label} failed after ${budget}ms${locLine}\n\nExpected: ${this.negate ? 'not ' : ''}${expectedDesc}\nReceived: ${received}`
       ),
       this.soft
     );
@@ -2086,7 +2102,7 @@ class LocatorAssertionsImpl extends BaseValueAssertions implements LocatorAssert
           `expect(locator).${this.negate ? 'not.' : ''}toMatchAriaSnapshot(expected) failed\n\nError: ${detail}`
         );
         try {
-          recordErrorMeta(wrapped, this.loc._describe());
+          recordErrorMeta(wrapped, this.loc._describe(), this.loc);
         } catch (recorded) {
           handleSoftOrThrow(recorded, this.soft);
         }
@@ -2106,7 +2122,7 @@ class LocatorAssertionsImpl extends BaseValueAssertions implements LocatorAssert
         `expect(locator).${this.negate ? 'not.' : ''}toMatchAriaSnapshot() failed\n\nError: expected argument must be a YAML template string or an options object { name?, timeout? }`
       );
       try {
-        recordErrorMeta(wrapped, this.loc._describe());
+        recordErrorMeta(wrapped, this.loc._describe(), this.loc);
       } catch (recorded) {
         handleSoftOrThrow(recorded, this.soft);
       }
@@ -2135,7 +2151,7 @@ class LocatorAssertionsImpl extends BaseValueAssertions implements LocatorAssert
       const detail = err instanceof Error ? err.message : String(err);
       const wrapped = new Error(`expect(locator).toMatchAriaSnapshot() failed\n\nError: ${detail}`);
       try {
-        recordErrorMeta(wrapped, this.loc._describe());
+        recordErrorMeta(wrapped, this.loc._describe(), this.loc);
       } catch (recorded) {
         handleSoftOrThrow(recorded, this.soft);
       }
@@ -2157,7 +2173,7 @@ class LocatorAssertionsImpl extends BaseValueAssertions implements LocatorAssert
       } catch (err) {
         if (isTestAbortedError(err)) throw err;
         try {
-          recordErrorMeta(err, this.loc._describe());
+          recordErrorMeta(err, this.loc._describe(), this.loc);
         } catch (recorded) {
           handleSoftOrThrow(recorded, this.soft);
         }
@@ -2190,7 +2206,7 @@ class LocatorAssertionsImpl extends BaseValueAssertions implements LocatorAssert
         } catch (writeErr) {
           if (isTestAbortedError(writeErr)) throw writeErr;
           try {
-            recordErrorMeta(writeErr, this.loc._describe());
+            recordErrorMeta(writeErr, this.loc._describe(), this.loc);
           } catch (recorded) {
             handleSoftOrThrow(recorded, this.soft);
           }
@@ -2202,7 +2218,7 @@ class LocatorAssertionsImpl extends BaseValueAssertions implements LocatorAssert
         `expect(locator).toMatchAriaSnapshot() failed\n\nSnapshot: ${snapshotPath}\nError: ${detail}`
       );
       try {
-        recordErrorMeta(wrapped, this.loc._describe());
+        recordErrorMeta(wrapped, this.loc._describe(), this.loc);
       } catch (recorded) {
         handleSoftOrThrow(recorded, this.soft);
       }
@@ -2225,7 +2241,7 @@ class LocatorAssertionsImpl extends BaseValueAssertions implements LocatorAssert
         } catch (writeErr) {
           if (isTestAbortedError(writeErr)) throw writeErr;
           try {
-            recordErrorMeta(writeErr, this.loc._describe());
+            recordErrorMeta(writeErr, this.loc._describe(), this.loc);
           } catch (recorded) {
             handleSoftOrThrow(recorded, this.soft);
           }
@@ -2236,7 +2252,7 @@ class LocatorAssertionsImpl extends BaseValueAssertions implements LocatorAssert
         err.message = `${err.message}\n\nSnapshot: ${snapshotPath}`;
       }
       try {
-        recordErrorMeta(err, this.loc._describe());
+        recordErrorMeta(err, this.loc._describe(), this.loc);
       } catch (recorded) {
         handleSoftOrThrow(recorded, this.soft);
       }
@@ -2614,7 +2630,7 @@ async function runMatchScreenshot(
     });
   } catch (err) {
     try {
-      recordErrorMeta(err, locator ? locator._describe() : 'page.toMatchScreenshot');
+      recordErrorMeta(err, locator ? locator._describe() : 'page.toMatchScreenshot', locator);
     } catch (recorded) {
       handleSoftOrThrow(recorded, soft);
     }

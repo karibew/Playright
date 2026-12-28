@@ -841,6 +841,26 @@ export class LocatorImpl implements Locator {
           err.stack = `${err.stack.slice(0, idx)}${enriched}${err.stack.slice(idx + orig.length)}`;
         }
       }
+    } else if (
+      this.customDescription &&
+      err instanceof Error &&
+      !isTestAbortedError(err) &&
+      !err.message.includes(this.customDescription)
+    ) {
+      const orig = err.message;
+      const prefix = actionLabel ? `locator.${actionLabel}` : 'locator';
+      const toStr = timeoutMs !== undefined ? ` (timeout ${timeoutMs}ms)` : '';
+      const enriched =
+        `${prefix}: ${orig}${toStr}\n` +
+        `Call log:\n` +
+        `  - waiting for ${this.toString()}`;
+      err.message = enriched;
+      if (typeof err.stack === 'string') {
+        const idx = err.stack.indexOf(orig);
+        if (idx >= 0) {
+          err.stack = `${err.stack.slice(0, idx)}${enriched}${err.stack.slice(idx + orig.length)}`;
+        }
+      }
     }
     throw err;
   }

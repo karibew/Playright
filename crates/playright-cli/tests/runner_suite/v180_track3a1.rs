@@ -256,6 +256,24 @@ test('new Page, BrowserContext, Browser, and Locator APIs work end-to-end', asyn
   await expect(innerBtn).toHaveText('Inside Frame');
   expect(innerBtn.toString()).toContain('Inner Frame Button');
 
+  // Locator.describe surfaces custom description in thrown action & assertion Error.message
+  const missingDescribed = page.locator('#definitely-missing-control').describe('Primary Submit Control');
+  let clickErr = '';
+  try {{
+    await missingDescribed.click({{ timeout: 250 }});
+  }} catch (err: any) {{
+    clickErr = String(err?.message ?? err);
+  }}
+  expect(clickErr).toContain('Primary Submit Control');
+
+  let expectErr = '';
+  try {{
+    await expect(missingDescribed).toBeVisible({{ timeout: 250 }});
+  }} catch (err: any) {{
+    expectErr = String(err?.message ?? err);
+  }}
+  expect(expectErr).toContain('Primary Submit Control');
+
   // Page.tap on touch-enabled context (WebKit hasTouch ships in T3B) + Browser.prependListener
   if (browserName === 'chromium') {{
     const touchCtx = await browser.newContext({{ hasTouch: true }});
