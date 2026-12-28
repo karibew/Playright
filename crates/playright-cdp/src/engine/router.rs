@@ -912,6 +912,11 @@ pub(super) async fn cdp_session_event_router(
             "Network.requestWillBeSent" => {
                 let req_id = ev.params["requestId"].as_str().unwrap_or_default().to_string();
                 let url = ev.params["request"]["url"].as_str().unwrap_or_default().to_string();
+                // Playwright skips `data:` URLs in `crNetworkManager._onRequest` so data-URI
+                // images/assets never fire `page.on('request')` / `response` / `requestfailed`.
+                if url.starts_with("data:") {
+                    continue;
+                }
                 let method = ev.params["request"]["method"].as_str().unwrap_or("GET").to_string();
                 let resource_type = ev.params["type"].as_str().unwrap_or("Other").to_string();
                 let mut request_headers = cap_headers(&ev.params["request"]["headers"]);
@@ -961,7 +966,7 @@ pub(super) async fn cdp_session_event_router(
                                 let prev_furl = prev.frame_url.clone();
                                 let prev_redir_from = prev.redirected_from_hop_id.clone();
                                 let prev_wall_time = prev.wall_time;
-                                let next_count = prev.redirect_count + 1;
+                                let next_count = prev.redirect_count.saturating_add(1);
                                 let redir_resp = &ev.params["redirectResponse"];
                                 let redir_status =
                                     redir_resp["status"].as_u64().unwrap_or(302) as u16;
@@ -1043,7 +1048,30 @@ pub(super) async fn cdp_session_event_router(
                 if req_id.is_empty() {
                     continue;
                 }
-                let headers = cap_headers(&ev.params["headers"]);
+                let mut headers = cap_headers(&ev.params["headers"]);
+                // Some Chromium builds report cookies in `associatedCookies` without duplicating
+                // them into `headers.cookie`. Synthesize the `cookie` header from unblocked cookies.
+                if !headers.contains_key("cookie") {
+                    if let Some(assoc) = ev.params["associatedCookies"].as_array() {
+                        let pairs: Vec<String> = assoc
+                            .iter()
+                            .filter(|entry| {
+                                entry["blockedReasons"]
+                                    .as_array()
+                                    .is_none_or(|b| b.is_empty())
+                            })
+                            .filter_map(|entry| {
+                                let c = &entry["cookie"];
+                                let n = c["name"].as_str()?;
+                                let v = c["value"].as_str().unwrap_or_default();
+                                (!n.is_empty()).then(|| format!("{n}={v}"))
+                            })
+                            .collect();
+                        if !pairs.is_empty() {
+                            headers.insert("cookie".to_string(), pairs.join("; "));
+                        }
+                    }
+                }
                 let mut guard = state_arc.lock().await;
                 if let Some(req) = guard.in_flight.get_mut(&req_id) {
                     req.request_headers.extend(headers);

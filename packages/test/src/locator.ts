@@ -17,9 +17,13 @@ import {
   type HandleHost,
 } from './handles.ts';
 import { guessMimeType } from './utils.ts';
+import { BROWSER_SERIALIZE_RESULT_EXPR, decodeEvaluateResult } from './evaluateCodec.ts';
+import { assertSupportedOptions } from './optionGuard.ts';
+import { serializeEvaluateArg } from './serializeArg.ts';
 import type {
   AriaRole,
   ByRoleOptions,
+  CheckOptions,
   ClickOptions,
   ElementHandle,
   HoverOptions,
@@ -33,6 +37,7 @@ import type {
   LocatorStepPayload,
   LocatorWaitForOptions,
   ScreenshotOptions,
+  StringMatcherPayload,
   StringMatcherPayload,
   PressOptions,
   TapOptions,
@@ -512,6 +517,10 @@ export function selectorToSteps(rawSelector: string): LocatorStepPayload[] {
         continue;
       }
     }
+    if (part === 'visible=true' || part === 'visible=false') {
+      steps.push({ kind: 'filter', visible: part === 'visible=true' });
+      continue;
+    }
     const attrEngineMatch = part.match(/^(id|data-testid|data-test-id|data-test)=(.*)$/s);
     if (attrEngineMatch) {
       const attrName = attrEngineMatch[1];
@@ -740,6 +749,7 @@ export class LocatorImpl implements Locator {
   }
 
   filter(options: LocatorFilterOptions): Locator {
+    assertSupportedOptions('locator.filter', options);
     return this.append({
       kind: 'filter',
       has_text:
@@ -756,6 +766,7 @@ export class LocatorImpl implements Locator {
       has_not: isLocatorLike(options.hasNot)
         ? this.relativeChainIfSharedFrame(options.hasNot)
         : undefined,
+      visible: options.visible,
     });
   }
 
@@ -789,8 +800,8 @@ export class LocatorImpl implements Locator {
     return this.append({ kind: 'nth', index: n });
   }
 
-  /** Tells the active test which locator failed, so reporters can name it. */
-  private noteFailure(err: unknown): never {
+  /** Tells the active test which locator failed, so reporters can name it, and enriches bare RPC errors with call log context. */
+  private noteFailure(err: unknown, actionLabel?: string, timeoutMs?: number): never {
     const ctx = (globalThis as Record<string, unknown>).__playrightExpectContext as
       | { lastFailedLocator?: string; lastNearMatches?: unknown }
       | null
@@ -798,6 +809,23 @@ export class LocatorImpl implements Locator {
     if (ctx && isPlayRightRpcError(err)) {
       ctx.lastFailedLocator = this.describe();
       if (err.nearMatches) ctx.lastNearMatches = err.nearMatches;
+    }
+    if (
+      actionLabel &&
+      isPlayRightRpcError(err) &&
+      !err.message.includes('Call log:') &&
+      (err.code === 'ELEMENT_DISABLED' ||
+        err.code === 'ELEMENT_NOT_VISIBLE' ||
+        err.code === 'ELEMENT_NOT_STABLE' ||
+        err.code === 'ELEMENT_OBSCURED')
+    ) {
+      const orig = err.message;
+      const toStr = timeoutMs !== undefined ? ` (timeout ${timeoutMs}ms)` : '';
+      err.message =
+        `locator.${actionLabel}: ${orig}${toStr}\n` +
+        `Call log:\n` +
+        `  - waiting for ${this.toString()}\n` +
+        `  - ${orig}`;
     }
     throw err;
   }
@@ -840,9 +868,14 @@ export class LocatorImpl implements Locator {
     const useHandlers =
       !force && !!hooks && hooks.hasLocatorHandlers() && !hooks.isRunningLocatorHandler();
 
+    const actionName =
+      typeof action === 'object' && action !== null && typeof (action as { action?: unknown }).action === 'string'
+        ? String((action as { action: string }).action)
+        : undefined;
+
     if (!useHandlers) {
       return await this.sendLocatorAction(action, timeoutMs, noWaitAfter).catch((err) =>
-        this.noteFailure(err)
+        this.noteFailure(err, actionName, timeoutMs)
       );
     }
 
@@ -859,11 +892,11 @@ export class LocatorImpl implements Locator {
         return await this.sendLocatorAction(action, attemptTimeout, noWaitAfter);
       } catch (err) {
         if (!handlersActive || !isRetryableActionError(err) || Date.now() >= deadline) {
-          this.noteFailure(err);
+          this.noteFailure(err, actionName, timeoutMs);
         }
         await hooks.runLocatorHandlers(deadline, ranNoWaitAfter);
         if (Date.now() >= deadline) {
-          this.noteFailure(err);
+          this.noteFailure(err, actionName, timeoutMs);
         }
       }
     }
@@ -889,13 +922,17 @@ export class LocatorImpl implements Locator {
     timeout?: number,
     allowZero = false
   ): Promise<R> {
+    const fnSrc = typeof fn === 'function' ? fn.toString() : fn;
+    const argExpr = arg !== undefined ? serializeEvaluateArg(arg) : 'undefined';
+    const wrappedExpr =
+      `async (__prTarget) => { const __v = await (${fnSrc})(__prTarget, ${argExpr}); return (${BROWSER_SERIALIZE_RESULT_EXPR})(__v); }`;
     const boxed = await this.runQuery<
       { __pr_val?: R; __pr_undef?: 1; __pr_eval_error?: string } | null
     >(
       {
         query: kind,
-        expression: typeof fn === 'function' ? fn.toString() : fn,
-        arg: arg === undefined ? null : arg,
+        expression: wrappedExpr,
+        arg: null,
       },
       timeout,
       allowZero || kind === 'evaluate_all'
@@ -904,7 +941,7 @@ export class LocatorImpl implements Locator {
       if (typeof boxed.__pr_eval_error === 'string') {
         throw new Error(`${this.describe()}.${kind === 'evaluate' ? 'evaluate' : 'evaluateAll'}: ${boxed.__pr_eval_error}`);
       }
-      if ('__pr_val' in boxed) return boxed.__pr_val as R;
+      if ('__pr_val' in boxed) return decodeEvaluateResult(boxed.__pr_val) as R;
     }
     return undefined as R;
   }
@@ -1037,6 +1074,7 @@ export class LocatorImpl implements Locator {
   }
 
   async click(options?: ClickOptions): Promise<void> {
+    assertSupportedOptions('locator.click', options);
     await this.runAction(
       {
         action: 'click',
@@ -1044,6 +1082,8 @@ export class LocatorImpl implements Locator {
         click_count: options?.clickCount ?? 1,
         force: !!options?.force,
         modifiers: options?.modifiers ?? [],
+        trial: !!options?.trial,
+        ...(options?.position ? { position: options.position } : {}),
       },
       options?.timeout,
       options?.noWaitAfter
@@ -1051,6 +1091,7 @@ export class LocatorImpl implements Locator {
   }
 
   async dblclick(options?: ClickOptions): Promise<void> {
+    assertSupportedOptions('locator.dblclick', options);
     await this.runAction(
       {
         action: 'click',
@@ -1058,6 +1099,8 @@ export class LocatorImpl implements Locator {
         click_count: 2,
         force: !!options?.force,
         modifiers: options?.modifiers ?? [],
+        trial: !!options?.trial,
+        ...(options?.position ? { position: options.position } : {}),
       },
       options?.timeout,
       // Playwright's dblclick waits for no navigation; the smart settle still runs after it.
@@ -1066,14 +1109,17 @@ export class LocatorImpl implements Locator {
   }
 
   async fill(value: string, options?: TimeoutOption): Promise<void> {
+    assertSupportedOptions('locator.fill', options);
     await this.runAction({ action: 'fill', value }, options?.timeout);
   }
 
   async clear(options?: TimeoutOption): Promise<void> {
+    assertSupportedOptions('locator.clear', options);
     await this.runAction({ action: 'clear' }, options?.timeout);
   }
 
   async press(key: string, options?: PressOptions): Promise<void> {
+    assertSupportedOptions('locator.press', options);
     await this.runAction({ action: 'press', key }, options?.timeout, options?.noWaitAfter);
   }
 
@@ -1192,30 +1238,53 @@ export class LocatorImpl implements Locator {
     return stringValues;
   }
 
-  async check(options?: ForceTimeoutOptions): Promise<void> {
+  async check(options?: CheckOptions): Promise<void> {
+    assertSupportedOptions('locator.check', options);
     await this.runAction(
-      { action: 'check', force: !!options?.force },
-      options?.timeout
+      {
+        action: 'check',
+        force: !!options?.force,
+        trial: !!options?.trial,
+        ...(options?.position ? { position: options.position } : {}),
+      },
+      options?.timeout,
+      options?.noWaitAfter
     );
   }
 
-  async uncheck(options?: ForceTimeoutOptions): Promise<void> {
+  async uncheck(options?: CheckOptions): Promise<void> {
+    assertSupportedOptions('locator.uncheck', options);
     await this.runAction(
-      { action: 'uncheck', force: !!options?.force },
-      options?.timeout
+      {
+        action: 'uncheck',
+        force: !!options?.force,
+        trial: !!options?.trial,
+        ...(options?.position ? { position: options.position } : {}),
+      },
+      options?.timeout,
+      options?.noWaitAfter
     );
   }
 
   /** `check()` or `uncheck()`, as Playwright's `setChecked`. */
-  async setChecked(checked: boolean, options?: ForceTimeoutOptions): Promise<void> {
+  async setChecked(checked: boolean, options?: CheckOptions): Promise<void> {
+    assertSupportedOptions('locator.setChecked', options);
     if (checked) await this.check(options);
     else await this.uncheck(options);
   }
 
   async hover(options?: HoverOptions): Promise<void> {
+    assertSupportedOptions('locator.hover', options);
     await this.runAction(
-      { action: 'hover', force: !!options?.force, modifiers: options?.modifiers ?? [] },
-      options?.timeout
+      {
+        action: 'hover',
+        force: !!options?.force,
+        modifiers: options?.modifiers ?? [],
+        trial: !!options?.trial,
+        ...(options?.position ? { position: options.position } : {}),
+      },
+      options?.timeout,
+      options?.noWaitAfter
     );
   }
 
@@ -1228,12 +1297,14 @@ export class LocatorImpl implements Locator {
   }
 
   async tap(options?: TapOptions): Promise<void> {
+    assertSupportedOptions('locator.tap', options);
     await this.runAction(
       {
         action: 'tap',
         force: !!options?.force,
         modifiers: options?.modifiers ?? [],
         trial: !!options?.trial,
+        ...(options?.position ? { position: options.position } : {}),
       },
       options?.timeout,
       options?.noWaitAfter
@@ -1500,6 +1571,53 @@ export class LocatorImpl implements Locator {
     return new FrameLocatorImpl(this);
   }
 
+  toString(): string {
+    const q = (s: string) => `'${s.replace(/\\/g, '\\\\').replace(/'/g, "\\'")}'`;
+    const fmtSingle = (m: StringMatcherPayload): string =>
+      m.match_kind === 'regex' ? `/${m.source}/${m.flags}` : q(m.value);
+    return this.chain.steps
+      .map((s) => {
+        switch (s.kind) {
+          case 'css':
+            return `locator(${q(s.selector)})`;
+          case 'x_path':
+            return `locator(${q('xpath=' + s.expression)})`;
+          case 'role':
+            return s.name
+              ? `getByRole(${q(s.role)}, { name: ${fmtSingle(s.name)} })`
+              : `getByRole(${q(s.role)})`;
+          case 'text':
+            return `getByText(${fmtSingle(s.matcher)})`;
+          case 'label':
+            return `getByLabel(${fmtSingle(s.matcher)})`;
+          case 'placeholder':
+            return `getByPlaceholder(${fmtSingle(s.matcher)})`;
+          case 'alt_text':
+            return `getByAltText(${fmtSingle(s.matcher)})`;
+          case 'title':
+            return `getByTitle(${fmtSingle(s.matcher)})`;
+          case 'test_id':
+            return `getByTestId(${fmtSingle(s.matcher)})`;
+          case 'filter': {
+            const parts: string[] = [];
+            if (s.has_text) parts.push(`hasText: ${fmtSingle(s.has_text)}`);
+            if (s.has_not_text) parts.push(`hasNotText: ${fmtSingle(s.has_not_text)}`);
+            if (s.visible !== undefined) parts.push(`visible: ${s.visible}`);
+            return `filter({ ${parts.join(', ')} })`;
+          }
+          case 'and':
+            return 'and(...)';
+          case 'or':
+            return 'or(...)';
+          case 'nth':
+            return s.index === 0 ? 'first()' : s.index === -1 ? 'last()' : `nth(${s.index})`;
+          case 'enter_frame':
+            return 'contentFrame()';
+        }
+      })
+      .join('.');
+  }
+
   describe(): string {
     return this.chain.steps
       .map((s) => {
@@ -1625,6 +1743,7 @@ function fmtMatcher(m: StringMatcherPayload): string {
 // Tracing calls describe() before entering the API call scope. Wrapping it would recurse.
 instrumentApi(LocatorImpl.prototype, 'locator', (l: LocatorImpl) => l.describe(), [
   'describe',
+  'toString',
   'runAction',
   'runQuery',
   'runEvaluate',

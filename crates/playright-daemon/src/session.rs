@@ -250,14 +250,24 @@ pub struct SessionFastHandle {
     pub flight_recorder: crate::flight_recorder::FlightRecorderHandle,
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct TestEmulationOpts {
+    pub color_scheme: Option<String>,
+    pub locale: Option<String>,
+    pub timezone_id: Option<String>,
+    pub reduced_motion: Option<String>,
+    pub forced_colors: Option<String>,
+    pub contrast: Option<String>,
+}
+
 pub struct SessionEntry {
     pub session_id: String,
     pub parent_session_id: Option<String>,
     /// Kernel-authenticated peer PID of the process holding this test lease (and its children).
     pub lease_owner_pid: Option<u32>,
-    /// `(color_scheme, locale, timezone_id)` requested by the test that leased this context;
-    /// every other page of the context inherits it.
-    pub test_emulation: Option<(Option<String>, Option<String>, Option<String>)>,
+    /// `(color_scheme, locale, timezone_id, reduced_motion, forced_colors, contrast)` requested
+    /// by the test that leased this context; every other page of the context inherits it.
+    pub test_emulation: Option<TestEmulationOpts>,
     pub child_sessions: Vec<String>,
     pub allow_popups: bool,
     pub ignore_https_errors: bool,
@@ -473,6 +483,10 @@ impl SessionEntry {
             self.flight_recorder.mark_current_action_secret();
         }
         if !self.session_id.starts_with("test-") {
+            if self.action_log.len() >= 500 {
+                let overflow = self.action_log.len() - 499;
+                self.action_log.drain(0..overflow);
+            }
             self.action_log.push(ActionLogEntry {
                 kind,
                 url_before,
@@ -1576,12 +1590,31 @@ impl DaemonState {
         };
 
         let _ = live.page.set_allow_popups(true).await;
-        if let Some((color_scheme, locale, timezone_id)) = inherited_emulation.as_ref() {
-            // Locale, timezone and colour scheme are context-wide in Playwright.
+        if let Some(ref emu) = inherited_emulation {
+            // Locale, timezone and media features are context-wide in Playwright.
             let _ = live
                 .page
-                .apply_emulation(color_scheme.as_deref(), locale.as_deref(), timezone_id.as_deref())
+                .apply_emulation(
+                    emu.color_scheme.as_deref(),
+                    emu.locale.as_deref(),
+                    emu.timezone_id.as_deref(),
+                )
                 .await;
+            if emu.reduced_motion.is_some()
+                || emu.forced_colors.is_some()
+                || emu.contrast.is_some()
+            {
+                let _ = live
+                    .page
+                    .emulate_media(
+                        None,
+                        emu.color_scheme.as_deref(),
+                        emu.reduced_motion.as_deref(),
+                        emu.forced_colors.as_deref(),
+                        emu.contrast.as_deref(),
+                    )
+                    .await;
+            }
         }
         entry.test_emulation = inherited_emulation;
         self.route_pages
@@ -5224,6 +5257,34 @@ mod engine_recovery_tests {
             assert_eq!(entry.url, "https://app.example.test/dashboard");
             assert_eq!(entry.title, "Dashboard");
             assert_eq!(entry.state, TabLifecycleState::Cold);
+        }
+        cleanup(&st).await;
+    }
+
+    #[tokio::test]
+    async fn session_action_log_is_bounded_for_long_sessions() {
+        let st = state("action-log-cap");
+        let arc = st.get_or_create_session("long-sess").await;
+        {
+            let mut entry = arc.lock().await;
+            for i in 0..650 {
+                entry.record_action(
+                    RecordedActionKind::Goto {
+                        url: format!("https://example.test/{i}"),
+                    },
+                    "about:blank".to_string(),
+                    format!("https://example.test/{i}"),
+                );
+            }
+            assert_eq!(entry.action_log.len(), 500);
+            assert_eq!(
+                entry.action_log.first().map(|e| e.url_after.as_str()),
+                Some("https://example.test/150")
+            );
+            assert_eq!(
+                entry.action_log.last().map(|e| e.url_after.as_str()),
+                Some("https://example.test/649")
+            );
         }
         cleanup(&st).await;
     }

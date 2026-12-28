@@ -1,0 +1,422 @@
+//! End-to-end parity regressions for Klarteq Batch 2 (points #21–#40 + strict unsupported-option rule).
+
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread;
+
+use crate::common::{playright_bin, RunnerEnv};
+
+fn spawn_batch2_server() -> (u16, Arc<AtomicBool>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral server");
+    let port = listener.local_addr().unwrap().port();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    listener.set_nonblocking(true).ok();
+
+    thread::spawn(move || {
+        while !stop_bg.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req
+                        .lines()
+                        .next()
+                        .and_then(|l| l.split_whitespace().nth(1))
+                        .unwrap_or("/");
+                    let resp = if path.starts_with("/api") {
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}"
+                    } else if path.starts_with("/redir") {
+                        "HTTP/1.1 302 Found\r\nLocation: /api\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    } else if path.starts_with("/500") {
+                        "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 3\r\nConnection: close\r\n\r\nnon"
+                    } else if path.starts_with("/favicon.ico") {
+                        "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n"
+                    } else if path.starts_with("/dl-nfd") {
+                        // UTF-8 percent-encoded NFD "cafe\u{0301}.txt" (e + COMBINING ACUTE ACCENT = %CC%81).
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Disposition: attachment; filename=\"cafe.txt\"; filename*=UTF-8''cafe%CC%81.txt\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello"
+                    } else {
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: 67\r\nConnection: close\r\n\r\n<!doctype html><title>T</title><h1>Salut</h1><label>Nom<input></label>"
+                    };
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    (port, stop)
+}
+
+fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf()
+}
+
+fn sdk_dir() -> PathBuf {
+    repo_root().join("packages/test")
+}
+
+#[test]
+fn klarteq_parity_full_68_kit_passes_under_bun_and_node() {
+    let env = RunnerEnv::with_shared_daemon("pr-klarteq-b2", "kit68");
+    let (port, stop) = spawn_batch2_server();
+    let work = &env.project_dir;
+    let kit_src = repo_root().join("bench/parity-kit");
+    let port_str = port.to_string();
+
+    for name in [
+        "gaps.spec.ts",
+        "param.spec.ts",
+        "silent.spec.ts",
+        "context.spec.ts",
+        "scope.spec.ts",
+        "playwright.config.ts",
+    ] {
+        let body = std::fs::read_to_string(kit_src.join(name))
+            .unwrap()
+            .replace("39978", &port_str);
+        std::fs::write(work.join(name), body).unwrap();
+    }
+
+    // 1. All 68 tests under Bun (default when available).
+    let json_bun = work.join("out-bun-68.json");
+    let out_bun = Command::new(playright_bin())
+        .current_dir(work)
+        .env("PLAYRIGHT_RUNTIME_DIR", &env.runtime_dir)
+        .env("PLAYRIGHT_TEST_PKG_DIR", sdk_dir())
+        .env("JSON_OUT", &json_bun)
+        .args([
+            "test",
+            "--workers=1",
+            "gaps.spec.ts",
+            "param.spec.ts",
+            "silent.spec.ts",
+            "context.spec.ts",
+            "scope.spec.ts",
+        ])
+        .output()
+        .expect("run 68-test kit under bun");
+    let bun_text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out_bun.stdout),
+        String::from_utf8_lossy(&out_bun.stderr)
+    );
+    assert!(out_bun.status.success(), "68-test kit failed under Bun:\n{bun_text}");
+    let parsed_bun: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&json_bun).unwrap()).unwrap();
+    assert_eq!(parsed_bun["stats"]["expected"].as_u64(), Some(68), "{parsed_bun}");
+    assert_eq!(parsed_bun["stats"]["unexpected"].as_u64(), Some(0), "{parsed_bun}");
+
+    // 2. All 68 tests under Node (`PLAYRIGHT_JS_RUNTIME=node`).
+    let json_node = work.join("out-node-68.json");
+    let out_node = Command::new(playright_bin())
+        .current_dir(work)
+        .env("PLAYRIGHT_RUNTIME_DIR", &env.runtime_dir)
+        .env("PLAYRIGHT_TEST_PKG_DIR", sdk_dir())
+        .env("PLAYRIGHT_JS_RUNTIME", "node")
+        .env("JSON_OUT", &json_node)
+        .args([
+            "test",
+            "--workers=1",
+            "gaps.spec.ts",
+            "param.spec.ts",
+            "silent.spec.ts",
+            "context.spec.ts",
+            "scope.spec.ts",
+        ])
+        .output()
+        .expect("run 68-test kit under node");
+    let node_text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out_node.stdout),
+        String::from_utf8_lossy(&out_node.stderr)
+    );
+    assert!(out_node.status.success(), "68-test kit failed under Node:\n{node_text}");
+    let parsed_node: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&json_node).unwrap()).unwrap();
+    assert_eq!(parsed_node["stats"]["expected"].as_u64(), Some(68), "{parsed_node}");
+    assert_eq!(parsed_node["stats"]["unexpected"].as_u64(), Some(0), "{parsed_node}");
+
+    stop.store(true, Ordering::Relaxed);
+}
+
+#[test]
+fn klarteq_batch2_strict_options_expect_configure_failure_messages_and_doctor() {
+    let env = RunnerEnv::with_shared_daemon("pr-klarteq-b2", "opts-msgs");
+    let (port, stop) = spawn_batch2_server();
+    let work = &env.project_dir;
+    let base_url = format!("http://127.0.0.1:{port}");
+
+    std::fs::write(
+        work.join("playwright.config.ts"),
+        format!(
+            "import {{ defineConfig }} from '@playwright/test';\n\
+             export default defineConfig({{\n\
+               testDir: '.',\n\
+               workers: 1,\n\
+               use: {{ baseURL: '{base_url}', screenshot: 'off' }},\n\
+             }});\n"
+        ),
+    )
+    .unwrap();
+
+    std::fs::write(
+        work.join("batch2-extra.spec.ts"),
+        r#"import { test, expect } from '@playwright/test';
+
+test('strict unsupported-option rejection never ignores unknown options silently', async ({ browser, context, page }) => {
+  await expect(browser.newContext({ unsupportedContextOpt: 1 } as any)).rejects.toThrow(/unsupportedContextOpt/);
+  await expect(context.clearCookies({ bogusFilter: 'x' } as any)).rejects.toThrow(/bogusFilter/);
+  await expect(page.route('**/api', () => {}, { bogusRouteOpt: 1 } as any)).rejects.toThrow(/bogusRouteOpt/);
+  expect(() => page.locator('div').filter({ bogusFilterOpt: true } as any)).toThrow(/bogusFilterOpt/);
+  await page.setContent('<button>Go</button>');
+  await expect(page.locator('button').click({ bogusClickOpt: true } as any)).rejects.toThrow(/bogusClickOpt/);
+  await expect(expect(page.locator('button')).toBeVisible({ bogusAssertOpt: true } as any)).rejects.toThrow(/bogusAssertOpt/);
+  expect(() => expect.configure({ bogusConfigureOpt: 1 } as any)).toThrow(/bogusConfigureOpt/);
+});
+
+test('expect.configure supports message, timeout, and soft mode', async ({ page }) => {
+  await page.setContent('<p id="p">hello</p>');
+  const configured = expect.configure({ timeout: 250, message: 'cfg-prefix' });
+  let err: Error | null = null;
+  try {
+    await configured(page.locator('#p')).toHaveText('nope');
+  } catch (e) {
+    err = e as Error;
+  }
+  expect(err).not.toBeNull();
+  expect(err!.message).toContain('cfg-prefix');
+  expect(err!.stack ?? '').toContain('cfg-prefix');
+
+  // Verify custom message on sync expect also appears in message and stack (#37).
+  let syncErr: Error | null = null;
+  try {
+    expect(1, 'custom-sync-label').toBe(2);
+  } catch (e) {
+    syncErr = e as Error;
+  }
+  expect(syncErr).not.toBeNull();
+  expect(syncErr!.message).toContain('custom-sync-label');
+  expect(syncErr!.stack ?? '').toContain('custom-sync-label');
+});
+
+test('#37 failure messages include locator, page URL, timeout, and Call log on disabled click', async ({ page }) => {
+  await page.goto('/');
+  await page.setContent('<div id="hid" style="display:none">x</div><button id="dis" disabled>Dis</button>');
+
+  let visErr: Error | null = null;
+  try {
+    await expect(page.locator('#hid')).toBeVisible({ timeout: 250 });
+  } catch (e) {
+    visErr = e as Error;
+  }
+  expect(visErr).not.toBeNull();
+  expect(visErr!.message).toContain('Locator:');
+  expect(visErr!.message).toContain('#hid');
+  expect(visErr!.message).toContain('Timeout:');
+
+  let disErr: Error | null = null;
+  try {
+    await page.locator('#dis').click({ timeout: 250 });
+  } catch (e) {
+    disErr = e as Error;
+  }
+  expect(disErr).not.toBeNull();
+  expect(disErr!.message).toContain('locator.click:');
+  expect(disErr!.message).toContain('Call log:');
+  expect(disErr!.message).toContain("waiting for locator('#dis')");
+});
+
+test('#35 locator.evaluate preserves special JS values and object key order', async ({ page }) => {
+  await page.setContent('<div id="t" data-x="1">hi</div>');
+  const res = await page.locator('#t').evaluate((el) => ({
+    z: 1,
+    a: 2,
+    d: new Date(0),
+    n: NaN,
+    tag: el.tagName,
+  }));
+  expect(Object.keys(res)).toEqual(['z', 'a', 'd', 'n', 'tag']);
+  expect(res.d instanceof Date).toBe(true);
+  expect(Number.isNaN(res.n)).toBe(true);
+  expect(res.tag).toBe('DIV');
+});
+
+test('#40 repeated context churn cleans up without error', async ({ browser }) => {
+  for (let i = 0; i < 8; i++) {
+    const c = await browser.newContext({ colorScheme: i % 2 === 0 ? 'dark' : 'light' });
+    const p = await c.newPage();
+    await p.goto('/');
+    expect(await p.title()).toBe('T');
+    await c.close();
+  }
+});
+"#,
+    )
+    .unwrap();
+
+    let out = Command::new(playright_bin())
+        .current_dir(work)
+        .env("PLAYRIGHT_RUNTIME_DIR", &env.runtime_dir)
+        .env("PLAYRIGHT_TEST_PKG_DIR", sdk_dir())
+        .args(["test", "--workers=1", "batch2-extra.spec.ts"])
+        .output()
+        .expect("run batch2-extra.spec.ts");
+    let text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.status.success(), "batch2-extra.spec.ts failed:\n{text}");
+
+    // #39: `playright doctor` must NEVER print `(HEALTHY)` when retention reports errors.
+    let doc_rt = work.join("doctor-rt");
+    let receipts_dir = doc_rt.join("retention-v1");
+    std::fs::create_dir_all(&receipts_dir).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&doc_rt, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&receipts_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    // Corrupt JSON receipt triggers report.errors > 0.
+    std::fs::write(receipts_dir.join("corrupt.json"), "{not-json").unwrap();
+    let doc_out = Command::new(playright_bin())
+        .current_dir(work)
+        .env("PLAYRIGHT_RUNTIME_DIR", &doc_rt)
+        .args(["doctor"])
+        .output()
+        .expect("run playright doctor");
+    let doc_text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&doc_out.stdout),
+        String::from_utf8_lossy(&doc_out.stderr)
+    );
+    assert!(
+        !doc_text.contains("PlayRight Doctor (HEALTHY)\n"),
+        "doctor must not claim HEALTHY when retention has errors:\n{doc_text}"
+    );
+    assert!(
+        doc_text.contains("disk-retention") && doc_text.contains("HEALTHY WITH WARNINGS"),
+        "expected disk-retention warning banner in doctor output:\n{doc_text}"
+    );
+
+    stop.store(true, Ordering::Relaxed);
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn klarteq_batch2_webkit_four_parity_fixes_and_dpr() {
+    let env = RunnerEnv::with_shared_daemon("pr-klarteq-b2", "webkit36");
+    let (port, stop) = spawn_batch2_server();
+    let work = &env.project_dir;
+    let base_url = format!("http://127.0.0.1:{port}");
+
+    std::fs::write(
+        work.join("playwright.config.ts"),
+        format!(
+            "import {{ defineConfig }} from '@playwright/test';\n\
+             export default defineConfig({{\n\
+               testDir: '.',\n\
+               workers: 1,\n\
+               use: {{ baseURL: '{base_url}', browserName: 'webkit', screenshot: 'off' }},\n\
+             }});\n"
+        ),
+    )
+    .unwrap();
+
+    std::fs::write(
+        work.join("webkit-b2.spec.ts"),
+        r#"import { test, expect } from '@playwright/test';
+
+test('#36.1 waitForResponse resolves after 302 redirect on WebKit', async ({ page, browserName }) => {
+  expect(browserName).toBe('webkit');
+  await page.goto('/');
+  const [resp] = await Promise.all([
+    page.waitForResponse('**/api', { timeout: 5000 }),
+    page.evaluate(() => fetch('/redir').then((r) => r.status)),
+  ]);
+  expect(resp.status()).toBe(200);
+  expect(resp.url()).toContain('/api');
+});
+
+test('#36.2 ControlOrMeta+a selects all text in input on WebKit', async ({ page }) => {
+  await page.setContent('<input id="i" value="old-value">');
+  const inp = page.locator('#i');
+  await inp.click();
+  await page.keyboard.press('ControlOrMeta+a');
+  await page.keyboard.type('fresh');
+  await expect(inp).toHaveValue('fresh');
+});
+
+test('#36.3 downloaded NFD filename is normalized to NFC on WebKit', async ({ page }) => {
+  await page.goto('/');
+  const [dl] = await Promise.all([
+    page.waitForEvent('download', { timeout: 5000 }),
+    page.evaluate(() => {
+      const a = document.createElement('a');
+      a.href = '/dl-nfd';
+      a.download = 'cafe\u0301.txt';
+      document.body.append(a);
+      a.click();
+    }),
+  ]);
+  const name = dl.suggestedFilename();
+  expect(name).toBe(name.normalize('NFC'));
+  expect(name).toBe('caf\u00e9.txt');
+});
+
+test('#36.4 requestfailed reports net::ERR_BLOCKED_BY_CLIENT on WebKit', async ({ page }) => {
+  await page.route('**/api', (r) => r.abort('blockedbyclient'));
+  let errText = '';
+  page.on('requestfailed', (req) => {
+    if (req.url().includes('/api')) {
+      errText = req.failure()?.errorText ?? '';
+    }
+  });
+  await page.goto('/');
+  await page.evaluate(() => fetch('/api').catch(() => 'aborted'));
+  await expect.poll(() => errText, { timeout: 3000 }).toBe('net::ERR_BLOCKED_BY_CLIENT');
+});
+
+test('#26 deviceScaleFactor on WebKit newContext', async ({ browser }) => {
+  const c = await browser.newContext({ deviceScaleFactor: 2 });
+  const p = await c.newPage();
+  await p.goto('/');
+  const dpr = await p.evaluate(() => window.devicePixelRatio);
+  await c.close();
+  expect(dpr).toBe(2);
+});
+"#,
+    )
+    .unwrap();
+
+    let out = Command::new(playright_bin())
+        .current_dir(work)
+        .env("PLAYRIGHT_RUNTIME_DIR", &env.runtime_dir)
+        .env("PLAYRIGHT_TEST_PKG_DIR", sdk_dir())
+        .args(["test", "--browser", "webkit", "--workers=1", "webkit-b2.spec.ts"])
+        .output()
+        .expect("run webkit-b2.spec.ts");
+    let text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.status.success(), "webkit-b2.spec.ts failed:\n{text}");
+
+    stop.store(true, Ordering::Relaxed);
+}

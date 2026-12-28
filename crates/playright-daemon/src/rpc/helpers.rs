@@ -69,10 +69,12 @@ pub(super) async fn count_recorded_telemetry(
 /// Runs a click-like `act` under Playwright's hit target check: when the page moved the element
 /// away between the actionability check and the click, the click is blocked, and `act` runs
 /// again at the element's new place, until `deadline`.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn act_on_hit_target<F, Fut>(
     page: &dyn playright_engine::EnginePage,
     locator: &playright_protocol::LocatorChain,
     force: bool,
+    position: Option<(f64, f64)>,
     timeout: u64,
     deadline: tokio::time::Instant,
     mut at: (f64, f64, Option<i64>),
@@ -113,7 +115,12 @@ where
                     tokio::time::sleep(pause).await;
                     let left = deadline.saturating_duration_since(tokio::time::Instant::now());
                     let ap = page
-                        .resolve_strict_locator_for_action(locator, LocatorMode::Pointer { force }, left.as_millis() as u64)
+                        .resolve_strict_locator_for_action(
+                            locator,
+                            LocatorMode::Pointer { force },
+                            left.as_millis() as u64,
+                            position,
+                        )
                         .await
                         .map_err(CodedAppError::from_engine)?;
                     at = action_point(ap, locator)?;
@@ -145,7 +152,12 @@ where
         tokio::time::sleep(pause).await;
         let left = deadline.saturating_duration_since(tokio::time::Instant::now());
         let ap = page
-            .resolve_strict_locator_for_action(locator, LocatorMode::Pointer { force }, left.as_millis() as u64)
+            .resolve_strict_locator_for_action(
+                locator,
+                LocatorMode::Pointer { force },
+                left.as_millis() as u64,
+                position,
+            )
             .await
             .map_err(CodedAppError::from_engine)?;
         at = action_point(ap, locator)?;

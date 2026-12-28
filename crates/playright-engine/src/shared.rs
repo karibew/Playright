@@ -951,6 +951,7 @@ pub async fn poll_strict_locator_js_disabled<FEval, FutEval>(
     chain: &LocatorChain,
     mode: LocatorMode,
     timeout_ms: u64,
+    position: Option<(f64, f64)>,
     is_nav_interrupted: fn(&EngineError) -> bool,
     mut eval_internal: FEval,
 ) -> Result<Option<Value>, EngineError>
@@ -958,7 +959,7 @@ where
     FEval: FnMut(String) -> FutEval,
     FutEval: Future<Output = Result<Value, EngineError>>,
 {
-    let script = build_resolve_strict_locator_sync_js(chain, mode);
+    let script = build_resolve_strict_locator_sync_js(chain, mode, position);
     let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
     let mut last_val = json!({ "status": "not_found" });
     loop {

@@ -2612,12 +2612,14 @@ impl EnginePage for WebKitPage {
         chain: &LocatorChain,
         mode: LocatorMode,
         timeout_ms: u64,
+        position: Option<(f64, f64)>,
     ) -> Result<ActionPointResult, EngineError> {
         let val = if !self.javascript_enabled {
             match engine_shared::poll_strict_locator_js_disabled(
                 chain,
                 mode,
                 timeout_ms,
+                position,
                 Self::is_eval_interrupted_by_nav,
                 |script| async move {
                     self.eval_in_world_with_timeout("playright", &script, true, 5_000)
@@ -2632,7 +2634,7 @@ impl EnginePage for WebKitPage {
         } else {
             match self
                 .eval_with_nav_retry("playright", timeout_ms, true, |rem| {
-                    build_resolve_strict_locator_js(chain, mode, rem)
+                    build_resolve_strict_locator_js(chain, mode, rem, position)
                 })
                 .await
             {

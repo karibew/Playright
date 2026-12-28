@@ -957,6 +957,7 @@ pub trait EnginePage: Send + Sync {
         chain: &LocatorChain,
         mode: LocatorMode,
         timeout_ms: u64,
+        position: Option<(f64, f64)>,
     ) -> Result<ActionPointResult, EngineError>;
 
     async fn query_locator(

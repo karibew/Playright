@@ -4,6 +4,7 @@ import { instrumentApi } from './apiCall.ts';
 import { RemoteJSHandleImpl } from './handles.ts';
 import { DaemonSocketClient, raceTestAbort, TimeoutError } from './ipc.ts';
 import { serializeEvaluateArg } from './serializeArg.ts';
+import { BROWSER_SERIALIZE_RESULT_EXPR, decodeEvaluateResult } from './evaluateCodec.ts';
 import { normalizeFnSource, SimpleEventEmitter } from './utils.ts';
 import type {
   Dialog,
@@ -284,15 +285,15 @@ export class WorkerImpl implements Worker {
     if (this.closed) {
       throw new Error('worker.evaluate: Worker has been closed');
     }
-    const wrapBox = typeof pageFunction === 'function';
     const rawExpr =
       typeof pageFunction === 'function'
         ? `(${normalizeFnSource(pageFunction.toString())})(${arg !== undefined ? serializeEvaluateArg(arg) : ''})`
         : arg !== undefined
           ? `(${pageFunction})(${serializeEvaluateArg(arg)})`
           : pageFunction;
+    const wrapBox = typeof pageFunction === 'function' || arg !== undefined || !/[;{}\n]/.test(rawExpr);
     const expression = wrapBox
-      ? `(async () => { const __v = await (${rawExpr}); return __v === undefined ? { __pr_undef: true } : { __pr_val: __v }; })()`
+      ? `(async () => { const __v = await (${rawExpr}); return { __pr_wire: (${BROWSER_SERIALIZE_RESULT_EXPR})(__v) }; })()`
       : rawExpr;
     const resp = await this.client.send(this.sessionId, 'eval_in_worker', {
       worker_id: this.workerId,
@@ -301,11 +302,15 @@ export class WorkerImpl implements Worker {
     });
     const rawPayload = resp.data?.payload;
     if (wrapBox && rawPayload && typeof rawPayload === 'object') {
-      if ('__pr_undef' in (rawPayload as Record<string, unknown>)) {
+      const box = rawPayload as { __pr_wire?: unknown; __pr_undef?: boolean; __pr_val?: R };
+      if (typeof box.__pr_wire === 'string') {
+        return decodeEvaluateResult(box.__pr_wire) as R;
+      }
+      if ('__pr_undef' in box) {
         return undefined as R;
       }
-      if ('__pr_val' in (rawPayload as Record<string, unknown>)) {
-        return (rawPayload as { __pr_val: R }).__pr_val;
+      if ('__pr_val' in box) {
+        return box.__pr_val as R;
       }
     }
     return rawPayload as R;

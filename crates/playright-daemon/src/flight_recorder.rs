@@ -1288,6 +1288,8 @@ fn locator_action_method(action: &LocatorActionKind) -> (&'static str, Value) {
             click_count,
             force,
             modifiers,
+            trial,
+            position,
         } => {
             let method = if *click_count >= 2 { "dblclick" } else { "click" };
             (
@@ -1297,6 +1299,8 @@ fn locator_action_method(action: &LocatorActionKind) -> (&'static str, Value) {
                     "clickCount": click_count,
                     "force": force,
                     "modifiers": modifiers,
+                    "trial": trial,
+                    "position": position,
                 }),
             )
         }
@@ -1310,10 +1314,14 @@ fn locator_action_method(action: &LocatorActionKind) -> (&'static str, Value) {
         LocatorActionKind::SelectOption { values, .. } => {
             ("selectOption", json!({ "values": values }))
         }
-        LocatorActionKind::Check { force } => ("check", json!({ "force": force })),
-        LocatorActionKind::Uncheck { force } => ("uncheck", json!({ "force": force })),
-        LocatorActionKind::Hover { force, modifiers } => {
-            ("hover", json!({ "force": force, "modifiers": modifiers }))
+        LocatorActionKind::Check { force, trial, .. } => {
+            ("check", json!({ "force": force, "trial": trial }))
+        }
+        LocatorActionKind::Uncheck { force, trial, .. } => {
+            ("uncheck", json!({ "force": force, "trial": trial }))
+        }
+        LocatorActionKind::Hover { force, modifiers, trial, .. } => {
+            ("hover", json!({ "force": force, "modifiers": modifiers, "trial": trial }))
         }
         LocatorActionKind::Focus => ("focus", json!({})),
         LocatorActionKind::Blur => ("blur", json!({})),
@@ -1350,7 +1358,7 @@ fn locator_assertion_method(assertion: &LocatorAssertionKind, negate: bool) -> (
         LocatorAssertionKind::ToHaveValue { expected } => {
             ("toHaveValue", json!({ "expected": expected }))
         }
-        LocatorAssertionKind::ToHaveAttribute { name, expected } => (
+        LocatorAssertionKind::ToHaveAttribute { name, expected, .. } => (
             "toHaveAttribute",
             json!({ "name": name, "expected": expected }),
         ),

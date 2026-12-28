@@ -993,6 +993,11 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
         window.setContentSize(NSSize(width: self.viewportWidth, height: self.viewportHeight))
         webView.frame = frame
         window.layoutIfNeeded()
+        if abs(self.deviceScaleFactor - 1.0) > 0.001 {
+            rebuildUserScripts()
+            let dprJs = "try { Object.defineProperty(window, 'devicePixelRatio', { configurable: true, get: function() { return \(self.deviceScaleFactor); } }); } catch (_) {}"
+            webView.evaluateJavaScript(dprJs, completionHandler: nil)
+        }
     }
 
     private func abortPendingRoutes(reason: String) {
@@ -1157,6 +1162,10 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
         }
         if let mediaEmu = mediaEmulationScript {
             controller.addUserScript(WKUserScript(source: mediaEmu, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: .page))
+        }
+        if abs(self.deviceScaleFactor - 1.0) > 0.001 {
+            let dprJs = "try { Object.defineProperty(window, 'devicePixelRatio', { configurable: true, get: function() { return \(self.deviceScaleFactor); } }); } catch (_) {}"
+            controller.addUserScript(WKUserScript(source: dprJs, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: .page))
         }
         if !grantedPermissions.isEmpty {
             controller.addUserScript(WKUserScript(source: buildPermissionsScript(), injectionTime: .atDocumentStart, forMainFrameOnly: false, in: .page))
@@ -1978,22 +1987,48 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
             }
             let postData = init ? postDataOf(init.body) : null;
 
+            const mapAbortReason = (raw) => {
+              const r = Str(raw || 'Aborted');
+              if (r === 'Aborted') return 'net::ERR_ABORTED';
+              if (r === 'AccessDenied') return 'net::ERR_ACCESS_DENIED';
+              if (r === 'AddressUnreachable') return 'net::ERR_ADDRESS_UNREACHABLE';
+              if (r === 'BlockedByClient') return 'net::ERR_BLOCKED_BY_CLIENT';
+              if (r === 'BlockedByResponse') return 'net::ERR_BLOCKED_BY_RESPONSE';
+              if (r === 'ConnectionAborted') return 'net::ERR_CONNECTION_ABORTED';
+              if (r === 'ConnectionClosed') return 'net::ERR_CONNECTION_CLOSED';
+              if (r === 'ConnectionFailed') return 'net::ERR_CONNECTION_FAILED';
+              if (r === 'ConnectionRefused') return 'net::ERR_CONNECTION_REFUSED';
+              if (r === 'ConnectionReset') return 'net::ERR_CONNECTION_RESET';
+              if (r === 'InternetDisconnected') return 'net::ERR_INTERNET_DISCONNECTED';
+              if (r === 'NameNotResolved') return 'net::ERR_NAME_NOT_RESOLVED';
+              if (r === 'TimedOut') return 'net::ERR_TIMED_OUT';
+              if (r === 'Failed') return 'net::ERR_FAILED';
+              return r;
+            };
+            const isDataUrl = (u) => sSlice(sLower(Str(u || '')), 0, 5) === 'data:';
             // The request itself, with `url` and a null-prototype init whose headers are `hdrs`.
             const send = (url, initObj, m, reportUrl, reportHeaders, post) => {
-              postTel({ type: 'fetch_start', id, method: m, url: reportUrl });
-              reportRequestStart(id, m, reportUrl, 'fetch', reportHeaders, post);
+              const emit = !isDataUrl(reportUrl);
+              if (emit) {
+                postTel({ type: 'fetch_start', id, method: m, url: reportUrl });
+                reportRequestStart(id, m, reportUrl, 'fetch', reportHeaders, post);
+              }
               let p;
               try { p = origFetch(url, initObj); } catch (e) { p = promiseReject(e); }
               promiseThen(p, (resp) => {
-                reportFetchResponse(id, m, reportUrl, resp, reportHeaders, post);
+                if (emit) {
+                  let finalUrl = reportUrl;
+                  try { if (resp && typeof resp.url === 'string' && resp.url) finalUrl = resp.url; } catch (_) {}
+                  reportFetchResponse(id, m, finalUrl, resp, reportHeaders, post);
+                }
                 resolve(resp);
                 // Settle after the page's microtasks (`await fetch(...)`) have had one macrotask
                 // to start a follow-up request, DOM mutation, or `location.assign(...)`.
-                setT(() => postTel({ type: 'fetch_end', id }), 25);
+                if (emit) setT(() => postTel({ type: 'fetch_end', id }), 25);
               }, (err) => {
-                postTel({ type: 'request_failed', request_id: id, method: m, url: reportUrl, error_text: Str(err), request_headers: capObj(reportHeaders), post_data: post });
+                if (emit) postTel({ type: 'request_failed', request_id: id, method: m, url: reportUrl, error_text: Str(err), request_headers: capObj(reportHeaders), post_data: post });
                 reject(err);
-                setT(() => postTel({ type: 'fetch_end', id }), 25);
+                if (emit) setT(() => postTel({ type: 'fetch_end', id }), 25);
               });
             };
             const plain = () => {
@@ -2012,9 +2047,10 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
                 reportFetchResponse(id, method, resolvedUrl, resp, hdrs, postData, bytes);
                 resolve(resp);
               } else if (rr.resolution === 'abort') {
+                const mappedErr = mapAbortReason(rr.error_reason);
                 reportRequestStart(id, method, resolvedUrl, 'fetch', hdrs, postData);
-                postTel({ type: 'request_failed', request_id: id, method, url: resolvedUrl, error_text: rr.error_reason || 'Aborted', request_headers: capObj(hdrs), post_data: postData });
-                reject(new TypeError(rr.error_reason || 'Aborted'));
+                postTel({ type: 'request_failed', request_id: id, method, url: resolvedUrl, error_text: mappedErr, request_headers: capObj(hdrs), post_data: postData });
+                reject(new TypeError(mappedErr));
               } else if (rr.resolution === 'continue') {
                 const nextUrl = rr.url || resolvedUrl;
                 const nextInit = copyInit(init);
@@ -2033,6 +2069,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
           };
 
           const attachXhrTelemetry = (xhr, id, method, url, reqHeaders, postData) => {
+            if (sSlice(sLower(Str(url || '')), 0, 5) === 'data:') return;
             postTel({ type: 'fetch_start', id, method, url });
             reportRequestStart(id, method, url, 'xhr', reqHeaders, postData);
             // The body is copied as soon as the response is complete (readyState 4, before the
@@ -2076,7 +2113,9 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
                   else keepLazyBody(id, snap.size, null);
                 }
                 const preview = status >= 400 && text !== null ? sSlice(text, 0, 512) : null;
-                reportHttp(id, method, url, status, xhrStatusText(xhr), reqHeaders, postData, parseRawHeaders(xhrAllHeaders(xhr)), preview);
+                let finalUrl = url;
+                try { if (typeof xhr.responseURL === 'string' && xhr.responseURL) finalUrl = xhr.responseURL; } catch (_) {}
+                reportHttp(id, method, finalUrl, status, xhrStatusText(xhr), reqHeaders, postData, parseRawHeaders(xhrAllHeaders(xhr)), preview);
               } else {
                 postTel({ type: 'request_failed', request_id: id, method, url, error_text: 'XHR failed', request_headers: capObj(reqHeaders), post_data: postData });
               }
@@ -2176,8 +2215,15 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
                   return;
                 }
                 if (rr.resolution === 'abort') {
+                  const rawErr = Str(rr.error_reason || 'Aborted');
+                  const mappedErr = rawErr === 'BlockedByClient' ? 'net::ERR_BLOCKED_BY_CLIENT'
+                    : rawErr === 'Aborted' ? 'net::ERR_ABORTED'
+                    : rawErr === 'Failed' ? 'net::ERR_FAILED'
+                    : rawErr === 'AccessDenied' ? 'net::ERR_ACCESS_DENIED'
+                    : rawErr === 'TimedOut' ? 'net::ERR_TIMED_OUT'
+                    : rawErr;
                   reportRequestStart(id, method, url, 'xhr', reqHeaders, postData);
-                  postTel({ type: 'request_failed', request_id: id, method, url, error_text: rr.error_reason || 'Aborted', request_headers: capObj(reqHeaders), post_data: postData });
+                  postTel({ type: 'request_failed', request_id: id, method, url, error_text: mappedErr, request_headers: capObj(reqHeaders), post_data: postData });
                   fail();
                   return;
                 }
@@ -2458,24 +2504,40 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
         if navigationResponse.isForMainFrame {
             lastDocumentStatus = (navigationResponse.response as? HTTPURLResponse)?.statusCode ?? 0
         }
-        if let http = navigationResponse.response as? HTTPURLResponse, http.statusCode >= 400 {
+        if let http = navigationResponse.response as? HTTPURLResponse {
             let url = http.url?.absoluteString ?? ""
-            if !isNativeProxiedHttpString(url) {
+            if !url.isEmpty && !isNativeProxiedHttpString(url) {
+                var respHeaders: [String: String] = [:]
+                for (k, v) in http.allHeaderFields {
+                    respHeaders[String(describing: k).lowercased()] = String(describing: v)
+                }
                 server?.emitEvent(event: "telemetry", pageId: pageId, payload: [
                     "kind": [
-                        "type": "http_failure",
+                        "type": "http_request",
                         "method": "GET",
-                        "url": url,
+                        "url": Self.clip(url, 4096),
                         "status": http.statusCode,
-                        "body_preview": NSNull()
+                        "status_text": HTTPURLResponse.localizedString(forStatusCode: http.statusCode),
+                        "response_headers": Self.clampHeaders(respHeaders),
                     ]
                 ])
-                server?.emitEvent(event: "telemetry", pageId: pageId, payload: [
-                    "kind": [
-                        "type": "console_error",
-                        "message": "Failed to load resource: the server responded with a status of \(http.statusCode)"
-                    ]
-                ])
+                if http.statusCode >= 400 {
+                    server?.emitEvent(event: "telemetry", pageId: pageId, payload: [
+                        "kind": [
+                            "type": "http_failure",
+                            "method": "GET",
+                            "url": url,
+                            "status": http.statusCode,
+                            "body_preview": NSNull()
+                        ]
+                    ])
+                    server?.emitEvent(event: "telemetry", pageId: pageId, payload: [
+                        "kind": [
+                            "type": "console_error",
+                            "message": "Failed to load resource: the server responded with a status of \(http.statusCode)"
+                        ]
+                    ])
+                }
             }
         }
         // 204 / 205: no document to show. A browser stays on the page; without this the response,
@@ -3222,7 +3284,8 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
     /// empty, `.` or `..`, at most 255 bytes. Works on Unicode scalars: a separator followed by
     /// a combining mark is one `Character`, which a Character-wise split would not see.
     static func safeDownloadName(_ raw: String) -> String {
-        var scalars = Array(raw.unicodeScalars)
+        // Normalize macOS NFD decomposed filenames (e.g. from WKDownload / APFS) to NFC.
+        var scalars = Array(raw.precomposedStringWithCanonicalMapping.unicodeScalars)
         let separators: Set<UInt32> = [0x2F, 0x5C, 0x2044, 0x2215, 0x29F8, 0xFF0F, 0xFF3C]
         if let i = scalars.lastIndex(where: { separators.contains($0.value) }) { scalars = Array(scalars[(i + 1)...]) }
         func bad(_ v: UInt32) -> Bool {
@@ -3696,6 +3759,20 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
             keyCode: keyCode
         ) {
             webView.keyDown(with: down)
+            // Headless AppKit helper has no NSMenu Edit menu, so Command shortcuts must
+            // explicitly invoke standard editing selectors on the responder chain.
+            if mods.contains(.command) && !mods.contains(.control) && !mods.contains(.option) {
+                let lower = unmod.lowercased()
+                if lower == "a" && !mods.contains(.shift) {
+                    NSApp.sendAction(#selector(NSText.selectAll(_:)), to: webView, from: nil)
+                } else if lower == "c" && !mods.contains(.shift) {
+                    NSApp.sendAction(#selector(NSText.copy(_:)), to: webView, from: nil)
+                } else if lower == "x" && !mods.contains(.shift) {
+                    NSApp.sendAction(#selector(NSText.cut(_:)), to: webView, from: nil)
+                } else if lower == "v" && !mods.contains(.shift) {
+                    NSApp.sendAction(#selector(NSText.paste(_:)), to: webView, from: nil)
+                }
+            }
         }
     }
 
@@ -3790,6 +3867,20 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
             keyCode: keyCode
         ) {
             webView.keyDown(with: down)
+            // Headless AppKit helper has no NSMenu Edit menu, so Command shortcuts must
+            // explicitly invoke standard editing selectors on the responder chain.
+            if mods.contains(.command) && !mods.contains(.control) && !mods.contains(.option) {
+                let lower = unmod.lowercased()
+                if lower == "a" && !mods.contains(.shift) {
+                    NSApp.sendAction(#selector(NSText.selectAll(_:)), to: webView, from: nil)
+                } else if lower == "c" && !mods.contains(.shift) {
+                    NSApp.sendAction(#selector(NSText.copy(_:)), to: webView, from: nil)
+                } else if lower == "x" && !mods.contains(.shift) {
+                    NSApp.sendAction(#selector(NSText.cut(_:)), to: webView, from: nil)
+                } else if lower == "v" && !mods.contains(.shift) {
+                    NSApp.sendAction(#selector(NSText.paste(_:)), to: webView, from: nil)
+                }
+            }
         }
         if let up = NSEvent.keyEvent(
             with: .keyUp,

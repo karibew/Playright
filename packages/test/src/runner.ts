@@ -347,6 +347,7 @@ const builtinNames = {
   page: true, context: true, request: true, baseURL: true, browserName: true, browser: true,
   playwright: true, storageState: true, extraHTTPHeaders: true, ignoreHTTPSErrors: true,
   viewport: true, deviceScaleFactor: true, locale: true, timezoneId: true, colorScheme: true,
+  reducedMotion: true, forcedColors: true, contrast: true,
   offline: true, geolocation: true, userAgent: true, isMobile: true, hasTouch: true,
   httpCredentials: true, javaScriptEnabled: true, recordHar: true,
 } satisfies Record<keyof BuiltinFixtures, true>;

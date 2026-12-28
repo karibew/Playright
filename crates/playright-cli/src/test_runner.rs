@@ -3890,21 +3890,40 @@ registerHooks({
           const raw = fs.readFileSync(filePath, 'utf8');
           return { format: 'module', source: transformFullTypeScript(raw, filePath, false), shortCircuit: true };
         }
+        const transformUnsupported = (raw, formatHint) => {
+          const isCjs =
+            formatHint === 'commonjs-typescript' ||
+            pathname.endsWith('.cts') ||
+            (!pathname.endsWith('.mts') &&
+              formatHint !== 'module-typescript' &&
+              /\b(?:module\.exports|exports\.[A-Za-z_$]|export\s*=)/.test(raw) &&
+              !/^\s*(?:import|export\s+(?:default|const|let|var|function|class|async|type|interface|\{|\*))/m.test(raw));
+          return {
+            format: isCjs ? 'commonjs' : 'module',
+            source: transformFullTypeScript(raw, filePath, isCjs),
+            shortCircuit: true,
+          };
+        };
         try {
-          return next(url, ctx);
+          const res = next(url, ctx);
+          if (res && (res.format === 'module-typescript' || res.format === 'commonjs-typescript')) {
+            const raw =
+              res.source != null
+                ? (typeof res.source === 'string' ? res.source : Buffer.from(res.source).toString('utf8'))
+                : fs.readFileSync(filePath, 'utf8');
+            try {
+              stripTypeScriptTypes(raw, { mode: 'strip' });
+            } catch (err) {
+              if (err && err.code === 'ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX') {
+                return transformUnsupported(raw, res.format);
+              }
+              throw err;
+            }
+          }
+          return res;
         } catch (err) {
           if (err && err.code === 'ERR_UNSUPPORTED_TYPESCRIPT_SYNTAX') {
-            const raw = fs.readFileSync(filePath, 'utf8');
-            const isCjs =
-              pathname.endsWith('.cts') ||
-              (!pathname.endsWith('.mts') &&
-                /\b(?:module\.exports|exports\.[A-Za-z_$]|export\s*=)/.test(raw) &&
-                !/^\s*(?:import|export\s+(?:default|const|let|var|function|class|async|type|interface|\{|\*))/m.test(raw));
-            return {
-              format: isCjs ? 'commonjs' : 'module',
-              source: transformFullTypeScript(raw, filePath, isCjs),
-              shortCircuit: true,
-            };
+            return transformUnsupported(fs.readFileSync(filePath, 'utf8'), null);
           }
           throw err;
         }

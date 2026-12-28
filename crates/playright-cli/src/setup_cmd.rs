@@ -1006,7 +1006,20 @@ pub async fn run_doctor(
     });
 
     let disk = match playright_daemon::retention::collect(paths, &cfg, true) {
-        Ok(report) => Some(report),
+        Ok(report) => {
+            if report.errors > 0 {
+                checks.push(DoctorCheck {
+                    name: "disk-retention",
+                    ok: false,
+                    required: false,
+                    detail: format!(
+                        "{} receipt/file error(s) detected during retention dry run (run `playright gc` or inspect receipts)",
+                        report.errors
+                    ),
+                });
+            }
+            Some(report)
+        }
         Err(e) => {
             checks.push(DoctorCheck {
                 name: "disk",
@@ -1017,6 +1030,7 @@ pub async fn run_doctor(
             None
         }
     };
+    let all_ok = checks.iter().all(|c| c.ok);
     let healthy = checks.iter().all(|c| !c.required || c.ok);
     if json_out {
         println!(
@@ -1024,7 +1038,14 @@ pub async fn run_doctor(
             serde_json::to_string_pretty(&DoctorReport { healthy, checks, disk })?
         );
     } else if !quiet {
-        println!("PlayRight Doctor ({})\n", if healthy { "HEALTHY" } else { "ISSUES DETECTED" });
+        let banner = if !healthy {
+            "ISSUES DETECTED"
+        } else if !all_ok {
+            "HEALTHY WITH WARNINGS"
+        } else {
+            "HEALTHY"
+        };
+        println!("PlayRight Doctor ({banner})\n");
         for c in &checks {
             let mark = if c.ok {
                 "[OK]"

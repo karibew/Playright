@@ -158,6 +158,7 @@ export function makeRequest(parts: {
   response?: () => Promise<Response | null>;
   failure?: () => { errorText: string } | null;
   resolveFrame?: () => Frame;
+  refreshHeaders?: () => Promise<Record<string, string> | null>;
   timing?: RequestTiming;
   sizes?: RequestSizes;
   redirectedFrom?: ManagedRequest | null;
@@ -192,12 +193,32 @@ export function makeRequest(parts: {
       : latestPostData !== undefined
         ? latestPostData
         : parts.postData();
+  const loadAllHeaders = async (): Promise<Record<string, string>> => {
+    if (!overrideHeaders && parts.refreshHeaders) {
+      const refreshed = await parts.refreshHeaders().catch(() => null);
+      if (refreshed && Object.keys(refreshed).length > 0) {
+        latestHeaders = { ...(latestHeaders ?? parts.headers()), ...refreshed };
+      }
+    }
+    return { ...getHeaders() };
+  };
 
   const req: ManagedRequest = {
     url: getUrl,
     method: getMethod,
     headers: getHeaders,
     ...headerHelpers(getHeaders),
+    allHeaders: loadAllHeaders,
+    headersArray: async () =>
+      Object.entries(await loadAllHeaders()).map(([name, value]) => ({ name, value })),
+    headerValue: async (name: string) => {
+      const target = name.toLowerCase();
+      const hdrs = await loadAllHeaders();
+      for (const [k, v] of Object.entries(hdrs)) {
+        if (k.toLowerCase() === target) return v;
+      }
+      return null;
+    },
     postData: getPostData,
     postDataBuffer: () => {
       const data = getPostData();
@@ -450,6 +471,9 @@ export interface RouteEntry {
   matcher: UrlMatcher;
   cdpPattern: string;
   handler: (route: Route, request: Request) => Promise<void> | void;
+  remainingTimes?: number;
+  onExhausted?: () => void;
+  onExhaustedAfter?: () => Promise<void> | void;
 }
 
 export interface InterceptPayload {
@@ -650,10 +674,19 @@ export function dispatchRouteIntercept(
   };
 
   void (async () => {
+    const postSyncs: Array<() => Promise<void> | void> = [];
     try {
       // Page routes before context routes, the latest registered first; a handler that
       // calls `route.fallback()` passes the request on to the next one, as in Playwright.
       for (const entry of ctx.handlerChain(payload.url)) {
+        if (entry.remainingTimes !== undefined) {
+          if (entry.remainingTimes <= 0) continue;
+          entry.remainingTimes -= 1;
+          if (entry.remainingTimes === 0) {
+            entry.onExhausted?.();
+            if (entry.onExhaustedAfter) postSyncs.push(entry.onExhaustedAfter);
+          }
+        }
         stepDone = false;
         const handled = new Promise<boolean>((resolve) => {
           settleStep = resolve;
@@ -674,6 +707,14 @@ export function dispatchRouteIntercept(
           await routeObj.continue();
         } catch {
           // Ignore cleanup failure when session or socket is closing
+        }
+      }
+    } finally {
+      for (const sync of postSyncs) {
+        try {
+          await sync();
+        } catch {
+          // Ignore sync failure when session or socket is closing
         }
       }
     }

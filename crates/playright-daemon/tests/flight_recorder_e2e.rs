@@ -419,6 +419,8 @@ async fn attempt0_failure_materializes_show_trace_zip_and_capsule_while_passing_
                 click_count: 1,
                 force: false,
                 modifiers: Vec::new(),
+                trial: false,
+                position: None,
             },
             timeout_ms: Some(3000),
             settle_mode: None,

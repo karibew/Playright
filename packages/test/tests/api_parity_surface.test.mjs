@@ -4,6 +4,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { SUPPORTED_OPTIONS, assertSupportedOptions } from '../src/optionGuard.ts';
+import { BROWSER_SERIALIZE_RESULT_EXPR, decodeEvaluateResult } from '../src/evaluateCodec.ts';
+
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(__dirname, '../../..');
 const playrightDtsPath = path.resolve(__dirname, '../dist/index.d.ts');
@@ -213,4 +216,164 @@ test('Public API parity surface vs installed Playwright types (coverage report &
       `${iface} parity regressed (${coveragePct}% coverage; ${missing.length} > budget ${maxMissingBudget[iface]}): missing [${missing.join(', ')}]`
     );
   }
+});
+
+/**
+ * Extracts inline option object literal keys from a Playwright method signature in `.d.ts`,
+ * e.g. `click(options?: { button?: ...; trial?: boolean; }): Promise<void>;`.
+ */
+function extractPlaywrightMethodOptionKeys(dtsSource, interfaceName, methodName) {
+  const ifaceRe = new RegExp(`(?:export\\s+)?(?:declare\\s+)?interface\\s+${interfaceName}(?:<[^>]*>)?(?:\\s+extends\\s+[^{]+)?\\s*\\{`);
+  const im = ifaceRe.exec(dtsSource);
+  assert.ok(im, `Could not find interface ${interfaceName}`);
+  let idx = im.index + im[0].length;
+  let depth = 1;
+  let block = '';
+  while (idx < dtsSource.length && depth > 0) {
+    const ch = dtsSource[idx++];
+    if (ch === '{') depth++;
+    else if (ch === '}') {
+      depth--;
+      if (depth === 0) break;
+    }
+    block += ch;
+  }
+  const stripped = block
+    .replace(/\/\*[\s\S]*?\*\//g, (s) => s.replace(/[^\n]/g, ' '))
+    .replace(/\/\/[^\n]*/g, '');
+
+  const keys = new Set();
+  const sigRe = new RegExp(`\\b${methodName}\\s*\\(([^;]*?)options\\??\\s*:\\s*\\{`, 'g');
+  let m;
+  while ((m = sigRe.exec(stripped)) !== null) {
+    let i = m.index + m[0].length;
+    let d = 1;
+    let optBody = '';
+    while (i < stripped.length && d > 0) {
+      const c = stripped[i++];
+      if (c === '{') d++;
+      else if (c === '}') {
+        d--;
+        if (d === 0) break;
+      }
+      optBody += c;
+    }
+    let bd = 0;
+    let pd = 0;
+    for (const rawLine of optBody.split('\n')) {
+      const line = rawLine.trim();
+      if (bd === 0 && pd === 0 && line.length > 0) {
+        const km = /^([A-Za-z_$][\w$]*)\??\s*:/.exec(line);
+        if (km) keys.add(km[1]);
+      }
+      for (const c of rawLine) {
+        if (c === '{') bd++;
+        else if (c === '}') bd = Math.max(0, bd - 1);
+        else if (c === '(') pd++;
+        else if (c === ')') pd = Math.max(0, pd - 1);
+      }
+    }
+  }
+  return keys;
+}
+
+test('Method options parity vs Playwright types & strict unsupported-option rejection', (t) => {
+  // 1. Strict unsupported-option guard MUST throw a clear error naming the offending option.
+  assert.throws(
+    () => assertSupportedOptions('locator.click', { trial: true, bogusOption: 1 }),
+    /unsupported option "bogusOption" in locator\.click\(\)/
+  );
+  assert.throws(
+    () => assertSupportedOptions('context.clearCookies', { name: 'a', expiresAfter: 123 }),
+    /unsupported option "expiresAfter" in context\.clearCookies\(\)/
+  );
+  assert.throws(
+    () => assertSupportedOptions('browser.newContext', { reducedMotion: 'reduce', unknownFlag: true }),
+    /unsupported option "unknownFlag" in browser\.newContext\(\)/
+  );
+  // Defined supported keys and undefined keys must pass cleanly.
+  assert.doesNotThrow(() =>
+    assertSupportedOptions('locator.click', { trial: true, position: { x: 1, y: 2 }, bogus: undefined })
+  );
+
+  // 2. Compare PlayRight's runtime-supported option keys against Playwright's `.d.ts` option keys.
+  if (!fs.existsSync(pwCoreDtsPath) || !fs.existsSync(pwTestDtsPath)) {
+    t.skip('Playwright upstream types not installed under bench/upstream/node_modules');
+    return;
+  }
+  const pwCoreDts = fs.readFileSync(pwCoreDtsPath, 'utf8');
+  const pwTestDts = fs.readFileSync(pwTestDtsPath, 'utf8');
+
+  const optionChecks = [
+    ['context.clearCookies', pwCoreDts, 'BrowserContext', 'clearCookies', 0],
+    ['context.route', pwCoreDts, 'BrowserContext', 'route', 0],
+    ['page.route', pwCoreDts, 'Page', 'route', 0],
+    ['page.emulateMedia', pwCoreDts, 'Page', 'emulateMedia', 0],
+    ['locator.filter', pwCoreDts, 'Locator', 'filter', 0],
+    ['locator.click', pwCoreDts, 'Locator', 'click', 2],
+    ['locator.dblclick', pwCoreDts, 'Locator', 'dblclick', 2],
+    ['locator.hover', pwCoreDts, 'Locator', 'hover', 0],
+    ['locator.tap', pwCoreDts, 'Locator', 'tap', 0],
+    ['locator.check', pwCoreDts, 'Locator', 'check', 0],
+    ['locator.uncheck', pwCoreDts, 'Locator', 'uncheck', 0],
+    ['locator.setChecked', pwCoreDts, 'Locator', 'setChecked', 0],
+    ['locator.waitFor', pwCoreDts, 'Locator', 'waitFor', 0],
+    ['locator.dragTo', pwCoreDts, 'Locator', 'dragTo', 4],
+    ['expect.toBeVisible', pwTestDts, 'LocatorAssertions', 'toBeVisible', 0],
+    ['expect.toContainText', pwTestDts, 'LocatorAssertions', 'toContainText', 0],
+    ['expect.toHaveAttribute', pwTestDts, 'LocatorAssertions', 'toHaveAttribute', 0],
+  ];
+
+  for (const [key, src, iface, method, maxMissing] of optionChecks) {
+    const pwKeys = extractPlaywrightMethodOptionKeys(src, iface, method);
+    assert.ok(pwKeys.size > 0, `Expected Playwright ${iface}.${method} to declare option keys`);
+    const prKeys = new Set(SUPPORTED_OPTIONS[key]);
+    const missing = [...pwKeys].filter((k) => !prKeys.has(k)).sort();
+    assert.ok(
+      missing.length <= maxMissing,
+      `${key} option parity regressed (${missing.length} > budget ${maxMissing}): missing [${missing.join(', ')}]`
+    );
+  }
+});
+
+test('Structured evaluate codec preserves key order and all special JS values', () => {
+  const serialize = new Function(`return ${BROWSER_SERIALIZE_RESULT_EXPR}`)();
+  const cyclic = { name: 'root' };
+  cyclic.self = cyclic;
+
+  const input = {
+    b: 1,
+    a: 2,
+    u: undefined,
+    n: Number.NaN,
+    z: -0,
+    i: Number.POSITIVE_INFINITY,
+    ni: Number.NEGATIVE_INFINITY,
+    d: new Date(0),
+    m: new Map([[1, 2]]),
+    s: new Set([1, 'two']),
+    bi: 10n,
+    r: /abc/gi,
+    e: new Error('boom'),
+    url: new URL('http://example.test/path'),
+    u8: new Uint8Array([7, 8, 9]),
+    cyclic,
+  };
+  const decoded = decodeEvaluateResult(serialize(input));
+  assert.deepEqual(Object.keys(decoded), Object.keys(input));
+  assert.equal('u' in decoded, true);
+  assert.equal(decoded.u, undefined);
+  assert.equal(Number.isNaN(decoded.n), true);
+  assert.equal(Object.is(decoded.z, -0), true);
+  assert.equal(decoded.i, Number.POSITIVE_INFINITY);
+  assert.equal(decoded.ni, Number.NEGATIVE_INFINITY);
+  assert.ok(decoded.d instanceof Date && decoded.d.getTime() === 0);
+  assert.ok(decoded.m instanceof Map && decoded.m.get(1) === 2);
+  assert.ok(decoded.s instanceof Set && decoded.s.has(1) && decoded.s.has('two'));
+  assert.equal(decoded.bi, 10n);
+  assert.ok(decoded.r instanceof RegExp && decoded.r.source === 'abc' && decoded.r.flags === 'gi');
+  assert.ok(decoded.e instanceof Error && decoded.e.message === 'boom');
+  assert.ok(decoded.url instanceof URL && decoded.url.href === 'http://example.test/path');
+  assert.ok(decoded.u8 instanceof Uint8Array && decoded.u8[1] === 8);
+  assert.equal(decoded.cyclic.self, decoded.cyclic);
 });

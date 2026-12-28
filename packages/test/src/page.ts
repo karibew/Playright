@@ -10,6 +10,8 @@ import {
   type RequestCookieStore,
 } from './apiRequest.ts';
 import { DownloadFeed } from './download.ts';
+import { BROWSER_SERIALIZE_RESULT_EXPR, decodeEvaluateResult } from './evaluateCodec.ts';
+import { assertSupportedOptions } from './optionGuard.ts';
 import type { HarRecorder } from './har.ts';
 import type { BrowserContextImpl } from './browserContext.ts';
 import {
@@ -1186,6 +1188,15 @@ export class PageImpl implements Page {
     return this.networkFeed.flush();
   }
 
+  private isIgnoredNetworkUrl(url: string): boolean {
+    if (url.startsWith('data:')) return true;
+    try {
+      return new URL(url).pathname === '/favicon.ico';
+    } catch {
+      return url.endsWith('/favicon.ico');
+    }
+  }
+
   private async deliverNetwork(feed: DaemonSocketClient): Promise<void> {
     const list = await this.readNetwork(feed, this.networkSeq);
     for (const ev of list) {
@@ -1193,7 +1204,7 @@ export class PageImpl implements Page {
       this.networkSeq = ev.seq;
       const k = ev.kind;
       const reqUrl = String(k.url ?? '');
-      if (!reqUrl) continue;
+      if (!reqUrl || this.isIgnoredNetworkUrl(reqUrl)) continue;
       if (k.type === 'request_started') {
         const reqObj = this.makeStartedRequest(reqUrl, ev.seq, k);
         this.emit('request', reqObj);
@@ -1417,8 +1428,10 @@ export class PageImpl implements Page {
     options?: {
       waitUntil?: 'smart' | 'load' | 'domcontentloaded' | 'commit' | 'networkidle';
       timeout?: number;
+      referer?: string;
     }
   ): Promise<Response | null> {
+    assertSupportedOptions('page.goto', options);
     await this.waitDialogReady();
     await this.syncTelemetryWatermark();
     const resolved = this.resolveUrl(url);
@@ -1443,6 +1456,7 @@ export class PageImpl implements Page {
     waitUntil?: 'smart' | 'load' | 'domcontentloaded' | 'commit' | 'networkidle';
     timeout?: number;
   }): Promise<Response | null> {
+    assertSupportedOptions('page.reload', options);
     const resp = await this.client.send(this.sessionId, 'navigate_history', {
       direction: 'reload',
       snap: false,
@@ -1457,6 +1471,7 @@ export class PageImpl implements Page {
   }
 
   async goBack(options?: TimeoutOption): Promise<Response | null> {
+    assertSupportedOptions('page.goBack', options);
     const resp = await this.client.send(this.sessionId, 'navigate_history', {
       direction: 'back',
       snap: false,
@@ -1471,6 +1486,7 @@ export class PageImpl implements Page {
   }
 
   async goForward(options?: TimeoutOption): Promise<Response | null> {
+    assertSupportedOptions('page.goForward', options);
     const resp = await this.client.send(this.sessionId, 'navigate_history', {
       direction: 'forward',
       snap: false,
@@ -1509,6 +1525,7 @@ export class PageImpl implements Page {
       waitUntil?: 'smart' | 'load' | 'domcontentloaded' | 'commit' | 'networkidle';
     }
   ): Promise<void> {
+    assertSupportedOptions('page.setContent', options);
     await this.waitDialogReady();
     await this.syncTelemetryWatermark();
     await this.client.send(this.sessionId, 'set_content', {
@@ -1540,27 +1557,35 @@ export class PageImpl implements Page {
       return await evalWithHandlesOnHost<R, Arg>(this.handleHost(), fn, arg);
     }
     await this.waitDialogReady();
-    const wrapBox = typeof fn === 'function' || arg !== undefined;
     const rawExpr =
       typeof fn === 'function'
         ? `(${normalizeFnSource(fn.toString())})(${arg !== undefined ? serializeEvaluateArg(arg) : ''})`
         : arg !== undefined
           ? `(${fn})(${serializeEvaluateArg(arg)})`
           : fn;
+    const wrapBox = typeof fn === 'function' || arg !== undefined || !/[;{}\n]/.test(rawExpr);
     const expression = wrapBox
-      ? `(async () => { const __v = await (${rawExpr}); const __u = typeof location === 'object' && location ? location.href : ''; return __v === undefined ? { __pr_undef: 1, __pr_url: __u } : { __pr_val: __v, __pr_url: __u }; })()`
+      ? `(async () => { const __v = await (${rawExpr}); const __u = typeof location === 'object' && location ? location.href : ''; return { __pr_wire: (${BROWSER_SERIALIZE_RESULT_EXPR})(__v), __pr_url: __u }; })()`
       : rawExpr;
     const urlBefore = this.currentUrl;
     const resp = await this.client.send(this.sessionId, 'eval', { expression });
     const rawPayload = resp.data?.payload;
     if (wrapBox && rawPayload && typeof rawPayload === 'object') {
-      const box = rawPayload as { __pr_undef?: number; __pr_val?: R; __pr_url?: string };
+      const box = rawPayload as {
+        __pr_wire?: unknown;
+        __pr_undef?: number;
+        __pr_val?: R;
+        __pr_url?: string;
+      };
       if (
         typeof box.__pr_url === 'string' &&
         box.__pr_url &&
         (box.__pr_url !== urlBefore || this.currentUrl === urlBefore)
       ) {
         this.currentUrl = box.__pr_url;
+      }
+      if (typeof box.__pr_wire === 'string') {
+        return decodeEvaluateResult(box.__pr_wire) as R;
       }
       if ('__pr_undef' in box) {
         return undefined as R;
@@ -2452,6 +2477,7 @@ ${rawExpr}
   }
 
   async emulateMedia(options: EmulateMediaOptions = {}): Promise<void> {
+    assertSupportedOptions('page.emulateMedia', options);
     // `null` resets a dimension, an absent key leaves it as it is (Playwright semantics).
     const wire = (v: string | null | undefined) => (v === null ? 'null' : v);
     await this.client.send(this.sessionId, 'emulate_media', {
@@ -2548,6 +2574,48 @@ ${rawExpr}
       postData: () => (typeof kind.post_data === 'string' ? kind.post_data : null),
       resourceType: () => resourceType,
       resolveFrame: () => this.resolveFrameForNetwork(frameId, frameUrl),
+      refreshHeaders: async () => {
+        if (this.closed) return null;
+        let merged: Record<string, string> = {};
+        try {
+          const resp = await this.client.send(
+            this.sessionId,
+            'get_network',
+            { errors_only: false, clear: false, limit: 200, include_started: false },
+            { privileged: true }
+          );
+          const list = (resp.data?.payload ?? []) as Array<{ kind?: Record<string, unknown> }>;
+          for (let i = list.length - 1; i >= 0; i--) {
+            const evKind = list[i]?.kind;
+            if (!evKind) continue;
+            const evRid = typeof evKind.request_id === 'string' ? evKind.request_id : undefined;
+            const matchId = requestId !== undefined && evRid !== undefined && evRid === requestId;
+            const matchUrl =
+              String(evKind.url ?? '') === reqUrl && String(evKind.method ?? 'GET') === method;
+            if (!matchId && !matchUrl) continue;
+            const latest = headerRecord(evKind.request_headers);
+            if (Object.keys(latest).length > 0) {
+              merged = { ...latest };
+              break;
+            }
+          }
+        } catch {
+          // Best-effort refresh from telemetry buffer
+        }
+        // If cookie header is still missing (e.g. WebKit loopback or request still in flight),
+        // synthesize from the browser context's matching cookies for this URL.
+        if (!('cookie' in merged) && /^https?:/i.test(reqUrl) && this.browserContext) {
+          try {
+            const matchedCookies = await this.browserContext.cookies(reqUrl);
+            if (matchedCookies.length > 0) {
+              merged.cookie = matchedCookies.map((c) => `${c.name}=${c.value}`).join('; ');
+            }
+          } catch {
+            // Ignore cookie lookup failures on closing context
+          }
+        }
+        return Object.keys(merged).length > 0 ? merged : null;
+      },
       redirectedFrom: prev,
       response:
         startedSeq !== undefined
@@ -2728,7 +2796,7 @@ ${rawExpr}
         const k = ev.kind;
         if (k.type !== 'request_started') continue;
         const reqUrl = String(k.url ?? '');
-        if (!reqUrl) continue;
+        if (!reqUrl || this.isIgnoredNetworkUrl(reqUrl)) continue;
         const reqObj: Request = this.makeStartedRequest(reqUrl, seq, k);
         const matched =
           typeof predicate === 'function'
@@ -2763,13 +2831,31 @@ ${rawExpr}
 
   async route(
     url: UrlMatcher,
-    handler: (route: Route, request: Request) => Promise<void> | void
+    handler: (route: Route, request: Request) => Promise<void> | void,
+    options?: { times?: number }
   ): Promise<void> {
-    this.routes.push({
+    assertSupportedOptions('page.route', options);
+    const times = options?.times;
+    if (times !== undefined && (!Number.isInteger(times) || times < 0)) {
+      throw new Error(`page.route: options.times must be a non-negative integer, got ${String(times)}`);
+    }
+    if (times === 0) return;
+    const entry: RouteEntry = {
       matcher: url,
       cdpPattern: toCdpFetchPattern(url),
       handler,
-    });
+      remainingTimes: times,
+      onExhausted: () => {
+        const idx = this.routes.indexOf(entry);
+        if (idx >= 0) {
+          this.routes.splice(idx, 1);
+        }
+      },
+      onExhaustedAfter: () => {
+        return this.syncFetchPatterns().catch(() => undefined);
+      },
+    };
+    this.routes.push(entry);
     await this.syncFetchPatterns();
   }
 
