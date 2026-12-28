@@ -183,6 +183,8 @@ export interface BrowserTracingOptions {
 export interface PlayRightUseOptions {
   baseURL?: string;
   engine?: EngineName;
+  /** Default browser type from Playwright `devices[...]` presets (`'chromium'`, `'webkit'`, or `'firefox'`). */
+  defaultBrowserType?: 'chromium' | 'webkit' | 'firefox';
   /** Browser distribution channel (e.g. `'chrome'`, `'chrome-beta'`, `'msedge'`). */
   channel?: BrowserChannel | (string & {});
   /** Whether to run browser in headless mode. */
@@ -519,12 +521,22 @@ export interface HttpCredentials {
 
 export interface PlayRightProject {
   name?: string;
+  /** Directory with test files for this project, resolved relative to the config directory (overrides `config.testDir`). */
+  testDir?: string;
+  /** Directory for failure artifacts and `testInfo.outputDir` for this project (overrides `config.outputDir`). */
+  outputDir?: string;
   /** Files this project runs (glob or RegExp against the absolute path). */
   testMatch?: string | RegExp | Array<string | RegExp>;
   /** Files this project skips; wins over `testMatch`. */
   testIgnore?: string | RegExp | Array<string | RegExp>;
   /** Projects that must run, and pass, before this one. */
   dependencies?: string[];
+  /** Teardown project that runs after this setup project and all of its dependents finish. */
+  teardown?: string;
+  /** Maximum retry attempts for failed tests in this project (overrides `config.retries`). */
+  retries?: number;
+  /** Timeout for each test in milliseconds for this project (overrides `config.timeout`). */
+  timeout?: number;
   /** Runs each test this many times (overrides the config's `repeatEach`). */
   repeatEach?: number;
   /** Filter tests to run by title (overrides the config's `grep`). */
@@ -600,10 +612,10 @@ export interface PlayRightConfig {
   grep?: RegExp | RegExp[];
   /** Filter out tests matching this pattern; `--grep-invert` overrides it. */
   grepInvert?: RegExp | RegExp[];
-  /** Module whose default export runs once before all tests (may return a teardown function). */
-  globalSetup?: string;
-  /** Module whose default export runs once after all tests. */
-  globalTeardown?: string;
+  /** Module(s) whose default export runs once before all tests (may return a teardown function). */
+  globalSetup?: string | string[];
+  /** Module(s) whose default export runs once after all tests. */
+  globalTeardown?: string | string[];
   /** Directory for failure artifacts (default: `test-results`). */
   outputDir?: string;
   /** Base directory for snapshot files (used by `{snapshotDir}` in `snapshotPathTemplate`). */
@@ -2216,6 +2228,9 @@ export interface TestInfo {
 
 /** Options of `browser.newContext()`; unset keys come from the test's `use`, as in Playwright. */
 export interface NewContextOptions {
+  engine?: EngineName;
+  /** Default browser type from Playwright `devices[...]` presets (`'chromium'`, `'webkit'`, or `'firefox'`). */
+  defaultBrowserType?: 'chromium' | 'webkit' | 'firefox';
   baseURL?: string;
   storageState?: string | StorageState;
   extraHTTPHeaders?: Record<string, string>;

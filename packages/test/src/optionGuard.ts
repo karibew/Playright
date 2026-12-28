@@ -9,6 +9,7 @@
 export const SUPPORTED_OPTIONS = {
   'browser.newContext': [
     'engine',
+    'defaultBrowserType',
     'viewport',
     'deviceScaleFactor',
     'colorScheme',

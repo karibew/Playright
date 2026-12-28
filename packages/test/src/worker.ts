@@ -81,12 +81,14 @@ interface WorkerJob {
   /** Active `--matrix` cell metadata propagated from the Rust test runner. */
   matrixCell?: MatrixCellInfo | null;
   updateSnapshots: boolean;
-  retries: number;
+  retries?: number | null;
+  /** Optional per-project retries override when CLI `--retries` is not explicitly set. */
+  projectRetries?: number | null;
   forbidOnly?: boolean;
   resultsDir: string;
   retentionDir?: string;
   /** When set, this process only runs the config's global setup / teardown modules. */
-  globalHooks?: { setup?: string | null; teardown?: string | null } | null;
+  globalHooks?: { setup?: string | string[] | null; teardown?: string | string[] | null } | null;
   workerIndex?: number;
   workerIndexStride?: number;
   maxFailures?: number;
@@ -120,8 +122,10 @@ interface WorkerJob {
   onlyTestIds?: number[];
   /** Which repetition of its tests this worker runs (`--repeat-each`). */
   repeatEachIndex?: number;
-  /** CLI `--timeout` override (ms), superseding `config.timeout`. */
+  /** CLI `--timeout` override (ms), superseding `project.timeout` and `config.timeout`. */
   timeoutMs?: number | null;
+  /** Optional per-project timeout override (ms) when CLI `--timeout` is not explicitly set. */
+  projectTimeoutMs?: number | null;
   /** Resolved config metadata (user `config.metadata` merged with `captureGitInfo`). */
   metadata?: Record<string, unknown> | null;
 }
@@ -408,6 +412,39 @@ function shouldRetainTrace(mode: TraceMode, retry: number, attemptFailed: boolea
   }
 }
 
+/**
+ * Resolves the target PlayRight engine from explicit `engine` or Playwright's
+ * `defaultBrowserType` (from `devices[...]` presets), rejecting `'firefox'` (and any
+ * other unsupported engine) with a clear `UnsupportedByEngine` error.
+ */
+function resolveContextEngine(
+  fallbackEngine: EngineName,
+  opts?: { engine?: EngineName; defaultBrowserType?: string } | null
+): EngineName {
+  if (opts?.engine) return opts.engine;
+  if (opts?.defaultBrowserType !== undefined) {
+    if (opts.defaultBrowserType === 'chromium') return 'chromium';
+    if (opts.defaultBrowserType === 'webkit') return 'webkit';
+    const raw = String(opts.defaultBrowserType).replace(/[\x00-\x1f\x7f]/g, '').slice(0, 64);
+    throw new PlayRightRpcError({
+      code: 'UnsupportedByEngine',
+      message:
+        `UnsupportedByEngine: PlayRight does not support browser engine "${raw}" ` +
+        `(requested via defaultBrowserType). Use "chromium" or "webkit", or pass an explicit \`engine\` option.`,
+      retryable: false,
+    });
+  }
+  return fallbackEngine;
+}
+
+function resolveEngine(
+  explicitOverride: EngineName | null | undefined,
+  useOpts?: { engine?: EngineName; defaultBrowserType?: string } | null
+): EngineName {
+  if (explicitOverride) return explicitOverride;
+  return resolveContextEngine('chromium', useOpts);
+}
+
 /** Leases a browser context from the daemon with the test's options and seeds its storage. */
 async function leaseBrowserContext(
   client: DaemonSocketClient,
@@ -561,7 +598,7 @@ function makeBrowser(args: {
   };
   browserCdpSessions?: BrowserCDPSessionImpl[];
   browserTracingState?: { active: boolean };
-  ensureWarmed?: () => Promise<void>;
+  ensureWarmed?: (targetEngine?: EngineName) => Promise<void>;
   onVisitedRoutes?: (routes: string[]) => void;
 }): Browser {
   let tracingPath: string | null = null;
@@ -570,7 +607,8 @@ function makeBrowser(args: {
   const browser: Browser = {
     newContext: async (o: NewContextOptions = {}) => {
       assertSupportedOptions('browser.newContext', o);
-      if (args.ensureWarmed) await args.ensureWarmed();
+      const contextEngine = resolveContextEngine(args.engine, o);
+      if (args.ensureWarmed) await args.ensureWarmed(contextEngine);
       const ctxOpts: PlayRightUseOptions = { ...args.baseUse() };
       if (!('recordHar' in o)) {
         delete ctxOpts.recordHar;
@@ -583,7 +621,7 @@ function makeBrowser(args: {
       const extra = await leaseBrowserContext(
         args.client,
         args.socketPath,
-        args.engine,
+        contextEngine,
         ctxOpts,
         args.configDir,
         o.recordVideo
@@ -1313,7 +1351,7 @@ async function runWithFixtures(
  * set (so test workers inherit them), then waits for a line on stdin before running teardown.
  */
 async function runGlobalHooks(
-  hooks: { setup?: string | null; teardown?: string | null },
+  hooks: { setup?: string | string[] | null; teardown?: string | string[] | null },
   config: PlayRightConfig
 ): Promise<void> {
   const loadDefault = async (file: string) => {
@@ -1324,12 +1362,36 @@ async function runGlobalHooks(
     }
     return fn as (config: PlayRightConfig) => unknown;
   };
+  const toList = (val: string | string[] | null | undefined): string[] =>
+    !val ? [] : Array.isArray(val) ? val : [val];
 
   const envBefore = { ...process.env };
-  let returnedTeardown: unknown;
-  if (hooks.setup) {
-    returnedTeardown = await (await loadDefault(hooks.setup))(config);
+  const returnedTeardowns: Array<() => unknown> = [];
+  const runReturnedTeardowns = async () => {
+    let firstErr: unknown = null;
+    for (let i = returnedTeardowns.length - 1; i >= 0; i--) {
+      try {
+        await returnedTeardowns[i]();
+      } catch (err) {
+        if (firstErr === null) firstErr = err;
+      }
+    }
+    returnedTeardowns.length = 0;
+    return firstErr;
+  };
+
+  try {
+    for (const file of toList(hooks.setup)) {
+      const res = await (await loadDefault(file))(config);
+      if (typeof res === 'function') {
+        returnedTeardowns.push(res as () => unknown);
+      }
+    }
+  } catch (setupErr) {
+    await runReturnedTeardowns();
+    throw setupErr;
   }
+
   const envDelta: Record<string, string> = {};
   for (const [key, value] of Object.entries(process.env)) {
     if (value !== undefined && envBefore[key] !== value) envDelta[key] = value;
@@ -1343,12 +1405,15 @@ async function runGlobalHooks(
     process.stdin.resume();
   });
 
-  if (typeof returnedTeardown === 'function') {
-    await (returnedTeardown as () => unknown)();
+  let firstErr = await runReturnedTeardowns();
+  for (const file of toList(hooks.teardown)) {
+    try {
+      await (await loadDefault(file))(config);
+    } catch (err) {
+      if (firstErr === null) firstErr = err;
+    }
   }
-  if (hooks.teardown) {
-    await (await loadDefault(hooks.teardown))(config);
-  }
+  if (firstErr !== null) throw firstErr;
 }
 
 function toRegexList(val: RegExp | RegExp[] | string | null | undefined): RegExp[] {
@@ -1414,8 +1479,11 @@ function selectTests(
       return false;
     }
     const fullTitle = t.titlePath.join(' ');
-    if (grepList.length > 0 && !grepList.some((re) => re.test(fullTitle))) return false;
-    if (grepInvertList.length > 0 && grepInvertList.some((re) => re.test(fullTitle))) return false;
+    const haystack = t.tags.length > 0 ? `${fullTitle} ${t.tags.join(' ')}` : fullTitle;
+    const matchesPattern = (re: RegExp) =>
+      re.test(fullTitle) || (t.tags.length > 0 && re.test(haystack));
+    if (grepList.length > 0 && !grepList.some(matchesPattern)) return false;
+    if (grepInvertList.length > 0 && grepInvertList.some(matchesPattern)) return false;
     if (lineFiltersList !== null) {
       const exactHit = lineFiltersList.includes(t.line);
       const describeHit = t.describeLines?.some((dl) => lineFiltersList.includes(dl)) ?? false;
@@ -1606,7 +1674,8 @@ function createScopedResources(args: {
     extraContexts: contexts,
     browserCdpSessions: sessions,
     browserTracingState: tracing,
-    ensureWarmed: () => ensureEngineWarmed(runtime, socketPath, engine, warmupTimeoutMs),
+    ensureWarmed: (targetEngine = engine) =>
+      ensureEngineWarmed(runtime, socketPath, targetEngine, warmupTimeoutMs),
   });
   return {
     builtins: { browser, playwright: { request: { newContext }, selectors } },
@@ -1825,7 +1894,9 @@ async function executeJob(
 
   const client = await ensureRuntimeClient(runtime, job.socketPath);
   const fileConfigDir = job.configPath ? path.dirname(job.configPath) : process.cwd();
-  const teardownTimeoutMs = job.timeoutMs || config.timeout || 30_000;
+  const activeProjectCfg = projectConfig(job, config);
+  const teardownTimeoutMs =
+    job.timeoutMs ?? job.projectTimeoutMs ?? activeProjectCfg?.timeout ?? config.timeout ?? 30_000;
   runtime.lastTeardownTimeoutMs = teardownTimeoutMs;
 
   const scopeKey = `${job.socketPath}::${job.configPath ?? ''}::${job.projectIndex ?? ''}::${job.projectName ?? ''}::${job.engineOverride ?? ''}::${job.matrixCell?.id ?? ''}`;
@@ -1851,7 +1922,7 @@ async function executeJob(
           resources = createScopedResources({
             client,
             socketPath: job.socketPath,
-            engine: job.engineOverride ?? info.project.use.engine ?? 'chromium',
+            engine: resolveEngine(job.engineOverride ?? job.matrixCell?.engine, info.project.use),
             configDir: fileConfigDir,
             use: info.project.use,
             runtime,
@@ -1878,12 +1949,15 @@ async function executeJob(
     } catch (loadErr) {
       hadFailure = true;
       // A file that cannot load fails on its own; the other files still run.
-      const engine =
-        job.engineOverride ??
-        job.matrixCell?.engine ??
-        job.projectUse?.engine ??
-        config.use?.engine ??
-        'chromium';
+      let engine: EngineName = 'chromium';
+      try {
+        engine = resolveEngine(
+          job.engineOverride ?? job.matrixCell?.engine,
+          job.projectUse ?? config.use
+        );
+      } catch {
+        engine = 'chromium';
+      }
       emitEvent({
         type: 'test_result',
         file: absFile,
@@ -1934,7 +2008,12 @@ async function executeJob(
       ...(job.projectUse ?? {}),
       ...matrixUse,
     };
-    const fileEngine: EngineName = job.engineOverride ?? fileUse.engine ?? 'chromium';
+    let fileEngine: EngineName = 'chromium';
+    try {
+      fileEngine = resolveEngine(job.engineOverride ?? job.matrixCell?.engine, fileUse);
+    } catch {
+      fileEngine = 'chromium';
+    }
     const hookResources = createScopedResources({
       client,
       socketPath: job.socketPath,
@@ -2225,7 +2304,13 @@ async function executeJob(
           if (serverOrigin && useOpts.baseURL) {
             useOpts.baseURL = resolveBaseURL(useOpts.baseURL, serverOrigin);
           }
-          const engine = job.engineOverride ?? job.matrixCell?.engine ?? useOpts.engine ?? 'chromium';
+          let engine: EngineName = 'chromium';
+          let engineResolveErr: Error | null = null;
+          try {
+            engine = resolveEngine(job.engineOverride ?? job.matrixCell?.engine, useOpts);
+          } catch (err) {
+            engineResolveErr = err instanceof Error ? err : new Error(String(err));
+          }
           const projectName = job.projectName ?? '';
 
           if (t.skip || t.scopes.some(scope => failedScopeErrors.has(scope.id)) || (t.serialScopeId !== undefined && failedSerial.has(t.serialScopeId))) {
@@ -2244,8 +2329,22 @@ async function executeJob(
             continue;
           }
 
-          const testTimeoutMs = (t.timeoutMs ?? job.timeoutMs ?? config.timeout ?? 30_000) * (t.slow ? 3 : 1);
-          const maxAttempts = 1 + (t.retries ?? job.retries ?? config.retries ?? 0);
+          const baseTimeoutMs =
+            t.timeoutMs ??
+            job.timeoutMs ??
+            job.projectTimeoutMs ??
+            activeProjectCfg?.timeout ??
+            config.timeout ??
+            30_000;
+          const testTimeoutMs = baseTimeoutMs * (t.slow ? 3 : 1);
+          const maxAttempts =
+            1 +
+            (t.retries ??
+              job.projectRetries ??
+              job.retries ??
+              activeProjectCfg?.retries ??
+              config.retries ??
+              0);
           // The coordinator killed the worker that was running this test (blocked event loop): go
           // on with the next attempt, or report the failure when no retry is left.
           const resumed = (job.resumeAttempts ?? []).find(
@@ -2331,7 +2430,7 @@ async function executeJob(
             }
             // Strictly lazy engine warm-up: only warm when the test (or its fixtures/hooks)
             // actually requests `page`, `context`, or `browser`, and only after `beforeAll` passes.
-            if (selectedFixtures.needsBrowserContext || selectedFixtures.needsBrowser) {
+            if (!engineResolveErr && (selectedFixtures.needsBrowserContext || selectedFixtures.needsBrowser)) {
               await ensureEngineWarmed(runtime, job.socketPath, engine, testTimeoutMs);
             }
             const started = Date.now();
@@ -2343,11 +2442,15 @@ async function executeJob(
             // As in Playwright, each repetition has its own directory (the suffix is never cut).
             const repeatSuffix = job.repeatEachIndex ? `-repeat${job.repeatEachIndex}` : '';
             const outputDir = path.join(job.resultsDir, slugify(slugParts) + repeatSuffix);
-            const projectCfg = projectConfig(job, config);
+            const projectCfg = activeProjectCfg;
             const snapshotPathTemplate =
               projectCfg?.snapshotPathTemplate ?? config.snapshotPathTemplate;
-            const resolvedTestDir = config.testDir
-              ? path.resolve(fileConfigDir, config.testDir)
+            const rawTestDir = projectCfg?.testDir ?? config.testDir;
+            if (rawTestDir?.includes('\0')) {
+              throw new Error('Invalid testDir: NUL byte is not allowed');
+            }
+            const resolvedTestDir = rawTestDir
+              ? path.resolve(fileConfigDir, rawTestDir)
               : fileConfigDir;
             const rawSnapshotDir =
               projectCfg?.snapshotDir ?? config.snapshotDir ?? useOpts.snapshotDir;
@@ -2478,7 +2581,7 @@ async function executeJob(
                 }
                 return defaultPath;
               },
-              timeout: t.timeoutMs ?? job.timeoutMs ?? config.timeout ?? 30_000,
+              timeout: baseTimeoutMs,
               status: 'passed',
               expectedStatus: 'passed',
               get error() {
@@ -2638,7 +2741,8 @@ async function executeJob(
                 }),
                 browserCdpSessions,
                 browserTracingState,
-                ensureWarmed: () => ensureEngineWarmed(runtime, job.socketPath, engine, testTimeoutMs),
+                ensureWarmed: (targetEngine = engine) =>
+                  ensureEngineWarmed(runtime, job.socketPath, targetEngine, testTimeoutMs),
                 onVisitedRoutes: (routes) => {
                   for (const r of routes) recordVisitedRoute(r, true);
                 },
@@ -2683,9 +2787,12 @@ async function executeJob(
                 for (const rc of requestContexts) await rc.dispose();
               };
 
-              const effectiveTimeout = (t.timeoutMs ?? job.timeoutMs ?? config.timeout ?? 30_000) * (t.slow ? 3 : 1);
+              const effectiveTimeout = testTimeoutMs;
               // A `test.slow()` inside the body must not triple it a second time.
               if (t.slow) (testInfo as TestInfo & { __slowApplied?: boolean }).__slowApplied = true;
+              if (engineResolveErr) {
+                throw engineResolveErr;
+              }
               const createBrowserFixtures = async (resolvedOpts: Record<string, unknown>) => {
                 const ctxUse: PlayRightUseOptions = { ...useOpts };
                 for (const k of CONTEXT_OPTION_KEYS) {
@@ -3153,7 +3260,10 @@ async function executeJob(
           }
         }
       } finally {
-        await closeScopesDownTo(0, job.timeoutMs ?? config.timeout ?? 30_000);
+        await closeScopesDownTo(
+          0,
+          job.timeoutMs ?? job.projectTimeoutMs ?? activeProjectCfg?.timeout ?? config.timeout ?? 30_000
+        );
         selectors.setTestIdAttribute(filePrevTestIdAttr);
         await hookResources.dispose();
       }
