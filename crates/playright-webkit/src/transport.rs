@@ -78,11 +78,21 @@ fn spawn_io_tasks(
     let write_alive = Arc::clone(&alive);
     let write_pending = Arc::clone(&pending);
     tokio::spawn(async move {
-        while let Some(frame) = writer_rx.recv().await {
-            let len = (frame.len() as u32).to_be_bytes();
-            if wr.write_all(&len).await.is_err() || wr.write_all(&frame).await.is_err() {
+        const MAX_COALESCE_BYTES: usize = 256 * 1024;
+        let mut batch = Vec::with_capacity(4096);
+        while let Some(first) = writer_rx.recv().await {
+            batch.clear();
+            batch.extend_from_slice(&first);
+            while batch.len() < MAX_COALESCE_BYTES {
+                match writer_rx.try_recv() {
+                    Ok(next) => batch.extend_from_slice(&next),
+                    Err(_) => break,
+                }
+            }
+            if wr.write_all(&batch).await.is_err() {
                 break;
             }
+            shrink_read_buf_if_oversized(&mut batch);
         }
         fail_all_pending(&write_alive, &write_pending).await;
     });
@@ -107,26 +117,31 @@ fn spawn_io_tasks(
             }
             let parsed = serde_json::from_slice::<Value>(&buf[..len]);
             shrink_read_buf_if_oversized(&mut buf);
-            let Ok(val) = parsed else {
+            let Ok(mut val) = parsed else {
                 continue;
             };
-            let id = val["id"].as_u64().unwrap_or(0);
+            let id = val.get("id").and_then(Value::as_u64).unwrap_or(0);
             if id > 0 {
                 let tx_opt = { read_pending.lock().await.remove(&id) };
                 if let Some(tx) = tx_opt {
-                    if val["ok"].as_bool().unwrap_or(false) {
-                        let _ = tx.send(Ok(val["result"].clone()));
+                    if val.get("ok").and_then(Value::as_bool).unwrap_or(false) {
+                        let result = val
+                            .as_object_mut()
+                            .and_then(|o| o.remove("result"))
+                            .unwrap_or(Value::Null);
+                        let _ = tx.send(Ok(result));
                     } else {
-                        let msg = val["error"]
-                            .as_str()
+                        let msg = val
+                            .get("error")
+                            .and_then(Value::as_str)
                             .unwrap_or("unknown WebKit helper error")
                             .to_string();
                         let _ = tx.send(Err(msg));
                     }
                 }
-            } else if let Some(ev_name) = val["event"].as_str() {
-                let page_id = val["page_id"].as_str().unwrap_or("");
-                let payload = &val["payload"];
+            } else if let Some(ev_name) = val.get("event").and_then(Value::as_str) {
+                let page_id = val.get("page_id").and_then(Value::as_str).unwrap_or("");
+                let payload = val.get("payload").unwrap_or(&Value::Null);
                 let sink_opt = { read_sinks.lock().await.get(page_id).cloned() };
                 if let Some(sink) = sink_opt {
                     dispatch_push_event(&sink, ev_name, payload).await;
@@ -261,7 +276,22 @@ impl WebKitTransport {
             page_sinks,
         });
 
-        let _ = transport.call("ping", json!({})).await?;
+        let playright_bootstrap_js = format!(
+            "{}\n;\n{}\n;\n{}",
+            playright_engine::dom_js::PLAYRIGHT_WORLD_BOOTSTRAP_JS,
+            playright_engine::dom_js::dom_helpers_install_js(),
+            playright_engine::locator_js::LOCATOR_RUNTIME_INSTALL_JS
+        );
+        let _ = transport
+            .call(
+                "ping",
+                json!({
+                    "playright_bootstrap_js": playright_bootstrap_js,
+                    "main_world_secret_track_js": playright_engine::dom_js::MAIN_WORLD_SECRET_TRACK_JS,
+                    "settle_probe_js": playright_engine::dom_js::SETTLE_PROBE_JS,
+                }),
+            )
+            .await?;
         Ok(transport)
     }
 
@@ -269,15 +299,24 @@ impl WebKitTransport {
         self.pid
     }
 
+    /// Fast atomic liveness check for per-RPC hot paths (zero syscalls).
+    /// Reader/writer EOF or error clears `alive` immediately; call [`Self::health_check`]
+    /// for an explicit OS process liveness probe (`try_wait` + `kill(0)`).
     pub fn is_alive(&self) -> bool {
-        if !self.alive.load(Ordering::SeqCst) {
+        self.alive.load(Ordering::Acquire)
+    }
+
+    /// Performs an explicit OS-level process liveness check (`try_wait` + `kill(pid, 0)`),
+    /// updating the atomic `alive` flag if the helper process has exited.
+    pub fn health_check(&self) -> bool {
+        if !self.alive.load(Ordering::Acquire) {
             return false;
         }
         if let Ok(mut guard) = self.child.try_lock() {
             if let Some(child) = guard.as_mut() {
                 if let Ok(Some(_)) = child.try_wait() {
                     let _ = guard.take();
-                    self.alive.store(false, Ordering::SeqCst);
+                    self.alive.store(false, Ordering::Release);
                     return false;
                 }
             }
@@ -288,7 +327,7 @@ impl WebKitTransport {
             if pid > 1 {
                 let rc = unsafe { libc::kill(pid, 0) };
                 if rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
-                    self.alive.store(false, Ordering::SeqCst);
+                    self.alive.store(false, Ordering::Release);
                     return false;
                 }
             }
@@ -329,20 +368,26 @@ impl WebKitTransport {
             "op": op,
             "params": params,
         });
-        let bytes = serde_json::to_vec(&msg)
+        // Coalesce 4-byte BE length prefix + JSON payload into one contiguous buffer so
+        // `writer_loop` emits them in a single `write_all` syscall.
+        let mut frame = Vec::with_capacity(128);
+        frame.extend_from_slice(&[0u8; 4]);
+        serde_json::to_writer(&mut frame, &msg)
             .map_err(|e| EngineError::Internal(format!("serialize webkit rpc error: {e}")))?;
+        let payload_len = (frame.len() - 4) as u32;
+        frame[..4].copy_from_slice(&payload_len.to_be_bytes());
 
         let (tx, rx) = oneshot::channel();
         {
             let mut pend = self.pending.lock().await;
-            if !self.alive.load(Ordering::SeqCst) {
+            if !self.alive.load(Ordering::Acquire) {
                 return Err(EngineError::Disconnected(
                     "playright-webkit helper disconnected".into(),
                 ));
             }
             pend.insert(id, tx);
         }
-        if self.writer_tx.send(bytes).is_err() {
+        if self.writer_tx.send(frame).is_err() {
             self.pending.lock().await.remove(&id);
             return Err(EngineError::Disconnected(
                 "playright-webkit write channel closed".into(),

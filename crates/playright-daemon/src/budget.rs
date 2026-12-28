@@ -68,10 +68,10 @@ pub async fn serve(mut stream: UnixStream, state: Arc<DaemonState>) {
     if requested == 0 {
         return;
     }
-    state.touch_activity().await;
+    state.touch_activity();
     let count = (requested as usize).min(state.config.daemon.max_workers) as u32;
     hold(stream, &state.worker_budget, count).await;
-    state.touch_activity().await;
+    state.touch_activity();
 }
 
 async fn hold(mut stream: UnixStream, budget: &Semaphore, count: u32) {

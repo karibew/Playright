@@ -5,7 +5,7 @@ use playright_engine::{CapturedFrame, InteractiveElementRaw};
 use thiserror::Error;
 
 mod diff;
-pub use diff::{diff_rgba_slices, encode_rgba_slice_lossless_webp};
+pub use diff::{diff_rgba_slices, diff_rgba_slices_ex, encode_rgba_slice_lossless_webp};
 
 #[derive(Debug, Error)]
 pub enum VisionError {
@@ -118,6 +118,42 @@ pub fn annotate_and_encode_webp(
     annotate_rgba_and_encode_webp(img, width, height, elements, draw_som)
 }
 
+/// Decodes any supported encoded image (PNG, WebP, JPEG, ...) into `(width, height, rgba_bytes)`.
+pub fn decode_image_to_rgba(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), VisionError> {
+    let img = image::load_from_memory(bytes)?.into_rgba8();
+    let (width, height) = img.dimensions();
+    Ok((width, height, img.into_raw()))
+}
+
+/// Encodes a tightly-packed `RGBA8` byte slice (`width * height * 4` bytes) as PNG.
+pub fn encode_rgba_to_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, VisionError> {
+    if width == 0 || height == 0 {
+        return Err(VisionError::InvalidRawBuffer {
+            width,
+            height,
+            len: rgba.len(),
+        });
+    }
+    let expected_len = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4));
+    if expected_len != Some(rgba.len()) {
+        return Err(VisionError::InvalidRawBuffer {
+            width,
+            height,
+            len: rgba.len(),
+        });
+    }
+    let mut buf = Cursor::new(Vec::new());
+    image::codecs::png::PngEncoder::new(&mut buf).write_image(
+        rgba,
+        width,
+        height,
+        image::ExtendedColorType::Rgba8,
+    )?;
+    Ok(buf.into_inner())
+}
+
 /// Zero-decode entrypoint for raw `RGBA8` shared-memory frames and PNG captures alike,
 /// scaling CSS element boxes automatically onto Retina pixel dimensions.
 pub fn annotate_and_encode_webp_frame(
@@ -125,8 +161,194 @@ pub fn annotate_and_encode_webp_frame(
     elements: &[InteractiveElementRaw],
     draw_som: bool,
 ) -> Result<AnnotatedFrame, VisionError> {
+    // Fast-path: raw RGBA8 with no SoM overlays encodes directly from the borrowed slice
+    // without cloning the 4–8 MB pixel buffer.
+    if !draw_som {
+        if let CapturedFrame::Rgba8 {
+            pixels,
+            width,
+            height,
+            ..
+        } = frame
+        {
+            let webp_bytes = encode_rgba_slice_lossless_webp(pixels, *width, *height)?;
+            return Ok(AnnotatedFrame {
+                webp_bytes,
+                width: *width,
+                height: *height,
+            });
+        }
+    }
     let (img, css_w, css_h) = decode_captured_frame(frame)?;
     annotate_rgba_and_encode_webp(img, css_w, css_h, elements, draw_som)
+}
+
+/// Owned variant of [`annotate_and_encode_webp_frame`] that moves `CapturedFrame::Rgba8`
+/// pixels directly without cloning even when `draw_som == true`.
+pub fn annotate_and_encode_webp_frame_owned(
+    frame: CapturedFrame,
+    elements: &[InteractiveElementRaw],
+    draw_som: bool,
+) -> Result<AnnotatedFrame, VisionError> {
+    let (img, css_w, css_h) = decode_captured_frame_owned(frame)?;
+    annotate_rgba_and_encode_webp(img, css_w, css_h, elements, draw_som)
+}
+
+/// Annotates (when `draw_som` is true) and encodes a `CapturedFrame` as PNG.
+/// Uses a zero-decode pass-through when `draw_som == false` and `frame` is already a valid PNG,
+/// and encodes directly from borrowed `Rgba8` bytes without cloning when `draw_som == false`.
+pub fn annotate_and_encode_png_frame(
+    frame: &CapturedFrame,
+    elements: &[InteractiveElementRaw],
+    draw_som: bool,
+) -> Result<EncodedScreenshot, VisionError> {
+    if !draw_som {
+        match frame {
+            CapturedFrame::Png {
+                bytes,
+                width,
+                height,
+                ..
+            } if *width > 0 && *height > 0 && bytes.starts_with(b"\x89PNG\r\n\x1a\n") => {
+                return Ok(EncodedScreenshot {
+                    bytes: bytes.clone(),
+                    width: *width,
+                    height: *height,
+                });
+            }
+            CapturedFrame::Rgba8 {
+                pixels,
+                width,
+                height,
+                ..
+            } => {
+                let bytes = encode_rgba_to_png(*width, *height, pixels)?;
+                return Ok(EncodedScreenshot {
+                    bytes,
+                    width: *width,
+                    height: *height,
+                });
+            }
+            _ => {}
+        }
+    }
+    let (mut img, css_w, css_h) = decode_captured_frame(frame)?;
+    if draw_som {
+        draw_som_overlays(&mut img, css_w, css_h, elements);
+    }
+    let (width, height) = img.dimensions();
+    let bytes = encode_rgba_to_png(width, height, img.as_raw())?;
+    Ok(EncodedScreenshot {
+        bytes,
+        width,
+        height,
+    })
+}
+
+fn validate_rgba_slice(pixels: &[u8], width: u32, height: u32) -> Result<(), VisionError> {
+    if width == 0 || height == 0 {
+        return Err(VisionError::InvalidRawBuffer {
+            width,
+            height,
+            len: pixels.len(),
+        });
+    }
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4));
+    if expected != Some(pixels.len()) {
+        return Err(VisionError::InvalidRawBuffer {
+            width,
+            height,
+            len: pixels.len(),
+        });
+    }
+    Ok(())
+}
+
+/// Zero-copy entrypoint for borrowed `RGBA8` slices (e.g. locked POSIX SHM slots).
+/// Encodes directly from `pixels` with zero copies when `draw_som == false`, and performs a
+/// single copy into a mutable `RgbaImage` when `draw_som == true`.
+pub fn annotate_and_encode_webp_rgba_slice(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    css_w: u32,
+    css_h: u32,
+    elements: &[InteractiveElementRaw],
+    draw_som: bool,
+) -> Result<AnnotatedFrame, VisionError> {
+    validate_rgba_slice(pixels, width, height)?;
+    if !draw_som {
+        let webp_bytes = encode_rgba_slice_lossless_webp(pixels, width, height)?;
+        return Ok(AnnotatedFrame {
+            webp_bytes,
+            width,
+            height,
+        });
+    }
+    let img = rgba_image(pixels.to_vec(), width, height)?;
+    annotate_rgba_and_encode_webp(img, css_w, css_h, elements, true)
+}
+
+/// Zero-copy dual WebP entrypoint for borrowed `RGBA8` slices (e.g. locked POSIX SHM slots).
+/// Encodes the raw WebP directly from `pixels` in parallel with a single-copy SoM-annotated
+/// encode, saving a full 8-16 MB Retina pixel buffer allocation and copy.
+pub fn annotate_and_encode_dual_webp_rgba_slice(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    css_w: u32,
+    css_h: u32,
+    elements: &[InteractiveElementRaw],
+) -> Result<(AnnotatedFrame, AnnotatedFrame), VisionError> {
+    validate_rgba_slice(pixels, width, height)?;
+    let (raw, annotated) = std::thread::scope(|scope| {
+        let raw = scope.spawn(|| encode_rgba_slice_lossless_webp(pixels, width, height));
+        let annotated = rgba_image(pixels.to_vec(), width, height)
+            .and_then(|marked| annotate_rgba_and_encode_webp(marked, css_w, css_h, elements, true));
+        (
+            raw.join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic)),
+            annotated,
+        )
+    });
+    let raw = AnnotatedFrame {
+        webp_bytes: raw?,
+        width,
+        height,
+    };
+    Ok((raw, annotated?))
+}
+
+/// Zero-copy PNG entrypoint for borrowed `RGBA8` slices (e.g. locked POSIX SHM slots).
+/// Encodes directly from `pixels` with zero copies when `draw_som == false`.
+pub fn annotate_and_encode_png_rgba_slice(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    css_w: u32,
+    css_h: u32,
+    elements: &[InteractiveElementRaw],
+    draw_som: bool,
+) -> Result<EncodedScreenshot, VisionError> {
+    validate_rgba_slice(pixels, width, height)?;
+    if !draw_som {
+        let bytes = encode_rgba_to_png(width, height, pixels)?;
+        return Ok(EncodedScreenshot {
+            bytes,
+            width,
+            height,
+        });
+    }
+    let mut img = rgba_image(pixels.to_vec(), width, height)?;
+    draw_som_overlays(&mut img, css_w, css_h, elements);
+    let bytes = encode_rgba_to_png(width, height, img.as_raw())?;
+    Ok(EncodedScreenshot {
+        bytes,
+        width,
+        height,
+    })
 }
 
 /// Decodes the capture once and encodes it twice: untouched pixels, and with Set-of-Mark
@@ -136,17 +358,7 @@ pub fn annotate_and_encode_dual_webp_frame(
     frame: CapturedFrame,
     elements: &[InteractiveElementRaw],
 ) -> Result<(AnnotatedFrame, AnnotatedFrame), VisionError> {
-    let (img, css_w, css_h) = match frame {
-        // The shared-memory pixels become the image as they are, without a copy.
-        CapturedFrame::Rgba8 {
-            pixels,
-            width,
-            height,
-            css_width,
-            css_height,
-        } => (rgba_image(pixels, width, height)?, css_width, css_height),
-        png @ CapturedFrame::Png { .. } => decode_captured_frame(&png)?,
-    };
+    let (img, css_w, css_h) = decode_captured_frame_owned(frame)?;
     let (width, height) = img.dimensions();
     let marked = img.clone();
     let (raw, annotated) = std::thread::scope(|scope| {
@@ -168,6 +380,19 @@ fn rgba_image(pixels: Vec<u8>, width: u32, height: u32) -> Result<RgbaImage, Vis
         return Err(VisionError::InvalidRawBuffer { width, height, len });
     }
     RgbaImage::from_raw(width, height, pixels).ok_or(VisionError::InvalidRawBuffer { width, height, len })
+}
+
+fn decode_captured_frame_owned(frame: CapturedFrame) -> Result<(RgbaImage, u32, u32), VisionError> {
+    match frame {
+        CapturedFrame::Rgba8 {
+            pixels,
+            width,
+            height,
+            css_width,
+            css_height,
+        } => Ok((rgba_image(pixels, width, height)?, css_width, css_height)),
+        png @ CapturedFrame::Png { .. } => decode_captured_frame(&png),
+    }
 }
 
 fn decode_captured_frame(frame: &CapturedFrame) -> Result<(RgbaImage, u32, u32), VisionError> {
@@ -215,6 +440,90 @@ fn decode_captured_frame(frame: &CapturedFrame) -> Result<(RgbaImage, u32, u32),
     }
 }
 
+fn draw_som_overlays(
+    img: &mut RgbaImage,
+    css_width: u32,
+    css_height: u32,
+    elements: &[InteractiveElementRaw],
+) {
+    let (width, height) = img.dimensions();
+    let scale_x = width as f64 / css_width.max(1) as f64;
+    let scale_y = height as f64 / css_height.max(1) as f64;
+
+    let mut placed_badges: Vec<Rect> = Vec::with_capacity(elements.len());
+    let badge_scale = ((2.0 * scale_x).round() as i32).max(2);
+    let digit_w = 5 * badge_scale;
+    let digit_h = 7 * badge_scale;
+    let gap = (2.0 * scale_x).round().max(2.0) as i32;
+    let pad_x = (4.0 * scale_x).round().max(3.0) as i32;
+    let pad_y = (2.0 * scale_y).round().max(2.0) as i32;
+
+    let elem_rects: Vec<Rect> = elements
+        .iter()
+        .map(|e| Rect {
+            x: ((e.x * scale_x).round() as i64).clamp(-(width as i64), width as i64 * 2) as i32,
+            y: ((e.y * scale_y).round() as i64).clamp(-(height as i64), height as i64 * 2) as i32,
+            w: ((e.width * scale_x).round() as i64).clamp(2, width as i64 * 2) as i32,
+            h: ((e.height * scale_y).round() as i64).clamp(2, height as i64 * 2) as i32,
+        })
+        .collect();
+
+    for (idx, elem) in elements.iter().enumerate() {
+        let ref_num = idx + 1;
+        let color = role_color(&elem.role);
+
+        let ex64 = (elem.x * scale_x).round() as i64;
+        let ey64 = (elem.y * scale_y).round() as i64;
+        let ew64 = ((elem.width * scale_x).round() as i64).max(2);
+        let eh64 = ((elem.height * scale_y).round() as i64).max(2);
+
+        draw_rect_outline(img, ex64, ey64, ew64, eh64, blend_alpha(color, 180));
+
+        let ex = ex64.clamp(-(width as i64), width as i64 * 2) as i32;
+        let ey = ey64.clamp(-(height as i64), height as i64 * 2) as i32;
+        let ew = ew64.clamp(2, width as i64 * 2) as i32;
+        let eh = eh64.clamp(2, height as i64 * 2) as i32;
+
+        // Format ref number into a tiny stack buffer (no heap String per badge).
+        let mut label_buf = [0u8; 20];
+        let label = format_usize_ascii(ref_num, &mut label_buf);
+        let text_w = (label.len() as i32) * digit_w + ((label.len() as i32 - 1).max(0)) * gap;
+        let badge_w = text_w + pad_x * 2 + 2; // +2 for 1px outline
+        let badge_h = digit_h + pad_y * 2 + 2;
+
+        let badge_rect = choose_badge_rect(
+            ex,
+            ey,
+            ew,
+            eh,
+            badge_w,
+            badge_h,
+            width as i32,
+            height as i32,
+            &placed_badges,
+            &elem_rects,
+            idx,
+        );
+        draw_pill_badge(img, badge_rect, label, color, badge_scale, pad_x, pad_y, gap);
+        placed_badges.push(badge_rect);
+    }
+}
+
+#[inline]
+fn format_usize_ascii(mut n: usize, buf: &mut [u8; 20]) -> &[u8] {
+    if n == 0 {
+        buf[19] = b'0';
+        return &buf[19..];
+    }
+    let mut i = 20;
+    while n > 0 {
+        i -= 1;
+        buf[i] = b'0' + (n % 10) as u8;
+        n /= 10;
+    }
+    &buf[i..]
+}
+
 fn annotate_rgba_and_encode_webp(
     mut img: RgbaImage,
     css_width: u32,
@@ -222,68 +531,10 @@ fn annotate_rgba_and_encode_webp(
     elements: &[InteractiveElementRaw],
     draw_som: bool,
 ) -> Result<AnnotatedFrame, VisionError> {
-    let (width, height) = img.dimensions();
-    let scale_x = width as f64 / css_width.max(1) as f64;
-    let scale_y = height as f64 / css_height.max(1) as f64;
-
     if draw_som {
-        let mut placed_badges: Vec<Rect> = Vec::with_capacity(elements.len());
-        let badge_scale = ((2.0 * scale_x).round() as i32).max(2);
-        let digit_w = 5 * badge_scale;
-        let digit_h = 7 * badge_scale;
-        let gap = (2.0 * scale_x).round().max(2.0) as i32;
-        let pad_x = (4.0 * scale_x).round().max(3.0) as i32;
-        let pad_y = (2.0 * scale_y).round().max(2.0) as i32;
-
-        let elem_rects: Vec<Rect> = elements
-            .iter()
-            .map(|e| Rect {
-                x: ((e.x * scale_x).round() as i64).clamp(-(width as i64), width as i64 * 2) as i32,
-                y: ((e.y * scale_y).round() as i64).clamp(-(height as i64), height as i64 * 2) as i32,
-                w: ((e.width * scale_x).round() as i64).clamp(2, width as i64 * 2) as i32,
-                h: ((e.height * scale_y).round() as i64).clamp(2, height as i64 * 2) as i32,
-            })
-            .collect();
-
-        for (idx, elem) in elements.iter().enumerate() {
-            let ref_num = idx + 1;
-            let color = role_color(&elem.role);
-
-            let ex64 = (elem.x * scale_x).round() as i64;
-            let ey64 = (elem.y * scale_y).round() as i64;
-            let ew64 = ((elem.width * scale_x).round() as i64).max(2);
-            let eh64 = ((elem.height * scale_y).round() as i64).max(2);
-
-            draw_rect_outline(&mut img, ex64, ey64, ew64, eh64, blend_alpha(color, 180));
-
-            let ex = ex64.clamp(-(width as i64), width as i64 * 2) as i32;
-            let ey = ey64.clamp(-(height as i64), height as i64 * 2) as i32;
-            let ew = ew64.clamp(2, width as i64 * 2) as i32;
-            let eh = eh64.clamp(2, height as i64 * 2) as i32;
-
-            let label = ref_num.to_string();
-            let text_w = (label.len() as i32) * digit_w + ((label.len() as i32 - 1).max(0)) * gap;
-            let badge_w = text_w + pad_x * 2 + 2; // +2 for 1px outline
-            let badge_h = digit_h + pad_y * 2 + 2;
-
-            let badge_rect = choose_badge_rect(
-                ex,
-                ey,
-                ew,
-                eh,
-                badge_w,
-                badge_h,
-                width as i32,
-                height as i32,
-                &placed_badges,
-                &elem_rects,
-                idx,
-            );
-            draw_pill_badge(&mut img, badge_rect, &label, color, badge_scale, pad_x, pad_y, gap);
-            placed_badges.push(badge_rect);
-        }
+        draw_som_overlays(&mut img, css_width, css_height, elements);
     }
-
+    let (width, height) = img.dimensions();
     let webp_bytes = encode_lossless_webp(&img)?;
     Ok(AnnotatedFrame {
         webp_bytes,
@@ -328,18 +579,23 @@ fn choose_badge_rect(
     let own = Rect { x: ex, y: ey, w: ew, h: eh };
     let mid_y = ey + (eh - bh) / 2;
 
-    let mut outside = vec![
-        clamp(ex - 2, ey - bh),        // top-left outside
-        clamp(ex + ew - bw, ey - bh),  // top-right outside
-    ];
+    let mut outside = [Rect { x: 0, y: 0, w: 0, h: 0 }; 6];
+    let mut outside_len = 0usize;
+    let mut push_outside = |r: Rect| {
+        if !r.intersects(&own) {
+            outside[outside_len] = r;
+            outside_len += 1;
+        }
+    };
+    push_outside(clamp(ex - 2, ey - bh)); // top-left outside
+    push_outside(clamp(ex + ew - bw, ey - bh)); // top-right outside
     if ex >= bw + 2 {
-        outside.push(clamp(ex - bw - 2, mid_y)); // left gutter
+        push_outside(clamp(ex - bw - 2, mid_y)); // left gutter
     }
-    outside.push(clamp(ex - 2, ey + eh)); // bottom-left outside
-    outside.push(clamp(ex + ew - bw, ey + eh)); // bottom-right outside
-    outside.push(clamp(ex + ew + 2, mid_y)); // right outside
-    // Canvas clamping can push an "outside" spot back onto the control; drop those.
-    outside.retain(|c| !c.intersects(&own));
+    push_outside(clamp(ex - 2, ey + eh)); // bottom-left outside
+    push_outside(clamp(ex + ew - bw, ey + eh)); // bottom-right outside
+    push_outside(clamp(ex + ew + 2, mid_y)); // right outside
+    let outside = &outside[..outside_len];
 
     let free_of_badges = |c: &Rect| !placed.iter().any(|p| p.intersects(c));
     // Neighbouring controls, ignoring containers that wrap this element (a card around a button
@@ -367,11 +623,15 @@ fn choose_badge_rect(
         return *c;
     }
 
-    let mut inside = Vec::with_capacity(2);
+    let mut inside = [Rect { x: 0, y: 0, w: 0, h: 0 }; 2];
+    let mut inside_len = 0usize;
     if ew >= bw * 3 {
-        inside.push(clamp(ex + ew - bw - 2, ey + 2)); // top-right inside, clear of left-aligned text
+        inside[inside_len] = clamp(ex + ew - bw - 2, ey + 2); // top-right inside, clear of left-aligned text
+        inside_len += 1;
     }
-    inside.push(clamp(ex + 2, ey + 2)); // top-left inside — last resort
+    inside[inside_len] = clamp(ex + 2, ey + 2); // top-left inside — last resort
+    inside_len += 1;
+    let inside = &inside[..inside_len];
     if let Some(c) = inside.iter().find(|c| free_of_badges(c)) {
         return *c;
     }
@@ -455,47 +715,94 @@ fn draw_rect_outline(img: &mut RgbaImage, x: i64, y: i64, w: i64, h: i64, color:
     }
 }
 
+#[inline]
+fn fill_opaque_span(raw: &mut [u8], width: usize, x0: usize, x1: usize, y: usize, color: [u8; 4]) {
+    if x0 >= x1 {
+        return;
+    }
+    let start = (y * width + x0) * 4;
+    let end = (y * width + x1) * 4;
+    for px in raw[start..end].as_chunks_mut::<4>().0 {
+        *px = color;
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn draw_pill_badge(
     img: &mut RgbaImage,
     rect: Rect,
-    label: &str,
+    label: &[u8],
     bg: Rgba<u8>,
     scale: i32,
     pad_x: i32,
     pad_y: i32,
     gap: i32,
 ) {
-    let white = Rgba([255, 255, 255, 255]);
-    // Outer 1px white outline (skip corners for rounded pill feel)
+    if rect.w <= 0 || rect.h <= 0 {
+        return;
+    }
+    let white = [255u8, 255, 255, 255];
+    let bg_px = bg.0;
+    let img_w = img.width() as i32;
+    let img_h = img.height() as i32;
+    let stride = img.width() as usize;
+    let raw = img.as_mut();
+
+    // Outer 1px white outline (skip corners for rounded pill feel), opaque span fast-path.
     for dy in 0..rect.h {
-        for dx in 0..rect.w {
-            let corner = (dx == 0 || dx == rect.w - 1) && (dy == 0 || dy == rect.h - 1);
-            if corner {
-                continue;
+        let py = rect.y + dy;
+        if py < 0 || py >= img_h {
+            continue;
+        }
+        let uy = py as usize;
+        let is_tb = dy == 0 || dy == rect.h - 1;
+        let row_x0 = (rect.x + i32::from(is_tb)).max(0).min(img_w);
+        let row_x1 = (rect.x + rect.w - i32::from(is_tb)).max(0).min(img_w);
+        if is_tb {
+            fill_opaque_span(raw, stride, row_x0 as usize, row_x1 as usize, uy, white);
+        } else {
+            // Left white border pixel
+            if rect.x >= 0 && rect.x < img_w {
+                let off = (uy * stride + rect.x as usize) * 4;
+                raw[off..off + 4].copy_from_slice(&white);
             }
-            let border = dx == 0 || dx == rect.w - 1 || dy == 0 || dy == rect.h - 1;
-            let color = if border { white } else { bg };
-            put_blended_pixel(img, rect.x + dx, rect.y + dy, color);
+            // Interior bg fill
+            let in_x0 = (rect.x + 1).max(0).min(img_w);
+            let in_x1 = (rect.x + rect.w - 1).max(0).min(img_w);
+            fill_opaque_span(raw, stride, in_x0 as usize, in_x1 as usize, uy, bg_px);
+            // Right white border pixel
+            let rx = rect.x + rect.w - 1;
+            if rect.w > 1 && rx >= 0 && rx < img_w {
+                let off = (uy * stride + rx as usize) * 4;
+                raw[off..off + 4].copy_from_slice(&white);
+            }
         }
     }
 
     let mut cursor_x = rect.x + 1 + pad_x;
     let cursor_y = rect.y + 1 + pad_y;
-    for ch in label.bytes() {
+    for &ch in label {
         if let Some(digit_idx) = ch.checked_sub(b'0').filter(|&d| d < 10) {
             let glyph = DIGITS_5X7[digit_idx as usize];
             for (row_idx, &row_bits) in glyph.iter().enumerate() {
+                let gy = cursor_y + (row_idx as i32) * scale;
                 for col_idx in 0..5 {
                     if (row_bits >> (4 - col_idx)) & 1 == 1 {
-                        for sy in 0..scale {
-                            for sx in 0..scale {
-                                put_blended_pixel(
-                                    img,
-                                    cursor_x + col_idx * scale + sx,
-                                    cursor_y + (row_idx as i32) * scale + sy,
-                                    white,
-                                );
+                        let gx0 = (cursor_x + col_idx * scale).max(0).min(img_w);
+                        let gx1 = (cursor_x + (col_idx + 1) * scale).max(0).min(img_w);
+                        if gx0 < gx1 {
+                            for sy in 0..scale {
+                                let py = gy + sy;
+                                if py >= 0 && py < img_h {
+                                    fill_opaque_span(
+                                        raw,
+                                        stride,
+                                        gx0 as usize,
+                                        gx1 as usize,
+                                        py as usize,
+                                        white,
+                                    );
+                                }
                             }
                         }
                     }
@@ -555,10 +862,133 @@ pub fn prepare_screenshot_webp_frame(
     crop: Option<CropRect>,
     masks: &[CropRect],
 ) -> Result<AnnotatedFrame, VisionError> {
+    if crop.is_none() && masks.is_empty() {
+        if let CapturedFrame::Rgba8 {
+            pixels,
+            width,
+            height,
+            ..
+        } = frame
+        {
+            let webp_bytes = encode_rgba_slice_lossless_webp(pixels, *width, *height)?;
+            return Ok(AnnotatedFrame {
+                webp_bytes,
+                width: *width,
+                height: *height,
+            });
+        }
+    }
     let (img, css_w, css_h) = decode_captured_frame(frame)?;
     let scale_x = img.width() as f64 / css_w.max(1) as f64;
     let scale_y = img.height() as f64 / css_h.max(1) as f64;
     prepare_rgba_screenshot_webp(img, scale_x, scale_y, crop, masks)
+}
+
+fn apply_mask_rects(
+    img: &mut RgbaImage,
+    scale_x: f64,
+    scale_y: f64,
+    masks: &[CropRect],
+    mask_color: Rgba<u8>,
+) {
+    if masks.is_empty() || mask_color[3] == 0 {
+        return;
+    }
+    let img_w = img.width();
+    let img_h = img.height();
+    let stride = img_w as usize;
+    let opaque = mask_color[3] == 255;
+    let sa = mask_color[3] as u32;
+    let inv_sa = 255 - sa;
+    let raw = img.as_mut();
+
+    for m in masks {
+        let x0 = ((m.x * scale_x).floor() as i32).max(0) as u32;
+        let y0 = ((m.y * scale_y).floor() as i32).max(0) as u32;
+        let x1 = (((m.x + m.width) * scale_x).ceil() as i32).max(0) as u32;
+        let y1 = (((m.y + m.height) * scale_y).ceil() as i32).max(0) as u32;
+        let cx0 = x0.min(img_w) as usize;
+        let cx1 = x1.min(img_w) as usize;
+        let cy0 = y0.min(img_h) as usize;
+        let cy1 = y1.min(img_h) as usize;
+        if cx0 >= cx1 || cy0 >= cy1 {
+            continue;
+        }
+        for py in cy0..cy1 {
+            if opaque {
+                fill_opaque_span(raw, stride, cx0, cx1, py, mask_color.0);
+            } else {
+                let start = (py * stride + cx0) * 4;
+                let end = (py * stride + cx1) * 4;
+                for dst in raw[start..end].as_chunks_mut::<4>().0 {
+                    dst[0] = ((mask_color[0] as u32 * sa + dst[0] as u32 * inv_sa + 127) / 255) as u8;
+                    dst[1] = ((mask_color[1] as u32 * sa + dst[1] as u32 * inv_sa + 127) / 255) as u8;
+                    dst[2] = ((mask_color[2] as u32 * sa + dst[2] as u32 * inv_sa + 127) / 255) as u8;
+                    dst[3] = (sa + (dst[3] as u32 * inv_sa + 127) / 255).min(255) as u8;
+                }
+            }
+        }
+    }
+}
+
+fn crop_css_rect(img: &RgbaImage, scale_x: f64, scale_y: f64, crop: CropRect) -> RgbaImage {
+    // Playwright's `enclosingIntRect`: the CSS-pixel rectangle snapped outwards to whole
+    // pixels (with a 1e-3 tolerance), so a box at y = 10.5 with height 28 covers 29 rows.
+    let r = enclosing_int_rect(crop);
+    let x = ((r.x * scale_x).round() as i64).max(0) as u32;
+    let y = ((r.y * scale_y).round() as i64).max(0) as u32;
+    let w = ((r.width * scale_x).round() as u32)
+        .max(1)
+        .min(img.width().saturating_sub(x).max(1));
+    let h = ((r.height * scale_y).round() as u32)
+        .max(1)
+        .min(img.height().saturating_sub(y).max(1));
+    image::imageops::crop_imm(
+        img,
+        x.min(img.width().saturating_sub(1)),
+        y.min(img.height().saturating_sub(1)),
+        w,
+        h,
+    )
+    .to_image()
+}
+
+fn rgba_slice_to_rgb_on_white(rgba: &[u8], width: u32, height: u32) -> image::RgbImage {
+    let pixel_count = (width as usize) * (height as usize);
+    let mut rgb_raw = vec![0u8; pixel_count * 3];
+    for (src, dst) in rgba
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(rgb_raw.as_chunks_mut::<3>().0.iter_mut())
+    {
+        if src[3] == 255 {
+            dst[0] = src[0];
+            dst[1] = src[1];
+            dst[2] = src[2];
+        } else {
+            let a = src[3] as u32;
+            let inv_a = 255 - a;
+            dst[0] = ((src[0] as u32 * a + 255 * inv_a + 127) / 255) as u8;
+            dst[1] = ((src[1] as u32 * a + 255 * inv_a + 127) / 255) as u8;
+            dst[2] = ((src[2] as u32 * a + 255 * inv_a + 127) / 255) as u8;
+        }
+    }
+    image::RgbImage::from_raw(width, height, rgb_raw).expect("exact RGB buffer length")
+}
+
+fn encode_rgba_slice_jpeg(
+    rgba: &[u8],
+    width: u32,
+    height: u32,
+    quality: u8,
+) -> Result<Vec<u8>, VisionError> {
+    let rgb = rgba_slice_to_rgb_on_white(rgba, width, height);
+    let mut buf = Vec::new();
+    let mut encoder =
+        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, quality.clamp(1, 100));
+    encoder.encode_image(&rgb)?;
+    Ok(buf)
 }
 
 fn prepare_rgba_screenshot_webp(
@@ -568,39 +998,10 @@ fn prepare_rgba_screenshot_webp(
     crop: Option<CropRect>,
     masks: &[CropRect],
 ) -> Result<AnnotatedFrame, VisionError> {
-    let magenta = Rgba([255, 0, 255, 255]);
-    for m in masks {
-        let x0 = ((m.x * scale_x).floor() as i32).max(0) as u32;
-        let y0 = ((m.y * scale_y).floor() as i32).max(0) as u32;
-        let x1 = (((m.x + m.width) * scale_x).ceil() as i32).max(0) as u32;
-        let y1 = (((m.y + m.height) * scale_y).ceil() as i32).max(0) as u32;
-        for py in y0..y1.min(img.height()) {
-            for px in x0..x1.min(img.width()) {
-                img.put_pixel(px, py, magenta);
-            }
-        }
-    }
+    apply_mask_rects(&mut img, scale_x, scale_y, masks, DEFAULT_MASK_COLOR);
 
     let final_img = if let Some(c) = crop {
-        // Playwright's `enclosingIntRect`: the CSS-pixel rectangle snapped outwards to whole
-        // pixels (with a 1e-3 tolerance), so a box at y = 10.5 with height 28 covers 29 rows.
-        let r = enclosing_int_rect(c);
-        let x = ((r.x * scale_x).round() as i64).max(0) as u32;
-        let y = ((r.y * scale_y).round() as i64).max(0) as u32;
-        let w = ((r.width * scale_x).round() as u32)
-            .max(1)
-            .min(img.width().saturating_sub(x).max(1));
-        let h = ((r.height * scale_y).round() as u32)
-            .max(1)
-            .min(img.height().saturating_sub(y).max(1));
-        image::imageops::crop_imm(
-            &img,
-            x.min(img.width().saturating_sub(1)),
-            y.min(img.height().saturating_sub(1)),
-            w,
-            h,
-        )
-        .to_image()
+        crop_css_rect(&img, scale_x, scale_y, c)
     } else {
         img
     };
@@ -750,53 +1151,77 @@ pub fn prepare_screenshot_frame(
     css_scale: bool,
     encoding: ScreenshotEncoding,
 ) -> Result<EncodedScreenshot, VisionError> {
+    let effective_masks = if mask_color[3] == 0 { &[] } else { masks };
+
+    // Zero-decode / zero-copy fast-paths when no masks, no crop, and no CSS scaling apply.
+    if effective_masks.is_empty() && crop.is_none() {
+        match frame {
+            CapturedFrame::Png {
+                bytes,
+                width,
+                height,
+                css_width,
+                css_height,
+            } if encoding == ScreenshotEncoding::Png
+                && *width > 0
+                && *height > 0
+                && (!css_scale || (*width == (*css_width).max(1) && *height == (*css_height).max(1)))
+                && bytes.starts_with(b"\x89PNG\r\n\x1a\n") =>
+            {
+                return Ok(EncodedScreenshot {
+                    bytes: bytes.clone(),
+                    width: *width,
+                    height: *height,
+                });
+            }
+            CapturedFrame::Rgba8 {
+                pixels,
+                width,
+                height,
+                css_width,
+                css_height,
+            } if !css_scale || (*width == (*css_width).max(1) && *height == (*css_height).max(1)) => {
+                if *width == 0 || *height == 0 {
+                    return Err(VisionError::InvalidRawBuffer {
+                        width: *width,
+                        height: *height,
+                        len: pixels.len(),
+                    });
+                }
+                let expected_len = (*width as usize)
+                    .checked_mul(*height as usize)
+                    .and_then(|px| px.checked_mul(4));
+                if expected_len != Some(pixels.len()) {
+                    return Err(VisionError::InvalidRawBuffer {
+                        width: *width,
+                        height: *height,
+                        len: pixels.len(),
+                    });
+                }
+                let bytes = match encoding {
+                    ScreenshotEncoding::Png => encode_rgba_to_png(*width, *height, pixels)?,
+                    ScreenshotEncoding::Jpeg { quality } => {
+                        encode_rgba_slice_jpeg(pixels, *width, *height, quality)?
+                    }
+                };
+                return Ok(EncodedScreenshot {
+                    bytes,
+                    width: *width,
+                    height: *height,
+                });
+            }
+            _ => {}
+        }
+    }
+
     let (mut img, css_w, css_h) = decode_captured_frame(frame)?;
     let scale_x = img.width() as f64 / css_w.max(1) as f64;
     let scale_y = img.height() as f64 / css_h.max(1) as f64;
 
-    if mask_color[3] > 0 {
-        for m in masks {
-            let x0 = ((m.x * scale_x).floor() as i32).max(0) as u32;
-            let y0 = ((m.y * scale_y).floor() as i32).max(0) as u32;
-            let x1 = (((m.x + m.width) * scale_x).ceil() as i32).max(0) as u32;
-            let y1 = (((m.y + m.height) * scale_y).ceil() as i32).max(0) as u32;
-            for py in y0..y1.min(img.height()) {
-                for px in x0..x1.min(img.width()) {
-                    if mask_color[3] == 255 {
-                        img.put_pixel(px, py, mask_color);
-                    } else {
-                        let dst = img.get_pixel(px, py);
-                        let sa = mask_color[3] as u32;
-                        let inv_sa = 255 - sa;
-                        let r = ((mask_color[0] as u32 * sa + dst[0] as u32 * inv_sa + 127) / 255) as u8;
-                        let g = ((mask_color[1] as u32 * sa + dst[1] as u32 * inv_sa + 127) / 255) as u8;
-                        let b = ((mask_color[2] as u32 * sa + dst[2] as u32 * inv_sa + 127) / 255) as u8;
-                        let a = (sa + (dst[3] as u32 * inv_sa + 127) / 255).min(255) as u8;
-                        img.put_pixel(px, py, Rgba([r, g, b, a]));
-                    }
-                }
-            }
-        }
-    }
+    apply_mask_rects(&mut img, scale_x, scale_y, effective_masks, mask_color);
 
     let (mut final_img, target_css_w, target_css_h) = if let Some(c) = crop {
-        let r = enclosing_int_rect(c);
-        let x = ((r.x * scale_x).round() as i64).max(0) as u32;
-        let y = ((r.y * scale_y).round() as i64).max(0) as u32;
-        let w = ((r.width * scale_x).round() as u32)
-            .max(1)
-            .min(img.width().saturating_sub(x).max(1));
-        let h = ((r.height * scale_y).round() as u32)
-            .max(1)
-            .min(img.height().saturating_sub(y).max(1));
-        let cropped = image::imageops::crop_imm(
-            &img,
-            x.min(img.width().saturating_sub(1)),
-            y.min(img.height().saturating_sub(1)),
-            w,
-            h,
-        )
-        .to_image();
+        let cropped = crop_css_rect(&img, scale_x, scale_y, c);
         let cw = (cropped.width() as f64 / scale_x).round().max(1.0) as u32;
         let ch = (cropped.height() as f64 / scale_y).round().max(1.0) as u32;
         (cropped, cw, ch)
@@ -815,31 +1240,9 @@ pub fn prepare_screenshot_frame(
 
     let (width, height) = final_img.dimensions();
     let bytes = match encoding {
-        ScreenshotEncoding::Png => {
-            let mut buf = Cursor::new(Vec::new());
-            image::codecs::png::PngEncoder::new(&mut buf).write_image(
-                final_img.as_raw(),
-                width,
-                height,
-                image::ExtendedColorType::Rgba8,
-            )?;
-            buf.into_inner()
-        }
+        ScreenshotEncoding::Png => encode_rgba_to_png(width, height, final_img.as_raw())?,
         ScreenshotEncoding::Jpeg { quality } => {
-            let mut rgb = image::RgbImage::new(width, height);
-            for (x, y, px) in final_img.enumerate_pixels() {
-                let a = px[3] as u32;
-                let inv_a = 255 - a;
-                let r = ((px[0] as u32 * a + 255 * inv_a + 127) / 255) as u8;
-                let g = ((px[1] as u32 * a + 255 * inv_a + 127) / 255) as u8;
-                let b = ((px[2] as u32 * a + 255 * inv_a + 127) / 255) as u8;
-                rgb.put_pixel(x, y, image::Rgb([r, g, b]));
-            }
-            let mut buf = Vec::new();
-            let mut encoder =
-                image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, quality.clamp(1, 100));
-            encoder.encode_image(&rgb)?;
-            buf
+            encode_rgba_slice_jpeg(final_img.as_raw(), width, height, quality)?
         }
     };
 
@@ -858,9 +1261,41 @@ pub fn encode_video_frame_jpeg(
     max_height: u32,
     quality: u8,
 ) -> Result<(Vec<u8>, u32, u32), VisionError> {
-    let (mut img, _, _) = decode_captured_frame(frame)?;
     let target_w = max_width.max(1);
     let target_h = max_height.max(1);
+
+    // Zero-copy fast-path when an Rgba8 frame already fits within target_w x target_h.
+    if let CapturedFrame::Rgba8 {
+        pixels,
+        width,
+        height,
+        ..
+    } = frame
+    {
+        if *width == 0 || *height == 0 {
+            return Err(VisionError::InvalidRawBuffer {
+                width: *width,
+                height: *height,
+                len: pixels.len(),
+            });
+        }
+        let expected_len = (*width as usize)
+            .checked_mul(*height as usize)
+            .and_then(|px| px.checked_mul(4));
+        if expected_len != Some(pixels.len()) {
+            return Err(VisionError::InvalidRawBuffer {
+                width: *width,
+                height: *height,
+                len: pixels.len(),
+            });
+        }
+        if *width <= target_w && *height <= target_h {
+            let buf = encode_rgba_slice_jpeg(pixels, *width, *height, quality)?;
+            return Ok((buf, *width, *height));
+        }
+    }
+
+    let (mut img, _, _) = decode_captured_frame(frame)?;
     let (w, h) = img.dimensions();
     if w > target_w || h > target_h {
         let scale_w = target_w as f64 / w.max(1) as f64;
@@ -871,19 +1306,7 @@ pub fn encode_video_frame_jpeg(
         img = image::imageops::resize(&img, new_w, new_h, image::imageops::FilterType::Triangle);
     }
     let (width, height) = img.dimensions();
-    let mut rgb = image::RgbImage::new(width, height);
-    for (x, y, px) in img.enumerate_pixels() {
-        let a = px[3] as u32;
-        let inv_a = 255 - a;
-        let r = ((px[0] as u32 * a + 255 * inv_a + 127) / 255) as u8;
-        let g = ((px[1] as u32 * a + 255 * inv_a + 127) / 255) as u8;
-        let b = ((px[2] as u32 * a + 255 * inv_a + 127) / 255) as u8;
-        rgb.put_pixel(x, y, image::Rgb([r, g, b]));
-    }
-    let mut buf = Vec::new();
-    let mut encoder =
-        image::codecs::jpeg::JpegEncoder::new_with_quality(&mut buf, quality.clamp(1, 100));
-    encoder.encode_image(&rgb)?;
+    let buf = encode_rgba_slice_jpeg(img.as_raw(), width, height, quality)?;
     Ok((buf, width, height))
 }
 
@@ -926,6 +1349,18 @@ pub fn diff_webp_images_with_aa(
     threshold: f64,
     ignore_antialiasing: bool,
 ) -> Result<VisualDiffReport, VisionError> {
+    diff_webp_images_ex(expected_webp, actual_webp, threshold, ignore_antialiasing, true)
+}
+
+/// Extended variant of [`diff_webp_images_with_aa`] that can skip allocating/encoding
+/// `diff_webp_bytes` when `diff_pixels == 0` (`encode_zero_diff == false`).
+pub fn diff_webp_images_ex(
+    expected_webp: &[u8],
+    actual_webp: &[u8],
+    threshold: f64,
+    ignore_antialiasing: bool,
+    encode_zero_diff: bool,
+) -> Result<VisualDiffReport, VisionError> {
     let expected = image::load_from_memory_with_format(expected_webp, ImageFormat::WebP)?.to_rgba8();
     let actual = image::load_from_memory_with_format(actual_webp, ImageFormat::WebP)?.to_rgba8();
     if expected.dimensions() != actual.dimensions() {
@@ -937,7 +1372,13 @@ pub fn diff_webp_images_with_aa(
         });
     }
 
-    diff::diff_rgba_images(&expected, &actual, threshold, ignore_antialiasing)
+    diff::diff_rgba_images_ex(
+        &expected,
+        &actual,
+        threshold,
+        ignore_antialiasing,
+        encode_zero_diff,
+    )
 }
 
 #[cfg(test)]
@@ -1291,5 +1732,83 @@ mod enclosing_rect_tests {
         assert!(jpeg_high.bytes.starts_with(&[0xFF, 0xD8, 0xFF]));
         assert!(jpeg_low.bytes.starts_with(&[0xFF, 0xD8, 0xFF]));
         assert!(jpeg_low.bytes.len() < jpeg_high.bytes.len());
+    }
+
+    #[test]
+    fn png_passthrough_and_cli_helpers_work() {
+        let rgba = [10, 20, 30, 255].repeat(8 * 6);
+        let png_bytes = encode_rgba_to_png(8, 6, &rgba).unwrap();
+        assert!(png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        let (dw, dh, decoded_rgba) = decode_image_to_rgba(&png_bytes).unwrap();
+        assert_eq!((dw, dh), (8, 6));
+        assert_eq!(decoded_rgba, rgba);
+
+        // Pass-through returns identical bytes without re-encoding.
+        let frame = CapturedFrame::Png {
+            bytes: png_bytes.clone(),
+            width: 8,
+            height: 6,
+            css_width: 8,
+            css_height: 6,
+        };
+        let passthrough = prepare_screenshot_frame(
+            &frame,
+            None,
+            &[],
+            DEFAULT_MASK_COLOR,
+            false,
+            ScreenshotEncoding::Png,
+        )
+        .unwrap();
+        assert_eq!(passthrough.bytes, png_bytes);
+        assert_eq!((passthrough.width, passthrough.height), (8, 6));
+
+        let raw_png = annotate_and_encode_png_frame(&frame, &[], false).unwrap();
+        assert_eq!(raw_png.bytes, png_bytes);
+    }
+
+    #[test]
+    fn borrowed_rgba_slice_encoders_produce_valid_webp_dual_and_png() {
+        let (w, h) = (16, 12);
+        let rgba = [40, 80, 120, 255].repeat((w * h) as usize);
+        let elements = vec![InteractiveElementRaw {
+            role: "button".to_string(),
+            name: "Save".to_string(),
+            value: None,
+            placeholder: None,
+            disabled: false,
+            checked: None,
+            x: 2.0,
+            y: 2.0,
+            width: 8.0,
+            height: 6.0,
+            fallback_css: "#save".to_string(),
+            backend_node_id: None,
+        }];
+
+        let raw_webp = annotate_and_encode_webp_rgba_slice(&rgba, w, h, w, h, &elements, false).unwrap();
+        assert_eq!((raw_webp.width, raw_webp.height), (w, h));
+        assert!(raw_webp.webp_bytes.starts_with(b"RIFF"));
+
+        let som_webp = annotate_and_encode_webp_rgba_slice(&rgba, w, h, w, h, &elements, true).unwrap();
+        assert_eq!((som_webp.width, som_webp.height), (w, h));
+        assert_ne!(raw_webp.webp_bytes, som_webp.webp_bytes);
+
+        let (dual_raw, dual_som) =
+            annotate_and_encode_dual_webp_rgba_slice(&rgba, w, h, w, h, &elements).unwrap();
+        assert_eq!(dual_raw.webp_bytes, raw_webp.webp_bytes);
+        assert_eq!(dual_som.webp_bytes, som_webp.webp_bytes);
+
+        let raw_png = annotate_and_encode_png_rgba_slice(&rgba, w, h, w, h, &elements, false).unwrap();
+        assert!(raw_png.bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+        let som_png = annotate_and_encode_png_rgba_slice(&rgba, w, h, w, h, &elements, true).unwrap();
+        assert!(som_png.bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert_ne!(raw_png.bytes, som_png.bytes);
+
+        // Invalid dimensions / slice length rejected.
+        assert!(annotate_and_encode_webp_rgba_slice(&rgba[..4], w, h, w, h, &[], false).is_err());
+        assert!(annotate_and_encode_dual_webp_rgba_slice(&rgba, 0, h, 0, h, &[]).is_err());
+        assert!(annotate_and_encode_png_rgba_slice(&rgba[..4], w, h, w, h, &[], false).is_err());
     }
 }

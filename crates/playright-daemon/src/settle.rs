@@ -10,20 +10,21 @@ const ENTRANCE_ANIMATION_BUDGET_MS: u64 = 450;
 const CONTINUOUS_MUTATION_CAP_MS: u64 = 1_500;
 
 /// Polls `document.readyState` until `complete` (the load event); false when `timeout_ms`
-/// passed first. Fast pages answer on the first probes; slow ones are not hammered with an
-/// evaluation every 5ms.
+/// passed first. Fast pages answer on the first probes (`2ms -> 4ms -> 8ms -> 16ms -> 32ms`,
+/// capped at `50ms`); slow ones are not hammered with tight polling.
 pub async fn wait_for_load_event(page: &dyn EnginePage, timeout_ms: u64) -> bool {
     let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
-    let mut poll_ms = 5u64;
+    let mut poll_ms = 2u64;
     loop {
         let ready = page.eval_internal_json("document.readyState", false).await.ok();
         if ready.as_ref().and_then(|v| v.as_str()) == Some("complete") {
             return true;
         }
-        if tokio::time::Instant::now() >= deadline {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
             return false;
         }
-        tokio::time::sleep(Duration::from_millis(poll_ms)).await;
+        tokio::time::sleep(Duration::from_millis(poll_ms).min(deadline - now)).await;
         poll_ms = (poll_ms * 2).min(50);
     }
 }

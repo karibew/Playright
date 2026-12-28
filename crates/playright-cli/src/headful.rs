@@ -2,7 +2,6 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Duration;
 
-use globset::Glob;
 use playright_cdp::{
     build_hibernation_init_script, discover_chrome_binary_for_mode, ChromiumEngine,
     ChromiumLaunchConfig, IgnoreDefaultArgs,
@@ -11,7 +10,9 @@ use playright_daemon::auth::{load_profile, save_profile};
 use playright_daemon::config::RuntimePaths;
 use playright_daemon::recorder::{compile_exported_test, ActionLogEntry, RecordedActionKind};
 use playright_daemon::retention;
-use playright_engine::{BrowserEngine, ContextOptions, EnginePage, OriginStorageSnapshot};
+use playright_engine::{
+    BrowserEngine, ContextOptions, EnginePage, GlobMatcher, OriginStorageSnapshot,
+};
 use playright_protocol::ViewportConfig;
 use serde::Deserialize;
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -97,9 +98,7 @@ pub async fn run_auth_login(
             .await
             .map_err(|e| anyhow::anyhow!("{e}"))?;
 
-        let matcher = wait_url
-            .map(|pat| Glob::new(pat).map(|g| g.compile_matcher()))
-            .transpose()?;
+        let matcher = wait_url.map(GlobMatcher::new).transpose()?;
 
         eprintln!(
             "[playright] Opened {url} (headless={headless_test}). Complete login in the browser, then press ENTER to save profile '{name}'..."

@@ -2,7 +2,6 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -255,10 +254,20 @@ pub(crate) fn build_heal_report(results: &[TestResultEvent]) -> HealReport {
     }
 }
 
-/// Persists `test-results/.playright-heal.json` atomically (`0600`) after a test run.
+/// Persists `test-results/.playright-heal.json` atomically (`0600`) after a test run
+/// when at least one heal entry was produced. When zero heals occurred, skips writing
+/// (and removes any stale `.playright-heal.json` file if present).
 pub(crate) fn save_heal_report(results_dir: &Path, results: &[TestResultEvent]) {
     let report = build_heal_report(results);
     let path = results_dir.join(HEAL_FILENAME);
+    if report.entries.is_empty() {
+        if let Ok(meta) = fs::symlink_metadata(&path) {
+            if meta.file_type().is_file() {
+                let _ = fs::remove_file(&path);
+            }
+        }
+        return;
+    }
     if let Ok(json) = serde_json::to_string_pretty(&report) {
         let _ = write_atomic_0600(&path, json.as_bytes());
     }
@@ -1183,102 +1192,7 @@ fn collapse_unquoted_newlines(expr: &str) -> String {
     out
 }
 
-fn write_atomic(path: &Path, contents: &[u8]) -> anyhow::Result<()> {
-    if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
-        bail!("refusing to overwrite symlink `{}`", path.display());
-    }
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)?;
-    let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("file");
-    let tmp_path = parent.join(format!(
-        ".{file_name}.playright-{}-{seq}.tmp",
-        std::process::id()
-    ));
-    let orig_perms = fs::metadata(path).ok().map(|m| m.permissions());
-    let write_res = (|| -> anyhow::Result<()> {
-        let mut f = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)?;
-        f.write_all(contents)?;
-        f.sync_all()?;
-        Ok(())
-    })();
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err);
-    }
-    if let Some(perms) = orig_perms {
-        let _ = fs::set_permissions(&tmp_path, perms);
-    }
-    if let Err(err) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err.into());
-    }
-    Ok(())
-}
-
-/// Atomically writes an artifact file with owner-only `0600` permissions (`ADR-006`),
-/// rejecting symlinks on both the parent directory and target path.
-pub(crate) fn write_atomic_0600(path: &Path, contents: &[u8]) -> anyhow::Result<()> {
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    if fs::symlink_metadata(parent).is_ok_and(|m| m.file_type().is_symlink()) {
-        bail!(
-            "refusing to write artifact through symlink directory `{}`",
-            parent.display()
-        );
-    }
-    fs::create_dir_all(parent)?;
-    if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
-        bail!("refusing to write artifact to symlink `{}`", path.display());
-    }
-    let seq = ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("artifact.json");
-    let tmp_path = parent.join(format!(
-        ".{file_name}.playright-{}-{seq}.tmp",
-        std::process::id()
-    ));
-    let write_res = (|| -> anyhow::Result<()> {
-        let mut open_opts = fs::OpenOptions::new();
-        open_opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            open_opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-        }
-        let mut f = open_opts.open(&tmp_path)?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            f.set_permissions(fs::Permissions::from_mode(0o600))?;
-        }
-        f.write_all(contents)?;
-        f.sync_all()?;
-        Ok(())
-    })();
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err);
-    }
-    if let Err(err) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err.into());
-    }
-    Ok(())
-}
+pub(crate) use crate::util::{write_atomic, write_atomic_0600};
 
 #[derive(Debug)]
 struct SpecSnapshotState {
@@ -2990,5 +2904,30 @@ test('second', async ({ page }) => {
         let pat = build_test_title_grep_regex("Checkout (v2) > saves $10.00+").unwrap();
         assert_eq!(pat, r"^Checkout \(v2\)(?:\s+>\s+|\s+)saves \$10\.00\+$");
         assert!(build_test_title_grep_regex("visits [REDACTED]").is_none());
+    }
+
+    #[test]
+    fn save_heal_report_skips_write_when_empty_and_cleans_stale_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "pr-heal-empty-{}-{}",
+            std::process::id(),
+            ATOMIC_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let heal_path = dir.join(HEAL_FILENAME);
+
+        // Zero heals on fresh dir: must not create dir or empty heal file.
+        save_heal_report(&dir, &[]);
+        assert!(!heal_path.exists());
+        assert!(!dir.exists());
+
+        // Zero heals when a stale report exists: must remove stale file.
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(&heal_path, r#"{"schema_version":1,"entries":[]}"#).unwrap();
+        assert!(heal_path.is_file());
+        save_heal_report(&dir, &[]);
+        assert!(!heal_path.exists());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

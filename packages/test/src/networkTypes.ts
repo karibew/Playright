@@ -1,0 +1,530 @@
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { APIRequestContextImpl, contextCookieStore } from './apiRequest.ts';
+import type { UrlMatcher } from './frame.ts';
+import { DaemonSocketClient } from './ipc.ts';
+import { serializeEvaluateArg } from './serializeArg.ts';
+import { matchesStringOrRegexUrl, normalizeFnSource } from './utils.ts';
+import type {
+  BrowserContext,
+  Cookie,
+  EngineName,
+  Request,
+  Response,
+  Route,
+  RouteFulfillOptions,
+  ViewportSize,
+} from './types.ts';
+
+export const DEFAULT_ACTION_TIMEOUT_MS = 5000;
+export const DEFAULT_NAVIGATION_TIMEOUT_MS = 15000;
+
+/** Header helpers shared by requests and responses (names are case-insensitive). */
+export function headerHelpers(headers: () => Record<string, string>) {
+  const array = () => {
+    const out: Array<{ name: string; value: string }> = [];
+    for (const [name, value] of Object.entries(headers())) {
+      // CDP joins multiple Set-Cookie response headers with '\n'; split them so
+      // `headerValues('set-cookie')` and `headersArray()` return each cookie separately (#204).
+      if (name.toLowerCase() === 'set-cookie' && value.includes('\n')) {
+        for (const part of value.split('\n')) {
+          if (part.length > 0) out.push({ name, value: part });
+        }
+      } else {
+        out.push({ name, value });
+      }
+    }
+    return out;
+  };
+  const values = (name: string) =>
+    array()
+      .filter((h) => h.name.toLowerCase() === name.toLowerCase())
+      .map((h) => h.value);
+  return {
+    allHeaders: async () =>
+      Object.fromEntries(Object.entries(headers()).map(([k, v]) => [k.toLowerCase(), v])),
+    headersArray: async () => array(),
+    headerValue: async (name: string) => {
+      const found = values(name);
+      if (!found.length) return null;
+      return found.join(name.toLowerCase() === 'set-cookie' ? '\n' : ', ');
+    },
+    headerValues: async (name: string) => values(name),
+  };
+}
+
+/** Headers reported by the engine (absent when it does not expose them). */
+export function headerRecord(raw: unknown): Record<string, string> {
+  if (!raw || typeof raw !== 'object') return {};
+  return Object.fromEntries(
+    Object.entries(raw as Record<string, unknown>).map(([k, v]) => [k.toLowerCase(), String(v)])
+  );
+}
+
+/** A `Request` from its parts; `response()` defaults to `null`. */
+export function makeRequest(parts: {
+  url: () => string;
+  method: () => string;
+  headers: () => Record<string, string>;
+  postData: () => string | null;
+  resourceType: () => string;
+  isNavigationRequest?: () => boolean;
+  response?: () => Promise<Response | null>;
+  failure?: () => { errorText: string } | null;
+}): Request {
+  return {
+    url: parts.url,
+    method: parts.method,
+    headers: parts.headers,
+    ...headerHelpers(parts.headers),
+    postData: parts.postData,
+    postDataJSON: () => {
+      const data = parts.postData();
+      if (data === null) return null;
+      try {
+        return JSON.parse(data);
+      } catch {
+        return Object.fromEntries(new URLSearchParams(data));
+      }
+    },
+    resourceType: parts.resourceType,
+    isNavigationRequest:
+      parts.isNavigationRequest ?? (() => parts.resourceType().toLowerCase() === 'document'),
+    response: parts.response ?? (async () => null),
+    failure: parts.failure ?? (() => null),
+  };
+}
+
+/** Response whose body is fetched from the browser on demand. */
+export function buildNetworkResponse(
+  client: DaemonSocketClient,
+  sessionId: string,
+  reqUrl: string,
+  status: number,
+  kind: Record<string, unknown>
+): Response {
+  const requestId = typeof kind.request_id === 'string' ? kind.request_id : undefined;
+  const preview = kind.body_preview != null ? String(kind.body_preview) : undefined;
+  let cached: Promise<Uint8Array> | null = null;
+  const body = (): Promise<Uint8Array> => {
+    cached ??= (async () => {
+      if (requestId) {
+        const resp = await client.send(sessionId, 'response_body', {
+          request_id: requestId,
+        });
+        const payload = resp.data?.payload as { body?: string; base64?: boolean } | undefined;
+        return Buffer.from(payload?.body ?? '', payload?.base64 ? 'base64' : 'utf8');
+      }
+      if (preview !== undefined) return Buffer.from(preview, 'utf8');
+      throw new Error(`Response body for ${reqUrl} is not available on this engine.`);
+    })();
+    return cached;
+  };
+  const text = async () => Buffer.from(await body()).toString('utf8');
+  const resHeaders = headerRecord(kind.response_headers);
+  const method = String(kind.method ?? 'GET');
+  const resourceType =
+    typeof kind.resource_type === 'string' && kind.resource_type ? kind.resource_type : 'fetch';
+  let resObj: Response;
+  const request = makeRequest({
+    url: () => reqUrl,
+    method: () => method,
+    headers: () => headerRecord(kind.request_headers),
+    postData: () => (typeof kind.post_data === 'string' ? kind.post_data : null),
+    resourceType: () => resourceType,
+    response: async () => resObj,
+  });
+  resObj = {
+    url: () => reqUrl,
+    status: () => status,
+    statusText: () => String(kind.status_text ?? ''),
+    ok: () => status === 0 || (status >= 200 && status < 300),
+    headers: () => ({ ...resHeaders }),
+    ...headerHelpers(() => resHeaders),
+    request: () => request,
+    body,
+    text,
+    json: async () => JSON.parse(await text()),
+  };
+  return resObj;
+}
+
+/** Response describing the main document after a navigation, or `null` for non-HTTP documents. */
+export function buildDocumentResponse(
+  url: string,
+  reported: number | undefined,
+  readContent: () => Promise<string>,
+  readInnerText: () => Promise<string>
+): Response | null {
+  // An HTTP document always has a response, also when the engine could not read its status
+  // in time: report 200 then, as before, rather than hand back `null`.
+  if (typeof reported !== 'number' && !/^https?:/i.test(url)) return null;
+  const status = typeof reported === 'number' ? reported : 200;
+  let docResponse: Response;
+  const request = makeRequest({
+    url: () => url,
+    method: () => 'GET',
+    headers: () => ({}),
+    postData: () => null,
+    resourceType: () => 'document',
+    response: async () => docResponse,
+  });
+  docResponse = {
+    url: () => url,
+    status: () => status,
+    statusText: () => '',
+    ok: () => status >= 200 && status < 300,
+    headers: () => ({}),
+    ...headerHelpers(() => ({})),
+    request: () => request,
+    body: async () => Buffer.from(await readContent(), 'utf8'),
+    text: readContent,
+    // A JSON document is shown by the browser inside its own markup: parse what it shows.
+    json: async () => {
+      const html = await readContent();
+      try {
+        return JSON.parse(html);
+      } catch {
+        return JSON.parse(await readInnerText());
+      }
+    },
+  };
+  return docResponse;
+}
+
+/** Playwright's `route.abort()` codes, as the engines name them. */
+export const ABORT_REASONS: Record<string, string> = {
+  aborted: 'Aborted',
+  accessdenied: 'AccessDenied',
+  addressunreachable: 'AddressUnreachable',
+  blockedbyclient: 'BlockedByClient',
+  blockedbyresponse: 'BlockedByResponse',
+  connectionaborted: 'ConnectionAborted',
+  connectionclosed: 'ConnectionClosed',
+  connectionfailed: 'ConnectionFailed',
+  connectionrefused: 'ConnectionRefused',
+  connectionreset: 'ConnectionReset',
+  internetdisconnected: 'InternetDisconnected',
+  namenotresolved: 'NameNotResolved',
+  timedout: 'TimedOut',
+  failed: 'Failed',
+};
+
+export function abortReason(errorCode: string | undefined): string {
+  const reason = ABORT_REASONS[(errorCode ?? 'failed').toLowerCase()];
+  if (!reason) throw new Error(`Invalid error code: ${errorCode}`);
+  return reason;
+}
+
+export interface RouteEntry {
+  matcher: UrlMatcher;
+  cdpPattern: string;
+  handler: (route: Route, request: Request) => Promise<void> | void;
+}
+
+export interface InterceptPayload {
+  intercept_id: string;
+  url: string;
+  method: string;
+  resource_type: string;
+  headers: Record<string, string>;
+  post_data?: string | null;
+}
+
+export interface RouteDispatchContext {
+  routeClient: DaemonSocketClient;
+  socketPath: string;
+  sessionId: string;
+  browserContext: BrowserContext & { engineName: EngineName };
+  handlerChain: (url: string) => RouteEntry[];
+}
+
+/** Dispatches a single intercepted request through the page + context route handler chain. */
+export function dispatchRouteIntercept(
+  ctx: RouteDispatchContext,
+  payload: InterceptPayload
+): void {
+  let resolved = false;
+  // Overrides from `route.fallback()`, seen by the next handlers and applied on continue.
+  let overrides: {
+    url?: string;
+    method?: string;
+    headers?: Record<string, string>;
+    postData?: string | Uint8Array;
+  } = {};
+  // One handler step at a time: it ends when the handler fulfills, aborts, continues or
+  // falls back, also later than its return (a handler may answer from a timer).
+  let stepDone = false;
+  let settleStep: ((handled: boolean) => void) | null = null;
+  const markHandled = (done: boolean) => {
+    if (resolved || stepDone) throw new Error('Route is already handled!');
+    stepDone = true;
+    if (done) resolved = true;
+    settleStep?.(done);
+  };
+  const postDataText = () =>
+    overrides.postData !== undefined
+      ? typeof overrides.postData === 'string'
+        ? overrides.postData
+        : Buffer.from(overrides.postData).toString('utf8')
+      : (payload.post_data ?? null);
+  const reqObj: Request = makeRequest({
+    url: () => overrides.url ?? payload.url,
+    method: () => overrides.method ?? payload.method,
+    headers: () => overrides.headers ?? payload.headers ?? {},
+    postData: postDataText,
+    resourceType: () => payload.resource_type,
+  });
+
+  const routeObj: Route = {
+    request: () => reqObj,
+    fetch: async (opts) => {
+      // Not `context.request`: its cookie lookups go through this page's session, which
+      // is busy with the navigation waiting for this very request (a deadlock until the
+      // navigation gives up). Chromium hands the intercepted request with the cookies it
+      // sends; WebKit's interception does not see them, so they are read there. Cookies
+      // the response sets are stored once the handler is done.
+      const contextStore = contextCookieStore(ctx.browserContext);
+      const sentCookies = Object.keys(reqObj.headers()).some((k) => k.toLowerCase() === 'cookie');
+      const fetcher = new APIRequestContextImpl({
+        cookies: {
+          headerFor: async (url) => {
+            if (
+              sentCookies ||
+              (ctx.browserContext.engineName !== 'webkit' &&
+                ctx.browserContext.engineName !== 'ios-safari')
+            ) {
+              return undefined;
+            }
+            // Use a dedicated socket so cookie lookup never blocks behind an in-flight
+            // `page.evaluate()` / navigation on `primaryPage.client`.
+            const sock = new DaemonSocketClient(ctx.socketPath);
+            try {
+              const resp = await sock.send(ctx.sessionId, 'context_get_cookies', {
+                urls: [url],
+              });
+              const list = (resp.data?.payload as Cookie[] | undefined) ?? [];
+              const header = list.map((c) => `${c.name}=${c.value}`).join('; ');
+              return header || undefined;
+            } catch {
+              return undefined;
+            } finally {
+              sock.close();
+            }
+          },
+          store: async (url, setCookies) => {
+            void contextStore.store(url, setCookies).catch(() => {});
+          },
+          storageState: (opts) => contextStore.storageState(opts),
+        },
+      });
+      return fetcher.fetch(opts?.url ?? reqObj.url(), {
+        method: opts?.method ?? reqObj.method(),
+        headers: opts?.headers ?? reqObj.headers(),
+        data: opts?.postData ?? reqObj.postData() ?? undefined,
+        maxRedirects: opts?.maxRedirects,
+        timeout: opts?.timeout,
+      });
+    },
+    fallback: async (opts) => {
+      if (resolved || stepDone) throw new Error('Route is already handled!');
+      overrides = { ...overrides, ...(opts ?? {}) };
+      markHandled(false);
+    },
+    fulfill: async (opts?: RouteFulfillOptions) => {
+      markHandled(true);
+      // `response` (from `route.fetch()`) supplies the status, headers and body that the
+      // options leave out, as in Playwright. Its body is already decoded and its length
+      // may change, so its own encoding and length headers are dropped.
+      const base = opts?.response;
+      const baseHeaders: Record<string, string> = {};
+      for (const [k, v] of Object.entries(base?.headers() ?? {})) {
+        if (/^(content-length|content-encoding|transfer-encoding)$/i.test(k)) continue;
+        baseHeaders[k.toLowerCase()] = v;
+      }
+      const headers: Record<string, string> = opts?.headers
+        ? Object.fromEntries(
+            Object.entries(opts.headers).map(([k, v]) => [k.toLowerCase(), String(v)])
+          )
+        : baseHeaders;
+      if (base && opts?.body === undefined && opts?.json === undefined) {
+        opts = { ...opts, body: new Uint8Array(await base.body()) };
+      }
+      let bodyBase64 = '';
+      if (opts?.contentType) headers['content-type'] = opts.contentType;
+      if (opts?.json !== undefined) {
+        const jsonText = JSON.stringify(opts.json);
+        if (!opts.contentType) headers['content-type'] = 'application/json';
+        bodyBase64 = Buffer.from(jsonText, 'utf8').toString('base64');
+      } else if (opts?.body !== undefined) {
+        bodyBase64 =
+          opts.body instanceof Uint8Array
+            ? Buffer.from(opts.body).toString('base64')
+            : Buffer.from(opts.body, 'utf8').toString('base64');
+      }
+      await ctx.routeClient.send(ctx.sessionId, 'resolve_route_intercept', {
+        intercept_id: payload.intercept_id,
+        resolution: {
+          resolution: 'fulfill',
+          status: opts?.status ?? base?.status() ?? 200,
+          headers,
+          body_base64: bodyBase64,
+        },
+      });
+    },
+    abort: async (errorCode?: string) => {
+      const reason = abortReason(errorCode);
+      markHandled(true);
+      await ctx.routeClient.send(ctx.sessionId, 'resolve_route_intercept', {
+        intercept_id: payload.intercept_id,
+        resolution: {
+          resolution: 'abort',
+          error_reason: reason,
+        },
+      });
+    },
+    continue: async (opts) => {
+      markHandled(true);
+      opts = { ...overrides, ...(opts ?? {}) };
+      const postDataBase64 =
+        opts?.postData !== undefined
+          ? opts.postData instanceof Uint8Array
+            ? Buffer.from(opts.postData).toString('base64')
+            : Buffer.from(opts.postData, 'utf8').toString('base64')
+          : undefined;
+      await ctx.routeClient.send(ctx.sessionId, 'resolve_route_intercept', {
+        intercept_id: payload.intercept_id,
+        resolution: {
+          resolution: 'continue',
+          url: opts?.url,
+          method: opts?.method,
+          headers: opts?.headers,
+          post_data_base64: postDataBase64,
+        },
+      });
+    },
+  };
+
+  void (async () => {
+    try {
+      // Page routes before context routes, the latest registered first; a handler that
+      // calls `route.fallback()` passes the request on to the next one, as in Playwright.
+      for (const entry of ctx.handlerChain(payload.url)) {
+        stepDone = false;
+        const handled = new Promise<boolean>((resolve) => {
+          settleStep = resolve;
+        });
+        await entry.handler(routeObj, reqObj);
+        if (await handled) break;
+      }
+      settleStep = null;
+      stepDone = false;
+      if (!resolved) {
+        await routeObj.continue();
+      }
+    } catch {
+      settleStep = null;
+      stepDone = false;
+      if (!resolved) {
+        try {
+          await routeObj.continue();
+        } catch {
+          // Ignore cleanup failure when session or socket is closing
+        }
+      }
+    }
+  })();
+}
+
+export function safeUrlPredicate(url: string, predicate: (url: URL) => boolean): boolean {
+  try {
+    return predicate(new URL(url));
+  } catch {
+    return false;
+  }
+}
+
+export function matchesUrlPattern(url: string, pattern: UrlMatcher): boolean {
+  if (typeof pattern === 'function') return safeUrlPredicate(url, pattern);
+  return matchesStringOrRegexUrl(url, pattern);
+}
+
+/** A RegExp or a predicate intercepts everything; the handler chain filters in JS. */
+export function toCdpFetchPattern(pattern: UrlMatcher): string {
+  if (typeof pattern !== 'string') return '*';
+  const normalized = pattern.replace(/\*\*\//g, '*');
+  if (/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(normalized)) {
+    return normalized;
+  }
+  if (normalized.startsWith('/')) {
+    return `*://*${normalized}*`;
+  }
+  return `*${normalized}*`;
+}
+
+/** As Playwright's `unroute`: a RegExp by its source and flags, a glob or predicate by equality. */
+export function sameUrlMatcher(a: UrlMatcher, b: UrlMatcher): boolean {
+  if (a instanceof RegExp && b instanceof RegExp) return a.source === b.source && a.flags === b.flags;
+  return a === b;
+}
+
+export async function resolveInitScriptSource<Arg = unknown>(
+  script: ((arg: Arg) => unknown) | string | { path?: string; content?: string },
+  arg?: Arg
+): Promise<string> {
+  if (typeof script === 'function') {
+    return `(${normalizeFnSource(script.toString())})(${arg !== undefined ? serializeEvaluateArg(arg) : ''});`;
+  }
+  if (arg !== undefined) {
+    throw new Error('addInitScript only accepts an argument when script is a function');
+  }
+  if (typeof script === 'string') {
+    return script;
+  }
+  if (script && typeof script === 'object') {
+    if (typeof script.content === 'string') {
+      return script.content;
+    }
+    if (typeof script.path === 'string') {
+      return await fs.readFile(path.resolve(script.path), 'utf8');
+    }
+  }
+  throw new Error('addInitScript requires a function, string, or { path | content }');
+}
+
+export function isNavInterruptedError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  const msg = err.message;
+  return (
+    msg.includes('Execution context was destroyed') ||
+    msg.includes('Cannot find context') ||
+    msg.includes('Inspected target navigated or closed') ||
+    msg.includes('navigation committed during JS evaluation') ||
+    msg.includes('WebContent process terminated')
+  );
+}
+
+/** The `{ width, height }` of a viewport the daemon reports, or `null` when there is none. */
+export function viewportOf(raw: unknown): ViewportSize | null {
+  const vp = raw as { width?: unknown; height?: unknown } | null | undefined;
+  return typeof vp?.width === 'number' && typeof vp.height === 'number'
+    ? { width: vp.width, height: vp.height }
+    : null;
+}
+
+/**
+ * The engine reports an uncaught exception as its description: `"TypeError: boom\n    at …"`
+ * for an Error, the thrown value otherwise. Rebuilds an Error whose `name` and `message` are
+ * the page's own, as Playwright hands to `page.on('pageerror')`.
+ */
+export function pageErrorFrom(description: string): Error {
+  const body = description.replace(/^Uncaught (?:\(in promise\) )?/, '');
+  const lines = body.split('\n');
+  const stackStart = lines.findIndex((line, idx) => idx > 0 && /^\s+at\s/.test(line));
+  const messageBlock = stackStart > 0 ? lines.slice(0, stackStart).join('\n') : body;
+  const m = /^((?:[A-Za-z_$][\w$]*)?Error): ?([\s\S]*)$/.exec(messageBlock);
+  const err = new Error(m ? m[2] : messageBlock);
+  if (m) err.name = m[1];
+  err.stack = body;
+  return err;
+}

@@ -1,8 +1,10 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { isTestAbortedError, type DaemonSocketClient } from './ipc.ts';
+import { abortableDelay, isTestAbortedError, type DaemonSocketClient } from './ipc.ts';
 import { selectorToSteps } from './locator.ts';
 import { serializeEvaluateArg } from './serializeArg.ts';
+import { guessMimeType, normalizeFnSource } from './utils.ts';
+export { normalizeFnSource };
 import type {
   ClickOptions,
   ElementHandle,
@@ -54,27 +56,6 @@ export interface HandleHost {
   syncUrlBestEffort(): Promise<void>;
   resolveFrameById(frameId?: string | null): Frame | null;
   resolveContentFrame(info: { name?: string; id?: string; src?: string }): Promise<Frame | null>;
-}
-
-/**
- * Normalizes method-shorthand functions (`foo(x) { ... }`) to valid function expressions
- * (`function foo(x) { ... }`) so `(${src})(...)` parses cleanly.
- */
-export function normalizeFnSource(src: string): string {
-  const trimmed = src.trim();
-  if (
-    trimmed.startsWith('function') ||
-    trimmed.startsWith('async function') ||
-    trimmed.startsWith('(') ||
-    trimmed.startsWith('async (') ||
-    /^(?:async\s+)?[A-Za-z_$][\w$]*\s*=>/.test(trimmed)
-  ) {
-    return trimmed;
-  }
-  if (trimmed.startsWith('async ')) {
-    return `async function ${trimmed.slice(6)}`;
-  }
-  return `function ${trimmed}`;
 }
 
 export function isJSHandleLike(val: unknown): val is RemoteJSHandleImpl<unknown> {
@@ -216,36 +197,6 @@ const HYDRATE_HELPER_SRC = `const __prHydrate = (v, handles) => {
 
 function buildFnSource(fn: ((...args: any[]) => unknown) | string): string {
   return typeof fn === 'function' ? normalizeFnSource(fn.toString()) : fn;
-}
-
-const MIME_BY_EXT: Record<string, string> = {
-  txt: 'text/plain',
-  html: 'text/html',
-  htm: 'text/html',
-  css: 'text/css',
-  csv: 'text/csv',
-  js: 'text/javascript',
-  mjs: 'text/javascript',
-  json: 'application/json',
-  xml: 'application/xml',
-  pdf: 'application/pdf',
-  zip: 'application/zip',
-  gz: 'application/gzip',
-  md: 'text/markdown',
-  png: 'image/png',
-  jpg: 'image/jpeg',
-  jpeg: 'image/jpeg',
-  gif: 'image/gif',
-  webp: 'image/webp',
-  svg: 'image/svg+xml',
-  ico: 'image/vnd.microsoft.icon',
-  bmp: 'image/bmp',
-  avif: 'image/avif',
-};
-
-function guessMimeType(name: string): string {
-  const ext = name.includes('.') ? name.split('.').pop()!.toLowerCase() : '';
-  return MIME_BY_EXT[ext] ?? 'application/octet-stream';
 }
 
 const ELEMENT_VISIBILITY_FN = `function() {
@@ -484,7 +435,7 @@ export class RemoteJSHandleImpl<T = unknown> implements JSHandle<T> {
         return_by_value: true,
         await_promise: true,
       });
-      await this.host.syncUrlBestEffort();
+      if (!resp.page_url) await this.host.syncUrlBestEffort();
       return unwrapReturnByValue<R>(resp.data?.payload);
     }
 
@@ -870,7 +821,7 @@ export class ElementHandleImpl<T = any> extends RemoteJSHandleImpl<T> implements
       if (Date.now() >= deadline) {
         throw new Error(`elementHandle.${method}: Timeout ${timeout}ms exceeded`);
       }
-      await new Promise((r) => setTimeout(r, 25));
+      await abortableDelay(Number.isFinite(deadline) ? Math.min(25, Math.max(1, deadline - Date.now())) : 25);
     }
   }
 
@@ -898,7 +849,6 @@ export class ElementHandleImpl<T = any> extends RemoteJSHandleImpl<T> implements
         clickCount: options?.clickCount ?? 1,
       });
     });
-    await host.syncUrlBestEffort();
   }
 
   async dblclick(options?: ClickOptions): Promise<void> {
@@ -909,7 +859,6 @@ export class ElementHandleImpl<T = any> extends RemoteJSHandleImpl<T> implements
         button: options?.button ?? 'left',
       });
     });
-    await host.syncUrlBestEffort();
   }
 
   async hover(options?: HoverOptions): Promise<void> {
@@ -947,13 +896,10 @@ export class ElementHandleImpl<T = any> extends RemoteJSHandleImpl<T> implements
     await host.page().keyboard.type(text, { delay: options?.delay });
   }
 
-  async press(key: string, options?: PressOptions): Promise<void> {
+  async press(key: string, _options?: PressOptions): Promise<void> {
     const { host } = this.requireHost('press');
     await this.focus();
     await host.page().keyboard.press(key);
-    if (!options?.noWaitAfter) {
-      await host.syncUrlBestEffort();
-    }
   }
 
   async check(options?: ForceTimeoutOptions): Promise<void> {
@@ -1180,7 +1126,7 @@ export class ElementHandleImpl<T = any> extends RemoteJSHandleImpl<T> implements
           `elementHandle.waitForElementState: Timeout ${timeout}ms exceeded waiting for element to be ${state}`
         );
       }
-      await new Promise((r) => setTimeout(r, 25));
+      await abortableDelay(Number.isFinite(deadline) ? Math.min(25, Math.max(1, deadline - Date.now())) : 25);
     }
   }
 
@@ -1288,7 +1234,7 @@ export async function evalWithHandlesOnHost<R, Arg = unknown>(
     frame_id: frameId || undefined,
     timeout_ms: host.defaultTimeout() || undefined,
   });
-  await host.syncUrlBestEffort();
+  if (!resp.page_url) await host.syncUrlBestEffort();
   return unwrapReturnByValue<R>(resp.data?.payload);
 }
 
@@ -1481,6 +1427,6 @@ export async function waitForSelectorOnHost(
         `waitForSelector: Timeout ${timeout}ms exceeded waiting for selector ${JSON.stringify(selector)} to be ${state}`
       );
     }
-    await new Promise((r) => setTimeout(r, 25));
+    await abortableDelay(Number.isFinite(deadline) ? Math.min(25, Math.max(1, deadline - Date.now())) : 25);
   }
 }

@@ -426,25 +426,12 @@ fn scan_headers(
     headers: &BTreeMap<String, String>,
     findings: &mut Vec<VerifyFinding>,
 ) {
-    const SENSITIVE_HEADERS: &[&str] = &[
-        "authorization",
-        "proxy-authorization",
-        "cookie",
-        "set-cookie",
-        "x-api-key",
-        "x-auth-token",
-        "x-csrf-token",
-        "x-xsrf-token",
-        "x-session-token",
-        "x-access-token",
-        "api-key",
-    ];
     for (k, v) in headers {
-        let kl = k.to_ascii_lowercase();
         let trimmed = v.trim();
-        if SENSITIVE_HEADERS.contains(&kl.as_str())
+        if playright_daemon::redact::is_sensitive_field_name(k)
             && !trimmed.is_empty()
             && trimmed != "<redacted>"
+            && trimmed != "[REDACTED]"
         {
             findings.push(VerifyFinding {
                 file: file.to_string(),
@@ -490,7 +477,7 @@ fn scan_text_for_secrets(
         }
     }
     // Check for JWTs (`eyJ...eyJ...`)
-    if contains_jwt(text) {
+    if playright_daemon::redact::contains_jwt(text) {
         findings.push(VerifyFinding {
             file: file.to_string(),
             severity: "error".to_string(),
@@ -526,29 +513,6 @@ fn scan_url_query_secrets(
     text: &str,
     findings: &mut Vec<VerifyFinding>,
 ) {
-    const SENSITIVE_PARAMS: &[&str] = &[
-        "password",
-        "passwd",
-        "pwd",
-        "secret",
-        "api_key",
-        "apikey",
-        "api-key",
-        "access_token",
-        "access-token",
-        "refresh_token",
-        "refresh-token",
-        "id_token",
-        "id-token",
-        "private_key",
-        "private-key",
-        "token",
-        "auth",
-        "session_id",
-        "session-id",
-        "sig",
-        "signature",
-    ];
     let Some(q_pos) = text.find('?') else {
         return;
     };
@@ -557,11 +521,12 @@ fn scan_url_query_secrets(
         let Some((k, v)) = pair.split_once('=') else {
             continue;
         };
-        let kl = k.to_ascii_lowercase();
         let vl = v.trim();
-        if SENSITIVE_PARAMS.contains(&kl.as_str())
+        if (playright_protocol::is_sensitive_query_key(k)
+            || playright_daemon::redact::is_sensitive_field_name(k))
             && !vl.is_empty()
             && !vl.eq_ignore_ascii_case("<redacted>")
+            && !vl.eq_ignore_ascii_case("[redacted]")
             && !vl.eq_ignore_ascii_case("%3credacted%3e")
         {
             findings.push(VerifyFinding {
@@ -572,28 +537,6 @@ fn scan_url_query_secrets(
             });
         }
     }
-}
-
-fn contains_jwt(text: &str) -> bool {
-    let mut rest = text;
-    while let Some(pos) = rest.find("eyJ") {
-        let candidate = &rest[pos..];
-        let token: String = candidate
-            .chars()
-            .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_' || *c == '.')
-            .collect();
-        let parts: Vec<&str> = token.split('.').collect();
-        if parts.len() == 3
-            && parts[0].len() >= 10
-            && parts[1].starts_with("eyJ")
-            && parts[1].len() >= 10
-            && parts[2].len() >= 10
-        {
-            return true;
-        }
-        rest = &rest[pos + 3..];
-    }
-    false
 }
 
 fn cmd_verify(dir: &Path, as_json: bool) -> Result<i32> {

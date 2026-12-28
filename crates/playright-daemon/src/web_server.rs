@@ -646,7 +646,7 @@ pub(crate) async fn serve(mut stream: UnixStream, state: Arc<DaemonState>) {
     else {
         return;
     };
-    state.touch_activity().await;
+    state.touch_activity();
     let mut announced = false;
     let mut started_at: Option<Instant> = None;
     for attempt in 0..3 {
@@ -704,7 +704,7 @@ pub(crate) async fn serve(mut stream: UnixStream, state: Arc<DaemonState>) {
         if let Some(id) = id {
             state.web_servers.lock().await.release(id, keep_warm).await;
         }
-        state.touch_activity().await;
+        state.touch_activity();
         break;
     }
 }

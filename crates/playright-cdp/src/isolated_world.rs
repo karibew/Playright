@@ -10,7 +10,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use playright_engine::dom_js::{
-    focused_field_probe_for_cdp_js, MAIN_WORLD_SECRET_TRACK_JS, PLAYRIGHT_WORLD_BOOTSTRAP_JS,
+    dom_helpers_install_js, focused_field_probe_for_cdp_js, MAIN_WORLD_SECRET_TRACK_JS,
+    PLAYRIGHT_WORLD_BOOTSTRAP_JS,
 };
 use playright_engine::locator_js::{LOCATOR_RUNTIME_INSTALL_JS, LOCATOR_RUNTIME_SENTINEL};
 use playright_engine::{EngineError, InteractiveElementRaw};
@@ -32,7 +33,10 @@ const MAX_CONSOLE_PREVIEW_CHARS: usize = 1024;
 /// lazily created isolated worlds.
 pub fn playright_world_new_document_js() -> &'static str {
     static JS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
-        format!("{PLAYRIGHT_WORLD_BOOTSTRAP_JS}\n;\n{LOCATOR_RUNTIME_INSTALL_JS}")
+        format!(
+            "{PLAYRIGHT_WORLD_BOOTSTRAP_JS}\n;\n{}\n;\n{LOCATOR_RUNTIME_INSTALL_JS}",
+            dom_helpers_install_js()
+        )
     });
     JS.as_str()
 }
@@ -45,21 +49,23 @@ pub async fn register_target_bootstraps(
 ) -> Result<(), EngineError> {
     Box::pin(async move {
         let sid = Some(cdp_session_id);
-        conn.call(
-            sid,
-            "Page.addScriptToEvaluateOnNewDocument",
-            Some(json!({ "source": MAIN_WORLD_SECRET_TRACK_JS })),
-        )
-        .await?;
-        conn.call(
-            sid,
-            "Page.addScriptToEvaluateOnNewDocument",
-            Some(json!({
-                "source": playright_world_new_document_js(),
-                "worldName": PLAYRIGHT_WORLD_NAME,
-            })),
-        )
-        .await?;
+        let (main_res, isolated_res) = tokio::join!(
+            conn.call(
+                sid,
+                "Page.addScriptToEvaluateOnNewDocument",
+                Some(json!({ "source": MAIN_WORLD_SECRET_TRACK_JS })),
+            ),
+            conn.call(
+                sid,
+                "Page.addScriptToEvaluateOnNewDocument",
+                Some(json!({
+                    "source": playright_world_new_document_js(),
+                    "worldName": PLAYRIGHT_WORLD_NAME,
+                })),
+            ),
+        );
+        main_res?;
+        isolated_res?;
         Ok(())
     })
     .await
@@ -571,7 +577,35 @@ async fn resolve_node_in_playright_world_inner<S: HasIsolatedWorldState>(
                 .await;
         }
     }
-    let eval_res = eval_res?;
+    let mut eval_res = eval_res?;
+
+    if eval_res["result"]["value"].as_str() == Some(LOCATOR_RUNTIME_SENTINEL) {
+        let _ = conn
+            .call_with_timeout(
+                Some(cdp_session_id),
+                "Runtime.evaluate",
+                Some(json!({
+                    "expression": playright_world_new_document_js(),
+                    "contextId": ctx_id,
+                    "awaitPromise": false,
+                    "returnByValue": true,
+                })),
+                budget_fn(),
+            )
+            .await?;
+        eval_res = conn
+            .call_with_timeout(
+                Some(cdp_session_id),
+                "Runtime.evaluate",
+                Some(json!({
+                    "expression": expr,
+                    "contextId": ctx_id,
+                    "returnByValue": false,
+                })),
+                budget_fn(),
+            )
+            .await?;
+    }
 
     if eval_res["result"]["subtype"].as_str() == Some("null")
         || eval_res["result"]["type"].as_str() == Some("undefined")
@@ -587,7 +621,7 @@ async fn resolve_node_in_playright_world_inner<S: HasIsolatedWorldState>(
         .call_with_timeout(
             Some(cdp_session_id),
             "DOM.describeNode",
-            Some(json!({ "objectId": obj_id })),
+            Some(json!({ "objectId": obj_id, "depth": 0 })),
             budget_fn(),
         )
         .await
@@ -595,6 +629,277 @@ async fn resolve_node_in_playright_world_inner<S: HasIsolatedWorldState>(
         .and_then(|v| v["node"]["backendNodeId"].as_i64());
 
     Ok(Some((obj_id.to_string(), described_bnid)))
+}
+
+/// Evaluates `expr` in the `"playright"` isolated world expecting a single DOM Node (or `null`),
+/// self-healing the isolated world on [`LOCATOR_RUNTIME_SENTINEL`], and bridges the node into a
+/// **main-world** `RemoteObject` via `DOM.describeNode` + `DOM.resolveNode`.
+pub(crate) async fn bridge_playright_node_expr_to_main_world<S: HasIsolatedWorldState>(
+    conn: &CdpConnection,
+    state: &Mutex<S>,
+    cdp_session_id: &str,
+    frame_id: &str,
+    expr: &str,
+    main_world_object_group: Option<&str>,
+    rpc_timeout: Duration,
+) -> Result<Option<Value>, EngineError> {
+    let mut ctx_id = ensure_playright_context(conn, state, cdp_session_id, frame_id, rpc_timeout).await?;
+    let mut eval_res = conn
+        .call_with_timeout(
+            Some(cdp_session_id),
+            "Runtime.evaluate",
+            Some(json!({
+                "expression": expr,
+                "contextId": ctx_id,
+                "returnByValue": false,
+            })),
+            rpc_timeout,
+        )
+        .await;
+    if let Err(ref err) = eval_res {
+        if is_stale_context_error(err) {
+            state
+                .lock()
+                .await
+                .isolated_worlds_mut()
+                .invalidate_if_eq(cdp_session_id, frame_id, ctx_id);
+            ctx_id = ensure_playright_context(conn, state, cdp_session_id, frame_id, rpc_timeout).await?;
+            eval_res = conn
+                .call_with_timeout(
+                    Some(cdp_session_id),
+                    "Runtime.evaluate",
+                    Some(json!({
+                        "expression": expr,
+                        "contextId": ctx_id,
+                        "returnByValue": false,
+                    })),
+                    rpc_timeout,
+                )
+                .await;
+        }
+    }
+    let mut eval_res = eval_res?;
+    if eval_res["result"]["value"].as_str() == Some(LOCATOR_RUNTIME_SENTINEL) {
+        let _ = conn
+            .call_with_timeout(
+                Some(cdp_session_id),
+                "Runtime.evaluate",
+                Some(json!({
+                    "expression": playright_world_new_document_js(),
+                    "contextId": ctx_id,
+                    "awaitPromise": false,
+                    "returnByValue": true,
+                })),
+                Duration::from_secs(5),
+            )
+            .await?;
+        eval_res = conn
+            .call_with_timeout(
+                Some(cdp_session_id),
+                "Runtime.evaluate",
+                Some(json!({
+                    "expression": expr,
+                    "contextId": ctx_id,
+                    "returnByValue": false,
+                })),
+                rpc_timeout,
+            )
+            .await?;
+    }
+    if eval_res["result"]["subtype"].as_str() == Some("null")
+        || eval_res["result"]["type"].as_str() == Some("undefined")
+    {
+        return Ok(None);
+    }
+    let Some(iso_oid) = eval_res["result"]["objectId"].as_str() else {
+        return Ok(None);
+    };
+    let bnid = conn
+        .call_with_timeout(
+            Some(cdp_session_id),
+            "DOM.describeNode",
+            Some(json!({ "objectId": iso_oid, "depth": 0 })),
+            rpc_timeout,
+        )
+        .await
+        .ok()
+        .and_then(|v| v["node"]["backendNodeId"].as_i64());
+    release_object_quiet(conn, cdp_session_id, iso_oid).await;
+    let Some(bnid) = bnid else {
+        return Ok(None);
+    };
+    let mut resolve_params = json!({ "backendNodeId": bnid });
+    if let Some(group) = main_world_object_group {
+        resolve_params["objectGroup"] = json!(group);
+    }
+    let resolved = conn
+        .call_with_timeout(
+            Some(cdp_session_id),
+            "DOM.resolveNode",
+            Some(resolve_params),
+            rpc_timeout,
+        )
+        .await?;
+    let obj = resolved.get("object").cloned().unwrap_or(Value::Null);
+    if obj["objectId"].as_str().is_none() {
+        return Ok(None);
+    }
+    Ok(Some(obj))
+}
+
+/// Evaluates `expr` in the `"playright"` isolated world expecting a JS Array of DOM Nodes,
+/// self-healing on [`LOCATOR_RUNTIME_SENTINEL`], and bridges each element into a **main-world**
+/// `RemoteObject` in original DOM order.
+pub(crate) async fn bridge_playright_nodes_array_expr_to_main_world<S: HasIsolatedWorldState>(
+    conn: &Arc<CdpConnection>,
+    state: &Mutex<S>,
+    cdp_session_id: &str,
+    frame_id: &str,
+    expr: &str,
+    main_world_object_group: Option<&str>,
+    rpc_timeout: Duration,
+) -> Result<Vec<Value>, EngineError> {
+    static BRIDGE_GROUP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = BRIDGE_GROUP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let temp_isolated_group = format!("playright-bridge-iso-{seq}");
+    let mut ctx_id = ensure_playright_context(conn, state, cdp_session_id, frame_id, rpc_timeout).await?;
+    let mut eval_res = conn
+        .call_with_timeout(
+            Some(cdp_session_id),
+            "Runtime.evaluate",
+            Some(json!({
+                "expression": expr,
+                "contextId": ctx_id,
+                "objectGroup": temp_isolated_group,
+                "returnByValue": false,
+            })),
+            rpc_timeout,
+        )
+        .await;
+    if let Err(ref err) = eval_res {
+        if is_stale_context_error(err) {
+            state
+                .lock()
+                .await
+                .isolated_worlds_mut()
+                .invalidate_if_eq(cdp_session_id, frame_id, ctx_id);
+            ctx_id = ensure_playright_context(conn, state, cdp_session_id, frame_id, rpc_timeout).await?;
+            eval_res = conn
+                .call_with_timeout(
+                    Some(cdp_session_id),
+                    "Runtime.evaluate",
+                    Some(json!({
+                        "expression": expr,
+                        "contextId": ctx_id,
+                        "objectGroup": temp_isolated_group,
+                        "returnByValue": false,
+                    })),
+                    rpc_timeout,
+                )
+                .await;
+        }
+    }
+    let mut eval_res = eval_res?;
+    if eval_res["result"]["value"].as_str() == Some(LOCATOR_RUNTIME_SENTINEL) {
+        let _ = conn
+            .call_with_timeout(
+                Some(cdp_session_id),
+                "Runtime.evaluate",
+                Some(json!({
+                    "expression": playright_world_new_document_js(),
+                    "contextId": ctx_id,
+                    "awaitPromise": false,
+                    "returnByValue": true,
+                })),
+                Duration::from_secs(5),
+            )
+            .await?;
+        eval_res = conn
+            .call_with_timeout(
+                Some(cdp_session_id),
+                "Runtime.evaluate",
+                Some(json!({
+                    "expression": expr,
+                    "contextId": ctx_id,
+                    "objectGroup": temp_isolated_group,
+                    "returnByValue": false,
+                })),
+                rpc_timeout,
+            )
+            .await?;
+    }
+    let Some(arr_oid) = eval_res["result"]["objectId"].as_str() else {
+        return Ok(Vec::new());
+    };
+    let props_res = conn
+        .call_with_timeout(
+            Some(cdp_session_id),
+            "Runtime.getProperties",
+            Some(json!({
+                "objectId": arr_oid,
+                "ownProperties": true,
+            })),
+            rpc_timeout,
+        )
+        .await;
+    let mut indexed_oids: Vec<(usize, String)> = Vec::new();
+    if let Ok(props) = props_res {
+        if let Some(list) = props["result"].as_array() {
+            for prop in list {
+                let Some(idx) = prop["name"].as_str().and_then(|s| s.parse::<usize>().ok()) else {
+                    continue;
+                };
+                if let Some(oid) = prop["value"]["objectId"].as_str() {
+                    indexed_oids.push((idx, oid.to_string()));
+                }
+            }
+        }
+    }
+    let mut resolved_items: Vec<(usize, Value)> = Vec::with_capacity(indexed_oids.len());
+    if !indexed_oids.is_empty() {
+        let mut set = tokio::task::JoinSet::new();
+        let group_owned = main_world_object_group.map(ToString::to_string);
+        for (idx, iso_oid) in indexed_oids {
+            let conn_c = Arc::clone(conn);
+            let sid_c = cdp_session_id.to_string();
+            let grp_c = group_owned.clone();
+            set.spawn(async move {
+                let bnid = conn_c
+                    .call_with_timeout(
+                        Some(&sid_c),
+                        "DOM.describeNode",
+                        Some(json!({ "objectId": iso_oid, "depth": 0 })),
+                        rpc_timeout,
+                    )
+                    .await
+                    .ok()
+                    .and_then(|v| v["node"]["backendNodeId"].as_i64())?;
+                let mut params = json!({ "backendNodeId": bnid });
+                if let Some(ref g) = grp_c {
+                    params["objectGroup"] = json!(g);
+                }
+                let res = conn_c
+                    .call_with_timeout(Some(&sid_c), "DOM.resolveNode", Some(params), rpc_timeout)
+                    .await
+                    .ok()?;
+                let obj = res.get("object")?.clone();
+                obj["objectId"].as_str()?;
+                Some((idx, obj))
+            });
+        }
+        while let Some(res) = set.join_next().await {
+            if let Ok(Some(pair)) = res {
+                resolved_items.push(pair);
+            }
+        }
+    }
+    conn.send_fire_and_forget(
+        Some(cdp_session_id),
+        "Runtime.releaseObjectGroup",
+        Some(json!({ "objectGroup": temp_isolated_group })),
+    );
+    resolved_items.sort_by_key(|(idx, _)| *idx);
+    Ok(resolved_items.into_iter().map(|(_, v)| v).collect())
 }
 
 /// Resolves `window.__pr_loc_target` in the `"playright"` isolated world to its CDP `backendNodeId`
@@ -631,7 +936,7 @@ pub(crate) async fn describe_loc_target_backend_node_id<S: HasIsolatedWorldState
         .call(
             Some(cdp_session_id),
             "DOM.describeNode",
-            Some(json!({ "objectId": obj_id })),
+            Some(json!({ "objectId": obj_id, "depth": 0 })),
         )
         .await
         .ok()
@@ -641,8 +946,9 @@ pub(crate) async fn describe_loc_target_backend_node_id<S: HasIsolatedWorldState
 }
 
 /// Populates `backend_node_id` on interactive elements extracted in the `"playright"` isolated
-/// world (`window.__pr_last_nodes`) and releases all temporary handles in O(1) via
-/// `Runtime.releaseObjectGroup`.
+/// world (`window.__pr_last_nodes`), skipping any elements already resolved from the isolated
+/// world's `window.__pr_cdp_bnids` `WeakMap` cache, caching newly discovered IDs back into that
+/// `WeakMap`, and releasing all temporary handles in O(1) via `Runtime.releaseObjectGroup`.
 pub(crate) async fn bind_last_nodes_backend_ids<S: HasIsolatedWorldState>(
     conn: &Arc<CdpConnection>,
     state: &Mutex<S>,
@@ -651,6 +957,11 @@ pub(crate) async fn bind_last_nodes_backend_ids<S: HasIsolatedWorldState>(
     object_group: &str,
     elements: &mut [InteractiveElementRaw],
 ) {
+    // Fast-path: if every extracted element already hit `window.__pr_cdp_bnids`, emit 0 CDP calls.
+    if elements.iter().all(|e| e.backend_node_id.is_some()) {
+        return;
+    }
+
     let Ok(ctx_id) = ensure_playright_context(
         conn,
         state,
@@ -680,6 +991,7 @@ pub(crate) async fn bind_last_nodes_backend_ids<S: HasIsolatedWorldState>(
     let Some(arr_obj_id) = nodes_arr["result"]["objectId"].as_str() else {
         return;
     };
+    let mut newly_bound: Vec<(usize, i64)> = Vec::new();
     if let Ok(props) = conn
         .call(
             Some(cdp_session_id),
@@ -697,7 +1009,7 @@ pub(crate) async fn bind_last_nodes_backend_ids<S: HasIsolatedWorldState>(
                 let Some(idx) = prop["name"]
                     .as_str()
                     .and_then(|s| s.parse::<usize>().ok())
-                    .filter(|&idx| idx < elements.len())
+                    .filter(|&idx| idx < elements.len() && elements[idx].backend_node_id.is_none())
                 else {
                     continue;
                 };
@@ -715,7 +1027,7 @@ pub(crate) async fn bind_last_nodes_backend_ids<S: HasIsolatedWorldState>(
                             .call(
                                 Some(&sid_c),
                                 "DOM.describeNode",
-                                Some(json!({ "objectId": el_obj_id })),
+                                Some(json!({ "objectId": el_obj_id, "depth": 0 })),
                             )
                             .await
                             .ok()
@@ -725,9 +1037,27 @@ pub(crate) async fn bind_last_nodes_backend_ids<S: HasIsolatedWorldState>(
                 }
                 while let Some(Ok((idx, bnid))) = set.join_next().await {
                     elements[idx].backend_node_id = bnid;
+                    if let Some(id) = bnid {
+                        newly_bound.push((idx, id));
+                    }
                 }
             }
         }
+    }
+    if !newly_bound.is_empty() {
+        let pairs = serde_json::to_string(&newly_bound).unwrap_or_else(|_| "[]".into());
+        let cache_expr = format!(
+            "(() => {{ const m = (window.__pr_cdp_bnids = window.__pr_cdp_bnids || new WeakMap()); const a = window.__pr_last_nodes || []; for (const [i, id] of {pairs}) {{ if (a[i]) m.set(a[i], id); }} }})()"
+        );
+        conn.send_fire_and_forget(
+            Some(cdp_session_id),
+            "Runtime.evaluate",
+            Some(json!({
+                "expression": cache_expr,
+                "contextId": ctx_id,
+                "returnByValue": true,
+            })),
+        );
     }
     let _ = conn
         .call(
@@ -860,34 +1190,28 @@ async fn probe_focused_field_is_secret_inner<S: HasIsolatedWorldState>(
 }
 
 pub(crate) async fn release_object_quiet(conn: &CdpConnection, sid: &str, object_id: &str) {
-    let _ = tokio::time::timeout(
-        Duration::from_millis(250),
-        conn.call(
-            Some(sid),
-            "Runtime.releaseObject",
-            Some(json!({ "objectId": object_id })),
-        ),
-    )
-    .await;
+    conn.send_fire_and_forget(
+        Some(sid),
+        "Runtime.releaseObject",
+        Some(json!({ "objectId": object_id })),
+    );
 }
 
-/// Spawns a non-blocking release for any `RemoteObject` `objectId`s (e.g. uncaught exception
-/// handles or console arguments skipped past `MAX_CONSOLE_ARGS` / budget expiry).
+/// Enqueues fire-and-forget `Runtime.releaseObject` commands for temporary `RemoteObject`
+/// `objectId`s (e.g. uncaught exception handles or console arguments skipped past
+/// `MAX_CONSOLE_ARGS` / budget expiry) so `writer_loop` coalesces them without blocking.
 pub(crate) fn spawn_release_object_ids(
     conn: &Arc<CdpConnection>,
     sid: &str,
     object_ids: Vec<String>,
 ) {
-    if object_ids.is_empty() {
-        return;
+    for oid in object_ids {
+        conn.send_fire_and_forget(
+            Some(sid),
+            "Runtime.releaseObject",
+            Some(json!({ "objectId": oid })),
+        );
     }
-    let conn_c = Arc::clone(conn);
-    let sid_c = sid.to_string();
-    tokio::spawn(async move {
-        for oid in object_ids {
-            release_object_quiet(&conn_c, &sid_c, &oid).await;
-        }
-    });
 }
 
 /// Collects every `objectId` present in `args` starting from `start_index`.

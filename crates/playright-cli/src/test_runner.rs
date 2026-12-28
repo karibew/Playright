@@ -2,8 +2,8 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::Context;
 
@@ -1850,7 +1850,7 @@ async fn read_lease_reply(
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct TestResultEvent {
-    #[serde(rename = "type")]
+    #[serde(rename = "type", default = "default_test_result_type")]
     pub(crate) event_type: String,
     pub(crate) file: String,
     pub(crate) line: u32,
@@ -1897,6 +1897,10 @@ pub(crate) struct TestAttachmentMeta {
     pub(crate) content_type: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) path: Option<String>,
+}
+
+fn default_test_result_type() -> String {
+    "test_result".to_string()
 }
 
 fn is_zero(n: &usize) -> bool {
@@ -2023,6 +2027,108 @@ pub(crate) struct DiffPathsMeta {
     pub(crate) diff: Option<String>,
 }
 
+fn pid_is_alive(pid: u32) -> bool {
+    if pid == 0 || pid > i32::MAX as u32 {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        // SAFETY: `kill(pid, 0)` only probes process existence without sending a signal.
+        unsafe { libc::kill(pid as i32, 0) == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM) }
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
+fn dir_has_dead_pid_scratch(dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let dead_pid = if let Some(rest) = name_str
+            .strip_prefix(".playright-")
+            .and_then(|s| s.strip_suffix(".tmp"))
+        {
+            rest.split_once('-')
+                .and_then(|(pid, nonce)| (!nonce.is_empty()).then_some(pid))
+                .and_then(|p| p.parse::<u32>().ok())
+        } else if let Some(rest) = name_str.strip_prefix("pr-") {
+            rest.split_once('-')
+                .and_then(|(pid, tail)| (!tail.is_empty()).then_some(pid))
+                .and_then(|p| p.parse::<u32>().ok())
+        } else {
+            None
+        };
+        if let Some(pid) = dead_pid {
+            if !pid_is_alive(pid) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn has_dead_pid_scratch(paths: &RuntimePaths) -> bool {
+    dir_has_dead_pid_scratch(&paths.runtime_dir)
+        || dir_has_dead_pid_scratch(&paths.hibernated_dir)
+        || dir_has_dead_pid_scratch(&paths.frames_dir)
+        || dir_has_dead_pid_scratch(&paths.chrome_profile_dir)
+        || dir_has_dead_pid_scratch(&paths.runtime_dir.join("playright-downloads"))
+}
+
+fn run_lock_held(paths: &RuntimePaths) -> bool {
+    match std::fs::File::open(&paths.runtime_dir) {
+        Ok(f) => f.try_lock().is_err(),
+        Err(_) => true,
+    }
+}
+
+/// Fast-path cooldown + dirty-marker check for §6.3 startup retention collection.
+/// Skips a redundant full disk walk ONLY when:
+/// - `cfg` is valid and no retention kind sets `max_age_days = 0`,
+/// - a clean full collection (no errors, no concurrent run lock) ran < 15s ago,
+/// - neither `retention-v1` nor `config.toml` has mtime `>=` the stamp (coarse-mtime safe),
+/// - no dead-PID scratch files/dirs exist in managed runtime directories.
+fn should_run_startup_retention_collect(paths: &RuntimePaths, cfg: &PlayRightConfig) -> bool {
+    const STARTUP_COLLECT_COOLDOWN: Duration = Duration::from_secs(15);
+    if cfg.invalid_retention || cfg.retention.values().any(|l| l.max_age_days == Some(0)) {
+        return true;
+    }
+    let stamp = paths.runtime_dir.join(".retention-last-collect");
+    let Ok(stamp_mtime) = std::fs::metadata(&stamp).and_then(|m| m.modified()) else {
+        return true;
+    };
+    let Ok(age) = SystemTime::now().duration_since(stamp_mtime) else {
+        return true;
+    };
+    if age >= STARTUP_COLLECT_COOLDOWN {
+        return true;
+    }
+    let index_dir = paths.runtime_dir.join("retention-v1");
+    if let Ok(index_mtime) = std::fs::metadata(&index_dir).and_then(|m| m.modified()) {
+        if index_mtime >= stamp_mtime {
+            return true;
+        }
+    }
+    if let Ok(cfg_mtime) = std::fs::metadata(&paths.config_path).and_then(|m| m.modified()) {
+        if cfg_mtime >= stamp_mtime {
+            return true;
+        }
+    }
+    has_dead_pid_scratch(paths) || run_lock_held(paths)
+}
+
+fn touch_startup_retention_stamp(paths: &RuntimePaths) {
+    let stamp = paths.runtime_dir.join(".retention-last-collect");
+    let _ = std::fs::write(&stamp, b"1");
+}
+
 pub async fn run_test_command(paths: &RuntimePaths, mut opts: TestCmdOpts) -> anyhow::Result<i32> {
     let cli_shard = opts.shard.as_deref().map(parse_shard_arg).transpose()?;
     let parsed_matrix = opts
@@ -2040,10 +2146,27 @@ pub async fn run_test_command(paths: &RuntimePaths, mut opts: TestCmdOpts) -> an
     crate::reaper::start();
     let suite_started = Instant::now();
     paths.ensure_dirs()?;
-    if let Err(e) = retention::collect(paths, &PlayRightConfig::load(paths), false) {
-        eprintln!("[playright] disk cleanup skipped: {e}");
-    }
-    let _run = retention::begin_run(paths)?;
+    // §6.3: startup retention collection runs BEFORE `begin_run`, skipped only for `--list`
+    // (which never creates artifacts) and fast-pathed when a recent clean full sweep is still valid.
+    let _run = if !opts.list {
+        let cfg = PlayRightConfig::load(paths);
+        if should_run_startup_retention_collect(paths, &cfg) {
+            let other_run_active_before = run_lock_held(paths);
+            match retention::collect(paths, &cfg, false) {
+                Err(e) => eprintln!("[playright] disk cleanup skipped: {e}"),
+                Ok(report) => {
+                    // Only stamp cooldown after a clean full collect with no errors and no
+                    // concurrent run lock that prevented `Kind::Results` collection.
+                    if report.errors == 0 && !other_run_active_before && !run_lock_held(paths) {
+                        touch_startup_retention_stamp(paths);
+                    }
+                }
+            }
+        }
+        Some(retention::begin_run(paths)?)
+    } else {
+        None
+    };
 
     let cwd = std::env::current_dir()?;
     let pkg_dir = resolve_test_package_dir(&cwd, paths)?;
@@ -2058,10 +2181,30 @@ pub async fn run_test_command(paths: &RuntimePaths, mut opts: TestCmdOpts) -> an
     let (runtime_bin, is_bun) = detect_js_runtime()?;
 
     let config_path = find_config_path(&cwd, opts.config.as_deref())?;
-    let cfg_meta = if let Some(ref cp) = config_path {
-        load_config_metadata(&runtime_bin, is_bun, cp, &node_modules_root, &pkg_dir).await?
+    let (cfg_meta, prematched_projects) = if let Some(ref cp) = config_path {
+        let config_dir_hint = cp.parent().unwrap_or(&cwd);
+        let explicit_targets = if opts.targets.is_empty() {
+            None
+        } else {
+            Some(
+                discover_specs(&cwd, config_dir_hint, &opts.targets, None, true)
+                    .map(|(files, _)| files)
+                    .unwrap_or_default(),
+            )
+        };
+        load_config_and_match_metadata(
+            paths,
+            &runtime_bin,
+            is_bun,
+            cp,
+            &node_modules_root,
+            &pkg_dir,
+            &cwd,
+            explicit_targets.as_deref(),
+        )
+        .await?
     } else {
-        LoadedConfigMeta::default()
+        (LoadedConfigMeta::default(), None)
     };
 
     let cfg_shard = match cfg_meta.shard.as_ref() {
@@ -2307,13 +2450,28 @@ pub async fn run_test_command(paths: &RuntimePaths, mut opts: TestCmdOpts) -> an
         None => Vec::new(),
     };
     let project_files: Option<HashMap<String, Vec<String>>> = match config_path.as_deref() {
-        Some(cp) if cfg_meta.has_matchers => match match_project_files(paths, &launcher, cp, &spec_files).await {
-            Ok(v) => Some(v),
-            Err(err) => {
-                shutdown_servers(managed_servers).await;
-                return Err(err);
+        Some(cp) if cfg_meta.has_matchers => {
+            let pre_res = match prematched_projects.as_ref() {
+                Some(pre) => match resolve_prematched_files(pre, &spec_files, cp) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        shutdown_servers(managed_servers).await;
+                        return Err(err);
+                    }
+                },
+                None => None,
+            };
+            match pre_res {
+                Some(v) => Some(v),
+                None => match match_project_files(paths, &launcher, cp, &spec_files).await {
+                    Ok(v) => Some(v),
+                    Err(err) => {
+                        shutdown_servers(managed_servers).await;
+                        return Err(err);
+                    }
+                },
             }
-        },
+        }
         _ => None,
     };
     // File targets, `file:line`, `--grep`, `--grep-invert`, `--last-failed`, `--only-changed`,
@@ -2345,13 +2503,28 @@ pub async fn run_test_command(paths: &RuntimePaths, mut opts: TestCmdOpts) -> an
             }
         };
         let matched = match config_path.as_deref() {
-            Some(cp) if cfg_meta.has_matchers => match match_project_files(paths, &launcher, cp, &all).await {
-                Ok(v) => Some(v),
-                Err(err) => {
-                    shutdown_servers(managed_servers).await;
-                    return Err(err);
+            Some(cp) if cfg_meta.has_matchers => {
+                let pre_res = match prematched_projects.as_ref() {
+                    Some(pre) => match resolve_prematched_files(pre, &all, cp) {
+                        Ok(v) => v,
+                        Err(err) => {
+                            shutdown_servers(managed_servers).await;
+                            return Err(err);
+                        }
+                    },
+                    None => None,
+                };
+                match pre_res {
+                    Some(v) => Some(v),
+                    None => match match_project_files(paths, &launcher, cp, &all).await {
+                        Ok(v) => Some(v),
+                        Err(err) => {
+                            shutdown_servers(managed_servers).await;
+                            return Err(err);
+                        }
+                    },
                 }
-            },
+            }
             _ => None,
         };
         (all, matched)
@@ -2985,12 +3158,21 @@ pub async fn run_test_command(paths: &RuntimePaths, mut opts: TestCmdOpts) -> an
     shutdown_servers(managed_servers).await;
 
     let elapsed_ms = suite_started.elapsed().as_millis() as u64;
-    let total_rss_mb = match send_command(paths, "default", Command::Status, false).await {
-        Ok(resp) => match resp.data {
-            Some(ResponsePayload::Status(st)) => Some(st.total_rss_bytes as f64 / (1024.0 * 1024.0)),
-            _ => None,
-        },
-        Err(_) => None,
+    let needs_rss = reporters
+        .iter()
+        .any(|r| matches!(r.name.as_str(), "json" | "blob" | "html"));
+    let total_rss_mb = if needs_rss {
+        match send_command(paths, "default", Command::Status, false).await {
+            Ok(resp) => match resp.data {
+                Some(ResponsePayload::Status(st)) => {
+                    Some(st.total_rss_bytes as f64 / (1024.0 * 1024.0))
+                }
+                _ => None,
+            },
+            Err(_) => None,
+        }
+    } else {
+        None
     };
 
     for r in &mut all_results {
@@ -4046,9 +4228,66 @@ async fn collect_listed_tests(
     }
 }
 
+/// Best-effort lookup of prior spec-file durations from `.playright/history.jsonl`
+/// so multi-unit / parallel queues schedule longest jobs first (LPT) to minimize tail latency.
+fn load_prior_file_durations(cwd: &Path) -> HashMap<String, u64> {
+    let history_path = crate::flakes_cmd::history_path_for(cwd);
+    let Ok(raw) = std::fs::read_to_string(&history_path) else {
+        return HashMap::new();
+    };
+    let mut totals: HashMap<String, u64> = HashMap::new();
+    // Only scan the most recent 5 runs to keep startup instant.
+    for line in raw.lines().rev().take(5) {
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        let Some(tests) = val.get("tests").and_then(serde_json::Value::as_array) else {
+            continue;
+        };
+        let mut run_totals: HashMap<String, u64> = HashMap::new();
+        for t in tests {
+            let Some(file) = t.get("file").and_then(serde_json::Value::as_str) else {
+                continue;
+            };
+            let dur = t
+                .get("durationMs")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(0);
+            *run_totals.entry(file.replace('\\', "/")).or_insert(0) += dur;
+        }
+        for (file, dur) in run_totals {
+            totals
+                .entry(file)
+                .and_modify(|cur| *cur = (*cur).max(dur))
+                .or_insert(dur);
+        }
+    }
+    totals
+}
+
+fn estimate_job_duration_ms(job: &WorkerJobPayload, cwd: &Path, prior: &HashMap<String, u64>) -> u64 {
+    if prior.is_empty() {
+        return 0;
+    }
+    let mut total = 0u64;
+    for f in &job.spec_files {
+        let p = Path::new(f);
+        let rel = p
+            .strip_prefix(cwd)
+            .unwrap_or(p)
+            .to_string_lossy()
+            .replace('\\', "/");
+        if let Some(&ms) = prior.get(&rel).or_else(|| prior.get(f.as_str())) {
+            total = total.saturating_add(ms);
+        }
+    }
+    total
+}
+
 /// Runs `jobs` on at most `slots` workers at a time: each slot (its `parallelIndex`) takes the
-/// next job when its worker is done. Returns every result, stamped with its job's repetition
-/// and in job order, and the message of each crash.
+/// next job from a dynamic work-stealing queue (LPT-ordered by prior duration when available),
+/// reusing a persistent JS worker process (`PLAYRIGHT_WORKER_PERSISTENT=1`) across jobs on the
+/// same slot while recycling cleanly on crash, timeout, or scope change.
 #[allow(clippy::too_many_arguments)]
 async fn run_jobs_on_worker_slots(
     launcher: &JsLauncher,
@@ -4063,36 +4302,78 @@ async fn run_jobs_on_worker_slots(
 ) -> (Vec<TestResultEvent>, Vec<String>) {
     type JobOutcome = (usize, Vec<TestResultEvent>, Vec<String>);
     type JobQueue = Mutex<VecDeque<(usize, WorkerJobPayload)>>;
-    /// The next job (and its rank in `jobs`), given to a new worker in slot `parallel_index`.
-    fn take(queue: &JobQueue, next_worker_index: &AtomicUsize, parallel_index: usize, stride: usize) -> Option<(usize, WorkerJobPayload)> {
+    let stride = slots.max(1);
+    // Route `--max-failures` / `-x` runs through one-shot workers so PR #230's
+    // 1-byte stdin failure-decision handshake never collides with persistent NDJSON stdin.
+    let use_persistent_pool = jobs.len() > stride && stop.max_failures.is_none();
+
+    let mut indexed_jobs: Vec<(usize, WorkerJobPayload)> = jobs.into_iter().enumerate().collect();
+    if indexed_jobs.len() > 1 && stride > 1 {
+        let prior = load_prior_file_durations(cwd);
+        if !prior.is_empty() {
+            indexed_jobs.sort_by(|(seq_a, job_a), (seq_b, job_b)| {
+                let da = estimate_job_duration_ms(job_a, cwd, &prior);
+                let db = estimate_job_duration_ms(job_b, cwd, &prior);
+                db.cmp(&da).then_with(|| seq_a.cmp(seq_b))
+            });
+        }
+    }
+
+    fn take_raw(
+        queue: &JobQueue,
+        parallel_index: usize,
+        stride: usize,
+    ) -> Option<(usize, WorkerJobPayload)> {
         let (seq, mut job) = queue.lock().unwrap_or_else(|e| e.into_inner()).pop_front()?;
         job.worker_index_stride = stride;
-        job.worker_index = next_worker_index.fetch_add(stride, Ordering::Relaxed);
         job.parallel_index = parallel_index;
         Some((seq, job))
     }
-    let queue: Arc<JobQueue> = Arc::new(Mutex::new(jobs.into_iter().enumerate().collect()));
+
+    let queue: Arc<JobQueue> = Arc::new(Mutex::new(indexed_jobs.into_iter().collect()));
     let mut join_handles = Vec::new();
     // Each slot owns one residue class for the duration of this project.
     // Worker fixture pools and crash replacements both advance its sequence.
     let base = next_worker_index.load(Ordering::Relaxed);
-    let stride = slots.max(1);
     for parallel_index in 0..stride {
         if stop.is_stopped() {
             break;
         }
         // Each slot's first job is taken here, in slot order: worker indexes follow the slots.
         let slot_index = AtomicUsize::new(base + parallel_index);
-        let Some(first) = take(&queue, &slot_index, parallel_index, stride) else { break };
-        let (launcher, worker_script, cwd) = (launcher.clone(), worker_script.to_path_buf(), cwd.to_path_buf());
-        let (queue, next_worker_index, stop) = (queue.clone(), next_worker_index.clone(), stop.clone());
+        let Some((first_seq, mut first_job)) = take_raw(&queue, parallel_index, stride) else {
+            break;
+        };
+        first_job.worker_index = slot_index.fetch_add(stride, Ordering::Relaxed);
+        let (launcher, worker_script, cwd) =
+            (launcher.clone(), worker_script.to_path_buf(), cwd.to_path_buf());
+        let (queue, next_worker_index, stop) =
+            (queue.clone(), next_worker_index.clone(), stop.clone());
         let live_list = live_list.cloned();
         join_handles.push(tokio::spawn(async move {
             let mut outcomes: Vec<JobOutcome> = Vec::new();
-            let mut next = Some(first);
-            while let Some((seq, job)) = next {
+            let mut pooled_worker: Option<PersistentWorker> = None;
+            let mut slot_shutdown_errors: Vec<String> = Vec::new();
+            let mut next = Some((first_seq, first_job));
+            while let Some((seq, mut job)) = next {
                 if stop.is_stopped() {
                     break;
+                }
+                if let Some(existing) = pooled_worker.as_ref() {
+                    if existing.scope_key != worker_scope_key(&job)
+                        || job.repeat_each_index > 0
+                        || !job.resume_attempts.is_empty()
+                    {
+                        if let Some(old) = pooled_worker.take() {
+                            if let Some(err) = old.shutdown(machine_stdout).await {
+                                slot_shutdown_errors.push(err);
+                            }
+                        }
+                        job.worker_index = slot_index.fetch_add(stride, Ordering::Relaxed);
+                    } else {
+                        // Preserve Playwright workerIndex for the live worker process.
+                        job.worker_index = existing.worker_index;
+                    }
                 }
                 let repeat_each_index = job.repeat_each_index;
                 let (mut results, crashes) = run_worker_slot(
@@ -4104,6 +4385,8 @@ async fn run_jobs_on_worker_slots(
                     &slot_index,
                     &stop,
                     live_list.as_deref(),
+                    use_persistent_pool,
+                    &mut pooled_worker,
                 )
                 .await;
                 for r in &mut results {
@@ -4113,17 +4396,33 @@ async fn run_jobs_on_worker_slots(
                 if stop.is_stopped() {
                     break;
                 }
-                next = take(&queue, &slot_index, parallel_index, stride);
+                next = take_raw(&queue, parallel_index, stride).map(|(next_seq, mut next_job)| {
+                    if pooled_worker.is_none() {
+                        next_job.worker_index = slot_index.fetch_add(stride, Ordering::Relaxed);
+                    }
+                    (next_seq, next_job)
+                });
             }
-            next_worker_index.fetch_max(slot_index.load(Ordering::Relaxed) - stride + 1, Ordering::Relaxed);
-            outcomes
+            if let Some(worker) = pooled_worker.take() {
+                if let Some(err) = worker.shutdown(machine_stdout).await {
+                    slot_shutdown_errors.push(err);
+                }
+            }
+            next_worker_index.fetch_max(
+                slot_index.load(Ordering::Relaxed).saturating_sub(stride).saturating_add(1),
+                Ordering::Relaxed,
+            );
+            (outcomes, slot_shutdown_errors)
         }));
     }
     let mut outcomes: Vec<JobOutcome> = Vec::new();
     let mut task_failures = Vec::new();
     for h in join_handles {
         match h.await {
-            Ok(v) => outcomes.extend(v),
+            Ok((v, shutdown_errs)) => {
+                outcomes.extend(v);
+                task_failures.extend(shutdown_errs);
+            }
             Err(err) => task_failures.push(format!("worker task failed: {err}")),
         }
     }
@@ -4153,6 +4452,8 @@ async fn run_worker_slot(
     next_worker_index: &AtomicUsize,
     stop: &RunStopState,
     live_list: Option<&LiveListReporter>,
+    use_persistent_pool: bool,
+    pooled_worker: &mut Option<PersistentWorker>,
 ) -> (Vec<TestResultEvent>, Vec<String>) {
     let mut results: Vec<TestResultEvent> = Vec::new();
     let mut crash_msgs: Vec<String> = Vec::new();
@@ -4162,14 +4463,38 @@ async fn run_worker_slot(
             break;
         }
         job.max_failures = stop.max_failures;
-        let mut run = match run_single_worker(launcher, worker_script, &job, machine_stdout, stop, live_list).await {
-            Ok(run) => run,
-            Err(err) => WorkerRun { crash: Some(format!("worker failed: {err}")), ..WorkerRun::default() },
+        let mut run = if use_persistent_pool {
+            run_on_persistent_worker(
+                launcher,
+                worker_script,
+                &job,
+                machine_stdout,
+                stop,
+                live_list,
+                pooled_worker,
+                &mut crash_msgs,
+            )
+            .await
+        } else {
+            match run_single_worker(launcher, worker_script, &job, machine_stdout, stop, live_list)
+                .await
+            {
+                Ok(run) => run,
+                Err(err) => WorkerRun {
+                    crash: Some(format!("worker failed: {err}")),
+                    ..WorkerRun::default()
+                },
+            }
         };
         run.flush_live_result(live_list);
         crash_msgs.append(&mut run.collection_errors);
+        crash_msgs.extend(std::mem::take(&mut run.teardown_errors));
         if let Some(index) = run.last_worker_index {
-            next_worker_index.fetch_max(index.saturating_add(job.worker_index_stride), Ordering::Relaxed);
+            next_worker_index
+                .fetch_max(index.saturating_add(job.worker_index_stride), Ordering::Relaxed);
+            if let Some(ref mut w) = pooled_worker {
+                w.worker_index = index;
+            }
         }
         let made_progress = !run.results.is_empty() || run.in_flight.is_some() || !run.done_files.is_empty();
         job.exclude_tests.extend(run.results.iter().map(TestKey::of));
@@ -4299,6 +4624,8 @@ struct WorkerRun {
     done_files: Vec<String>,
     /// Why the worker exited abnormally.
     crash: Option<String>,
+    /// Worker-scoped fixture teardown errors emitted before worker exit.
+    teardown_errors: Vec<String>,
     /// Set when the runner killed the worker because a test stayed blocked past its timeout
     /// (`(timeout_ms, elapsed_ms)`).
     timed_out: Option<(u64, u64)>,
@@ -4322,10 +4649,733 @@ impl WorkerRun {
 /// timeout time to fire in JS and emit `test_teardown`, while interrupting a synchronous loop.
 const SYNC_LOOP_WATCHDOG_GRACE_MS: u64 = 1_500;
 /// Upper bound for the teardown of a test whose timeout already struck in JS, in case teardown
-/// itself wedges.
+/// itself wedges. Overridable via `PLAYRIGHT_TEARDOWN_WATCHDOG_GRACE_MS` (clamped 200..=60_000).
 const TEARDOWN_WATCHDOG_GRACE_MS: u64 = 15_000;
 /// What the watchdog leaves, at least, for the harness's own work once a test body has ended.
+/// Overridable via `PLAYRIGHT_POST_BODY_ALLOWANCE_MS` (clamped 200..=60_000).
 const POST_BODY_ALLOWANCE_MS: u64 = 5_000;
+
+fn teardown_watchdog_grace_ms() -> u64 {
+    std::env::var("PLAYRIGHT_TEARDOWN_WATCHDOG_GRACE_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|v| v.clamp(200, 60_000))
+        .unwrap_or(TEARDOWN_WATCHDOG_GRACE_MS)
+}
+
+fn post_body_allowance_ms() -> u64 {
+    std::env::var("PLAYRIGHT_POST_BODY_ALLOWANCE_MS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|v| v.clamp(200, 60_000))
+        .unwrap_or(POST_BODY_ALLOWANCE_MS)
+}
+
+#[derive(Deserialize)]
+struct WorkerTestResultPayload {
+    #[serde(default, rename = "awaitFailureDecision")]
+    await_failure_decision: bool,
+    #[serde(flatten)]
+    result: TestResultEvent,
+}
+
+/// Single-pass typed worker stdout event replacing intermediate `serde_json::Value` decoding.
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum WorkerEvent {
+    WorkerTeardown {
+        #[serde(rename = "timeoutMs", default)]
+        timeout_ms: u64,
+    },
+    WorkerIndex {
+        #[serde(default)]
+        index: usize,
+    },
+    CollectionError {
+        #[serde(default)]
+        message: String,
+    },
+    TestsNotRun {
+        #[serde(default)]
+        count: u64,
+    },
+    TestBegin(TestBegin),
+    TestTimeout {
+        #[serde(rename = "timeoutMs", default)]
+        timeout_ms: u64,
+        #[serde(rename = "resetClock", default)]
+        reset_clock: bool,
+        #[serde(default)]
+        retry: Option<usize>,
+    },
+    TestTeardown {
+        #[serde(rename = "timedOut", default)]
+        timed_out: bool,
+    },
+    FileLoaded {
+        file: String,
+    },
+    FileDone {
+        file: String,
+    },
+    JobDone {
+        #[serde(default)]
+        ok: bool,
+        #[serde(default, alias = "hadFailure")]
+        had_failure: bool,
+        #[serde(default)]
+        error: Option<String>,
+    },
+    WorkerTeardownError {
+        #[serde(default)]
+        error: String,
+    },
+    TestResult(Box<WorkerTestResultPayload>),
+}
+
+type WorkerScopeKey = (Option<String>, Option<usize>, Option<String>, Option<String>);
+
+fn worker_scope_key(job: &WorkerJobPayload) -> WorkerScopeKey {
+    (
+        job.config_path.clone(),
+        job.project_index,
+        job.project_name.clone(),
+        job.matrix_cell.as_ref().map(|m| m.id.clone()),
+    )
+}
+
+struct PersistentWorker {
+    child: tokio::process::Child,
+    stdin: Option<tokio::process::ChildStdin>,
+    lines: tokio::io::Lines<BufReader<tokio::process::ChildStdout>>,
+    stderr_buf: Arc<Mutex<String>>,
+    stderr_task: Option<tokio::task::JoinHandle<()>>,
+    scope_key: WorkerScopeKey,
+    worker_index: usize,
+    // Dropped AFTER `child` is killed/reaped so the PID cannot be reused while still tracked.
+    untrack: Option<(UntrackOnDrop, playright_daemon::top::Worker)>,
+}
+
+impl PersistentWorker {
+    fn spawn(
+        launcher: &JsLauncher,
+        worker_script: &Path,
+        scope_key: WorkerScopeKey,
+        worker_index: usize,
+    ) -> anyhow::Result<Self> {
+        let mut cmd = launcher.command();
+        cmd.env("PLAYRIGHT_WORKER_PERSISTENT", "1");
+        cmd.arg(worker_script);
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        cmd.kill_on_drop(true);
+        let mut child = cmd.spawn()?;
+        let worker_pid = child.id().map(|p| p as i32);
+        let untrack = worker_pid.map(|pid| {
+            crate::reaper::track(crate::reaper::Target::Process(pid));
+            (
+                UntrackOnDrop(crate::reaper::Target::Process(pid)),
+                launcher.monitor.worker(pid as u32),
+            )
+        });
+        let stdin = child.stdin.take();
+        let stdout = child.stdout.take().unwrap();
+        let stderr = child.stderr.take().unwrap();
+        let stderr_buf = Arc::new(Mutex::new(String::new()));
+        let stderr_buf_clone = Arc::clone(&stderr_buf);
+        let stderr_task = tokio::spawn(async move {
+            let mut reader = BufReader::new(stderr).lines();
+            while let Ok(Some(line)) = reader.next_line().await {
+                if line.starts_with("[playright] ") {
+                    use std::io::Write;
+                    let mut err = std::io::stderr();
+                    let _ = writeln!(err, "{line}").and_then(|()| err.flush());
+                }
+                if let Ok(mut guard) = stderr_buf_clone.lock() {
+                    guard.push_str(&line);
+                    guard.push('\n');
+                }
+            }
+        });
+        Ok(Self {
+            child,
+            stdin,
+            lines: BufReader::new(stdout).lines(),
+            stderr_buf,
+            stderr_task: Some(stderr_task),
+            scope_key,
+            worker_index,
+            untrack,
+        })
+    }
+
+    async fn kill_and_reap(mut self) -> String {
+        drop(self.stdin.take());
+        let _ = self.child.kill().await;
+        let _ = self.child.wait().await;
+        drop(self.untrack.take());
+        if let Some(task) = self.stderr_task.take() {
+            let _ = tokio::time::timeout(Duration::from_millis(500), task).await;
+        }
+        self.stderr_buf
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    async fn shutdown(mut self, machine_stdout: bool) -> Option<String> {
+        if let Some(mut stdin) = self.stdin.take() {
+            let _ = stdin.write_all(b"{\"type\":\"shutdown\"}\n").await;
+            let _ = stdin.flush().await;
+            drop(stdin);
+        }
+        let grace_ms = teardown_watchdog_grace_ms();
+        let mut deadline = tokio::time::Instant::now() + Duration::from_millis(grace_ms);
+        let mut tearing_down_worker = false;
+        let mut active_timeout_ms: u64 = grace_ms;
+        let mut teardown_errors: Vec<String> = Vec::new();
+        loop {
+            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match tokio::time::timeout(remaining, self.lines.next_line()).await {
+                Ok(Ok(Some(line))) => {
+                    if let Some((prefix, json_str)) = line.split_once("__PR_EVENT__:") {
+                        if !prefix.is_empty() {
+                            forward_line(machine_stdout, prefix);
+                        }
+                        match serde_json::from_str::<WorkerEvent>(json_str) {
+                            Ok(WorkerEvent::WorkerTeardown { timeout_ms }) => {
+                                tearing_down_worker = timeout_ms > 0;
+                                if timeout_ms > 0 {
+                                    active_timeout_ms = timeout_ms;
+                                    deadline = tokio::time::Instant::now()
+                                        + Duration::from_millis(
+                                            timeout_ms.saturating_add(SYNC_LOOP_WATCHDOG_GRACE_MS),
+                                        );
+                                }
+                            }
+                            Ok(WorkerEvent::WorkerTeardownError { error }) => {
+                                let msg = if error.trim().is_empty() {
+                                    "worker fixture teardown failed".to_string()
+                                } else {
+                                    error
+                                };
+                                teardown_errors.push(msg);
+                            }
+                            Ok(WorkerEvent::TestsNotRun { count }) if count > 0 => {
+                                eprintln!("{count} did not run");
+                            }
+                            _ => {}
+                        }
+                    } else {
+                        forward_line(machine_stdout, &line);
+                    }
+                }
+                Ok(Ok(None)) | Ok(Err(_)) | Err(_) => break,
+            }
+        }
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let exited = tokio::time::timeout(remaining, self.child.wait()).await;
+        let exit_err = match exited {
+            Ok(Ok(status)) if status.success() => {
+                if tearing_down_worker {
+                    Some(format!(
+                        "Error: worker process exited unexpectedly ({status}) during teardown"
+                    ))
+                } else {
+                    None
+                }
+            }
+            Ok(Ok(status)) => Some(format!("worker exited abnormally during teardown ({status})")),
+            Ok(Err(e)) => Some(format!("failed waiting for worker teardown: {e}")),
+            Err(_) => {
+                let _ = self.child.kill().await;
+                let _ = self.child.wait().await;
+                if tearing_down_worker {
+                    Some(format!(
+                        "Worker fixture teardown timeout of {active_timeout_ms}ms exceeded."
+                    ))
+                } else {
+                    Some(format!(
+                        "worker teardown timed out after {grace_ms}ms: worker killed"
+                    ))
+                }
+            }
+        };
+        drop(self.untrack.take());
+        if let Some(task) = self.stderr_task.take() {
+            let _ = tokio::time::timeout(Duration::from_millis(500), task).await;
+        }
+        if !teardown_errors.is_empty() {
+            return Some(format!(
+                "worker fixture teardown error: {}",
+                teardown_errors.join("; ")
+            ));
+        }
+        if let Some(err) = exit_err {
+            let stderr = self
+                .stderr_buf
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default();
+            return Some(if stderr.trim().is_empty() {
+                err
+            } else {
+                format!("{err}:\n{stderr}")
+            });
+        }
+        None
+    }
+}
+
+fn should_recycle_persistent_worker(
+    job: &WorkerJobPayload,
+    run: &WorkerRun,
+    ok: bool,
+    had_failure: bool,
+    stopped: bool,
+) -> bool {
+    if stopped
+        || !ok
+        || had_failure
+        || run.timed_out.is_some()
+        || run.crash.is_some()
+        || !run.collection_errors.is_empty()
+        || !run.teardown_errors.is_empty()
+    {
+        return true;
+    }
+    if job.repeat_each_index > 0 || !job.resume_attempts.is_empty() {
+        return true;
+    }
+    run.results
+        .iter()
+        .any(|r| r.status != "passed" && r.status != "skipped")
+}
+
+enum EventStep {
+    Continue,
+    StopEarly,
+    AwaitFailureDecision,
+    JobDone {
+        ok: bool,
+        had_failure: bool,
+        error: Option<String>,
+    },
+    WorkerTeardownError(String),
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_worker_event(
+    event: WorkerEvent,
+    job: &WorkerJobPayload,
+    run: &mut WorkerRun,
+    test_started: &mut Option<tokio::time::Instant>,
+    active_timeout_ms: &mut u64,
+    current_retry: &mut usize,
+    watchdog_deadline: &mut Option<tokio::time::Instant>,
+    tearing_down_worker: &mut bool,
+    stop: &RunStopState,
+    live_list: Option<&LiveListReporter>,
+    teardown_grace_ms: u64,
+    post_body_ms: u64,
+) -> EventStep {
+    match event {
+        WorkerEvent::WorkerTeardown { timeout_ms } => {
+            *active_timeout_ms = timeout_ms;
+            *tearing_down_worker = timeout_ms > 0;
+            let now = tokio::time::Instant::now();
+            *test_started = Some(now);
+            *watchdog_deadline = (*tearing_down_worker).then(|| {
+                now + std::time::Duration::from_millis(
+                    timeout_ms.saturating_add(SYNC_LOOP_WATCHDOG_GRACE_MS),
+                )
+            });
+            EventStep::Continue
+        }
+        WorkerEvent::WorkerIndex { index } => {
+            run.last_worker_index = Some(run.last_worker_index.unwrap_or(0).max(index));
+            EventStep::Continue
+        }
+        WorkerEvent::CollectionError { message } => {
+            if !message.is_empty() {
+                run.collection_errors.push(message);
+            }
+            EventStep::Continue
+        }
+        WorkerEvent::TestsNotRun { count } => {
+            if count > 0 {
+                eprintln!("{count} did not run");
+            }
+            EventStep::Continue
+        }
+        WorkerEvent::TestBegin(begin) => {
+            run.flush_live_result(live_list);
+            *active_timeout_ms = begin.timeout_ms.unwrap_or(0);
+            run.in_flight = Some(begin);
+            *test_started = Some(tokio::time::Instant::now());
+            *current_retry = 0;
+            // Not armed yet: the worker arms it (`test_timeout`) when a hook or an attempt starts.
+            *watchdog_deadline = None;
+            EventStep::Continue
+        }
+        WorkerEvent::TestTimeout {
+            timeout_ms,
+            reset_clock,
+            retry,
+        } => {
+            *active_timeout_ms = timeout_ms;
+            if reset_clock {
+                *test_started = Some(tokio::time::Instant::now());
+                if let Some(r) = retry {
+                    *current_retry = r;
+                }
+            }
+            let origin = test_started.unwrap_or_else(tokio::time::Instant::now);
+            *watchdog_deadline = if timeout_ms > 0 {
+                Some(
+                    origin
+                        + std::time::Duration::from_millis(
+                            timeout_ms.saturating_add(SYNC_LOOP_WATCHDOG_GRACE_MS),
+                        ),
+                )
+            } else {
+                None
+            };
+            EventStep::Continue
+        }
+        WorkerEvent::TestTeardown { timed_out } => {
+            let now = tokio::time::Instant::now();
+            if timed_out {
+                if *active_timeout_ms > 0 {
+                    *watchdog_deadline = Some(now + std::time::Duration::from_millis(teardown_grace_ms));
+                }
+            } else if let Some(deadline) = *watchdog_deadline {
+                let allowance = now + std::time::Duration::from_millis(post_body_ms);
+                *watchdog_deadline = Some(deadline.max(allowance));
+            }
+            EventStep::Continue
+        }
+        WorkerEvent::FileLoaded { file } => {
+            run.loaded_files.push(file);
+            EventStep::Continue
+        }
+        WorkerEvent::FileDone { file } => {
+            run.flush_live_result(live_list);
+            run.done_files.push(file);
+            EventStep::Continue
+        }
+        WorkerEvent::JobDone {
+            ok,
+            had_failure,
+            error,
+        } => {
+            run.flush_live_result(live_list);
+            EventStep::JobDone {
+                ok,
+                had_failure,
+                error,
+            }
+        }
+        WorkerEvent::WorkerTeardownError { error } => {
+            let msg = if error.trim().is_empty() {
+                "worker fixture teardown failed".to_string()
+            } else {
+                format!("worker fixture teardown error: {error}")
+            };
+            EventStep::WorkerTeardownError(msg)
+        }
+        WorkerEvent::TestResult(boxed_payload) => {
+            let WorkerTestResultPayload {
+                await_failure_decision,
+                result: mut ev,
+            } = *boxed_payload;
+            let needs_reply = job.max_failures.is_some() && await_failure_decision;
+            run.in_flight = None;
+            *test_started = None;
+            *active_timeout_ms = 0;
+            *watchdog_deadline = None;
+            ev.repeat_each_index = job.repeat_each_index;
+            if ev.diagnosis.is_none() {
+                ev.diagnosis = crate::flake_diagnosis::diagnose(&ev);
+            }
+            run.flush_live_result(live_list);
+            run.pending_live_result = live_list.is_some();
+            let failed = ev.status == "failed" && !stop.is_quarantined(&ev);
+            run.results.push(ev);
+            if failed {
+                stop.record_failure();
+            }
+            if needs_reply {
+                return EventStep::AwaitFailureDecision;
+            }
+            if failed && stop.is_stopped() {
+                return EventStep::StopEarly;
+            }
+            EventStep::Continue
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_on_persistent_worker(
+    launcher: &JsLauncher,
+    worker_script: &Path,
+    job: &WorkerJobPayload,
+    machine_stdout: bool,
+    stop: &RunStopState,
+    live_list: Option<&LiveListReporter>,
+    pooled_worker: &mut Option<PersistentWorker>,
+    shutdown_errors: &mut Vec<String>,
+) -> WorkerRun {
+    let scope_key = worker_scope_key(job);
+    if let Some(existing) = pooled_worker.as_ref() {
+        if existing.scope_key != scope_key
+            || job.repeat_each_index > 0
+            || !job.resume_attempts.is_empty()
+        {
+            if let Some(old) = pooled_worker.take() {
+                if let Some(err) = old.shutdown(machine_stdout).await {
+                    shutdown_errors.push(err);
+                }
+            }
+        }
+    }
+    let mut worker = match pooled_worker.take() {
+        Some(w) => w,
+        None => match PersistentWorker::spawn(launcher, worker_script, scope_key, job.worker_index) {
+            Ok(w) => w,
+            Err(err) => {
+                return WorkerRun {
+                    crash: Some(format!("worker failed: {err}")),
+                    ..WorkerRun::default()
+                };
+            }
+        },
+    };
+
+    if let Ok(mut guard) = worker.stderr_buf.lock() {
+        guard.clear();
+    }
+
+    let payload_line = match serde_json::to_string(&serde_json::json!({
+        "type": "run",
+        "job": job,
+    })) {
+        Ok(s) => s,
+        Err(err) => {
+            worker.kill_and_reap().await;
+            return WorkerRun {
+                crash: Some(format!("failed to serialize worker job: {err}")),
+                ..WorkerRun::default()
+            };
+        }
+    };
+
+    let write_res = async {
+        let stdin = worker
+            .stdin
+            .as_mut()
+            .ok_or_else(|| anyhow::anyhow!("worker stdin closed"))?;
+        stdin.write_all(payload_line.as_bytes()).await?;
+        stdin.write_all(b"\n").await?;
+        stdin.flush().await?;
+        Ok::<(), anyhow::Error>(())
+    }
+    .await;
+    if let Err(err) = write_res {
+        let err_out = worker.kill_and_reap().await;
+        return WorkerRun {
+            crash: Some(if err_out.trim().is_empty() {
+                format!("persistent worker write failed: {err}")
+            } else {
+                format!("persistent worker failed ({err}):\n{err_out}")
+            }),
+            ..WorkerRun::default()
+        };
+    }
+
+    let teardown_grace_ms = teardown_watchdog_grace_ms();
+    let post_body_ms = post_body_allowance_ms();
+    let mut run = WorkerRun::default();
+    let mut test_started: Option<tokio::time::Instant> = None;
+    let mut active_timeout_ms: u64 = 0;
+    let mut current_retry: usize = 0;
+    let mut watchdog_deadline: Option<tokio::time::Instant> = None;
+    let mut tearing_down_worker = false;
+
+    loop {
+        let notified = stop.notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        if stop.is_stopped() {
+            worker.kill_and_reap().await;
+            return run;
+        }
+        let next_line = tokio::select! {
+            biased;
+            _ = notified => {
+                worker.kill_and_reap().await;
+                return run;
+            }
+            _ = async {
+                if let Some(deadline) = stop.global_deadline {
+                    tokio::time::sleep_until(deadline).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                stop.trigger_global_timeout();
+                worker.kill_and_reap().await;
+                return run;
+            }
+            _ = async {
+                if let Some(deadline) = watchdog_deadline {
+                    tokio::time::sleep_until(deadline).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                let elapsed_ms = test_started
+                    .map(|t| t.elapsed().as_millis() as u64)
+                    .unwrap_or(active_timeout_ms);
+                worker.kill_and_reap().await;
+                if tearing_down_worker {
+                    run.crash = Some(format!(
+                        "Worker fixture teardown timeout of {active_timeout_ms}ms exceeded."
+                    ));
+                    return run;
+                }
+                run.timed_out = Some((active_timeout_ms, elapsed_ms));
+                run.timed_out_retry = current_retry;
+                return run;
+            }
+            res = worker.lines.next_line() => res,
+        };
+        let Ok(Some(line)) = next_line else {
+            // Worker closed stdout unexpectedly before emitting `job_done`.
+            // Drop stdin immediately and bound `child.wait()` so a hung child cannot stall the runner.
+            drop(worker.stdin.take());
+            let (exit_status, status_desc) =
+                match tokio::time::timeout(Duration::from_secs(2), worker.child.wait()).await {
+                    Ok(Ok(s)) => (Some(s), s.to_string()),
+                    Ok(Err(e)) => (None, e.to_string()),
+                    Err(_) => {
+                        let _ = worker.child.kill().await;
+                        match worker.child.wait().await {
+                            Ok(s) => (None, format!("{s} (killed after stdout EOF hang)")),
+                            Err(e) => (None, format!("{e} (killed after stdout EOF hang)")),
+                        }
+                    }
+                };
+            drop(worker.untrack.take());
+            if let Some(task) = worker.stderr_task.take() {
+                let _ = tokio::time::timeout(Duration::from_millis(500), task).await;
+            }
+            // process.exit(0) can bypass teardown. Missing `job_done` / `file_done`, not just
+            // the OS status, establishes that the worker did not finish its files cleanly.
+            if exit_status.is_some_and(|s| s.success()) {
+                let message = format!(
+                    "Error: worker process exited unexpectedly ({status_desc}) before completing its files"
+                );
+                if run.in_flight.is_none() {
+                    if let Some(last) = run.results.last_mut() {
+                        if !run.done_files.contains(&last.file) && last.status != "failed" {
+                            last.status = "failed".into();
+                            last.error_message = Some(message.clone());
+                            last.diagnosis = crate::flake_diagnosis::diagnose(last);
+                            if !stop.is_quarantined(last) {
+                                stop.record_failure();
+                            }
+                        }
+                    }
+                }
+                run.crash = Some(message);
+                return run;
+            }
+            let err_out = worker
+                .stderr_buf
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default();
+            run.crash = Some(if err_out.trim().is_empty() {
+                format!("test worker exited abnormally ({status_desc})")
+            } else {
+                format!("test worker failed ({status_desc}):\n{err_out}")
+            });
+            return run;
+        };
+        if let Some((prefix, json_str)) = line.split_once("__PR_EVENT__:") {
+            if !prefix.is_empty() {
+                forward_line(machine_stdout, prefix);
+            }
+            let Ok(event) = serde_json::from_str::<WorkerEvent>(json_str) else {
+                continue;
+            };
+            match apply_worker_event(
+                event,
+                job,
+                &mut run,
+                &mut test_started,
+                &mut active_timeout_ms,
+                &mut current_retry,
+                &mut watchdog_deadline,
+                &mut tearing_down_worker,
+                stop,
+                live_list,
+                teardown_grace_ms,
+                post_body_ms,
+            ) {
+                EventStep::Continue => {}
+                EventStep::WorkerTeardownError(err) => {
+                    shutdown_errors.push(err);
+                }
+                EventStep::StopEarly | EventStep::AwaitFailureDecision => {
+                    worker.kill_and_reap().await;
+                    return run;
+                }
+                EventStep::JobDone {
+                    ok,
+                    had_failure,
+                    error,
+                } => {
+                    if !should_recycle_persistent_worker(
+                        job,
+                        &run,
+                        ok,
+                        had_failure,
+                        stop.is_stopped(),
+                    ) {
+                        *pooled_worker = Some(worker);
+                    } else if ok && !stop.is_stopped() {
+                        // Recycle cleanly on test failure, retry, or repeat so worker-scoped
+                        // fixture teardown runs and any teardown error is captured.
+                        if let Some(err) = worker.shutdown(machine_stdout).await {
+                            shutdown_errors.push(err);
+                        }
+                    } else {
+                        let err_out = worker.kill_and_reap().await;
+                        if !ok {
+                            run.crash = Some(match error {
+                                Some(msg) if !msg.is_empty() => msg,
+                                _ if !err_out.trim().is_empty() => {
+                                    format!("test worker failed:\n{err_out}")
+                                }
+                                _ => "test worker reported job failure".to_string(),
+                            });
+                        }
+                    }
+                    return run;
+                }
+            }
+        } else {
+            forward_line(machine_stdout, &line);
+        }
+    }
+}
 
 async fn run_single_worker(
     launcher: &JsLauncher,
@@ -4371,6 +5421,8 @@ async fn run_single_worker(
         buf
     });
 
+    let teardown_grace_ms = teardown_watchdog_grace_ms();
+    let post_body_ms = post_body_allowance_ms();
     let mut run = WorkerRun::default();
     let mut lines = BufReader::new(stdout).lines();
     let mut test_started: Option<tokio::time::Instant> = None;
@@ -4436,134 +5488,51 @@ async fn run_single_worker(
             if !prefix.is_empty() {
                 forward_line(machine_stdout, prefix);
             }
-            let Ok(value) = serde_json::from_str::<serde_json::Value>(json_str) else { continue };
-            match value["type"].as_str() {
-                Some("worker_teardown") => {
-                    active_timeout_ms = value["timeoutMs"].as_u64().unwrap_or(0);
-                    tearing_down_worker = active_timeout_ms > 0;
-                    let now = tokio::time::Instant::now();
-                    test_started = Some(now);
-                    watchdog_deadline = tearing_down_worker.then(|| {
-                        now + std::time::Duration::from_millis(active_timeout_ms.saturating_add(SYNC_LOOP_WATCHDOG_GRACE_MS))
-                    });
+            let Ok(event) = serde_json::from_str::<WorkerEvent>(json_str) else {
+                continue;
+            };
+            match apply_worker_event(
+                event,
+                job,
+                &mut run,
+                &mut test_started,
+                &mut active_timeout_ms,
+                &mut current_retry,
+                &mut watchdog_deadline,
+                &mut tearing_down_worker,
+                stop,
+                live_list,
+                teardown_grace_ms,
+                post_body_ms,
+            ) {
+                EventStep::Continue | EventStep::JobDone { .. } => {}
+                EventStep::WorkerTeardownError(err) => {
+                    run.teardown_errors.push(err);
                 }
-                Some("worker_index") => {
-                    if let Some(index) = value["index"].as_u64() {
-                        run.last_worker_index = Some(run.last_worker_index.unwrap_or(0).max(index as usize));
-                    }
+                EventStep::StopEarly => {
+                    stopped_early = true;
+                    break;
                 }
-                Some("collection_error") => {
-                    if let Some(message) = value["message"].as_str() {
-                        run.collection_errors.push(message.to_owned());
-                    }
-                }
-                Some("tests_not_run") => {
-                    if let Some(count) = value["count"].as_u64().filter(|&n| n > 0) {
-                        eprintln!("{count} did not run");
-                    }
-                }
-                Some("test_begin") => {
-                    run.flush_live_result(live_list);
-                    run.in_flight = serde_json::from_value::<TestBegin>(value).ok();
-                    test_started = Some(tokio::time::Instant::now());
-                    current_retry = 0;
-                    active_timeout_ms = run
-                        .in_flight
-                        .as_ref()
-                        .and_then(|b| b.timeout_ms)
-                        .unwrap_or(0);
-                    // Not armed yet: the worker arms it (`test_timeout`) when a hook or an
-                    // attempt of this test starts, so the previous group's afterAll, this one's
-                    // beforeAll and the engine warm-up do not count against the test.
-                    watchdog_deadline = None;
-                }
-                // Also without a test in flight: a beforeAll / afterAll hook arms it too (and
-                // `timeoutMs: 0` disarms it).
-                Some("test_timeout") => {
-                    let ms = value["timeoutMs"].as_u64().unwrap_or(0);
-                    active_timeout_ms = ms;
-                    if value["resetClock"].as_bool().unwrap_or(false) {
-                        test_started = Some(tokio::time::Instant::now());
-                        if let Some(retry) = value["retry"].as_u64() {
-                            current_retry = retry as usize;
+                EventStep::AwaitFailureDecision => {
+                    // Let the worker that trips the limit run fixture teardown.
+                    // Other slots still stop immediately via the notification.
+                    finishing_at_limit = stop.is_stopped();
+                    if let Some(stdin) = child.stdin.as_mut() {
+                        if let Err(err) = stdin.write_all(&[u8::from(finishing_at_limit)]).await {
+                            // Keep results already received if the worker died during the handshake.
+                            run.crash = Some(format!(
+                                "worker failure decision could not be sent: {err}"
+                            ));
+                            stopped_early = true;
+                            break;
                         }
                     }
-                    let origin = test_started.unwrap_or_else(tokio::time::Instant::now);
-                    watchdog_deadline = if ms > 0 {
-                        Some(origin + std::time::Duration::from_millis(
-                            ms.saturating_add(SYNC_LOOP_WATCHDOG_GRACE_MS),
-                        ))
-                    } else {
-                        None
-                    };
-                }
-                // The body ending is not a reason to cut the test short: its afterEach hooks and
-                // fixture teardowns still count against the test timeout, and the deadline set
-                // above stays. Only a timeout that struck in JS gets the fixed teardown window.
-                Some("test_teardown") => {
-                    let now = tokio::time::Instant::now();
-                    if value["timedOut"].as_bool().unwrap_or(false) {
-                        if active_timeout_ms > 0 {
-                            watchdog_deadline = Some(
-                                now + std::time::Duration::from_millis(TEARDOWN_WATCHDOG_GRACE_MS),
-                            );
-                        }
-                    } else if let Some(deadline) = watchdog_deadline {
-                        // The harness's own work after the body (failure snapshot, context
-                        // release) gets an allowance, so a test that fails just before its timeout
-                        // keeps its error instead of being replaced by the watchdog's.
-                        let allowance = now + std::time::Duration::from_millis(POST_BODY_ALLOWANCE_MS);
-                        watchdog_deadline = Some(deadline.max(allowance));
-                    }
-                }
-                Some("file_loaded") => {
-                    if let Some(file) = value["file"].as_str() {
-                        run.loaded_files.push(file.to_string());
-                    }
-                }
-                Some("file_done") => {
-                    run.flush_live_result(live_list);
-                    if let Some(file) = value["file"].as_str() {
-                        run.done_files.push(file.to_string());
-                    }
-                }
-                _ => {
-                    let needs_reply = job.max_failures.is_some() && value["awaitFailureDecision"] == true;
-                    if let Ok(mut ev) = serde_json::from_value::<TestResultEvent>(value) {
-                        run.in_flight = None;
-                        test_started = None;
-                        active_timeout_ms = 0;
-                        watchdog_deadline = None;
-                        ev.repeat_each_index = job.repeat_each_index;
-                        if ev.diagnosis.is_none() {
-                            ev.diagnosis = crate::flake_diagnosis::diagnose(&ev);
-                        }
-                        run.flush_live_result(live_list);
-                        run.pending_live_result = live_list.is_some();
-                        let failed = ev.status == "failed" && !stop.is_quarantined(&ev);
-                        run.results.push(ev);
-                        if failed {
-                            stop.record_failure();
-                        }
-                        if needs_reply {
-                            use tokio::io::AsyncWriteExt;
-                            // Let the worker that trips the limit run fixture teardown.
-                            // Other slots still stop immediately via the notification.
-                            finishing_at_limit = stop.is_stopped();
-                            if let Some(stdin) = child.stdin.as_mut() {
-                                if let Err(err) = stdin.write_all(&[u8::from(finishing_at_limit)]).await {
-                                    // Keep results already received if the worker died during the handshake.
-                                    run.crash = Some(format!("worker failure decision could not be sent: {err}"));
-                                    stopped_early = true;
-                                    break;
-                                }
-                            }
-                            if finishing_at_limit {
-                                active_timeout_ms = job.timeout_ms.filter(|&ms| ms > 0).unwrap_or(30_000);
-                                watchdog_deadline = Some(tokio::time::Instant::now()
-                                    + std::time::Duration::from_millis(active_timeout_ms));
-                            }
-                        }
+                    if finishing_at_limit {
+                        active_timeout_ms = job.timeout_ms.filter(|&ms| ms > 0).unwrap_or(30_000);
+                        watchdog_deadline = Some(
+                            tokio::time::Instant::now()
+                                + std::time::Duration::from_millis(active_timeout_ms),
+                        );
                     }
                 }
             }
@@ -4902,25 +5871,38 @@ fn ensure_runtime_symlink(paths: &RuntimePaths, pkg_dir: &Path) -> anyhow::Resul
 }
 
 fn node_meets_min_version(node_bin: &str) -> Result<(), String> {
-    let out = std::process::Command::new(node_bin)
-        .args(["-p", "process.versions.node"])
-        .output()
-        .map_err(|e| format!("failed checking Node.js version: {e}"))?;
-    if !out.status.success() {
-        return Err("failed querying Node.js version".to_string());
+    static CACHE: OnceLock<Mutex<HashMap<String, Result<(), String>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some(cached) = guard.get(node_bin) {
+            return cached.clone();
+        }
     }
-    let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    let mut parts = raw.split('.');
-    let maj = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
-    let min = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
-    let pat = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
-    if (maj, min, pat) >= (22, 18, 0) {
-        Ok(())
-    } else {
-        Err(format!(
-            "found Node v{raw}, which lacks unflagged TypeScript + registerHooks support (requires Node.js >= 22.18.0 or Bun)"
-        ))
+    let result = (|| -> Result<(), String> {
+        let out = std::process::Command::new(node_bin)
+            .args(["-p", "process.versions.node"])
+            .output()
+            .map_err(|e| format!("failed checking Node.js version: {e}"))?;
+        if !out.status.success() {
+            return Err("failed querying Node.js version".to_string());
+        }
+        let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let mut parts = raw.split('.');
+        let maj = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+        let min = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+        let pat = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
+        if (maj, min, pat) >= (22, 18, 0) {
+            Ok(())
+        } else {
+            Err(format!(
+                "found Node v{raw}, which lacks unflagged TypeScript + registerHooks support (requires Node.js >= 22.18.0 or Bun)"
+            ))
+        }
+    })();
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(node_bin.to_string(), result.clone());
     }
+    result
 }
 
 fn detect_js_runtime() -> anyhow::Result<(String, bool)> {
@@ -4991,6 +5973,335 @@ fn find_config_path(cwd: &Path, explicit: Option<&str>) -> anyhow::Result<Option
         }
     }
     Ok(None)
+}
+
+struct PreMatchedProjectFiles {
+    candidates: HashSet<String>,
+    matched: HashMap<String, Vec<String>>,
+    error: Option<String>,
+}
+
+fn resolve_prematched_files(
+    pre: &PreMatchedProjectFiles,
+    spec_files: &[PathBuf],
+    config_path: &Path,
+) -> anyhow::Result<Option<HashMap<String, Vec<String>>>> {
+    if let Some(ref err) = pre.error {
+        anyhow::bail!(
+            "could not apply testMatch/testIgnore from {}: {}",
+            config_path.display(),
+            err
+        );
+    }
+    let wanted: Vec<String> = spec_files
+        .iter()
+        .map(|p| p.to_string_lossy().to_string())
+        .collect();
+    if !wanted.iter().all(|f| pre.candidates.contains(f)) {
+        return Ok(None);
+    }
+    let mut out = HashMap::with_capacity(pre.matched.len());
+    for (proj, files) in &pre.matched {
+        let matched_set: HashSet<&str> = files.iter().map(String::as_str).collect();
+        let filtered: Vec<String> = wanted
+            .iter()
+            .filter(|f| matched_set.contains(f.as_str()))
+            .cloned()
+            .collect();
+        out.insert(proj.clone(), filtered);
+    }
+    Ok(Some(out))
+}
+
+/// Shared JS glob/RegExp project matcher snippet used by both the consolidated
+/// `load_config_and_match_metadata` loader and the `match_project_files` fallback.
+const PROJECT_MATCHER_JS: &str = r#"
+const POSIX = { alpha: 'a-zA-Z', digit: '0-9', alnum: 'a-zA-Z0-9', upper: 'A-Z', lower: 'a-z', space: '\\s', punct: '!-\\/:-@\\[-`{-~', word: '\\w', xdigit: '0-9a-fA-F' };
+const globToRegExp = (raw) => {
+  let glob = raw.replace(/^\.\//, '');
+  let anchored = false;
+  if (glob.startsWith('/') || glob.startsWith('../')) {
+    const segs = path.resolve(configDir, glob).split(path.sep).join('/').split('/');
+    let i = 0;
+    while (i < segs.length && !/[*?[\]{}()!@+\\]/.test(segs[i])) i++;
+    let head = segs.slice(0, i).join('/') || '/';
+    try { head = fs.realpathSync(head).split(path.sep).join('/'); } catch {}
+    glob = [head, ...segs.slice(i)].join('/');
+    anchored = true;
+  }
+  let out = '';
+  let braces = 0;
+  const groups = [];
+  for (let i = 0; i < glob.length; i++) {
+    const c = glob[i];
+    const n = glob[i + 1];
+    if (c === '\\' && n !== undefined) {
+      out += /[.*+?^$()|{}\\[\]\/-]/.test(n) ? '\\' + n : n;
+      i++;
+    } else if ('@?*+'.includes(c) && n === '(') {
+      groups.push(c === '@' ? ')' : c === '?' ? ')?' : c === '*' ? ')*' : ')+');
+      out += '(?:';
+      i++;
+    } else if (c === '!' && n === '(') {
+      throw new Error('negated extglob "!(...)" is not supported in testMatch/testIgnore: ' + raw);
+    } else if (c === ')' && groups.length) out += groups.pop();
+    else if (c === '|' && groups.length) out += '|';
+    else if (c === '*' && n === '*') {
+      if (glob[i + 2] === '/') { out += '(?:.*/)?'; i += 2; } else { out += '.*'; i += 1; }
+    } else if (c === '*') out += '[^/]*';
+    else if (c === '?') out += '[^/]';
+    else if (c === '[') {
+      let j = i + 1;
+      const negated = glob[j] === '!' || glob[j] === '^';
+      if (negated) j++;
+      const first = j;
+      let end = -1;
+      for (; j < glob.length; j++) {
+        if (glob[j] === '\\') { j++; continue; }
+        if (glob[j] === '[' && glob[j + 1] === ':') { const close = glob.indexOf(':]', j + 2); if (close > 0) { j = close + 1; continue; } }
+        if (glob[j] === ']' && j > first) { end = j; break; }
+      }
+      if (end < 0) out += '\\[';
+      else {
+        const body = glob.slice(first, end);
+        let cls = '';
+        for (let k = 0; k < body.length; k++) {
+          const ch = body[k];
+          if (ch === '[' && body[k + 1] === ':') {
+            const close = body.indexOf(':]', k + 2);
+            if (close > 0) {
+              const name = body.slice(k + 2, close);
+              if (!(name in POSIX)) throw new Error('unknown character class "[:' + name + ':]" in testMatch/testIgnore: ' + raw);
+              cls += POSIX[name];
+              k = close + 1;
+              continue;
+            }
+          }
+          if (ch === '\\') {
+            const next = body[++k];
+            cls += next === undefined ? '\\\\' : ('\\]^-['.includes(next) ? '\\' + next : next);
+          } else if (ch === ']' || ch === '^' || ch === '[') cls += '\\' + ch;
+          else cls += ch;
+        }
+        out += (negated ? '(?!/)[^' : '[') + cls + ']';
+        i = end;
+      }
+    } else if (c === '{') { braces++; out += '(?:'; }
+    else if (c === '}' && braces) { braces--; out += ')'; }
+    else if (c === ',' && braces) out += '|';
+    else out += /[.+^$()|{}\\\]]/.test(c) ? '\\' + c : c;
+  }
+  if (braces || groups.length) {
+    throw new Error('unbalanced "' + (braces ? '{' : '(') + '" in testMatch/testIgnore glob: ' + raw);
+  }
+  return new RegExp((anchored ? '^' : '^(?:.*/)?') + out + '$');
+};
+const list = (v) => (v === undefined || v === null ? null : (Array.isArray(v) ? v : [v]).map((p) => (p instanceof RegExp ? new RegExp(p.source, p.flags.replace(/[gy]/g, '')) : globToRegExp(String(p)))));
+const DEFAULT = /\.(spec|test)\.[cm]?[jt]sx?$/;
+const selectFiles = (files, project) => {
+  const match = list(project?.testMatch) ?? list(cfg.testMatch);
+  const ignore = list(project?.testIgnore) ?? list(cfg.testIgnore) ?? [];
+  return files.filter((raw) => {
+    const f = raw.split('\\').join('/');
+    if (ignore.some((re) => re.test(f))) return false;
+    return match ? match.some((re) => re.test(f)) : DEFAULT.test(f);
+  });
+};
+"#;
+
+/// Loads config metadata AND (when the config declares `testMatch`/`testIgnore`) pre-matches
+/// candidate project files in a single JS runtime invocation, avoiding a second cold-start.
+/// When `explicit_targets` is `Some`, skips walking `baseDir` and matches only the targeted files.
+#[allow(clippy::too_many_arguments)]
+async fn load_config_and_match_metadata(
+    paths: &RuntimePaths,
+    runtime_bin: &str,
+    is_bun: bool,
+    config_path: &Path,
+    node_modules_root: &Path,
+    pkg_dir: &Path,
+    cwd: &Path,
+    explicit_targets: Option<&[PathBuf]>,
+) -> anyhow::Result<(LoadedConfigMeta, Option<PreMatchedProjectFiles>)> {
+    let mut cmd = TokioCommand::new(runtime_bin);
+    cmd.env("NODE_PATH", build_node_path_env(node_modules_root));
+    if is_bun {
+        cmd.arg("--no-install");
+        if let Some(preload) = bun_preload_path(node_modules_root) {
+            cmd.arg("--preload").arg(preload);
+        }
+    } else {
+        let pkg_index = resolve_index_entrypoint(pkg_dir, false);
+        cmd.arg(build_node_register_hooks_import_arg(&pkg_index, None));
+    }
+
+    let skip_base_walk = explicit_targets.is_some();
+    let extra_files: Vec<String> = explicit_targets
+        .unwrap_or(&[])
+        .iter()
+        .map(|f| f.to_string_lossy().to_string())
+        .collect();
+    let input_file = std::env::temp_dir().join(format!(
+        "playright-cfg-{}-{}.json",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0)
+    ));
+    retention::write(
+        paths,
+        Kind::Temp,
+        &input_file,
+        &serde_json::to_vec(&serde_json::json!({
+            "configPath": config_path.to_string_lossy(),
+            "cwd": cwd.to_string_lossy(),
+            "skipBaseWalk": skip_base_walk,
+            "extraFiles": extra_files,
+        }))?,
+    )?;
+
+    let script = format!(
+        r#"
+import {{ pathToFileURL }} from 'node:url';
+import fs from 'node:fs';
+import path from 'node:path';
+const input = JSON.parse(fs.readFileSync(process.env.PLAYRIGHT_CONFIG_INPUT_FILE, 'utf8'));
+const m = await import(pathToFileURL(input.configPath).href);
+const root = globalThis.__playrightRegistry?.scopeStack?.[0];
+for (const hook of ['beforeAll', 'afterAll', 'beforeEach', 'afterEach']) {{
+  if (root?.[hook + 'Hooks']?.length)
+    throw new Error('Playwright Test did not expect test.' + hook + '() to be called here. Register hooks in a test file, outside configuration imports.');
+}}
+const cfg = {{ ...(m.default ?? m) }};
+const has = (o) => !!o && (o.testMatch !== undefined || o.testIgnore !== undefined);
+cfg.__hasMatchers = has(cfg) || (cfg.projects ?? []).some(has);
+const hasGrep = (o) => !!o && (o.grep !== undefined || o.grepInvert !== undefined);
+cfg.__hasProjectGrep = (cfg.projects ?? []).some(hasGrep);
+console.log('__PR_CONFIG__:' + JSON.stringify(cfg));
+if (cfg.__hasMatchers) {{
+  const configDir = path.dirname(input.configPath);
+  const cwd = input.cwd;
+  {PROJECT_MATCHER_JS}
+  const SKIP_DIRS = new Set(['node_modules', '.git', 'target', 'dist', '.playright', '__screenshots__', 'test-results']);
+  const SRC_EXTS = ['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs'];
+  const isSource = (n) => !n.endsWith('.d.ts') && SRC_EXTS.some((e) => n.endsWith(e));
+  const seen = new Set();
+  const visitedDirs = new Set();
+  const candidates = [];
+  const walk = (dir) => {{
+    let realDir = dir;
+    try {{ realDir = fs.realpathSync(dir); }} catch {{ return; }}
+    if (visitedDirs.has(realDir)) return;
+    visitedDirs.add(realDir);
+    let entries;
+    try {{ entries = fs.readdirSync(dir, {{ withFileTypes: true }}); }} catch {{ return; }}
+    for (const ent of entries) {{
+      if (SKIP_DIRS.has(ent.name)) continue;
+      const p = path.join(dir, ent.name);
+      let isDir = ent.isDirectory();
+      if (ent.isSymbolicLink()) {{
+        try {{ isDir = fs.statSync(p).isDirectory(); }} catch {{ continue; }}
+      }}
+      if (isDir) walk(p);
+      else if (isSource(ent.name)) {{
+        let canon = p;
+        try {{ canon = fs.realpathSync(p); }} catch {{}}
+        if (!seen.has(canon)) {{ seen.add(canon); candidates.push(canon); }}
+      }}
+    }}
+  }};
+  if (!input.skipBaseWalk) {{
+    try {{
+      const baseDir = typeof cfg.testDir === 'string' && cfg.testDir
+        ? (path.isAbsolute(cfg.testDir) ? cfg.testDir : path.join(configDir, cfg.testDir))
+        : fs.existsSync(path.join(configDir, 'tests')) ? path.join(configDir, 'tests')
+        : fs.existsSync(path.join(configDir, 'e2e')) ? path.join(configDir, 'e2e')
+        : fs.existsSync(path.join(cwd, 'tests')) ? path.join(cwd, 'tests')
+        : fs.existsSync(path.join(cwd, 'e2e')) ? path.join(cwd, 'e2e')
+        : configDir;
+      walk(baseDir);
+    }} catch {{}}
+  }}
+  for (const f of input.extraFiles ?? []) {{
+    if (!seen.has(f)) {{ seen.add(f); candidates.push(f); }}
+  }}
+  candidates.sort();
+  try {{
+    const matched = {{ '': selectFiles(candidates, null) }};
+    for (const [i, p] of (cfg.projects ?? []).entries()) matched[i] = selectFiles(candidates, p);
+    console.log('__PR_MATCH__:' + JSON.stringify({{ candidates, matched }}));
+  }} catch (err) {{
+    console.log('__PR_MATCH_ERR__:' + JSON.stringify(String(err?.message ?? err)));
+  }}
+}}
+"#
+    );
+    cmd.env("PLAYRIGHT_CONFIG_INPUT_FILE", &input_file);
+    cmd.args(["-e", &script]);
+    let out = cmd.output().await;
+    retention::discard(paths, &input_file, Kind::Temp);
+    let out = out?;
+    if !out.status.success() {
+        anyhow::bail!(
+            "failed to load {}: {}",
+            config_path.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    let stdout_str = String::from_utf8_lossy(&out.stdout);
+    let json_line = stdout_str
+        .lines()
+        .rev()
+        .find_map(|l| l.trim().strip_prefix("__PR_CONFIG__:"))
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "config loader did not emit __PR_CONFIG__ marker for {}",
+                config_path.display()
+            )
+        })?;
+    let meta: LoadedConfigMeta = serde_json::from_str(json_line).map_err(|e| {
+        anyhow::anyhow!("invalid config JSON in {}: {e}", config_path.display())
+    })?;
+
+    let prematched = if meta.has_matchers {
+        if let Some(err_json) = stdout_str
+            .lines()
+            .rev()
+            .find_map(|l| l.trim().strip_prefix("__PR_MATCH_ERR__:"))
+        {
+            let err_msg: String =
+                serde_json::from_str(err_json).unwrap_or_else(|_| err_json.to_string());
+            Some(PreMatchedProjectFiles {
+                candidates: HashSet::new(),
+                matched: HashMap::new(),
+                error: Some(err_msg),
+            })
+        } else if let Some(match_json) = stdout_str
+            .lines()
+            .rev()
+            .find_map(|l| l.trim().strip_prefix("__PR_MATCH__:"))
+        {
+            #[derive(Deserialize)]
+            struct RawPreMatch {
+                candidates: Vec<String>,
+                matched: HashMap<String, Vec<String>>,
+            }
+            serde_json::from_str::<RawPreMatch>(match_json).ok().map(|raw| {
+                PreMatchedProjectFiles {
+                    candidates: raw.candidates.into_iter().collect(),
+                    matched: raw.matched,
+                    error: None,
+                }
+            })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    Ok((meta, prematched))
 }
 
 async fn load_config_metadata(
@@ -5167,117 +6478,21 @@ async fn match_project_files(
     config_path: &Path,
     candidates: &[PathBuf],
 ) -> anyhow::Result<HashMap<String, Vec<String>>> {
-    const SCRIPT: &str = r#"
-import { pathToFileURL } from 'node:url';
+    let script = format!(
+        r#"
+import {{ pathToFileURL }} from 'node:url';
 import fs from 'node:fs';
 import path from 'node:path';
 const input = JSON.parse(fs.readFileSync(process.env.PLAYRIGHT_MATCH_INPUT_FILE, 'utf8'));
 const m = await import(pathToFileURL(input.configPath).href);
 const cfg = m.default ?? m;
 const configDir = path.dirname(input.configPath);
-const POSIX = { alpha: 'a-zA-Z', digit: '0-9', alnum: 'a-zA-Z0-9', upper: 'A-Z', lower: 'a-z', space: '\\s', punct: '!-\\/:-@\\[-`{-~', word: '\\w', xdigit: '0-9a-fA-F' };
-const globToRegExp = (raw) => {
-  let glob = raw.replace(/^\.\//, '');
-  // A glob that points outside the config folder, or is absolute, is matched from the root.
-  let anchored = false;
-  if (glob.startsWith('/') || glob.startsWith('../')) {
-    const segs = path.resolve(configDir, glob).split(path.sep).join('/').split('/');
-    let i = 0;
-    while (i < segs.length && !/[*?[\]{}()!@+\\]/.test(segs[i])) i++;
-    let head = segs.slice(0, i).join('/') || '/';
-    try { head = fs.realpathSync(head).split(path.sep).join('/'); } catch {}
-    glob = [head, ...segs.slice(i)].join('/');
-    anchored = true;
-  }
-  let out = '';
-  let braces = 0;
-  const groups = [];
-  for (let i = 0; i < glob.length; i++) {
-    const c = glob[i];
-    const n = glob[i + 1];
-    if (c === '\\' && n !== undefined) {
-      // Escaped character: taken literally.
-      out += /[.*+?^$()|{}\\[\]\/-]/.test(n) ? '\\' + n : n;
-      i++;
-    } else if ('@?*+'.includes(c) && n === '(') {
-      // extglob: @(a|b) ?(a) *(a) +(a)
-      groups.push(c === '@' ? ')' : c === '?' ? ')?' : c === '*' ? ')*' : ')+');
-      out += '(?:';
-      i++;
-    } else if (c === '!' && n === '(') {
-      throw new Error('negated extglob "!(...)" is not supported in testMatch/testIgnore: ' + raw);
-    } else if (c === ')' && groups.length) out += groups.pop();
-    else if (c === '|' && groups.length) out += '|';
-    else if (c === '*' && n === '*') {
-      if (glob[i + 2] === '/') { out += '(?:.*/)?'; i += 2; } else { out += '.*'; i += 1; }
-    } else if (c === '*') out += '[^/]*';
-    else if (c === '?') out += '[^/]';
-    else if (c === '[') {
-      // `[!...]` / `[^...]` negate. The class ends at the first `]` that is neither its first
-      // member, nor escaped, nor part of a POSIX class like [:alpha:].
-      let j = i + 1;
-      const negated = glob[j] === '!' || glob[j] === '^';
-      if (negated) j++;
-      const first = j;
-      let end = -1;
-      for (; j < glob.length; j++) {
-        if (glob[j] === '\\') { j++; continue; }
-        if (glob[j] === '[' && glob[j + 1] === ':') { const close = glob.indexOf(':]', j + 2); if (close > 0) { j = close + 1; continue; } }
-        if (glob[j] === ']' && j > first) { end = j; break; }
-      }
-      if (end < 0) out += '\\[';
-      else {
-        const body = glob.slice(first, end);
-        let cls = '';
-        for (let k = 0; k < body.length; k++) {
-          const ch = body[k];
-          if (ch === '[' && body[k + 1] === ':') {
-            const close = body.indexOf(':]', k + 2);
-            if (close > 0) {
-              const name = body.slice(k + 2, close);
-              if (!(name in POSIX)) throw new Error('unknown character class "[:' + name + ':]" in testMatch/testIgnore: ' + raw);
-              cls += POSIX[name];
-              k = close + 1;
-              continue;
-            }
-          }
-          if (ch === '\\') {
-            // `\x` is x itself, never a RegExp shorthand; a dangling backslash is a literal one.
-            const next = body[++k];
-            cls += next === undefined ? '\\\\' : ('\\]^-['.includes(next) ? '\\' + next : next);
-          } else if (ch === ']' || ch === '^' || ch === '[') cls += '\\' + ch;
-          else cls += ch;
-        }
-        // A negated class never matches a path separator.
-        out += (negated ? '(?!/)[^' : '[') + cls + ']';
-        i = end;
-      }
-    } else if (c === '{') { braces++; out += '(?:'; }
-    else if (c === '}' && braces) { braces--; out += ')'; }
-    else if (c === ',' && braces) out += '|';
-    else out += /[.+^$()|{}\\\]]/.test(c) ? '\\' + c : c;
-  }
-  if (braces || groups.length) {
-    throw new Error('unbalanced "' + (braces ? '{' : '(') + '" in testMatch/testIgnore glob: ' + raw);
-  }
-  return new RegExp((anchored ? '^' : '^(?:.*/)?') + out + '$');
-};
-const list = (v) => (v === undefined || v === null ? null : (Array.isArray(v) ? v : [v]).map((p) => (p instanceof RegExp ? new RegExp(p.source, p.flags.replace(/[gy]/g, '')) : globToRegExp(String(p)))));
-const DEFAULT = /\.(spec|test)\.[cm]?[jt]sx?$/;
-const select = (project) => {
-  const match = list(project?.testMatch) ?? list(cfg.testMatch);
-  // As in Playwright, a project's testIgnore replaces the config's.
-  const ignore = list(project?.testIgnore) ?? list(cfg.testIgnore) ?? [];
-  return input.files.filter((raw) => {
-    const f = raw.split('\\').join('/');
-    if (ignore.some((re) => re.test(f))) return false;
-    return match ? match.some((re) => re.test(f)) : DEFAULT.test(f);
-  });
-};
-const result = { '': select(null) };
-for (const [i, p] of (cfg.projects ?? []).entries()) result[i] = select(p);
+{PROJECT_MATCHER_JS}
+const result = {{ '': selectFiles(input.files, null) }};
+for (const [i, p] of (cfg.projects ?? []).entries()) result[i] = selectFiles(input.files, p);
 console.log('__PR_MATCH__:' + JSON.stringify(result));
-"#;
+"#
+    );
     let files: Vec<String> = candidates.iter().map(|f| f.to_string_lossy().to_string()).collect();
     // The file list can be large: hand it over in a file, not in the environment.
     // Created exclusively and private to the user: the script imports the config path it names.
@@ -5295,7 +6510,7 @@ console.log('__PR_MATCH__:' + JSON.stringify(result));
     )?;
     let mut cmd = launcher.command();
     cmd.env("PLAYRIGHT_MATCH_INPUT_FILE", &input_file);
-    cmd.args(["-e", SCRIPT]);
+    cmd.args(["-e", &script]);
     let out = cmd.output().await;
     retention::discard(paths, &input_file, Kind::Temp);
     let out = out?;
@@ -6294,25 +7509,7 @@ impl TestResultEvent {
     }
 }
 
-fn strip_ansi(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    let mut chars = s.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\x1b' {
-            if chars.peek() == Some(&'[') {
-                chars.next();
-                for next in chars.by_ref() {
-                    if ('@'..='~').contains(&next) {
-                        break;
-                    }
-                }
-            }
-            continue;
-        }
-        out.push(c);
-    }
-    out
-}
+use crate::util::{encode_base64, strip_ansi};
 
 fn xml_escape(s: &str) -> String {
     strip_ansi(s)
@@ -6321,31 +7518,6 @@ fn xml_escape(s: &str) -> String {
         .replace('>', "&gt;")
         .replace('"', "&quot;")
         .replace('\'', "&apos;")
-}
-
-fn encode_base64(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] =
-        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b0 = chunk[0] as u32;
-        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
-        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
-        let n = (b0 << 16) | (b1 << 8) | b2;
-        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
-        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
-        out.push(if chunk.len() > 1 {
-            TABLE[((n >> 6) & 0x3f) as usize] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            TABLE[(n & 0x3f) as usize] as char
-        } else {
-            '='
-        });
-    }
-    out
 }
 
 #[cfg(test)]
@@ -7411,5 +8583,288 @@ mod tests {
         assert_eq!(numeric.workers, Some(3));
 
         assert!(serde_json::from_value::<LoadedConfigMeta>(serde_json::json!({ "workers": "0%" })).is_err());
+    }
+
+    #[test]
+    fn worker_events_and_recycling_predicate_handle_failures_and_teardown_errors() {
+        let done_snake: WorkerEvent =
+            serde_json::from_str(r#"{"type":"job_done","ok":true,"had_failure":true}"#).unwrap();
+        assert!(matches!(
+            done_snake,
+            WorkerEvent::JobDone {
+                ok: true,
+                had_failure: true,
+                error: None
+            }
+        ));
+        let done_camel: WorkerEvent =
+            serde_json::from_str(r#"{"type":"job_done","ok":true,"hadFailure":true}"#).unwrap();
+        assert!(matches!(
+            done_camel,
+            WorkerEvent::JobDone {
+                ok: true,
+                had_failure: true,
+                ..
+            }
+        ));
+        let td: WorkerEvent = serde_json::from_str(
+            r#"{"type":"worker_teardown_error","error":"BOOM_WORKER_TEARDOWN"}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            td,
+            WorkerEvent::WorkerTeardownError { ref error } if error == "BOOM_WORKER_TEARDOWN"
+        ));
+        let wt: WorkerEvent =
+            serde_json::from_str(r#"{"type":"worker_teardown","timeoutMs":2500}"#).unwrap();
+        assert!(matches!(wt, WorkerEvent::WorkerTeardown { timeout_ms: 2500 }));
+        let wi: WorkerEvent =
+            serde_json::from_str(r#"{"type":"worker_index","index":7}"#).unwrap();
+        assert!(matches!(wi, WorkerEvent::WorkerIndex { index: 7 }));
+        let ce: WorkerEvent =
+            serde_json::from_str(r#"{"type":"collection_error","message":"bad fixture"}"#)
+                .unwrap();
+        assert!(matches!(
+            ce,
+            WorkerEvent::CollectionError { ref message } if message == "bad fixture"
+        ));
+        let tnr: WorkerEvent =
+            serde_json::from_str(r#"{"type":"tests_not_run","count":3}"#).unwrap();
+        assert!(matches!(tnr, WorkerEvent::TestsNotRun { count: 3 }));
+        let tr: WorkerEvent = serde_json::from_str(
+            r#"{"type":"test_result","awaitFailureDecision":true,"file":"a.spec.ts","line":1,"title":"t","titlePath":["t"],"projectName":"","engine":"chromium","status":"failed","durationMs":12}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            tr,
+            WorkerEvent::TestResult(ref payload)
+                if payload.await_failure_decision && payload.result.title == "t"
+        ));
+
+        let base_job = WorkerJobPayload {
+            socket_path: "/tmp/test.sock".to_string(),
+            web_server_origins: Vec::new(),
+            config_path: None,
+            spec_files: vec!["a.spec.ts".to_string()],
+            grep: None,
+            grep_invert: None,
+            line_filter: None,
+            line_filters: HashMap::new(),
+            project_name: None,
+            project_index: None,
+            project_use: None,
+            engine_override: None,
+            update_snapshots: false,
+            retries: 0,
+            forbid_only: false,
+            results_dir: "test-results".to_string(),
+            retention_dir: PathBuf::from("/tmp"),
+            global_hooks: None,
+            worker_index: 0,
+            worker_index_stride: 1,
+            max_failures: None,
+            parallel_index: 0,
+            exclude_tests: Vec::new(),
+            include_tests: Vec::new(),
+            resume_attempts: Vec::new(),
+            collect_only: false,
+            list_only: false,
+            collect_units: false,
+            only_test_ids: Vec::new(),
+            repeat_each_index: 0,
+            timeout_ms: Some(30_000),
+            metadata: None,
+            matrix_cell: None,
+        };
+        let clean_run = WorkerRun::default();
+        assert!(!should_recycle_persistent_worker(
+            &base_job, &clean_run, true, false, false
+        ));
+        assert!(should_recycle_persistent_worker(
+            &base_job, &clean_run, true, true, false
+        ));
+        assert!(should_recycle_persistent_worker(
+            &base_job, &clean_run, false, false, false
+        ));
+        let mut repeat_job = base_job.clone();
+        repeat_job.repeat_each_index = 1;
+        assert!(should_recycle_persistent_worker(
+            &repeat_job, &clean_run, true, false, false
+        ));
+        let mut retry_job = base_job.clone();
+        retry_job.resume_attempts.push(ResumeAttempt {
+            file: "a.spec.ts".to_string(),
+            line: 1,
+            title_path: vec!["t".to_string()],
+            attempt: 1,
+            error_message: "boom".to_string(),
+            duration_ms: 10,
+        });
+        assert!(should_recycle_persistent_worker(
+            &retry_job, &clean_run, true, false, false
+        ));
+    }
+
+    #[test]
+    fn startup_retention_cooldown_respects_max_age_zero_and_dead_pid_scratch() {
+        let dir = std::env::temp_dir().join(format!("pr-ret-cd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let paths = RuntimePaths::from_root(dir.clone());
+        paths.ensure_dirs().unwrap();
+
+        let mut cfg = PlayRightConfig::default();
+        // No stamp yet -> must collect.
+        assert!(should_run_startup_retention_collect(&paths, &cfg));
+
+        touch_startup_retention_stamp(&paths);
+        // With `max_age_days = 0`, cooldown must NEVER skip collection.
+        cfg.retention.insert(
+            Kind::Results,
+            playright_daemon::retention::Limits {
+                max_age_days: Some(0),
+                max_mb: None,
+            },
+        );
+        assert!(should_run_startup_retention_collect(&paths, &cfg));
+
+        // Dead-PID `.playright-<pid>-*.tmp` scratch forces collection.
+        cfg.retention.clear();
+        std::fs::write(paths.runtime_dir.join(".playright-999999-1.tmp"), b"x").unwrap();
+        assert!(has_dead_pid_scratch(&paths));
+        assert!(should_run_startup_retention_collect(&paths, &cfg));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn load_prior_file_durations_reads_canonical_history_jsonl() {
+        let dir = std::env::temp_dir().join(format!("pr-lpt-hist-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let hist = dir.join(".playright").join("history.jsonl");
+        std::fs::create_dir_all(hist.parent().unwrap()).unwrap();
+        std::fs::write(
+            &hist,
+            "{\"runId\":\"r1\",\"timestampSecs\":1,\"tests\":[{\"testId\":\"t1\",\"file\":\"tests/slow.spec.ts\",\"title\":\"slow\",\"engine\":\"chromium\",\"status\":\"passed\",\"retries\":0,\"durationMs\":4200}]}\n",
+        )
+        .unwrap();
+        let durations = load_prior_file_durations(&dir);
+        assert_eq!(durations.get("tests/slow.spec.ts"), Some(&4200));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_prematched_files_filters_subset_and_falls_back_on_unknown_file() {
+        let mut matched = HashMap::new();
+        matched.insert(
+            "app".to_string(),
+            vec!["/a/b.spec.ts".to_string(), "/a/a.spec.ts".to_string()],
+        );
+        let pre = PreMatchedProjectFiles {
+            candidates: ["/a/a.spec.ts", "/a/b.spec.ts", "/a/c.spec.ts"]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+            matched,
+            error: None,
+        };
+        let cfg = Path::new("/a/playright.config.ts");
+
+        // Subset preserves requested spec order.
+        let subset = vec![PathBuf::from("/a/a.spec.ts"), PathBuf::from("/a/c.spec.ts")];
+        let got = resolve_prematched_files(&pre, &subset, cfg).unwrap().unwrap();
+        assert_eq!(got.get("app").unwrap(), &vec!["/a/a.spec.ts".to_string()]);
+
+        // Unknown file triggers fallback (`Ok(None)`).
+        let with_new = vec![PathBuf::from("/a/a.spec.ts"), PathBuf::from("/a/new.spec.ts")];
+        assert!(resolve_prematched_files(&pre, &with_new, cfg).unwrap().is_none());
+
+        // Matcher error propagates cleanly.
+        let pre_err = PreMatchedProjectFiles {
+            candidates: HashSet::new(),
+            matched: HashMap::new(),
+            error: Some("unbalanced '{'".to_string()),
+        };
+        assert!(resolve_prematched_files(&pre_err, &subset, cfg).is_err());
+    }
+
+    #[tokio::test]
+    async fn load_config_and_match_metadata_survives_symlink_cycle_and_skips_walk_for_explicit_targets()
+    {
+        let Ok((runtime_bin, is_bun)) = detect_js_runtime() else {
+            return;
+        };
+        let ws = std::env::temp_dir().join(format!(
+            "pr-cfg-loop-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&ws);
+        let tests_dir = ws.join("tests");
+        let pkg_dir = ws.join("pkg");
+        let nm_root = ws.join("nm");
+        let rt_dir = ws.join("rt");
+        std::fs::create_dir_all(&tests_dir).unwrap();
+        std::fs::create_dir_all(pkg_dir.join("dist")).unwrap();
+        std::fs::create_dir_all(&nm_root).unwrap();
+        std::fs::write(pkg_dir.join("dist/index.js"), "export {};\n").unwrap();
+        let spec_a = tests_dir.join("a.spec.ts");
+        let spec_b = tests_dir.join("b.spec.ts");
+        std::fs::write(&spec_a, "// a\n").unwrap();
+        std::fs::write(&spec_b, "// b\n").unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&tests_dir, tests_dir.join("loop")).unwrap();
+        }
+        let cfg_path = ws.join("playright.config.mjs");
+        std::fs::write(
+            &cfg_path,
+            "export default { testDir: './tests', testMatch: '**/*.spec.ts' };\n",
+        )
+        .unwrap();
+
+        let paths = RuntimePaths::from_root(rt_dir);
+        paths.ensure_dirs().unwrap();
+
+        // Full walk must terminate cleanly even with a `tests/loop -> tests` symlink cycle.
+        let (meta, pre_opt) = load_config_and_match_metadata(
+            &paths,
+            &runtime_bin,
+            is_bun,
+            &cfg_path,
+            &nm_root,
+            &pkg_dir,
+            &ws,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(meta.has_matchers);
+        let pre = pre_opt.expect("prematched project files");
+        assert!(pre.error.is_none());
+        let canon_a = spec_a.canonicalize().unwrap();
+        let canon_b = spec_b.canonicalize().unwrap();
+        let canon_a_str = canon_a.to_string_lossy().to_string();
+        let canon_b_str = canon_b.to_string_lossy().to_string();
+        assert!(pre.candidates.contains(&canon_a_str));
+        assert!(pre.candidates.contains(&canon_b_str));
+
+        // Explicit target list must skip walking `baseDir` and evaluate only the targeted file.
+        let (_, pre_explicit_opt) = load_config_and_match_metadata(
+            &paths,
+            &runtime_bin,
+            is_bun,
+            &cfg_path,
+            &nm_root,
+            &pkg_dir,
+            &ws,
+            Some(std::slice::from_ref(&canon_a)),
+        )
+        .await
+        .unwrap();
+        let pre_explicit = pre_explicit_opt.expect("prematched explicit target");
+        assert_eq!(pre_explicit.candidates.len(), 1);
+        assert!(pre_explicit.candidates.contains(&canon_a_str));
+        assert!(!pre_explicit.candidates.contains(&canon_b_str));
+
+        let _ = std::fs::remove_dir_all(&ws);
     }
 }

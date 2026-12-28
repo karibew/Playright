@@ -133,28 +133,52 @@ async fn write_header_and_payload<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
+/// Serializes `value` with its 4-byte little-endian length prefix into a caller-owned
+/// reusable buffer so the header + payload are flushed in a single `write_all` syscall.
+///
+/// Any oversized buffer (`> 1 MiB`) is automatically shrunk back down to `64 KiB` after
+/// writing (or on error) so transient multi-MB frames never pin RSS.
+pub async fn write_frame_with_buf<W: AsyncWrite + Unpin, T: Serialize>(
+    writer: &mut W,
+    format: WireFormat,
+    value: &T,
+    buf: &mut Vec<u8>,
+) -> Result<(), FramingError> {
+    buf.clear();
+    buf.extend_from_slice(&[0u8; 4]);
+    let enc_res = match format {
+        WireFormat::MsgPack => rmp_serde::encode::write_named(&mut *buf, value)
+            .map_err(FramingError::from),
+        WireFormat::Json => serde_json::to_writer(&mut *buf, value).map_err(FramingError::from),
+    };
+    if let Err(err) = enc_res {
+        shrink_read_buffer(buf);
+        return Err(err);
+    }
+    let payload_len = buf.len() - 4;
+    if payload_len > MAX_FRAME_BYTES {
+        shrink_read_buffer(buf);
+        return Err(FramingError::FrameTooLarge(payload_len));
+    }
+    buf[..4].copy_from_slice(&(payload_len as u32).to_le_bytes());
+    let io_res = async {
+        writer.write_all(buf).await?;
+        writer.flush().await?;
+        Ok::<(), std::io::Error>(())
+    }
+    .await;
+    shrink_read_buffer(buf);
+    io_res?;
+    Ok(())
+}
+
 pub async fn write_frame<W: AsyncWrite + Unpin, T: Serialize>(
     writer: &mut W,
     format: WireFormat,
     value: &T,
 ) -> Result<(), FramingError> {
-    // Coalesce 4-byte LE length prefix + serialized payload into one contiguous buffer so
-    // `write_all` issues a single syscall (even on non-vectored writers) while remaining
-    // safe against arbitrary partial writes.
     let mut buf = Vec::with_capacity(256);
-    buf.extend_from_slice(&[0u8; 4]);
-    match format {
-        WireFormat::MsgPack => rmp_serde::encode::write_named(&mut buf, value)?,
-        WireFormat::Json => serde_json::to_writer(&mut buf, value)?,
-    }
-    let payload_len = buf.len() - 4;
-    if payload_len > MAX_FRAME_BYTES {
-        return Err(FramingError::FrameTooLarge(payload_len));
-    }
-    buf[..4].copy_from_slice(&(payload_len as u32).to_le_bytes());
-    writer.write_all(&buf).await?;
-    writer.flush().await?;
-    Ok(())
+    write_frame_with_buf(writer, format, value, &mut buf).await
 }
 
 /// Clears `buf` and shrinks its allocation back to [`READ_BUF_TARGET_CAPACITY`] (64 KiB)
@@ -542,6 +566,56 @@ mod tests {
             // Clean EOF returns None.
             let eof: Option<BlobMsg> = reader.read_frame(&mut cursor, fmt).await.unwrap();
             assert!(eof.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn write_frame_with_buf_reuses_buffer_single_syscall_and_shrinks_after_spike() {
+        #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+        struct BlobMsg {
+            tag: String,
+            data: String,
+        }
+
+        for fmt in [WireFormat::MsgPack, WireFormat::Json] {
+            let mut buf = Vec::with_capacity(256);
+            let mut sink = RecordingWriter::new(usize::MAX);
+
+            let small = BlobMsg {
+                tag: "s".to_string(),
+                data: "a".repeat(16),
+            };
+            let large = BlobMsg {
+                tag: "l".to_string(),
+                data: "b".repeat(2 * 1024 * 1024 + 37),
+            };
+            let after = BlobMsg {
+                tag: "p".to_string(),
+                data: "c".repeat(64),
+            };
+
+            write_frame_with_buf(&mut sink, fmt, &small, &mut buf).await.unwrap();
+            assert_eq!(sink.write_calls, 1);
+            assert!(buf.is_empty());
+
+            write_frame_with_buf(&mut sink, fmt, &large, &mut buf).await.unwrap();
+            assert_eq!(sink.write_calls, 2);
+            assert!(
+                buf.capacity() <= READ_BUF_TARGET_CAPACITY,
+                "expected reusable write buffer to shrink <= {}, got {}",
+                READ_BUF_TARGET_CAPACITY,
+                buf.capacity()
+            );
+
+            write_frame_with_buf(&mut sink, fmt, &after, &mut buf).await.unwrap();
+            assert_eq!(sink.write_calls, 3);
+
+            let mut cursor = std::io::Cursor::new(sink.bytes);
+            let mut reader = FrameReader::new();
+            assert_eq!(reader.read_frame::<_, BlobMsg>(&mut cursor, fmt).await.unwrap().unwrap(), small);
+            assert_eq!(reader.read_frame::<_, BlobMsg>(&mut cursor, fmt).await.unwrap().unwrap(), large);
+            assert_eq!(reader.read_frame::<_, BlobMsg>(&mut cursor, fmt).await.unwrap().unwrap(), after);
+            assert!(reader.read_frame::<_, BlobMsg>(&mut cursor, fmt).await.unwrap().is_none());
         }
     }
 }

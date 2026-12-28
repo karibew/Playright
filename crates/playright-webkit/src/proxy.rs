@@ -4,8 +4,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
-use globset::GlobSet;
-use playright_engine::{EngineError, EngineRawEvent};
+use playright_engine::{EngineError, EngineRawEvent, GlobSetMatcher};
 use playright_protocol::{
     ErrorCode, HttpCredentialsSpec, InterceptedRequestPayload, NetworkDetail, RouteResolution,
     TelemetryEventKind,
@@ -30,8 +29,86 @@ const MAX_IN_FLIGHT_ENTRIES: usize = 256;
 const MAX_PENDING_ROUTES: usize = 1024;
 const ROUTE_WAIT_TIMEOUT: Duration = Duration::from_secs(60);
 const UPSTREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+const UPSTREAM_IDLE_TTL: Duration = Duration::from_secs(15);
+const UPSTREAM_POOL_MAX_PER_HOST: usize = 4;
+const UPSTREAM_POOL_MAX_TOTAL: usize = 16;
 const CONNECT_PEEK_TIMEOUT: Duration = Duration::from_secs(10);
 const CROSS_SITE_SETTLE_CAP: Duration = Duration::from_secs(2);
+
+struct PooledUpstream {
+    reader: BufReader<TcpStream>,
+    last_used: Instant,
+}
+
+#[derive(Default)]
+struct UpstreamPool {
+    by_host: HashMap<(String, u16), Vec<PooledUpstream>>,
+    total: usize,
+}
+
+impl UpstreamPool {
+    fn prune_expired(&mut self, now: Instant) {
+        let mut removed = 0usize;
+        self.by_host.retain(|_, list| {
+            let before = list.len();
+            list.retain(|item| now.duration_since(item.last_used) < UPSTREAM_IDLE_TTL);
+            removed += before - list.len();
+            !list.is_empty()
+        });
+        self.total = self.total.saturating_sub(removed);
+    }
+
+    fn take(&mut self, host: &str, port: u16) -> Option<BufReader<TcpStream>> {
+        let now = Instant::now();
+        let key = (host.to_string(), port);
+        let list = self.by_host.get_mut(&key)?;
+        while let Some(item) = list.pop() {
+            self.total = self.total.saturating_sub(1);
+            if now.duration_since(item.last_used) >= UPSTREAM_IDLE_TTL {
+                continue;
+            }
+            // Probe idle socket without blocking: only a clean idle socket yields WouldBlock.
+            // Any unread trailing bytes (Ok(n > 0)), peer EOF (Ok(0)), or error drops the socket.
+            let mut probe = [0u8; 1];
+            let is_clean_idle = matches!(
+                item.reader.get_ref().try_read(&mut probe),
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock
+            );
+            if is_clean_idle && item.reader.buffer().is_empty() {
+                if list.is_empty() {
+                    self.by_host.remove(&key);
+                }
+                return Some(item.reader);
+            }
+        }
+        self.by_host.remove(&key);
+        None
+    }
+
+    fn put(&mut self, host: String, port: u16, reader: BufReader<TcpStream>) {
+        let now = Instant::now();
+        if self.total >= UPSTREAM_POOL_MAX_TOTAL {
+            self.prune_expired(now);
+        }
+        if self.total >= UPSTREAM_POOL_MAX_TOTAL {
+            return;
+        }
+        let list = self.by_host.entry((host, port)).or_default();
+        if list.len() >= UPSTREAM_POOL_MAX_PER_HOST {
+            return;
+        }
+        list.push(PooledUpstream {
+            reader,
+            last_used: now,
+        });
+        self.total += 1;
+    }
+
+    fn clear(&mut self) {
+        self.by_host.clear();
+        self.total = 0;
+    }
+}
 
 struct PageRegistration {
     page_id: String,
@@ -48,7 +125,7 @@ struct InFlightEntry {
 }
 
 struct CachedBody {
-    bytes: Vec<u8>,
+    bytes: Arc<Vec<u8>>,
     is_text: bool,
     too_large: bool,
 }
@@ -68,7 +145,7 @@ impl BodyCache {
         }
     }
 
-    fn insert(&mut self, request_id: String, bytes: &[u8], content_type: Option<&str>) {
+    fn insert(&mut self, request_id: String, bytes: Arc<Vec<u8>>, content_type: Option<&str>) {
         if bytes.len() > MAX_CACHED_BODY_BYTES {
             self.evict_if_present(&request_id);
             self.evict_for_capacity(0);
@@ -76,7 +153,7 @@ impl BodyCache {
             self.entries.insert(
                 request_id,
                 CachedBody {
-                    bytes: Vec::new(),
+                    bytes: Arc::new(Vec::new()),
                     is_text: false,
                     too_large: true,
                 },
@@ -92,7 +169,7 @@ impl BodyCache {
         self.entries.insert(
             request_id,
             CachedBody {
-                bytes: bytes.to_vec(),
+                bytes,
                 is_text,
                 too_large: false,
             },
@@ -133,15 +210,15 @@ impl BodyCache {
                 return Some(Ok((s.to_string(), false)));
             }
         }
-        let b64 = base64::engine::general_purpose::STANDARD.encode(&entry.bytes);
+        let b64 = base64::engine::general_purpose::STANDARD.encode(entry.bytes.as_slice());
         Some(Ok((b64, true)))
     }
 }
 
 struct ProxyState {
-    extra_headers: BTreeMap<String, String>,
-    accept_language: Option<String>,
-    http_credentials: Option<HttpCredentialsSpec>,
+    extra_headers: Arc<BTreeMap<String, String>>,
+    accept_language: Option<Arc<str>>,
+    http_credentials: Option<Arc<HttpCredentialsSpec>>,
     offline: bool,
     pages: Vec<PageRegistration>,
     pending_routes: HashMap<String, oneshot::Sender<RouteResolution>>,
@@ -155,6 +232,7 @@ pub struct ContextProxy {
     password: String,
     active: AtomicBool,
     state: Arc<Mutex<ProxyState>>,
+    upstream_pool: Arc<Mutex<UpstreamPool>>,
     shutdown_tx: watch::Sender<bool>,
     accept_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
@@ -184,21 +262,23 @@ impl ContextProxy {
         );
 
         let state = Arc::new(Mutex::new(ProxyState {
-            extra_headers,
+            extra_headers: Arc::new(extra_headers),
             accept_language: None,
-            http_credentials,
+            http_credentials: http_credentials.map(Arc::new),
             offline: false,
             pages: Vec::new(),
             pending_routes: HashMap::new(),
             in_flight: HashMap::new(),
             body_cache: BodyCache::new(),
         }));
+        let upstream_pool = Arc::new(Mutex::new(UpstreamPool::default()));
 
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
         let req_counter = Arc::new(AtomicU64::new(1));
         let route_counter = Arc::new(AtomicU64::new(1));
 
         let loop_state = Arc::clone(&state);
+        let loop_pool = Arc::clone(&upstream_pool);
         let loop_auth = Arc::new(expected_auth);
         let loop_shutdown = shutdown_rx.clone();
         let accept_handle = tokio::spawn(async move {
@@ -215,12 +295,13 @@ impl ContextProxy {
                             Ok((stream, _peer)) => {
                                 let _ = stream.set_nodelay(true);
                                 let st = Arc::clone(&loop_state);
+                                let pool = Arc::clone(&loop_pool);
                                 let auth = Arc::clone(&loop_auth);
                                 let rc = Arc::clone(&req_counter);
                                 let rtc = Arc::clone(&route_counter);
                                 let srx = loop_shutdown.clone();
                                 tokio::spawn(async move {
-                                    handle_client_connection(stream, st, auth, rc, rtc, srx).await;
+                                    handle_client_connection(stream, st, pool, auth, rc, rtc, srx).await;
                                 });
                             }
                             Err(e) => {
@@ -242,6 +323,7 @@ impl ContextProxy {
             password,
             active: AtomicBool::new(false),
             state,
+            upstream_pool,
             shutdown_tx,
             accept_task: Mutex::new(Some(accept_handle)),
         }))
@@ -290,11 +372,11 @@ impl ContextProxy {
 
     pub async fn set_extra_headers(&self, headers: BTreeMap<String, String>) {
         let mut st = self.state.lock().await;
-        st.extra_headers = headers;
+        st.extra_headers = Arc::new(headers);
     }
 
     pub async fn set_emulated_locale(&self, locale: Option<&str>) {
-        let header = locale.and_then(accept_language_for_locale);
+        let header = locale.and_then(accept_language_for_locale).map(Arc::<str>::from);
         let mut st = self.state.lock().await;
         st.accept_language = header;
     }
@@ -329,7 +411,7 @@ impl ContextProxy {
         st.body_cache.get(request_id)
     }
 
-    pub async fn in_flight_descriptions(&self, ignore: &GlobSet) -> Vec<String> {
+    pub async fn in_flight_descriptions(&self, ignore: &GlobSetMatcher) -> Vec<String> {
         let st = self.state.lock().await;
         let now = Instant::now();
         st.in_flight
@@ -357,6 +439,7 @@ impl ContextProxy {
             st.in_flight.clear();
             st.pages.clear();
         }
+        self.upstream_pool.lock().await.clear();
         let handle = self.accept_task.lock().await.take();
         if let Some(h) = handle {
             let _ = tokio::time::timeout(Duration::from_millis(250), h).await;
@@ -445,6 +528,7 @@ struct HttpRequestHead {
 
 #[derive(Debug)]
 struct HttpResponseHead {
+    version: String,
     status: u16,
     reason: String,
     headers: Vec<(String, String)>,
@@ -897,7 +981,7 @@ async fn read_response_head<R: AsyncRead + Unpin>(
     total += n;
     let trimmed = line.trim_end_matches(['\r', '\n']);
     let mut parts = trimmed.splitn(3, ' ');
-    let _version = parts.next().unwrap_or("HTTP/1.1");
+    let version = parts.next().unwrap_or("HTTP/1.1").to_string();
     let status = parts
         .next()
         .and_then(|s| s.parse::<u16>().ok())
@@ -920,7 +1004,10 @@ async fn read_response_head<R: AsyncRead + Unpin>(
         }
         let n = read_line_limited(reader, &mut line, remaining).await?;
         if n == 0 {
-            break;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "EOF before end of response headers",
+            ));
         }
         total += n;
         let trimmed = line.trim_end_matches(['\r', '\n']);
@@ -933,6 +1020,7 @@ async fn read_response_head<R: AsyncRead + Unpin>(
     }
 
     Ok(HttpResponseHead {
+        version,
         status,
         reason,
         headers,
@@ -948,7 +1036,10 @@ async fn read_chunked_body<R: AsyncRead + Unpin>(
     loop {
         let n = read_line_limited(reader, &mut line, 4096).await?;
         if n == 0 {
-            break;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "unexpected EOF before chunked terminator",
+            ));
         }
         let size_str = line
             .trim_end_matches(['\r', '\n'])
@@ -970,8 +1061,14 @@ async fn read_chunked_body<R: AsyncRead + Unpin>(
                     ));
                 }
                 let tn = read_line_limited(reader, &mut line, remaining).await?;
+                if tn == 0 {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "unexpected EOF in chunked trailers",
+                    ));
+                }
                 trailer_total += tn;
-                if tn == 0 || line == "\r\n" || line == "\n" {
+                if line == "\r\n" || line == "\n" {
                     break;
                 }
             }
@@ -987,7 +1084,13 @@ async fn read_chunked_body<R: AsyncRead + Unpin>(
         out.resize(start + size, 0);
         reader.read_exact(&mut out[start..]).await?;
         let mut crlf = [0u8; 2];
-        let _ = reader.read_exact(&mut crlf).await;
+        reader.read_exact(&mut crlf).await?;
+        if crlf != *b"\r\n" {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "invalid chunked body CRLF terminator",
+            ));
+        }
     }
     Ok(out)
 }
@@ -1243,6 +1346,7 @@ fn apply_cors_fulfill_headers(
 async fn handle_client_connection(
     mut stream: TcpStream,
     state: Arc<Mutex<ProxyState>>,
+    upstream_pool: Arc<Mutex<UpstreamPool>>,
     expected_auth: Arc<String>,
     req_counter: Arc<AtomicU64>,
     route_counter: Arc<AtomicU64>,
@@ -1392,6 +1496,7 @@ async fn handle_client_connection(
 
         let ctx = HttpExchangeCtx {
             state: &state,
+            upstream_pool: &upstream_pool,
             req_counter: &req_counter,
             route_counter: &route_counter,
             shutdown_rx: &mut shutdown_rx,
@@ -1429,6 +1534,7 @@ async fn handle_client_connection(
 
 struct HttpExchangeCtx<'a> {
     state: &'a Arc<Mutex<ProxyState>>,
+    upstream_pool: &'a Arc<Mutex<UpstreamPool>>,
     req_counter: &'a Arc<AtomicU64>,
     route_counter: &'a Arc<AtomicU64>,
     shutdown_rx: &'a mut watch::Receiver<bool>,
@@ -1477,11 +1583,11 @@ async fn handle_http_request(
         return ExchangeOutcome::Close;
     };
 
-    // Snapshot context-level network settings under lock.
+    // Snapshot context-level network settings via cheap Arc clones under lock (zero map cloning).
     let (extra_headers, accept_lang, http_creds, offline) = {
         let st = ctx.state.lock().await;
         (
-            st.extra_headers.clone(),
+            Arc::clone(&st.extra_headers),
             st.accept_language.clone(),
             st.http_credentials.clone(),
             st.offline,
@@ -1494,12 +1600,12 @@ async fn handle_http_request(
             .keys()
             .any(|k| k.eq_ignore_ascii_case("accept-language"));
         if !user_set_accept_lang {
-            set_header(&mut headers, "Accept-Language", lang.clone());
+            set_header(&mut headers, "Accept-Language", lang.to_string());
         }
     }
 
     // Inject context extraHTTPHeaders (never leaked to JS!).
-    for (k, v) in &extra_headers {
+    for (k, v) in extra_headers.iter() {
         if !is_valid_token(k)
             || k.eq_ignore_ascii_case("host")
             || k.eq_ignore_ascii_case("content-length")
@@ -1611,10 +1717,12 @@ async fn handle_http_request(
                     headers: fulfill_headers,
                     body_base64,
                 } => {
-                    let resp_body = body_base64
-                        .as_deref()
-                        .and_then(|b64| base64::engine::general_purpose::STANDARD.decode(b64).ok())
-                        .unwrap_or_default();
+                    let resp_body = Arc::new(
+                        body_base64
+                            .as_deref()
+                            .and_then(|b64| base64::engine::general_purpose::STANDARD.decode(b64).ok())
+                            .unwrap_or_default(),
+                    );
                     let mut resp_headers: Vec<(String, String)> = Vec::new();
                     for (k, v) in fulfill_headers {
                         if !is_valid_token(&k)
@@ -1646,8 +1754,11 @@ async fn handle_http_request(
 
                     {
                         let mut st = ctx.state.lock().await;
-                        st.body_cache
-                            .insert(request_id.clone(), &resp_body, content_type.as_deref());
+                        st.body_cache.insert(
+                            request_id.clone(),
+                            Arc::clone(&resp_body),
+                            content_type.as_deref(),
+                        );
                     }
 
                     let req_hdr_map = headers_to_telemetry_map(&headers);
@@ -1726,7 +1837,7 @@ async fn handle_http_request(
                         status,
                         &reason,
                         &resp_headers,
-                        if no_body_status { &[] } else { &resp_body },
+                        if no_body_status { &[] } else { resp_body.as_slice() },
                     )
                     .await
                     .is_err()
@@ -1929,7 +2040,7 @@ async fn handle_http_request(
                 }
                 Err("net::ERR_ABORTED".to_string())
             }
-            res = forward_to_upstream(&parsed, &method, &headers, &body, is_websocket) => res,
+            res = forward_to_upstream(ctx.upstream_pool, &parsed, &method, &headers, &body, is_websocket) => res,
         };
         match fwd {
             Ok(UpstreamReply::WebSocketUpgrade {
@@ -2051,12 +2162,16 @@ async fn handle_http_request(
     match upstream_result {
         Ok((resp_head, resp_body)) => {
             let is_head = method.eq_ignore_ascii_case("HEAD");
+            let resp_body = Arc::new(resp_body);
             let content_type =
                 get_header(&resp_head.headers, "content-type").map(ToString::to_string);
             {
                 let mut st = ctx.state.lock().await;
-                st.body_cache
-                    .insert(request_id.clone(), &resp_body, content_type.as_deref());
+                st.body_cache.insert(
+                    request_id.clone(),
+                    Arc::clone(&resp_body),
+                    content_type.as_deref(),
+                );
             }
 
             let resp_hdr_map = headers_to_telemetry_map(&resp_head.headers);
@@ -2124,7 +2239,7 @@ async fn handle_http_request(
                 resp_head.status,
                 &resp_head.reason,
                 &out_headers,
-                if no_body_status || is_head { &[] } else { &resp_body },
+                if no_body_status || is_head { &[] } else { resp_body.as_slice() },
             )
             .await
             .is_err()
@@ -2177,7 +2292,25 @@ enum UpstreamReply {
     },
 }
 
+fn is_idempotent_http_method(method: &str) -> bool {
+    method.eq_ignore_ascii_case("GET")
+        || method.eq_ignore_ascii_case("HEAD")
+        || method.eq_ignore_ascii_case("OPTIONS")
+        || method.eq_ignore_ascii_case("TRACE")
+}
+
+fn is_retryable_pooled_io_error(err: &std::io::Error) -> bool {
+    matches!(
+        err.kind(),
+        std::io::ErrorKind::UnexpectedEof
+            | std::io::ErrorKind::ConnectionReset
+            | std::io::ErrorKind::BrokenPipe
+            | std::io::ErrorKind::ConnectionAborted
+    )
+}
+
 async fn forward_to_upstream(
+    upstream_pool: &Arc<Mutex<UpstreamPool>>,
     parsed: &ParsedUrl,
     method: &str,
     headers: &[(String, String)],
@@ -2188,14 +2321,6 @@ async fn forward_to_upstream(
         .host
         .trim_start_matches('[')
         .trim_end_matches(']');
-    let mut upstream = tokio::time::timeout(
-        UPSTREAM_CONNECT_TIMEOUT,
-        TcpStream::connect((connect_host, parsed.port)),
-    )
-    .await
-    .map_err(|_| "net::ERR_CONNECTION_TIMED_OUT".to_string())?
-    .map_err(|e| format!("net::ERR_CONNECTION_REFUSED: {e}"))?;
-    let _ = upstream.set_nodelay(true);
 
     let mut req_buf = Vec::with_capacity(512 + body.len());
     req_buf.extend_from_slice(method.as_bytes());
@@ -2229,7 +2354,7 @@ async fn forward_to_upstream(
         req_buf.extend_from_slice(b"\r\n");
     }
     if !is_websocket {
-        req_buf.extend_from_slice(b"Connection: close\r\n");
+        req_buf.extend_from_slice(b"Connection: keep-alive\r\n");
     }
     if !body.is_empty()
         || method.eq_ignore_ascii_case("POST")
@@ -2241,23 +2366,62 @@ async fn forward_to_upstream(
     req_buf.extend_from_slice(b"\r\n");
     req_buf.extend_from_slice(body);
 
-    upstream
-        .write_all(&req_buf)
-        .await
-        .map_err(|e| format!("net::ERR_CONNECTION_RESET: {e}"))?;
-    let _ = upstream.flush().await;
+    // Try a pooled HTTP/1.1 keep-alive connection first (for non-WebSocket traffic).
+    // Automatic retry on a broken pooled socket is strictly restricted to idempotent HTTP
+    // methods and transport-level connection-closed errors (never replay POST/PUT/PATCH/DELETE,
+    // and never retry InvalidData).
+    let can_retry_pooled = is_idempotent_http_method(method);
+    let mut tried_pooled = false;
+    let (mut upstream_reader, resp_head) = loop {
+        let pooled = if !is_websocket && !tried_pooled {
+            upstream_pool.lock().await.take(connect_host, parsed.port)
+        } else {
+            None
+        };
+        let from_pool = pooled.is_some();
+        let mut reader = match pooled {
+            Some(r) => {
+                tried_pooled = true;
+                r
+            }
+            None => {
+                let upstream = tokio::time::timeout(
+                    UPSTREAM_CONNECT_TIMEOUT,
+                    TcpStream::connect((connect_host, parsed.port)),
+                )
+                .await
+                .map_err(|_| "net::ERR_CONNECTION_TIMED_OUT".to_string())?
+                .map_err(|e| format!("net::ERR_CONNECTION_REFUSED: {e}"))?;
+                let _ = upstream.set_nodelay(true);
+                BufReader::new(upstream)
+            }
+        };
 
-    let mut upstream_reader = BufReader::new(upstream);
-    let mut resp_head = read_response_head(&mut upstream_reader)
-        .await
-        .map_err(|e| format!("net::ERR_EMPTY_RESPONSE: {e}"))?;
-    let mut interim_count = 0u8;
-    while (100..200).contains(&resp_head.status) && resp_head.status != 101 && interim_count < 8 {
-        interim_count += 1;
-        resp_head = read_response_head(&mut upstream_reader)
-            .await
-            .map_err(|e| format!("net::ERR_EMPTY_RESPONSE: {e}"))?;
-    }
+        if let Err(e) = reader.get_mut().write_all(&req_buf).await {
+            if from_pool && can_retry_pooled && is_retryable_pooled_io_error(&e) {
+                continue;
+            }
+            return Err(format!("net::ERR_CONNECTION_RESET: {e}"));
+        }
+        let _ = reader.get_mut().flush().await;
+
+        let head_res = async {
+            let mut h = read_response_head(&mut reader).await?;
+            let mut interim_count = 0u8;
+            while (100..200).contains(&h.status) && h.status != 101 && interim_count < 8 {
+                interim_count += 1;
+                h = read_response_head(&mut reader).await?;
+            }
+            Ok::<HttpResponseHead, std::io::Error>(h)
+        }
+        .await;
+
+        match head_res {
+            Ok(h) => break (reader, h),
+            Err(e) if from_pool && can_retry_pooled && is_retryable_pooled_io_error(&e) => continue,
+            Err(e) => return Err(format!("net::ERR_EMPTY_RESPONSE: {e}")),
+        }
+    };
 
     if resp_head.status == 101 {
         let buffered = upstream_reader.buffer().to_vec();
@@ -2284,6 +2448,28 @@ async fn forward_to_upstream(
         || resp_head.status == 204
         || resp_head.status == 304
         || (100..200).contains(&resp_head.status);
+    let te_values: Vec<&str> = resp_head
+        .headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("transfer-encoding"))
+        .map(|(_, v)| v.trim())
+        .collect();
+    let cl_values: Vec<&str> = resp_head
+        .headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("content-length"))
+        .map(|(_, v)| v.trim())
+        .collect();
+    let has_te = !te_values.is_empty();
+    let has_cl = !cl_values.is_empty();
+    let is_chunked = te_values
+        .iter()
+        .any(|te| te.to_ascii_lowercase().contains("chunked"));
+    let has_content_length = cl_values
+        .first()
+        .is_some_and(|cl| cl.parse::<usize>().is_ok());
+    let has_explicit_framing = no_body || is_chunked || has_content_length;
+
     let resp_body = if no_body {
         Vec::new()
     } else {
@@ -2291,11 +2477,43 @@ async fn forward_to_upstream(
             &mut upstream_reader,
             &resp_head.headers,
             MAX_RESPONSE_BODY_BYTES,
-            true,
+            !has_explicit_framing,
         )
         .await
         .map_err(|e| format!("net::ERR_INCOMPLETE_CHUNKED_ENCODING: {e}"))?
     };
+
+    // Strict RFC 9112 pooling guard: never pool ambiguous framing (TE+CL, multiple CL, or
+    // non-chunked TE) or any response whose Connection headers contain a `close` token.
+    let te_strictly_chunked =
+        te_values.len() == 1 && te_values[0].eq_ignore_ascii_case("chunked");
+    let single_valid_cl = cl_values.len() == 1 && cl_values[0].parse::<usize>().is_ok();
+    let strict_pool_framing = !(has_te && has_cl)
+        && cl_values.len() <= 1
+        && (!has_te || te_strictly_chunked)
+        && (no_body || te_strictly_chunked || single_valid_cl);
+
+    let mut any_conn_close = false;
+    let mut any_conn_keep_alive = false;
+    for (k, v) in &resp_head.headers {
+        if k.eq_ignore_ascii_case("connection") {
+            for tok in v.split(',').map(str::trim) {
+                if tok.eq_ignore_ascii_case("close") {
+                    any_conn_close = true;
+                } else if tok.eq_ignore_ascii_case("keep-alive") {
+                    any_conn_keep_alive = true;
+                }
+            }
+        }
+    }
+    let keep_alive_ok =
+        !any_conn_close && (resp_head.version != "HTTP/1.0" || any_conn_keep_alive);
+    if !is_websocket && strict_pool_framing && keep_alive_ok && upstream_reader.buffer().is_empty() {
+        upstream_pool
+            .lock()
+            .await
+            .put(connect_host.to_string(), parsed.port, upstream_reader);
+    }
 
     Ok(UpstreamReply::Complete {
         head: resp_head,
@@ -2519,5 +2737,241 @@ mod tests {
         assert!(rx1.try_recv().is_err(), "page-1 must not receive page-2 telemetry");
 
         proxy.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn upstream_keep_alive_pool_reuses_socket_and_retries_stale() {
+        use std::sync::atomic::AtomicUsize;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_srv = Arc::clone(&accepts);
+
+        let srv = tokio::spawn(async move {
+            // Accept 1st connection: serve 2 keep-alive requests, then close.
+            let (mut s1, _) = listener.accept().await.unwrap();
+            accepts_srv.fetch_add(1, Ordering::SeqCst);
+            let mut r1 = BufReader::new(&mut s1);
+            for i in 0..2 {
+                let _ = read_request_head(&mut r1).await.unwrap().unwrap();
+                let body = format!("ok-{i}");
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                r1.get_mut().write_all(resp.as_bytes()).await.unwrap();
+                r1.get_mut().flush().await.unwrap();
+            }
+            drop(s1);
+
+            // Accept 2nd connection (after pooled socket closed stale): serve 1 request.
+            let (mut s2, _) = listener.accept().await.unwrap();
+            accepts_srv.fetch_add(1, Ordering::SeqCst);
+            let mut r2 = BufReader::new(&mut s2);
+            let _ = read_request_head(&mut r2).await.unwrap().unwrap();
+            let resp = "HTTP/1.1 200 OK\r\nContent-Length: 4\r\nConnection: close\r\n\r\nok-2";
+            r2.get_mut().write_all(resp.as_bytes()).await.unwrap();
+            r2.get_mut().flush().await.unwrap();
+        });
+
+        let pool = Arc::new(Mutex::new(UpstreamPool::default()));
+        let parsed = parse_http_url(&format!("http://127.0.0.1:{port}/test")).unwrap();
+        let hdrs = vec![("Host".to_string(), parsed.host_header.clone())];
+
+        let r0 = forward_to_upstream(&pool, &parsed, "GET", &hdrs, &[], false)
+            .await
+            .unwrap();
+        assert!(matches!(r0, UpstreamReply::Complete { body, .. } if body == b"ok-0"));
+        assert_eq!(accepts.load(Ordering::SeqCst), 1);
+
+        // 2nd request must reuse the pooled socket (accepts still 1!).
+        let r1 = forward_to_upstream(&pool, &parsed, "GET", &hdrs, &[], false)
+            .await
+            .unwrap();
+        assert!(matches!(r1, UpstreamReply::Complete { body, .. } if body == b"ok-1"));
+        assert_eq!(accepts.load(Ordering::SeqCst), 1);
+
+        // Server closed s1 after 2 responses; 3rd request must transparently retry on fresh socket.
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        let r2 = forward_to_upstream(&pool, &parsed, "GET", &hdrs, &[], false)
+            .await
+            .unwrap();
+        assert!(matches!(r2, UpstreamReply::Complete { body, .. } if body == b"ok-2"));
+        assert_eq!(accepts.load(Ordering::SeqCst), 2);
+
+        let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn post_on_broken_pooled_socket_is_never_replayed() {
+        use std::sync::atomic::AtomicUsize;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_srv = Arc::clone(&accepts);
+
+        let srv = tokio::spawn(async move {
+            // Connection 1: serve GET (pooled), then read POST and drop without replying.
+            let (mut s1, _) = listener.accept().await.unwrap();
+            accepts_srv.fetch_add(1, Ordering::SeqCst);
+            let mut r1 = BufReader::new(&mut s1);
+            let _ = read_request_head(&mut r1).await.unwrap().unwrap();
+            let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: keep-alive\r\n\r\nok";
+            r1.get_mut().write_all(resp.as_bytes()).await.unwrap();
+            r1.get_mut().flush().await.unwrap();
+
+            // Wait for POST on the same pooled connection, read its head + body, then close!
+            let post_head = read_request_head(&mut r1).await.unwrap().unwrap();
+            assert_eq!(post_head.method, "POST");
+            let _ = read_body(&mut r1, &post_head.headers, 1024, false).await;
+            drop(s1);
+
+            // Wait briefly to detect any forbidden second connection replay.
+            if let Ok(Ok(_)) =
+                tokio::time::timeout(Duration::from_millis(80), listener.accept()).await
+            {
+                accepts_srv.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let pool = Arc::new(Mutex::new(UpstreamPool::default()));
+        let parsed = parse_http_url(&format!("http://127.0.0.1:{port}/charge")).unwrap();
+        let hdrs = vec![("Host".to_string(), parsed.host_header.clone())];
+
+        // Prime the pool with an idle keep-alive socket.
+        let r0 = forward_to_upstream(&pool, &parsed, "GET", &hdrs, &[], false)
+            .await
+            .unwrap();
+        assert!(matches!(r0, UpstreamReply::Complete { body, .. } if body == b"ok"));
+        assert_eq!(pool.lock().await.total, 1);
+
+        // Send POST: pooled socket is open during take(), server reads POST and closes.
+        // forward_to_upstream MUST return Err and MUST NOT reconnect/replay POST!
+        let post_res = forward_to_upstream(&pool, &parsed, "POST", &hdrs, b"amount=99", false).await;
+        assert!(post_res.is_err(), "broken pooled POST must return error");
+        let _ = srv.await;
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            1,
+            "POST on broken pooled socket must never open a second connection to replay"
+        );
+    }
+
+    #[tokio::test]
+    async fn premature_chunked_eof_and_bad_crlf_and_truncated_head_return_err_and_never_pool() {
+        // 1. Mid-header EOF returns UnexpectedEof.
+        let truncated_head = b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n";
+        let mut r = BufReader::new(&truncated_head[..]);
+        let err = read_response_head(&mut r).await.unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::UnexpectedEof);
+
+        // 2. Chunk with bad CRLF delimiter returns InvalidData.
+        let bad_crlf = b"4\r\ntestXX0\r\n\r\n";
+        let mut r2 = BufReader::new(&bad_crlf[..]);
+        let err2 = read_chunked_body(&mut r2, 1024).await.unwrap_err();
+        assert_eq!(err2.kind(), std::io::ErrorKind::InvalidData);
+
+        // 3. Premature chunked EOF over TCP returns Err and leaves pool empty.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut r = BufReader::new(&mut s);
+            let _ = read_request_head(&mut r).await;
+            let partial =
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\ntest\r\n";
+            let _ = r.get_mut().write_all(partial).await;
+            let _ = r.get_mut().flush().await;
+            // Drop without sending `0\r\n\r\n` terminator!
+        });
+
+        let pool = Arc::new(Mutex::new(UpstreamPool::default()));
+        let parsed = parse_http_url(&format!("http://127.0.0.1:{port}/chunked")).unwrap();
+        let hdrs = vec![("Host".to_string(), parsed.host_header.clone())];
+        let res = forward_to_upstream(&pool, &parsed, "GET", &hdrs, &[], false).await;
+        assert!(res.is_err(), "premature chunked EOF must fail");
+        assert_eq!(pool.lock().await.total, 0, "failed chunked response must not be pooled");
+        let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn upstream_pool_take_rejects_socket_with_unread_trailing_bytes() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let srv = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            s.write_all(b"SMUGGLED").await.unwrap();
+            s.flush().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        });
+
+        let client = TcpStream::connect(addr).await.unwrap();
+        let mut pool = UpstreamPool::default();
+        pool.put("127.0.0.1".to_string(), addr.port(), BufReader::new(client));
+        assert_eq!(pool.total, 1);
+
+        // Give the server a moment to deliver the unsolicited bytes into the kernel recv buffer.
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        assert!(
+            pool.take("127.0.0.1", addr.port()).is_none(),
+            "socket with unread trailing bytes must be rejected by UpstreamPool::take()"
+        );
+        assert_eq!(pool.total, 0);
+        let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn ambiguous_framing_and_second_connection_close_prevent_pooling() {
+        let cases: &[(&str, &str)] = &[
+            (
+                "te_and_cl",
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 2\r\n\r\n2\r\nok\r\n0\r\n\r\n",
+            ),
+            (
+                "duplicate_cl",
+                "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\nok",
+            ),
+            (
+                "non_chunked_te",
+                "HTTP/1.1 200 OK\r\nTransfer-Encoding: gzip, chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n",
+            ),
+            (
+                "second_connection_close",
+                "HTTP/1.1 200 OK\r\nConnection: keep-alive\r\nConnection: close\r\nContent-Length: 2\r\n\r\nok",
+            ),
+        ];
+
+        for &(label, raw_resp) in cases {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let resp_owned = raw_resp.as_bytes().to_vec();
+            let srv = tokio::spawn(async move {
+                let (mut s, _) = listener.accept().await.unwrap();
+                let mut r = BufReader::new(&mut s);
+                let _ = read_request_head(&mut r).await;
+                let _ = r.get_mut().write_all(&resp_owned).await;
+                let _ = r.get_mut().flush().await;
+                // Keep socket open briefly so pooling refusal is caused by headers, not EOF.
+                tokio::time::sleep(Duration::from_millis(40)).await;
+            });
+
+            let pool = Arc::new(Mutex::new(UpstreamPool::default()));
+            let parsed = parse_http_url(&format!("http://127.0.0.1:{port}/{label}")).unwrap();
+            let hdrs = vec![("Host".to_string(), parsed.host_header.clone())];
+            let res = forward_to_upstream(&pool, &parsed, "GET", &hdrs, &[], false)
+                .await
+                .unwrap_or_else(|e| panic!("case {label} failed unexpectedly: {e}"));
+            assert!(matches!(res, UpstreamReply::Complete { .. }));
+            assert_eq!(
+                pool.lock().await.total,
+                0,
+                "case {label} must NOT be pooled into UpstreamPool"
+            );
+            let _ = srv.await;
+        }
     }
 }

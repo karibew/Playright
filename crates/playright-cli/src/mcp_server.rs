@@ -1819,9 +1819,13 @@ async fn handle_tool_call(
                 .as_deref()
                 .or(cap.raw_frame_path.as_deref())
                 .ok_or_else(|| anyhow::anyhow!("daemon did not produce a screenshot frame"))?;
-            let bytes = tokio::fs::read(frame_path).await.map_err(|e| {
-                anyhow::anyhow!("failed to read captured screenshot '{frame_path}': {e}")
-            })?;
+            let frame_path_owned = frame_path.to_string();
+            let bytes = tokio::task::spawn_blocking(move || std::fs::read(&frame_path_owned))
+                .await
+                .map_err(|e| anyhow::anyhow!("failed to join screenshot read task: {e}"))?
+                .map_err(|e| {
+                    anyhow::anyhow!("failed to read captured screenshot '{frame_path}': {e}")
+                })?;
             let mime = detect_image_mime(&bytes);
             let encoded = encode_base64(&bytes);
             let summary = format!(
@@ -2225,16 +2229,7 @@ async fn handle_tool_call(
 }
 
 fn redact_mcp_json_value(v: Value) -> Value {
-    match v {
-        Value::String(s) => Value::String(redact_ai_prompt_secrets(&s)),
-        Value::Array(arr) => Value::Array(arr.into_iter().map(redact_mcp_json_value).collect()),
-        Value::Object(map) => Value::Object(
-            map.into_iter()
-                .map(|(k, val)| (k, redact_mcp_json_value(val)))
-                .collect(),
-        ),
-        other => other,
-    }
+    playright_daemon::redact::redact_json_value(&v, false, None, None, false)
 }
 
 const MAX_CAPSULE_REPORT_BYTES: u64 = 32 * 1024 * 1024;
@@ -2243,210 +2238,12 @@ const MAX_CAPSULE_SOM_BASE64_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_CAPSULE_ARIA_TEXT_BYTES: u64 = 64 * 1024;
 const MAX_MCP_TEST_SPECS: usize = 64;
 
-fn strip_ansi_sequences(input: &str) -> String {
-    if !input.contains('\x1b') {
-        return input.to_string();
-    }
-    let mut out = String::with_capacity(input.len());
-    let mut chars = input.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '\x1b' && chars.peek() == Some(&'[') {
-            chars.next();
-            for c in chars.by_ref() {
-                if ('@'..='~').contains(&c) {
-                    break;
-                }
-            }
-            continue;
-        }
-        out.push(ch);
-    }
-    out
-}
-
-fn redact_auth_dir_paths(input: &str) -> String {
-    let lower = input.to_ascii_lowercase();
-    if !lower.contains(".auth") {
-        return input.to_string();
-    }
-    let mut out = String::with_capacity(input.len());
-    let bytes = input.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i].is_ascii_whitespace()
-            || matches!(
-                bytes[i],
-                b'"' | b'\'' | b'`' | b'(' | b')' | b'[' | b']' | b'<' | b'>' | b',' | b';'
-            )
-        {
-            out.push(bytes[i] as char);
-            i += 1;
-            continue;
-        }
-        let start = i;
-        while i < bytes.len()
-            && !bytes[i].is_ascii_whitespace()
-            && !matches!(
-                bytes[i],
-                b'"' | b'\'' | b'`' | b'(' | b')' | b'[' | b']' | b'<' | b'>' | b',' | b';'
-            )
-        {
-            i += 1;
-        }
-        if i == start {
-            let ch = input[i..].chars().next().unwrap();
-            out.push(ch);
-            i += ch.len_utf8();
-            continue;
-        }
-        let token = &input[start..i];
-        let tok_lower = token.to_ascii_lowercase();
-        let has_auth_seg = tok_lower.starts_with(".auth/")
-            || tok_lower.starts_with(".auth\\")
-            || tok_lower == ".auth"
-            || tok_lower.contains("/.auth/")
-            || tok_lower.contains("\\.auth\\")
-            || tok_lower.ends_with("/.auth")
-            || tok_lower.ends_with("\\.auth");
-        if has_auth_seg {
-            out.push_str("[REDACTED_AUTH_PATH]");
-        } else {
-            out.push_str(token);
-        }
-    }
-    out
-}
-
-/// Redacts inline multi-segment `Cookie: ...`, `Set-Cookie: ...`, `Authorization: ...`,
-/// and `X-API-Key: ...` header values even when embedded mid-line.
-fn redact_inline_cookie_and_auth_headers(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for (idx, line) in input.split('\n').enumerate() {
-        if idx > 0 {
-            out.push('\n');
-        }
-        out.push_str(&redact_inline_headers_on_line(line));
-    }
-    out
-}
-
-fn redact_inline_headers_on_line(line: &str) -> String {
-    const HEADERS: &[&str] = &[
-        "proxy-authorization",
-        "authorization",
-        "set-cookie",
-        "x-api-key",
-        "cookie",
-    ];
-    let bytes = line.as_bytes();
-    let mut out = String::with_capacity(line.len());
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let boundary_ok = i == 0
-            || !(bytes[i - 1].is_ascii_alphanumeric() || matches!(bytes[i - 1], b'-' | b'_'));
-        let mut matched_hdr: Option<usize> = None;
-        if boundary_ok {
-            for &hdr in HEADERS {
-                if bytes[i..].len() > hdr.len()
-                    && bytes[i..i + hdr.len()].eq_ignore_ascii_case(hdr.as_bytes())
-                    && bytes[i + hdr.len()] == b':'
-                {
-                    matched_hdr = Some(hdr.len());
-                    break;
-                }
-            }
-        }
-        if let Some(hlen) = matched_hdr {
-            let after_colon = i + hlen + 1;
-            out.push_str(&line[i..after_colon]);
-            out.push_str(" [REDACTED]");
-            // Consume until closing quote, newline, or brace/bracket delimiter (including `;` cookie chains!).
-            let mut j = after_colon;
-            while j < bytes.len() && !matches!(bytes[j], b'\r' | b'\n' | b'"' | b'\'' | b'}' | b']')
-            {
-                j += 1;
-            }
-            i = j;
-            continue;
-        }
-        let ch = line[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
-}
-
-fn is_capsule_sensitive_key(key: &str) -> bool {
-    let lower = key.trim().to_ascii_lowercase();
-    matches!(
-        lower.as_str(),
-        "authorization"
-            | "proxy-authorization"
-            | "cookie"
-            | "cookies"
-            | "set-cookie"
-            | "x-api-key"
-            | "api-key"
-            | "api_key"
-            | "apikey"
-            | "secret"
-            | "client_secret"
-            | "clientsecret"
-            | "password"
-            | "passwd"
-            | "passphrase"
-            | "token"
-            | "auth_token"
-            | "authtoken"
-            | "access_token"
-            | "accesstoken"
-            | "refresh_token"
-            | "refreshtoken"
-            | "id_token"
-            | "private_key"
-            | "privatekey"
-            | "session_token"
-            | "bearer"
-    )
-}
-
-/// Redacts standard `sk-...` API keys (`>= 16` token chars after `sk-`) in addition to
-/// vendor prefixes handled by `redact_ai_prompt_secrets`.
-fn redact_generic_sk_keys(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = String::with_capacity(input.len());
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let boundary_ok =
-            i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || matches!(bytes[i - 1], b'_' | b'-'));
-        if boundary_ok && bytes[i..].starts_with(b"sk-") {
-            let mut j = i + 3;
-            while j < bytes.len()
-                && (bytes[j].is_ascii_alphanumeric() || matches!(bytes[j], b'_' | b'-'))
-            {
-                j += 1;
-            }
-            if j - (i + 3) >= 16 {
-                out.push_str("[REDACTED_KEY]");
-                i = j;
-                continue;
-            }
-        }
-        let ch = input[i..].chars().next().unwrap();
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
-}
-
 /// Mandatory `ADR-006` defense-in-depth secret redactor for MCP test & self-healing capsules.
 pub(crate) fn redact_capsule_text(text: &str) -> String {
-    let s0 = strip_ansi_sequences(text);
-    let s1 = redact_auth_dir_paths(&s0);
-    let s2 = redact_inline_cookie_and_auth_headers(&s1);
-    let s3 = redact_generic_sk_keys(&s2);
-    let s4 = redact_ai_prompt_secrets(&s3);
-    redact_auth_dir_paths(&s4)
+    let stripped = crate::util::strip_ansi(text);
+    playright_daemon::redact::redact_auth_vault_paths(
+        &playright_daemon::redact::redact_secrets(&stripped),
+    )
 }
 
 pub(crate) fn redact_capsule_json(v: Value) -> Value {
@@ -2456,7 +2253,7 @@ pub(crate) fn redact_capsule_json(v: Value) -> Value {
         Value::Object(map) => {
             let mut out = serde_json::Map::with_capacity(map.len());
             for (k, val) in map {
-                if is_capsule_sensitive_key(&k) {
+                if playright_daemon::redact::is_sensitive_field_name(&k) {
                     out.insert(k, Value::String("[REDACTED]".to_string()));
                 } else {
                     out.insert(k, redact_capsule_json(val));
@@ -3963,37 +3760,7 @@ fn detect_image_mime(bytes: &[u8]) -> &'static str {
     }
 }
 
-fn encode_base64(input: &[u8]) -> String {
-    const TABLE: &[u8; 64] =
-        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    let (chunks, remainder) = input.as_chunks::<3>();
-    for chunk in chunks {
-        let n = ((chunk[0] as u32) << 16) | ((chunk[1] as u32) << 8) | (chunk[2] as u32);
-        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
-        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
-        out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
-        out.push(TABLE[(n & 0x3f) as usize] as char);
-    }
-    match remainder {
-        [a] => {
-            let n = (*a as u32) << 16;
-            out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
-            out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
-            out.push('=');
-            out.push('=');
-        }
-        [a, b] => {
-            let n = ((*a as u32) << 16) | ((*b as u32) << 8);
-            out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
-            out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
-            out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
-            out.push('=');
-        }
-        _ => {}
-    }
-    out
-}
+use crate::util::{encode_base64, strip_ansi as strip_ansi_sequences};
 
 pub fn tool_definitions() -> Value {
     json!([
@@ -4829,6 +4596,7 @@ mod tests {
                     error: None,
                     telemetry_total_recorded: None,
                     page_url: None,
+                    visited_routes: Vec::new(),
                 };
                 write_frame(&mut s1, fmt1, &resp).await.unwrap();
             }
@@ -4850,6 +4618,7 @@ mod tests {
                 error: None,
                 telemetry_total_recorded: None,
                 page_url: None,
+                visited_routes: Vec::new(),
             };
             write_frame(&mut s2, fmt2, &resp3).await.unwrap();
         });

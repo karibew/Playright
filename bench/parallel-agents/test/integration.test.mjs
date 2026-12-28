@@ -1,5 +1,5 @@
 // Runs the harness on fake agents: sh, sleep, curl and a tiny Node server. No browser.
-import test from 'node:test';
+import test, { afterEach } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
@@ -11,9 +11,17 @@ const BENCH = path.join(path.dirname(fileURLToPath(import.meta.url)), '..');
 const RUN = path.join(BENCH, 'run.mjs');
 const TINY_SERVER = "require('http').createServer((q, s) => s.end('ok')).listen(process.env.PORT)";
 
+const tempDirs = [];
+afterEach(() => {
+  while (tempDirs.length > 0) {
+    fs.rmSync(tempDirs.pop(), { recursive: true, force: true });
+  }
+});
+
 /** Writes the scenario in a fresh temp dir, runs the harness on it, returns status and report. */
 function runHarness(scenario, extraArgs = [], env = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pr-bench-test-'));
+  tempDirs.push(dir);
   const file = path.join(dir, 'scenario.json');
   fs.writeFileSync(file, JSON.stringify(typeof scenario === 'function' ? scenario(dir) : scenario));
   const out = path.join(dir, 'out');
@@ -138,6 +146,7 @@ for (const [label, withSlowAgent] of [['while other agents still run', true], ['
 
 test('--workload is relative to the current directory, not to the scenario file', () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pr-bench-wl-'));
+  tempDirs.push(dir);
   fs.mkdirSync(path.join(dir, 'wl'));
   fs.mkdirSync(path.join(dir, 'scenarios'));
   const file = path.join(dir, 'scenarios', 's.json');

@@ -617,15 +617,24 @@ impl CdpConnection {
         self.child_pid
     }
 
+    /// Fast atomic liveness check for per-RPC hot paths (zero syscalls).
+    /// Reader/writer EOF or error clears `alive` immediately; call [`Self::health_check`]
+    /// when an explicit OS process liveness probe (`try_wait` + `kill(0)`) is desired.
     pub fn is_alive(&self) -> bool {
-        if !self.alive.load(Ordering::Relaxed) {
+        self.alive.load(Ordering::Acquire)
+    }
+
+    /// Performs an explicit OS-level process liveness check (`try_wait` + `kill(pid, 0)`),
+    /// updating the atomic `alive` flag if the child process has exited.
+    pub fn health_check(&self) -> bool {
+        if !self.alive.load(Ordering::Acquire) {
             return false;
         }
         if let Ok(mut guard) = self.child.try_lock() {
             if let Some(child) = guard.as_mut() {
                 if let Ok(Some(_)) = child.try_wait() {
                     let _ = guard.take();
-                    self.alive.store(false, Ordering::SeqCst);
+                    self.alive.store(false, Ordering::Release);
                     return false;
                 }
             }
@@ -636,12 +645,36 @@ impl CdpConnection {
             if pid > 1 {
                 let rc = unsafe { libc::kill(pid, 0) };
                 if rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
-                    self.alive.store(false, Ordering::SeqCst);
+                    self.alive.store(false, Ordering::Release);
                     return false;
                 }
             }
         }
         true
+    }
+
+    /// Fire-and-forget CDP command (e.g. `Runtime.releaseObject`) that writes the request
+    /// onto the pipe without allocating a reply oneshot or blocking on a round-trip.
+    pub fn send_fire_and_forget(
+        &self,
+        session_id: Option<&str>,
+        method: &str,
+        params: Option<Value>,
+    ) {
+        if !self.is_alive() {
+            return;
+        }
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let msg = CdpOutgoing {
+            id,
+            method,
+            params,
+            session_id,
+        };
+        if let Ok(mut bytes) = serde_json::to_vec(&msg) {
+            bytes.push(0);
+            let _ = self.write_tx.send(bytes);
+        }
     }
 
     /// Main-frame URL of the page attached as `session_id`, after its latest navigation.
@@ -777,9 +810,23 @@ async fn writer_loop(
     demux: Arc<CdpEventDemux>,
     alive: Arc<AtomicBool>,
 ) {
-    while let Some(msg) = rx.recv().await {
+    const MAX_COALESCE_BYTES: usize = 256 * 1024;
+    let mut batch = Vec::with_capacity(INITIAL_READ_BUF_CAP);
+
+    while let Some(first) = rx.recv().await {
+        batch.clear();
+        batch.extend_from_slice(&first);
+        // Drain any immediately queued messages (e.g. `tokio::join!` bursts or fire-and-forget
+        // `Runtime.releaseObject` calls) into a single contiguous write syscall.
+        while batch.len() < MAX_COALESCE_BYTES {
+            match rx.try_recv() {
+                Ok(next) => batch.extend_from_slice(&next),
+                Err(_) => break,
+            }
+        }
+
         let mut offset = 0usize;
-        while offset < msg.len() {
+        while offset < batch.len() {
             let mut guard = match write_fd.writable().await {
                 Ok(g) => g,
                 Err(_) => {
@@ -791,8 +838,8 @@ async fn writer_loop(
             let n = unsafe {
                 libc::write(
                     guard.get_inner().as_raw_fd(),
-                    msg[offset..].as_ptr() as *const libc::c_void,
-                    msg.len() - offset,
+                    batch[offset..].as_ptr() as *const libc::c_void,
+                    batch.len() - offset,
                 )
             };
             if n > 0 {
@@ -812,6 +859,7 @@ async fn writer_loop(
                 }
             }
         }
+        reset_frame_buffer(&mut batch);
     }
 }
 

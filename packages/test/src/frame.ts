@@ -1,24 +1,23 @@
 import type {
   AriaRole,
   ByRoleOptions,
-  ClickOptions,
   ElementHandle,
-  FilePayload,
-  ForceTimeoutOptions,
   Frame,
   FrameLocator,
-  HoverOptions,
   JSHandle,
   Locator,
   LocatorFilterOptions,
   Page,
-  PressOptions,
   Response,
-  SelectOptionInput,
   TimeoutOption,
   WaitForSelectorOptions,
 } from './types.ts';
 import { serializeEvaluateArg } from './serializeArg.ts';
+import {
+  installSelectorShorthands,
+  normalizeFnSource,
+  type SelectorShorthandMethods,
+} from './utils.ts';
 import {
   containsJSHandle,
   dollarEvalOnHost,
@@ -79,27 +78,6 @@ const FRAME_CONTENT_JS = `(() => {
   const prefix = dt ? new XMLSerializer().serializeToString(dt) + '\\n' : '';
   return prefix + (document.documentElement ? document.documentElement.outerHTML : '');
 })()`;
-
-/**
- * Normalizes method-shorthand functions (`foo(x) { ... }`) to valid function expressions
- * (`function foo(x) { ... }`) so `(${src})(arg)` parses cleanly.
- */
-function normalizeFnSource(src: string): string {
-  const trimmed = src.trim();
-  if (
-    trimmed.startsWith('function') ||
-    trimmed.startsWith('async function') ||
-    trimmed.startsWith('(') ||
-    trimmed.startsWith('async (') ||
-    /^(?:async\s+)?[A-Za-z_$][\w$]*\s*=>/.test(trimmed)
-  ) {
-    return trimmed;
-  }
-  if (trimmed.startsWith('async ')) {
-    return `async function ${trimmed.slice(6)}`;
-  }
-  return `function ${trimmed}`;
-}
 
 /** What `route`, `unroute` and `frame({ url })` match a URL against, as in Playwright. */
 export type UrlMatcher = string | RegExp | ((url: URL) => boolean);
@@ -376,104 +354,9 @@ export class FrameImpl implements Frame {
   getByTestId(testId: string | RegExp): Locator {
     return this.scope().getByTestId(testId);
   }
-
-  private targetLocator(selector: string, options?: { strict?: boolean }): Locator {
-    const loc = this.locator(selector);
-    return options?.strict ? loc : loc.first();
-  }
-
-  async click(selector: string, options?: ClickOptions & { strict?: boolean }): Promise<void> {
-    await this.targetLocator(selector, options).click(options);
-  }
-
-  async dblclick(selector: string, options?: ClickOptions & { strict?: boolean }): Promise<void> {
-    await this.targetLocator(selector, options).dblclick(options);
-  }
-
-  async fill(selector: string, value: string, options?: ForceTimeoutOptions & { strict?: boolean }): Promise<void> {
-    await this.targetLocator(selector, options).fill(value, options);
-  }
-
-  async focus(selector: string, options?: TimeoutOption & { strict?: boolean }): Promise<void> {
-    await this.targetLocator(selector, options).focus(options);
-  }
-
-  async hover(selector: string, options?: HoverOptions & { strict?: boolean }): Promise<void> {
-    await this.targetLocator(selector, options).hover(options);
-  }
-
-  async press(selector: string, key: string, options?: PressOptions & { strict?: boolean }): Promise<void> {
-    await this.targetLocator(selector, options).press(key, options);
-  }
-
-  async check(selector: string, options?: ForceTimeoutOptions & { strict?: boolean }): Promise<void> {
-    await this.targetLocator(selector, options).check(options);
-  }
-
-  async uncheck(selector: string, options?: ForceTimeoutOptions & { strict?: boolean }): Promise<void> {
-    await this.targetLocator(selector, options).uncheck(options);
-  }
-
-  async selectOption(
-    selector: string,
-    values: string | string[] | SelectOptionInput | SelectOptionInput[] | null,
-    options?: TimeoutOption & { strict?: boolean }
-  ): Promise<string[]> {
-    return this.targetLocator(selector, options).selectOption(values === null ? [] : values, options);
-  }
-
-  async setInputFiles(
-    selector: string,
-    files: string | string[] | FilePayload | FilePayload[],
-    options?: TimeoutOption & { strict?: boolean }
-  ): Promise<void> {
-    await this.targetLocator(selector, options).setInputFiles(files, options);
-  }
-
-  async textContent(selector: string, options?: TimeoutOption & { strict?: boolean }): Promise<string | null> {
-    return this.targetLocator(selector, options).textContent(options);
-  }
-
-  async innerText(selector: string, options?: TimeoutOption & { strict?: boolean }): Promise<string> {
-    return this.targetLocator(selector, options).innerText(options);
-  }
-
-  async innerHTML(selector: string, options?: TimeoutOption & { strict?: boolean }): Promise<string> {
-    return this.targetLocator(selector, options).innerHTML(options);
-  }
-
-  async getAttribute(selector: string, name: string, options?: TimeoutOption & { strict?: boolean }): Promise<string | null> {
-    return this.targetLocator(selector, options).getAttribute(name, options);
-  }
-
-  async inputValue(selector: string, options?: TimeoutOption & { strict?: boolean }): Promise<string> {
-    return this.targetLocator(selector, options).inputValue(options);
-  }
-
-  async isVisible(selector: string, options?: TimeoutOption & { strict?: boolean }): Promise<boolean> {
-    return this.targetLocator(selector, options).isVisible(options);
-  }
-
-  async isHidden(selector: string, options?: TimeoutOption & { strict?: boolean }): Promise<boolean> {
-    return this.targetLocator(selector, options).isHidden(options);
-  }
-
-  async isEnabled(selector: string, options?: TimeoutOption & { strict?: boolean }): Promise<boolean> {
-    return this.targetLocator(selector, options).isEnabled(options);
-  }
-
-  async isDisabled(selector: string, options?: TimeoutOption & { strict?: boolean }): Promise<boolean> {
-    return this.targetLocator(selector, options).isDisabled(options);
-  }
-
-  async isChecked(selector: string, options?: TimeoutOption & { strict?: boolean }): Promise<boolean> {
-    return this.targetLocator(selector, options).isChecked(options);
-  }
-
-  async isEditable(selector: string, options?: TimeoutOption & { strict?: boolean }): Promise<boolean> {
-    return this.targetLocator(selector, options).isEditable(options);
-  }
 }
+
+export interface FrameImpl extends SelectorShorthandMethods {}
 
 /**
  * The page's live frame tree, backed by daemon frame snapshots (`list_frames`) and live
@@ -671,5 +554,6 @@ export class FrameTree {
   }
 }
 
+installSelectorShorthands(FrameImpl.prototype);
 // A test timeout names the call it interrupted (`frame.waitForLoadState`…).
 instrumentApi(FrameImpl.prototype, 'frame');

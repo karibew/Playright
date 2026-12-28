@@ -23,45 +23,89 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+      - uses: Swatinem/rust-cache@v2
       - uses: oven-sh/setup-bun@v2
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
+      - name: Cache Bun package install cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: bun-install-cache-${{ runner.os }}-${{ runner.arch }}-typescript-5.8.2
+      - name: Test Node-only stripTypeScriptTypes SDK build fallback
+        run: BUN_BIN=/nonexistent node packages/test/scripts/build.mjs
       - name: Build @crewkit/playright SDK dist
         run: node packages/test/scripts/build.mjs
-      - name: Test Node-only stripTypeScriptTypes SDK build fallback
-        run: |
-          BUN_BIN=/nonexistent node packages/test/scripts/build.mjs
-          node packages/test/scripts/build.mjs
       - name: Typecheck @crewkit/playright dist/index.d.ts
         run: bunx --package=typescript@5.8.2 tsc --noEmit --strict packages/test/dist/index.d.ts packages/test/test.d.ts
+      - name: Run @crewkit/playright SDK unit tests
+        run: node --test packages/test/tests/*.test.ts packages/test/tests/sdk_audit_regressions.test.mjs
       - name: Benchmark harness tests (fake agents, no browser)
         run: node --test bench/parallel-agents/test/unit.test.mjs bench/parallel-agents/test/integration.test.mjs
       - name: Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Read pinned chrome-headless-shell version
+        id: browser-pin
+        shell: bash
+        run: |
+          VER="$(sed -nE 's/^pub const PINNED_CHROME_HEADLESS_SHELL_VERSION: &str = "([^"]+)";/\1/p' crates/playright-cdp/src/launcher.rs)"
+          test -n "$VER"
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+      - name: Cache pinned chrome-headless-shell
+        id: browser-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.playright/browsers
+          key: playright-browsers-${{ runner.os }}-${{ runner.arch }}-${{ steps.browser-pin.outputs.version }}
       - name: Install the pinned chrome-headless-shell
         shell: bash
-        # Always install, even though the runner ships Google Chrome: headless tests must run
-        # against the build pinned by this release (PINNED_CHROME_HEADLESS_SHELL_VERSION).
-        # On Linux the launcher prefers `chrome-headless-shell` on PATH over `google-chrome`.
+        env:
+          PINNED_CHROME_VERSION: ${{ steps.browser-pin.outputs.version }}
+        # Always use the build pinned by this release (PINNED_CHROME_HEADLESS_SHELL_VERSION),
+        # even though the runner ships Google Chrome. On Linux the launcher prefers
+        # `chrome-headless-shell` on PATH over `google-chrome`.
         run: |
-          cargo run -p playright-cli -- install chromium
-          ACTIVE="$(cat "$HOME/.playright/browsers/.active")"
+          EXPECTED="chrome-headless-shell-$PINNED_CHROME_VERSION"
+          ACTIVE="$(cat "$HOME/.playright/browsers/.active" 2>/dev/null || true)"
           SHELL_BIN="$HOME/.playright/browsers/$ACTIVE/chrome-headless-shell"
+          VERIFIED_MARKER="$HOME/.playright/browsers/$ACTIVE/.verified-sha256"
+          if [ "$ACTIVE" != "$EXPECTED" ] || [ ! -x "$SHELL_BIN" ] || [ ! -s "$VERIFIED_MARKER" ]; then
+            cargo run -p playright-cli -- install chromium
+            ACTIVE="$(cat "$HOME/.playright/browsers/.active")"
+            SHELL_BIN="$HOME/.playright/browsers/$ACTIVE/chrome-headless-shell"
+            VERIFIED_MARKER="$HOME/.playright/browsers/$ACTIVE/.verified-sha256"
+          fi
           test -x "$SHELL_BIN"
+          test -s "$VERIFIED_MARKER"
           "$SHELL_BIN" --version
           mkdir -p "$HOME/.local/bin"
           ln -sf "$SHELL_BIN" "$HOME/.local/bin/chrome-headless-shell"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-      - name: Full unit & E2E acceptance suite
+      - name: Fast unit tests & offline CLI suite
+        shell: bash
+        run: |
+          cargo test --lib --bins --workspace --exclude playright-daemon -- --test-threads=2
+          cargo test --lib --bins -p playright-daemon -- --test-threads=1
+          cargo test -p playright-cli --test cli_offline -- --test-threads=4
+      - name: Browser & E2E acceptance suite
         # The --debug acceptance test launches headed Chromium even on CI.
-        run: xvfb-run -a cargo test --workspace --no-fail-fast -- --test-threads=1
+        shell: bash
+        run: |
+          xvfb-run -a cargo test -p playright-daemon --test flight_recorder_e2e --no-fail-fast -- --test-threads=1
+          CLI_TESTS=()
+          for f in crates/playright-cli/tests/*.rs; do
+            name="$(basename "$f" .rs)"
+            [ "$name" = "cli_offline" ] && continue
+            CLI_TESTS+=(--test "$name")
+          done
+          xvfb-run -a cargo test -p playright-cli "${CLI_TESTS[@]}" --no-fail-fast -- --test-threads=1
 
       - name: Compare upstream Playwright runner cases
         working-directory: bench/upstream
         run: |
           npm ci --ignore-scripts --no-audit --no-fund
-          node --test --test-concurrency=1 report.test.mjs ../../packages/test/tests/runner-registration.test.ts ../../packages/test/tests/worker-fixtures.test.ts
+          node --test --test-concurrency=1 report.test.mjs
           nice -n 19 node run.mjs
       - name: Publish runner compatibility results
         if: always() && hashFiles('bench/upstream/test-results/compatibility.json') != ''
@@ -78,32 +122,84 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
+      - uses: Swatinem/rust-cache@v2
       - uses: oven-sh/setup-bun@v2
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
+      - name: Cache Bun package install cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: bun-install-cache-${{ runner.os }}-${{ runner.arch }}-typescript-5.8.2
+      - name: Test Node-only stripTypeScriptTypes SDK build fallback
+        run: BUN_BIN=/nonexistent node packages/test/scripts/build.mjs
       - name: Build @crewkit/playright SDK dist
         run: node packages/test/scripts/build.mjs
-      - name: Test Node-only stripTypeScriptTypes SDK build fallback
-        run: |
-          BUN_BIN=/nonexistent node packages/test/scripts/build.mjs
-          node packages/test/scripts/build.mjs
       - name: Typecheck @crewkit/playright dist/index.d.ts
         run: bunx --package=typescript@5.8.2 tsc --noEmit --strict packages/test/dist/index.d.ts packages/test/test.d.ts
+      - name: Run @crewkit/playright SDK unit tests
+        run: node --test packages/test/tests/*.test.ts packages/test/tests/sdk_audit_regressions.test.mjs
       - name: Benchmark harness tests (fake agents, no browser)
         run: node --test bench/parallel-agents/test/unit.test.mjs bench/parallel-agents/test/integration.test.mjs
       - name: Clippy (including Swift playright-webkit)
         run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Read pinned chrome-headless-shell version
+        id: browser-pin
+        shell: bash
+        run: |
+          VER="$(sed -nE 's/^pub const PINNED_CHROME_HEADLESS_SHELL_VERSION: &str = "([^"]+)";/\1/p' crates/playright-cdp/src/launcher.rs)"
+          test -n "$VER"
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+      - name: Cache pinned chrome-headless-shell
+        id: browser-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.playright/browsers
+          key: playright-browsers-${{ runner.os }}-${{ runner.arch }}-${{ steps.browser-pin.outputs.version }}
       # Use the pinned, isolated shell for headless tests on both platforms.
       # The runner's installed Chrome is still available for headed tests.
       - name: Install the pinned chrome-headless-shell
-        run: cargo run -p playright-cli -- install chromium
+        shell: bash
+        env:
+          PINNED_CHROME_VERSION: ${{ steps.browser-pin.outputs.version }}
+        run: |
+          EXPECTED="chrome-headless-shell-$PINNED_CHROME_VERSION"
+          ACTIVE="$(cat "$HOME/.playright/browsers/.active" 2>/dev/null || true)"
+          SHELL_BIN="$HOME/.playright/browsers/$ACTIVE/chrome-headless-shell"
+          VERIFIED_MARKER="$HOME/.playright/browsers/$ACTIVE/.verified-sha256"
+          if [ "$ACTIVE" != "$EXPECTED" ] || [ ! -x "$SHELL_BIN" ] || [ ! -s "$VERIFIED_MARKER" ]; then
+            cargo run -p playright-cli -- install chromium
+            ACTIVE="$(cat "$HOME/.playright/browsers/.active")"
+            SHELL_BIN="$HOME/.playright/browsers/$ACTIVE/chrome-headless-shell"
+            VERIFIED_MARKER="$HOME/.playright/browsers/$ACTIVE/.verified-sha256"
+          fi
+          test -x "$SHELL_BIN"
+          test -s "$VERIFIED_MARKER"
+          "$SHELL_BIN" --version
       # The WebKit proxy resolves upstream hosts through the system resolver.
       # Bare loopback addresses bypass the proxy and cannot exercise interception.
       - name: Resolve the WebKit network fixture on loopback
         run: echo '127.0.0.1 playright-test.localhost' | sudo tee -a /etc/hosts
-      - name: Full dual-engine unit & E2E acceptance suite (Chromium + WKWebView)
-        # Keep per-test daemon paths below the macOS Unix socket length limit.
+      - name: Fast unit tests & offline CLI suite
+        shell: bash
         run: |
           export TMPDIR="$(mktemp -d /tmp/pr.XXXXXX)"
-          cargo test --workspace --no-fail-fast -- --test-threads=1
+          trap 'rm -rf "$TMPDIR"' EXIT
+          cargo test --lib --bins --workspace --exclude playright-daemon -- --test-threads=2
+          cargo test --lib --bins -p playright-daemon -- --test-threads=1
+          cargo test -p playright-cli --test cli_offline -- --test-threads=4
+      - name: Dual-engine browser & E2E acceptance suite (Chromium + WKWebView)
+        # Keep per-test daemon paths below the macOS Unix socket length limit.
+        shell: bash
+        run: |
+          export TMPDIR="$(mktemp -d /tmp/pr.XXXXXX)"
+          trap 'rm -rf "$TMPDIR"' EXIT
+          cargo test -p playright-daemon --test flight_recorder_e2e --no-fail-fast -- --test-threads=1
+          CLI_TESTS=()
+          for f in crates/playright-cli/tests/*.rs; do
+            name="$(basename "$f" .rs)"
+            [ "$name" = "cli_offline" ] && continue
+            CLI_TESTS+=(--test "$name")
+          done
+          cargo test -p playright-cli "${CLI_TESTS[@]}" --no-fail-fast -- --test-threads=1

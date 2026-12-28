@@ -681,7 +681,7 @@ async fn attempt0_failure_materializes_show_trace_zip_and_capsule_while_passing_
             tokio::time::Instant::now() < deadline,
             "session did not transition to FROZEN in time (state={cur_state})"
         );
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
     }
     sweep_handle.abort();
 

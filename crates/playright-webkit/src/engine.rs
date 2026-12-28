@@ -1,29 +1,29 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use globset::{Glob, GlobSet, GlobSetBuilder};
 use playright_engine::dom_js::{
-    build_extract_interactive_with_node_ids_js, build_resolve_selector_js,
-    rebound_role_for_lost_node, CAPTURE_PAGE_STATE_JS, CHECK_ACTIONABILITY_FN_JS,
-    EXTRACT_OVERLAY_JS, SELECT_OPTIONS_FN_JS,
+    build_extract_interactive_stub_js, dom_helpers_install_js, rebound_role_for_lost_node,
+    DOM_HELPERS_VERSION, PLAYRIGHT_WORLD_BOOTSTRAP_JS, SELECT_OPTIONS_FN_JS,
 };
 use playright_engine::locator_js::{
-    build_assert_locator_js, build_assert_page_once_js, build_bounding_boxes_js,
-    build_query_chain_all_js, build_query_chain_first_js, build_query_locator_js,
-    build_query_selector_js, build_query_selector_on_this_fn, build_resolve_strict_locator_js,
-    build_resolve_strict_locator_sync_js, extract_resilient_selector_fn_js,
+    build_assert_locator_js, build_query_chain_all_js, build_query_chain_first_js,
+    build_query_locator_js, build_query_selector_js, build_query_selector_on_this_fn,
+    build_resolve_strict_locator_js, EXTRACT_RESILIENT_SELECTOR_STUB_FN_JS,
     LOCATOR_RUNTIME_INSTALL_JS, LOCATOR_RUNTIME_SENTINEL,
 };
 use playright_engine::process_mem::{snapshot_webkit_xpc_pids, webkit_footprint_bytes_async};
 use playright_engine::{
-    ActionPointResult, AssertionOutcome, BrowserEngine, CaptureOptions, CapturedFrame,
-    ContextOptions, CookieRecord, ElementBoundingBox, EngineCapabilities, EngineContext,
-    EngineError, EngineHealth, EnginePage, EngineRawEvent, FormFieldDraft, InteractiveElementRaw,
-    HitGuard, HitTarget, LifecycleState, LocatorMode, NavigationOutcome, NavigationSignal, NavigationSignals, OriginStorageSnapshot, ScrollSnapshot,
-    SettleStateSnapshot,
+    shared as engine_shared, ActionPointResult, AssertionOutcome, BorrowedRgbaFrame,
+    BorrowedRgbaVisitor, BrowserEngine, CachedPatternMatcher, CaptureOptions, CapturedFrame,
+    ContextOptions, CookieRecord, EngineCapabilities, EngineContext, EngineError, EngineHealth,
+    EnginePage, EngineRawEvent, GlobSetMatcher, HitGuard, HitTarget, InteractiveElementRaw,
+    LifecycleState, LocatorMode, MediaEmulationState, NavigationOutcome, NavigationSignal,
+    NavigationSignals, SettleStateSnapshot,
 };
 use playright_protocol::{
     EngineKind, ErrorCode, ExposedBindingCallPayload, FrameInfo, HandleArg, HandlePropertyEntry,
@@ -39,10 +39,61 @@ use crate::resolve_webkit_helper_binary;
 use crate::shm::ShmRingReader;
 use crate::transport::{PageEventDispatch, PageRouteSink, WebKitTransport};
 
+static WK_SETTLE_GLOB_CACHE: CachedPatternMatcher<Arc<GlobSetMatcher>> = CachedPatternMatcher::new();
+
+fn build_ignore_globset(patterns: &[String]) -> Arc<GlobSetMatcher> {
+    Arc::new(GlobSetMatcher::from_patterns_lossy(patterns))
+}
+
+/// Decodes a WebKit helper `eval` / `eval_in_frame` response without a second JSON parse when the
+/// helper returns `"value"` directly, falling back to legacy `"value_json"` string parsing.
+fn decode_webkit_eval_value(mut res: Value) -> Value {
+    if let Some(val) = res.get_mut("value") {
+        val.take()
+    } else if let Some(raw_json) = res["value_json"].as_str() {
+        serde_json::from_str(raw_json).unwrap_or(Value::Null)
+    } else {
+        Value::Null
+    }
+}
+
+fn playright_world_self_heal_js() -> &'static str {
+    static JS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        format!(
+            "{PLAYRIGHT_WORLD_BOOTSTRAP_JS}\n;\n{}\n;\n{LOCATOR_RUNTIME_INSTALL_JS}",
+            dom_helpers_install_js()
+        )
+    });
+    JS.as_str()
+}
+
+/// Standby prewarmed default-config WebKit context ready for instant claim.
+struct PrewarmedWebKitSlot {
+    context_id: String,
+    page_id: String,
+    viewport: ViewportConfig,
+    events_tx: broadcast::Sender<EngineRawEvent>,
+    route_sink: Arc<Mutex<PageRouteSink>>,
+    proxy: Arc<ContextProxy>,
+}
+
+const WEBKIT_PREWARM_MAX_LIVE_CONTEXTS: usize = 2;
+
+struct ReplenishResetGuard(Arc<AtomicBool>);
+impl Drop for ReplenishResetGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
 pub struct WebKitEngine {
     transport: Arc<WebKitTransport>,
     shm_reader: Arc<ShmRingReader>,
     baseline_xpc_pids: HashSet<u32>,
+    prewarmed: Arc<Mutex<Option<PrewarmedWebKitSlot>>>,
+    live_contexts: Arc<AtomicUsize>,
+    replenishing: Arc<AtomicBool>,
+    shutting_down: Arc<AtomicBool>,
 }
 
 impl WebKitEngine {
@@ -58,7 +109,152 @@ impl WebKitEngine {
             transport,
             shm_reader: Arc::new(ShmRingReader::new()),
             baseline_xpc_pids,
+            prewarmed: Arc::new(Mutex::new(None)),
+            live_contexts: Arc::new(AtomicUsize::new(0)),
+            replenishing: Arc::new(AtomicBool::new(false)),
+            shutting_down: Arc::new(AtomicBool::new(false)),
         }))
+    }
+
+    fn can_use_prewarmed(opts: &ContextOptions) -> bool {
+        opts.extra_headers.is_empty()
+            && opts.http_credentials.is_none()
+            && !opts.ignore_https_errors
+            && opts.javascript_enabled
+            && opts.user_agent.is_none()
+            && !opts.is_mobile
+            && !opts.has_touch
+    }
+
+    async fn create_prewarmed_slot(
+        transport: &Arc<WebKitTransport>,
+    ) -> Result<PrewarmedWebKitSlot, EngineError> {
+        let viewport = ViewportConfig::default();
+        let proxy = ContextProxy::start(BTreeMap::new(), None).await?;
+        let res = match transport
+            .call(
+                "create_context",
+                json!({
+                    "width": viewport.width,
+                    "height": viewport.height,
+                    "device_scale_factor": viewport.device_scale_factor,
+                    "extra_headers": {},
+                    "ignore_https_errors": false,
+                    "javascript_enabled": true,
+                    "proxy_port": proxy.port(),
+                    "proxy_username": proxy.username(),
+                    "proxy_password": proxy.password(),
+                }),
+            )
+            .await
+        {
+            Ok(v) => v,
+            Err(e) => {
+                proxy.shutdown().await;
+                return Err(e);
+            }
+        };
+
+        let ctx_id = match res["context_id"].as_str() {
+            Some(s) => s.to_string(),
+            None => {
+                proxy.shutdown().await;
+                return Err(EngineError::Internal("missing WebKit context_id".into()));
+            }
+        };
+        let page_id = match res["page_id"].as_str() {
+            Some(s) => s.to_string(),
+            None => {
+                proxy.shutdown().await;
+                return Err(EngineError::Internal("missing WebKit page_id".into()));
+            }
+        };
+        let native_proxy_active = res["native_proxy_active"].as_bool().unwrap_or(false);
+        if !native_proxy_active {
+            proxy.shutdown().await;
+        }
+
+        let (events_tx, _) = broadcast::channel(256);
+        let route_sink = Arc::new(Mutex::new(PageRouteSink::new()));
+        if native_proxy_active {
+            proxy.set_active(true);
+            proxy
+                .register_page(&page_id, events_tx.clone(), Arc::clone(&route_sink))
+                .await;
+        }
+        transport
+            .register_page(
+                &page_id,
+                PageEventDispatch {
+                    events_tx: events_tx.clone(),
+                    routes: Arc::clone(&route_sink),
+                },
+            )
+            .await;
+
+        Ok(PrewarmedWebKitSlot {
+            context_id: ctx_id,
+            page_id,
+            viewport,
+            events_tx,
+            route_sink,
+            proxy,
+        })
+    }
+
+    async fn dispose_prewarmed_slot(transport: &WebKitTransport, slot: PrewarmedWebKitSlot) {
+        slot.proxy.shutdown().await;
+        transport.unregister_page(&slot.page_id).await;
+        let _ = transport
+            .call("dispose_context", json!({ "context_id": slot.context_id }))
+            .await;
+    }
+
+    fn maybe_spawn_replenish(&self) {
+        if self.shutting_down.load(Ordering::Acquire) || !self.transport.is_alive() {
+            return;
+        }
+        if self.live_contexts.load(Ordering::Acquire) > WEBKIT_PREWARM_MAX_LIVE_CONTEXTS {
+            return;
+        }
+        if self
+            .replenishing
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        let transport = Arc::clone(&self.transport);
+        let prewarmed = Arc::clone(&self.prewarmed);
+        let live_contexts = Arc::clone(&self.live_contexts);
+        let replenishing = Arc::clone(&self.replenishing);
+        let shutting_down = Arc::clone(&self.shutting_down);
+        tokio::spawn(async move {
+            let _reset = ReplenishResetGuard(replenishing);
+            if shutting_down.load(Ordering::Acquire)
+                || !transport.is_alive()
+                || live_contexts.load(Ordering::Acquire) > WEBKIT_PREWARM_MAX_LIVE_CONTEXTS
+                || prewarmed.lock().await.is_some()
+            {
+                return;
+            }
+            if let Ok(slot) = Self::create_prewarmed_slot(&transport).await {
+                if shutting_down.load(Ordering::Acquire)
+                    || !transport.is_alive()
+                    || live_contexts.load(Ordering::Acquire) > WEBKIT_PREWARM_MAX_LIVE_CONTEXTS
+                {
+                    Self::dispose_prewarmed_slot(&transport, slot).await;
+                    return;
+                }
+                let mut guard = prewarmed.lock().await;
+                if !shutting_down.load(Ordering::Acquire) && guard.is_none() {
+                    *guard = Some(slot);
+                } else {
+                    drop(guard);
+                    Self::dispose_prewarmed_slot(&transport, slot).await;
+                }
+            }
+        });
     }
 }
 
@@ -78,18 +274,19 @@ impl BrowserEngine for WebKitEngine {
     }
 
     async fn health_check(&self) -> Result<EngineHealth, EngineError> {
-        let alive = self.transport.is_alive();
+        let alive = self.transport.health_check();
         let pid = Some(self.transport.pid());
         let tree_rss_bytes = if alive {
             webkit_footprint_bytes_async(self.transport.pid(), self.baseline_xpc_pids.clone()).await
         } else {
             0
         };
+        let prewarmed_count = usize::from(self.prewarmed.lock().await.is_some());
         Ok(EngineHealth {
             alive,
             pid,
             tree_rss_bytes,
-            prewarmed_count: 0,
+            prewarmed_count,
         })
     }
 
@@ -116,6 +313,51 @@ impl BrowserEngine for WebKitEngine {
                 ),
                 false,
             ));
+        }
+
+        // Fast-path: claim the 1-slot prewarmed standby context for default options.
+        if !self.shutting_down.load(Ordering::Acquire)
+            && Self::can_use_prewarmed(&opts)
+            && self.transport.is_alive()
+        {
+            let standby = self.prewarmed.lock().await.take();
+            if let Some(slot) = standby {
+                if slot.viewport != opts.viewport {
+                    if let Err(err) = self
+                        .transport
+                        .call(
+                            "set_viewport",
+                            json!({
+                                "page_id": slot.page_id,
+                                "width": opts.viewport.width,
+                                "height": opts.viewport.height,
+                                "device_scale_factor": opts.viewport.device_scale_factor,
+                            }),
+                        )
+                        .await
+                    {
+                        Self::dispose_prewarmed_slot(&self.transport, slot).await;
+                        return Err(err);
+                    }
+                }
+                self.live_contexts.fetch_add(1, Ordering::AcqRel);
+                self.maybe_spawn_replenish();
+                return Ok(Box::new(WebKitContext {
+                    context_id: slot.context_id,
+                    page_id: slot.page_id,
+                    viewport: Arc::new(Mutex::new(opts.viewport)),
+                    media_emulation: Arc::new(Mutex::new(MediaEmulationState::default())),
+                    transport: Arc::clone(&self.transport),
+                    shm_reader: Arc::clone(&self.shm_reader),
+                    events_tx: slot.events_tx,
+                    route_sink: slot.route_sink,
+                    javascript_enabled: true,
+                    proxy: slot.proxy,
+                    is_root: true,
+                    live_contexts: Arc::clone(&self.live_contexts),
+                    disposed: AtomicBool::new(false),
+                }));
+            }
         }
 
         let proxy = ContextProxy::start(
@@ -199,6 +441,15 @@ impl BrowserEngine for WebKitEngine {
             )
             .await;
 
+        self.live_contexts.fetch_add(1, Ordering::AcqRel);
+        if Self::can_use_prewarmed(&opts) {
+            self.maybe_spawn_replenish();
+        } else if self.live_contexts.load(Ordering::Acquire) > WEBKIT_PREWARM_MAX_LIVE_CONTEXTS {
+            if let Some(slot) = self.prewarmed.lock().await.take() {
+                Self::dispose_prewarmed_slot(&self.transport, slot).await;
+            }
+        }
+
         Ok(Box::new(WebKitContext {
             context_id: ctx_id,
             page_id,
@@ -211,48 +462,18 @@ impl BrowserEngine for WebKitEngine {
             javascript_enabled: opts.javascript_enabled,
             proxy,
             is_root: true,
+            live_contexts: Arc::clone(&self.live_contexts),
+            disposed: AtomicBool::new(false),
         }))
     }
 
     async fn shutdown(&self) -> Result<(), EngineError> {
+        self.shutting_down.store(true, Ordering::Release);
+        if let Some(slot) = self.prewarmed.lock().await.take() {
+            Self::dispose_prewarmed_slot(&self.transport, slot).await;
+        }
         self.transport.shutdown().await;
         Ok(())
-    }
-}
-
-#[derive(Default, Clone, Debug, PartialEq, Eq)]
-struct MediaEmulationState {
-    media: Option<String>,
-    reduced_motion: Option<String>,
-    forced_colors: Option<String>,
-    contrast: Option<String>,
-}
-
-impl MediaEmulationState {
-    fn apply(
-        &mut self,
-        media: Option<&str>,
-        reduced_motion: Option<&str>,
-        forced_colors: Option<&str>,
-        contrast: Option<&str>,
-    ) {
-        let slots = [
-            (&mut self.media, media),
-            (&mut self.reduced_motion, reduced_motion),
-            (&mut self.forced_colors, forced_colors),
-            (&mut self.contrast, contrast),
-        ];
-        for (slot, incoming) in slots {
-            match incoming {
-                Some("null") => *slot = None,
-                Some(v) => *slot = Some(v.to_string()),
-                None => {}
-            }
-        }
-    }
-
-    fn has_css_feature_overrides(&self) -> bool {
-        self.reduced_motion.is_some() || self.forced_colors.is_some() || self.contrast.is_some()
     }
 }
 
@@ -268,6 +489,26 @@ pub struct WebKitContext {
     javascript_enabled: bool,
     proxy: Arc<ContextProxy>,
     is_root: bool,
+    live_contexts: Arc<AtomicUsize>,
+    disposed: AtomicBool,
+}
+
+fn saturating_dec(counter: &AtomicUsize) {
+    let mut cur = counter.load(Ordering::Acquire);
+    while cur > 0 {
+        match counter.compare_exchange_weak(cur, cur - 1, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => break,
+            Err(next) => cur = next,
+        }
+    }
+}
+
+impl Drop for WebKitContext {
+    fn drop(&mut self) {
+        if self.is_root && !self.disposed.swap(true, Ordering::AcqRel) {
+            saturating_dec(&self.live_contexts);
+        }
+    }
 }
 
 #[async_trait]
@@ -499,6 +740,8 @@ impl EngineContext for WebKitContext {
             javascript_enabled: self.javascript_enabled,
             proxy: Arc::clone(&self.proxy),
             is_root: false,
+            live_contexts: Arc::clone(&self.live_contexts),
+            disposed: AtomicBool::new(false),
         }))
     }
 
@@ -555,6 +798,8 @@ impl EngineContext for WebKitContext {
                     javascript_enabled: self.javascript_enabled,
                     proxy: Arc::clone(&self.proxy),
                     is_root: false,
+                    live_contexts: Arc::clone(&self.live_contexts),
+                    disposed: AtomicBool::new(false),
                 };
                 let nav_deadline = tokio::time::Instant::now() + Duration::from_millis(1500);
                 loop {
@@ -584,7 +829,11 @@ impl EngineContext for WebKitContext {
     }
 
     async fn dispose(&self) -> Result<(), EngineError> {
+        if self.disposed.swap(true, Ordering::AcqRel) {
+            return Ok(());
+        }
         if self.is_root {
+            saturating_dec(&self.live_contexts);
             self.proxy.shutdown().await;
         } else {
             self.proxy.unregister_page(&self.page_id).await;
@@ -647,9 +896,7 @@ impl HitGuard for WebKitHitGuard<'_> {
         };
         tokio::select! {
             biased;
-            answer = stop => HitTarget::from_stop(answer.map(|res| {
-                serde_json::from_str(res["value_json"].as_str().unwrap_or("null")).unwrap_or(Value::Null)
-            })),
+            answer = stop => HitTarget::from_stop(answer.map(decode_webkit_eval_value)),
             _ = dialog_opened => HitTarget::Reached,
         }
     }
@@ -1021,9 +1268,7 @@ impl WebKitPage {
                 rpc_timeout,
             )
             .await?;
-        let raw_json = res["value_json"].as_str().unwrap_or("null");
-        let parsed: Value = serde_json::from_str(raw_json).unwrap_or(Value::Null);
-        Ok(parsed)
+        Ok(decode_webkit_eval_value(res))
     }
 
     async fn eval_in_world_with_timeout(
@@ -1037,7 +1282,7 @@ impl WebKitPage {
             .eval_in_world_raw(world, script, await_promise, timeout_ms)
             .await?;
         if world == "playright" && parsed.as_str() == Some(LOCATOR_RUNTIME_SENTINEL) {
-            self.eval_in_world_raw("playright", LOCATOR_RUNTIME_INSTALL_JS, false, 5_000)
+            self.eval_in_world_raw("playright", playright_world_self_heal_js(), false, 5_000)
                 .await?;
             return self
                 .eval_in_world_raw(world, script, await_promise, timeout_ms)
@@ -1119,6 +1364,118 @@ impl WebKitPage {
     }
 }
 
+struct CapturedShmSlot {
+    slot_guard: tokio::sync::OwnedMutexGuard<Option<crate::shm::MappedSlot>>,
+    shm_name: String,
+    width: u32,
+    height: u32,
+    css_width: u32,
+    css_height: u32,
+    byte_len: usize,
+}
+
+impl WebKitPage {
+    /// Captures an RGBA8 snapshot into an exclusively locked, unretired SHM ring slot.
+    /// Returns `Ok(None)` if all ring slots were previously retired due to timed-out/cancelled
+    /// snapshot requests.
+    async fn capture_rgba_into_locked_slot(
+        &self,
+        opts: CaptureOptions,
+    ) -> Result<Option<CapturedShmSlot>, EngineError> {
+        let Some((slot_idx, slot_guard)) = self.shm_reader.lock_unretired_slot_owned().await
+        else {
+            return Ok(None);
+        };
+
+        // Fence slot reuse against async cancellation/timeout: if this future is dropped or
+        // errors before the Swift helper replies `Ok`, permanently retire `slot_idx` so a late
+        // `takeSnapshot` callback can never mutate memory behind an active `&[u8]` borrow.
+        struct SlotRetireGuard<'a> {
+            reader: &'a ShmRingReader,
+            slot_idx: usize,
+            armed: bool,
+        }
+        impl Drop for SlotRetireGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    self.reader.retire_slot(self.slot_idx);
+                }
+            }
+        }
+
+        let mut retire_guard = SlotRetireGuard {
+            reader: &self.shm_reader,
+            slot_idx,
+            armed: true,
+        };
+        let info = self
+            .transport
+            .call(
+                "capture_rgba",
+                json!({
+                    "page_id": self.page_id,
+                    "full_page": opts.full_page,
+                    "omit_background": opts.omit_background,
+                    "slot": slot_idx,
+                }),
+            )
+            .await?;
+        retire_guard.armed = false;
+        drop(retire_guard);
+
+        let shm_name = info["shm_name"]
+            .as_str()
+            .ok_or_else(|| EngineError::Internal("missing shm_name from webkit helper".into()))?
+            .to_string();
+        let width = info["width"]
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok())
+            .filter(|&v| v > 0)
+            .ok_or_else(|| EngineError::Internal("invalid webkit snapshot width".into()))?;
+        let height = info["height"]
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok())
+            .filter(|&v| v > 0)
+            .ok_or_else(|| EngineError::Internal("invalid webkit snapshot height".into()))?;
+        let default_stride = u64::from(width)
+            .checked_mul(4)
+            .ok_or_else(|| EngineError::Internal("webkit snapshot stride overflow".into()))?;
+        let stride = usize::try_from(info["stride"].as_u64().unwrap_or(default_stride))
+            .map_err(|_| EngineError::Internal("webkit snapshot stride overflow".into()))?;
+        let css_width = info["css_width"]
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(width);
+        let css_height = info["css_height"]
+            .as_u64()
+            .and_then(|v| u32::try_from(v).ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(height);
+        let byte_len = (height as usize)
+            .checked_mul(stride)
+            .ok_or_else(|| EngineError::Internal("webkit snapshot size overflow".into()))?;
+        let expected_packed = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|px| px.checked_mul(4));
+        if expected_packed != Some(byte_len) {
+            return Err(EngineError::Internal(format!(
+                "webkit snapshot stride mismatch: {width}x{height} stride={stride} byte_len={byte_len}"
+            )));
+        }
+
+        Ok(Some(CapturedShmSlot {
+            slot_guard,
+            shm_name,
+            width,
+            height,
+            css_width,
+            css_height,
+            byte_len,
+        }))
+    }
+}
+
 #[async_trait]
 impl EnginePage for WebKitPage {
     fn page_id(&self) -> &str {
@@ -1161,72 +1518,21 @@ impl EnginePage for WebKitPage {
         wait_until: &str,
         timeout_ms: u64,
     ) -> Result<(), EngineError> {
-        if !self.javascript_enabled {
-            let script = playright_engine::dom_js::build_set_content_js(html, "commit", 0);
-            let effective_timeout = if timeout_ms == 0 { 300_000 } else { timeout_ms };
-            let eval_timeout = effective_timeout.saturating_add(500);
-            let deadline = tokio::time::Instant::now() + Duration::from_millis(effective_timeout);
-            self.eval_in_world_with_timeout("page", &script, true, eval_timeout)
-                .await?;
-            if wait_until != "commit" {
-                loop {
-                    if let Ok(rs) = self
-                        .eval_in_world("playright", "document.readyState", false)
-                        .await
-                    {
-                        let state = rs.as_str().unwrap_or("");
-                        let ready = if wait_until == "domcontentloaded" {
-                            state == "interactive" || state == "complete"
-                        } else {
-                            state == "complete"
-                        };
-                        if ready {
-                            break;
-                        }
-                    }
-                    if tokio::time::Instant::now() >= deadline {
-                        return Err(EngineError::coded(
-                            ErrorCode::NavigationTimeout,
-                            format!("page.setContent timed out after {timeout_ms}ms"),
-                            true,
-                        ));
-                    }
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-            }
-            return Ok(());
-        }
-        let script = playright_engine::dom_js::build_set_content_js(html, wait_until, timeout_ms);
-        let effective_timeout = if timeout_ms == 0 { 300_000 } else { timeout_ms };
-        let eval_timeout = effective_timeout.saturating_add(500);
-        let outer_timeout = Duration::from_millis(eval_timeout);
-        let res = tokio::time::timeout(
-            outer_timeout,
-            self.eval_in_world_with_timeout("page", &script, true, eval_timeout),
+        engine_shared::set_content_via_eval(
+            self.javascript_enabled,
+            html,
+            wait_until,
+            timeout_ms,
+            |script, limit_ms| async move {
+                self.eval_in_world_with_timeout("page", &script, true, limit_ms)
+                    .await
+            },
+            || async {
+                self.eval_in_world("playright", "document.readyState", false)
+                    .await
+            },
         )
-        .await;
-        match res {
-            Ok(Ok(_)) => Ok(()),
-            Ok(Err(err)) => {
-                let msg = err.to_string();
-                if msg.contains(playright_engine::dom_js::SET_CONTENT_TIMEOUT_MARKER)
-                    || msg.contains("JavaScript evaluation timed out")
-                {
-                    Err(EngineError::coded(
-                        ErrorCode::NavigationTimeout,
-                        format!("page.setContent timed out after {timeout_ms}ms"),
-                        true,
-                    ))
-                } else {
-                    Err(err)
-                }
-            }
-            Err(_) => Err(EngineError::coded(
-                ErrorCode::NavigationTimeout,
-                format!("page.setContent timed out after {timeout_ms}ms"),
-                true,
-            )),
-        }
+        .await
     }
 
     async fn document_http_status(&self) -> Option<u16> {
@@ -1364,7 +1670,7 @@ impl EnginePage for WebKitPage {
                 json!({ "page_id": self.page_id, "request_id": request_id }),
             )
             .await?;
-        let v: Value = serde_json::from_str(res["value_json"].as_str().unwrap_or("null")).unwrap_or(Value::Null);
+        let v = decode_webkit_eval_value(res);
         match v["body"].as_str() {
             Some(body) => Ok((body.to_string(), v["base64"].as_bool().unwrap_or(false))),
             None => {
@@ -1401,7 +1707,7 @@ impl EnginePage for WebKitPage {
         full_page: bool,
         max_badges: usize,
     ) -> Result<Vec<InteractiveElementRaw>, EngineError> {
-        let js = build_extract_interactive_with_node_ids_js(full_page, max_badges);
+        let js = build_extract_interactive_stub_js(full_page, max_badges, true);
         let val = self.eval_in_world("playright", &js, false).await?;
         let items: Vec<InteractiveElementRaw> = serde_json::from_value(val).unwrap_or_default();
         Ok(items)
@@ -1417,16 +1723,25 @@ impl EnginePage for WebKitPage {
         timeout_ms: u64,
     ) -> Result<ActionPointResult, EngineError> {
         let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+        let resolve_args_call = |css: Option<&str>, rn: Option<(&str, &str)>, tq: Option<&str>| {
+            let css_json = serde_json::to_string(&css).unwrap_or_else(|_| "null".into());
+            let role_json = serde_json::to_string(&rn.map(|(r, _)| r)).unwrap_or_else(|_| "null".into());
+            let name_json = serde_json::to_string(&rn.map(|(_, n)| n)).unwrap_or_else(|_| "null".into());
+            let text_json = serde_json::to_string(&tq).unwrap_or_else(|_| "null".into());
+            format!("h.resolveSelector({css_json}, {role_json}, {name_json}, {text_json})")
+        };
         let combined_js = if let Some(bnid) = backend_node_id {
             let fallback_js = match rebound_role_for_lost_node(role_name, fallback_css, text_query) {
                 Some(rebound_role) => {
                     let role_pair = rebound_role.as_ref().map(|(r, n)| (r.as_str(), n.as_str()));
-                    build_resolve_selector_js(fallback_css, role_pair, text_query)
+                    resolve_args_call(fallback_css, role_pair, text_query)
                 }
                 None => "(window.__prAmbiguousTarget = 0, null)".to_string(),
             };
             format!(
                 r#"(async () => {{
+  const h = globalThis.__prDomHelpers;
+  if (!h || h.v !== {DOM_HELPERS_VERSION}) return "{LOCATOR_RUNTIME_SENTINEL}";
   const __prById = (id) => {{
     const m = window.__pr_node_map;
     if (!m) return null;
@@ -1440,21 +1755,23 @@ impl EnginePage for WebKitPage {
     return n > 0 ? {{ status: 'ambiguous', count: n }} : {{ status: 'not_found' }};
   }}
   window.__pr_loc_target = el;
-  return await ({CHECK_ACTIONABILITY_FN_JS}).call(el, {force}, __PR_LENIENT__, {skip_frame_wait});
+  return await h.checkActionability.call(el, {force}, __PR_LENIENT__, {skip_frame_wait});
 }})()"#,
                 skip_frame_wait = !self.javascript_enabled,
             )
         } else {
-            let resolve_js = build_resolve_selector_js(fallback_css, role_name, text_query);
+            let resolve_js = resolve_args_call(fallback_css, role_name, text_query);
             format!(
                 r#"(async () => {{
+  const h = globalThis.__prDomHelpers;
+  if (!h || h.v !== {DOM_HELPERS_VERSION}) return "{LOCATOR_RUNTIME_SENTINEL}";
   const el = ({resolve_js});
   if (!el) {{
     const n = window.__prAmbiguousTarget | 0;
     return n > 0 ? {{ status: 'ambiguous', count: n }} : {{ status: 'not_found' }};
   }}
   window.__pr_loc_target = el;
-  return await ({CHECK_ACTIONABILITY_FN_JS}).call(el, {force}, __PR_LENIENT__, {skip_frame_wait});
+  return await h.checkActionability.call(el, {force}, __PR_LENIENT__, {skip_frame_wait});
 }})()"#,
                 skip_frame_wait = !self.javascript_enabled,
             )
@@ -1568,16 +1885,20 @@ impl EnginePage for WebKitPage {
     }
 
     /// WebKit has no input-injection call for wheel events at a page point (unlike CDP's
-    /// `mouseWheel`), so a page script dispatches the event and makes the scroll it would cause.
+    /// `mouseWheel`), so the Swift helper folds `mouse_position` + `held_modifiers` + wheel
+    /// dispatch into a single RPC round-trip (3 RTTs -> 1).
     async fn mouse_wheel(&self, delta_x: f64, delta_y: f64) -> Result<(), EngineError> {
-        let pos = self
-            .transport
-            .call("mouse_position", json!({ "page_id": self.page_id }))
+        self.transport
+            .call(
+                "mouse_wheel",
+                json!({
+                    "page_id": self.page_id,
+                    "delta_x": delta_x,
+                    "delta_y": delta_y,
+                    "wheel_shim_js": WHEEL_SHIM_JS,
+                }),
+            )
             .await?;
-        let modifiers = self.held_modifiers().await;
-        let args = json!([pos["x"], pos["y"], delta_x, delta_y, modifiers]);
-        let js = format!("({WHEEL_SHIM_JS})(...{args})");
-        self.eval_in_world("playright", &js, false).await?;
         Ok(())
     }
 
@@ -2017,116 +2338,62 @@ impl EnginePage for WebKitPage {
     }
 
     async fn capture_frame(&self, opts: CaptureOptions) -> Result<CapturedFrame, EngineError> {
-        let slot_idx = self.shm_reader.next_slot_index();
-        let mut slot_guard = self.shm_reader.lock_slot(slot_idx).await;
-        let info = self
-            .transport
-            .call(
-                "capture_rgba",
-                json!({
-                    "page_id": self.page_id,
-                    "full_page": opts.full_page,
-                    "omit_background": opts.omit_background,
-                    "slot": slot_idx,
-                }),
-            )
-            .await?;
-        let shm_name = info["shm_name"]
-            .as_str()
-            .ok_or_else(|| EngineError::Internal("missing shm_name from webkit helper".into()))?;
-        let width = info["width"].as_u64().unwrap_or(1) as u32;
-        let height = info["height"].as_u64().unwrap_or(1) as u32;
-        let stride = info["stride"].as_u64().unwrap_or((width * 4) as u64) as usize;
-        let css_width = info["css_width"].as_u64().unwrap_or(width as u64) as u32;
-        let css_height = info["css_height"].as_u64().unwrap_or(height as u64) as u32;
-        let byte_len = (height as usize) * stride;
-
-        let pixels = ShmRingReader::read_locked_slot(&mut slot_guard, shm_name, byte_len)?;
-        drop(slot_guard);
+        let Some(mut cap) = self.capture_rgba_into_locked_slot(opts).await? else {
+            return Err(EngineError::coded(
+                ErrorCode::EngineUnavailable,
+                "all WebKit SHM snapshot slots retired after prior timeouts".to_string(),
+                true,
+            ));
+        };
+        let pixels =
+            ShmRingReader::read_locked_slot(&mut cap.slot_guard, &cap.shm_name, cap.byte_len)?;
+        drop(cap.slot_guard);
         Ok(CapturedFrame::Rgba8 {
             pixels,
-            width,
-            height,
-            css_width,
-            css_height,
+            width: cap.width,
+            height: cap.height,
+            css_width: cap.css_width,
+            css_height: cap.css_height,
         })
     }
 
-    async fn capture_page_state(
+    async fn capture_rgba_zero_copy(
         &self,
-    ) -> Result<(Vec<OriginStorageSnapshot>, ScrollSnapshot, Vec<FormFieldDraft>, bool), EngineError>
-    {
-        // Same world as every other secret-field check, so fields remembered as credentials
-        // there are skipped here too.
-        let val = self.eval_in_world("playright", CAPTURE_PAGE_STATE_JS, false).await?;
-        let origin = val["origin"].as_str().unwrap_or_default().to_string();
-        let local_storage: BTreeMap<String, String> =
-            serde_json::from_value(val["local_storage"].clone()).unwrap_or_default();
-        let session_storage: BTreeMap<String, String> =
-            serde_json::from_value(val["session_storage"].clone()).unwrap_or_default();
-
-        let mut origins = Vec::new();
-        if !origin.is_empty()
-            && origin != "null"
-            && (!local_storage.is_empty() || !session_storage.is_empty())
-        {
-            origins.push(OriginStorageSnapshot {
-                origin,
-                local_storage,
-                session_storage,
-            });
-        }
-
-        let scroll = ScrollSnapshot {
-            window_x: val["window_x"].as_f64().unwrap_or(0.0),
-            window_y: val["window_y"].as_f64().unwrap_or(0.0),
+        opts: CaptureOptions,
+        visitor: BorrowedRgbaVisitor,
+    ) -> Result<bool, EngineError> {
+        let Some(mut cap) = self.capture_rgba_into_locked_slot(opts).await? else {
+            return Ok(false);
         };
-        let drafts: Vec<FormFieldDraft> =
-            serde_json::from_value(val["form_drafts"].clone()).unwrap_or_default();
-        let dirty_warn = val["dirty_live_state_warning"].as_bool().unwrap_or(false);
-        Ok((origins, scroll, drafts, dirty_warn))
-    }
-
-    async fn extract_framework_overlay(&self) -> Result<Option<(String, String)>, EngineError> {
-        let val = self
-            .eval_in_world("playright", EXTRACT_OVERLAY_JS, false)
-            .await?;
-        if val.is_null() {
-            return Ok(None);
-        }
-        let framework = val["framework"].as_str().unwrap_or("unknown").to_string();
-        let message = val["message"].as_str().unwrap_or_default().to_string();
-        if message.is_empty() {
-            Ok(None)
-        } else {
-            Ok(Some((framework, message)))
-        }
+        tokio::task::spawn_blocking(move || {
+            let pixels =
+                ShmRingReader::borrow_locked_slot(&mut cap.slot_guard, &cap.shm_name, cap.byte_len)?;
+            visitor(BorrowedRgbaFrame {
+                pixels,
+                width: cap.width,
+                height: cap.height,
+                css_width: cap.css_width,
+                css_height: cap.css_height,
+            })
+        })
+        .await
+        .map_err(|e| EngineError::Internal(format!("zero-copy snapshot worker panicked: {e}")))??;
+        Ok(true)
     }
 
     async fn wait_for_raf(&self, count: u8) -> Result<(), EngineError> {
-        if !self.javascript_enabled {
-            tokio::time::sleep(Duration::from_millis((count as u64 * 16).max(16))).await;
-            return Ok(());
-        }
-        let js = playright_engine::dom_js::build_wait_for_raf_js(count);
-        let _ = self.eval_in_world("playright", &js, true).await?;
-        Ok(())
+        engine_shared::wait_for_raf_via_page(self, self.javascript_enabled, count).await
     }
 
     async fn settle_probe(
         &self,
         ignore_patterns: &[String],
     ) -> Result<SettleStateSnapshot, EngineError> {
-        let mut builder = GlobSetBuilder::new();
-        for pat in ignore_patterns {
-            if let Ok(g) = Glob::new(pat) {
-                builder.add(g);
-            }
-        }
-        let globset: GlobSet = builder.build().unwrap_or_else(|_| GlobSet::empty());
+        let globset = WK_SETTLE_GLOB_CACHE.get_or_build(ignore_patterns, build_ignore_globset);
 
         // The helper's answer is bounded and retried within `PROBE_BUDGET`: a loaded machine can
         // miss one deadline. Only a timeout counts as "did not answer"; a closed page is done.
+        // Swift evaluates canonical `SETTLE_PROBE_JS` (including finite animation count) in 1 RTT.
         let outcome = probe_with_retry(PROBE_BUDGET, |limit| {
             self.transport.call_with_timeout(
                 "settle_probe",
@@ -2141,23 +2408,7 @@ impl EnginePage for WebKitPage {
             let proxy_pending = self.proxy.in_flight_descriptions(&globset).await;
             pending_descriptions.extend(proxy_pending);
         }
-
-        // The host's `settle_probe` RPC predates animation tracking; ask the page directly,
-        // unless the page is already gone or unresponsive.
-        let finite_animations_running = if matches!(outcome, ProbeOutcome::Answer(_)) {
-            self.eval_in_world_with_timeout(
-                "playright",
-                playright_engine::dom_js::FINITE_ANIMATIONS_JS,
-                false,
-                300,
-            )
-            .await
-            .ok()
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0) as usize
-        } else {
-            0
-        };
+        let finite_animations_running = probe_finite_animations(&outcome);
 
         Ok(SettleStateSnapshot {
             tracked_in_flight: pending_descriptions.len(),
@@ -2295,7 +2546,7 @@ impl EnginePage for WebKitPage {
         let (state, had_css_overrides) = {
             let mut guard = self.media_emulation.lock().await;
             let had = guard.has_css_feature_overrides();
-            guard.apply(media, reduced_motion, forced_colors, contrast);
+            guard.apply(media, None, reduced_motion, forced_colors, contrast);
             (guard.clone(), had)
         };
 
@@ -2339,32 +2590,20 @@ impl EnginePage for WebKitPage {
         timeout_ms: u64,
     ) -> Result<ActionPointResult, EngineError> {
         let val = if !self.javascript_enabled {
-            let script = build_resolve_strict_locator_sync_js(chain, mode);
-            let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
-            let mut last_val = json!({ "status": "not_found" });
-            loop {
-                match self
-                    .eval_in_world_with_timeout("playright", &script, true, 5_000)
-                    .await
-                {
-                    Ok(v) => {
-                        let st = v["status"].as_str().unwrap_or("not_found");
-                        if st == "ready" || st == "strict_violation" || timeout_ms == 0 {
-                            break v;
-                        }
-                        last_val = v;
-                    }
-                    Err(err) if Self::is_eval_interrupted_by_nav(&err) => {
-                        if tokio::time::Instant::now() >= deadline {
-                            return Ok(ActionPointResult::NotFound);
-                        }
-                    }
-                    Err(err) => return Err(err),
-                }
-                if tokio::time::Instant::now() >= deadline {
-                    break last_val;
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
+            match engine_shared::poll_strict_locator_js_disabled(
+                chain,
+                mode,
+                timeout_ms,
+                Self::is_eval_interrupted_by_nav,
+                |script| async move {
+                    self.eval_in_world_with_timeout("playright", &script, true, 5_000)
+                        .await
+                },
+            )
+            .await?
+            {
+                Some(v) => v,
+                None => return Ok(ActionPointResult::NotFound),
             }
         } else {
             match self
@@ -2380,37 +2619,7 @@ impl EnginePage for WebKitPage {
                 Err(err) => return Err(err),
             }
         };
-        let status = val["status"].as_str().unwrap_or("not_found");
-        match status {
-            "ready" => Ok(ActionPointResult::Ready {
-                x: val["x"].as_f64().unwrap_or(0.0),
-                y: val["y"].as_f64().unwrap_or(0.0),
-                backend_node_id: None,
-            }),
-            "strict_violation" => {
-                let count = val["count"].as_u64().unwrap_or(2);
-                let previews = val["previews"]
-                    .as_array()
-                    .map(|a| {
-                        a.iter()
-                            .filter_map(|v| v.as_str())
-                            .collect::<Vec<_>>()
-                            .join(", ")
-                    })
-                    .unwrap_or_default();
-                Err(EngineError::coded(
-                    ErrorCode::StrictModeViolation,
-                    format!("strict mode violation: locator matched {count} elements ({previews})"),
-                    false,
-                ))
-            }
-            "not_visible" => Ok(ActionPointResult::NotVisible),
-            "disabled" => Ok(ActionPointResult::Disabled),
-            "obscured" => Ok(ActionPointResult::Obscured {
-                blocker: val["blocker"].as_str().unwrap_or("unknown").to_string(),
-            }),
-            _ => Ok(ActionPointResult::NotFound),
-        }
+        engine_shared::parse_strict_locator_action_value(&val, || async { None }).await
     }
 
     async fn query_locator(
@@ -2434,42 +2643,17 @@ impl EnginePage for WebKitPage {
         );
         let evaluated = if !self.javascript_enabled {
             let world = if user_fn { "page" } else { "playright" };
-            let script = build_query_locator_js(chain, query, 0);
-            let immediate_only = matches!(
+            engine_shared::poll_query_locator_js_disabled(
+                chain,
                 query,
-                LocatorQueryKind::PageContent
-                    | LocatorQueryKind::Count
-                    | LocatorQueryKind::EvaluateAll { .. }
-            );
-            let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
-            let mut last_val = json!({ "not_found": true });
-            loop {
-                match self
-                    .eval_in_world_with_timeout(world, &script, true, 5_000)
-                    .await
-                {
-                    Ok(v) => {
-                        if immediate_only
-                            || v["ok"].as_bool().unwrap_or(false)
-                            || v["strict_violation"].as_bool().unwrap_or(false)
-                            || timeout_ms == 0
-                        {
-                            break Ok(v);
-                        }
-                        last_val = v;
-                    }
-                    Err(err) if Self::is_eval_interrupted_by_nav(&err) => {
-                        if tokio::time::Instant::now() >= deadline {
-                            break Err(err);
-                        }
-                    }
-                    Err(err) => break Err(err),
-                }
-                if tokio::time::Instant::now() >= deadline {
-                    break Ok(last_val);
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
-            }
+                timeout_ms,
+                Self::is_eval_interrupted_by_nav,
+                |script| async move {
+                    self.eval_in_world_with_timeout(world, &script, true, 5_000)
+                        .await
+                },
+            )
+            .await
         } else if user_fn {
             let script = build_query_locator_js(chain, query, timeout_ms);
             self.eval_in_world_with_timeout("page", &script, true, timeout_ms.saturating_add(5_000))
@@ -2482,52 +2666,12 @@ impl EnginePage for WebKitPage {
         };
         let val = match evaluated {
             Ok(v) => v,
-            Err(err) if Self::is_eval_interrupted_by_nav(&err) => match query {
-                LocatorQueryKind::Count => return Ok(json!(0)),
-                LocatorQueryKind::IsVisible
-                | LocatorQueryKind::IsEnabled
-                | LocatorQueryKind::IsChecked => return Ok(Value::Bool(false)),
-                _ => {
-                    return Err(EngineError::coded(
-                        ErrorCode::ElementNotFound,
-                        format!("locator query interrupted across navigation: {err}"),
-                        true,
-                    ));
-                }
-            },
+            Err(err) if Self::is_eval_interrupted_by_nav(&err) => {
+                return engine_shared::locator_query_nav_interrupted(query, err);
+            }
             Err(err) => return Err(err),
         };
-        if matches!(
-            query,
-            LocatorQueryKind::PageContent | LocatorQueryKind::Count
-        ) {
-            return Ok(val);
-        }
-        if val["strict_violation"].as_bool().unwrap_or(false) {
-            let count = val["count"].as_u64().unwrap_or(2);
-            let previews = val["previews"]
-                .as_array()
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|v| v.as_str())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                })
-                .unwrap_or_default();
-            return Err(EngineError::coded(
-                ErrorCode::StrictModeViolation,
-                format!("strict mode violation: locator matched {count} elements ({previews})"),
-                false,
-            ));
-        }
-        if val["not_found"].as_bool().unwrap_or(false) {
-            return Err(EngineError::coded(
-                ErrorCode::ElementNotFound,
-                "locator matched 0 elements".to_string(),
-                true,
-            ));
-        }
-        Ok(val["value"].clone())
+        engine_shared::parse_locator_query_value(query, val)
     }
 
     async fn eval_locator_assertion(
@@ -2537,74 +2681,39 @@ impl EnginePage for WebKitPage {
         negate: bool,
         timeout_ms: u64,
     ) -> Result<AssertionOutcome, EngineError> {
-        let val = if !self.javascript_enabled {
-            let script = build_assert_locator_js(chain, assertion, negate, 0);
-            let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
-            let mut last_val = json!({ "passed": false, "message": "assertion failed" });
-            loop {
-                match self
-                    .eval_in_world_with_timeout("playright", &script, true, 5_000)
-                    .await
-                {
-                    Ok(v) => {
-                        if v["passed"].as_bool().unwrap_or(false)
-                            || v["fatal"].as_bool().unwrap_or(false)
-                            || timeout_ms == 0
-                        {
-                            break v;
-                        }
-                        last_val = v;
-                    }
-                    Err(err) if Self::is_eval_interrupted_by_nav(&err) => {
-                        if tokio::time::Instant::now() >= deadline {
-                            return Ok(AssertionOutcome {
-                                passed: false,
-                                strict_violation: false,
-                                message: format!(
-                                    "locator assertion timed out across navigation: {err}"
-                                ),
-                                expected: None,
-                                actual: None,
-                            });
-                        }
-                    }
-                    Err(err) => return Err(err),
-                }
-                if tokio::time::Instant::now() >= deadline {
-                    break last_val;
-                }
-                tokio::time::sleep(Duration::from_millis(50)).await;
+        if !self.javascript_enabled {
+            return engine_shared::poll_locator_assertion_js_disabled(
+                chain,
+                assertion,
+                negate,
+                timeout_ms,
+                Self::is_eval_interrupted_by_nav,
+                |script| async move {
+                    self.eval_in_world_with_timeout("playright", &script, true, 5_000)
+                        .await
+                },
+            )
+            .await;
+        }
+        let val = match self
+            .eval_with_nav_retry("playright", timeout_ms, true, |rem| {
+                build_assert_locator_js(chain, assertion, negate, rem)
+            })
+            .await
+        {
+            Ok(v) => v,
+            Err(err) if Self::is_eval_interrupted_by_nav(&err) => {
+                return Ok(AssertionOutcome {
+                    passed: false,
+                    strict_violation: false,
+                    message: format!("locator assertion timed out across navigation: {err}"),
+                    expected: None,
+                    actual: None,
+                });
             }
-        } else {
-            match self
-                .eval_with_nav_retry("playright", timeout_ms, true, |rem| {
-                    build_assert_locator_js(chain, assertion, negate, rem)
-                })
-                .await
-            {
-                Ok(v) => v,
-                Err(err) if Self::is_eval_interrupted_by_nav(&err) => {
-                    return Ok(AssertionOutcome {
-                        passed: false,
-                        strict_violation: false,
-                        message: format!("locator assertion timed out across navigation: {err}"),
-                        expected: None,
-                        actual: None,
-                    });
-                }
-                Err(err) => return Err(err),
-            }
+            Err(err) => return Err(err),
         };
-        Ok(AssertionOutcome {
-            passed: val["passed"].as_bool().unwrap_or(false),
-            strict_violation: val["strict_violation"].as_bool().unwrap_or(false),
-            message: val["message"]
-                .as_str()
-                .unwrap_or("assertion failed")
-                .to_string(),
-            expected: val["expected"].as_str().map(ToString::to_string),
-            actual: val["actual"].as_str().map(ToString::to_string),
-        })
+        Ok(engine_shared::parse_assertion_outcome(&val))
     }
 
     async fn eval_page_assertion(
@@ -2613,117 +2722,24 @@ impl EnginePage for WebKitPage {
         negate: bool,
         timeout_ms: u64,
     ) -> Result<AssertionOutcome, EngineError> {
-        let script = build_assert_page_once_js(assertion, negate);
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
-        let mut last_outcome: Option<AssertionOutcome> = None;
-        let mut last_actual: Option<String> = None;
-        let is_url_assert = matches!(assertion, PageAssertionKind::ToHaveUrl { .. });
-
-        loop {
-            match self
-                .eval_in_world_with_timeout("playright", &script, false, 1_000)
-                .await
-            {
-                Ok(val) => {
-                    let outcome = AssertionOutcome {
-                        passed: val["passed"].as_bool().unwrap_or(false),
-                        strict_violation: false,
-                        message: val["message"]
-                            .as_str()
-                            .unwrap_or("assertion failed")
-                            .to_string(),
-                        expected: val["expected"].as_str().map(ToString::to_string),
-                        actual: val["actual"].as_str().map(ToString::to_string),
-                    };
-                    if let Some(ref act) = outcome.actual {
-                        last_actual = Some(act.clone());
-                    }
-
-                    if negate {
-                        let rs = val["rs"].as_str().unwrap_or("complete");
-                        let url_now = val["url"].as_str().unwrap_or("");
-                        let title_now = val["title"].as_str().unwrap_or("");
-                        let has_body = val["hasBody"].as_bool().unwrap_or(true);
-                        let has_title_el = val["hasTitleEl"].as_bool().unwrap_or(false);
-                        let blank_loading = if url_now.is_empty() || url_now == "about:blank" {
-                            match self.current_url_title_loading().await {
-                                Ok((_, _, wk_loading)) => wk_loading || rs == "loading",
-                                Err(err) if matches!(err, EngineError::Disconnected(_)) => {
-                                    return Err(err);
-                                }
-                                Err(_) => rs == "loading",
-                            }
-                        } else {
-                            false
-                        };
-                        let title_loading = !is_url_assert
-                            && title_now.is_empty()
-                            && rs == "loading"
-                            && !has_title_el
-                            && !has_body;
-                        if blank_loading || title_loading {
-                            if tokio::time::Instant::now() < deadline {
-                                tokio::time::sleep(Duration::from_millis(25)).await;
-                                continue;
-                            }
-                            return Ok(AssertionOutcome {
-                                passed: false,
-                                strict_violation: false,
-                                message: "page still loading initial document before negated assertion settled"
-                                    .to_string(),
-                                expected: outcome.expected,
-                                actual: outcome.actual,
-                            });
-                        }
-                    }
-
-                    if outcome.passed || tokio::time::Instant::now() >= deadline {
-                        return Ok(outcome);
-                    }
-                    last_outcome = Some(outcome);
+        engine_shared::eval_page_assertion_loop(
+            assertion,
+            negate,
+            timeout_ms,
+            |script| async move {
+                self.eval_in_world_with_timeout("playright", &script, false, 1_000)
+                    .await
+            },
+            |rs_is_loading| async move {
+                match self.current_url_title_loading().await {
+                    Ok((_, _, wk_loading)) => Ok(wk_loading || rs_is_loading),
+                    Err(err) if matches!(err, EngineError::Disconnected(_)) => Err(err),
+                    Err(_) => Ok(rs_is_loading),
                 }
-                Err(err) if matches!(err, EngineError::Disconnected(_)) => return Err(err),
-                Err(err) => {
-                    if tokio::time::Instant::now() >= deadline {
-                        if let Some(outcome) = last_outcome {
-                            return Ok(outcome);
-                        }
-                        return Ok(AssertionOutcome {
-                            passed: false,
-                            strict_violation: false,
-                            message: format!("page assertion failed: {err}"),
-                            expected: None,
-                            actual: last_actual,
-                        });
-                    }
-                }
-            }
-
-            if tokio::time::Instant::now() >= deadline {
-                return Ok(last_outcome.unwrap_or_else(|| AssertionOutcome {
-                    passed: false,
-                    strict_violation: false,
-                    message: "page assertion timed out".to_string(),
-                    expected: None,
-                    actual: last_actual,
-                }));
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-    }
-
-    async fn locator_bounding_boxes(
-        &self,
-        chains: &[LocatorChain],
-    ) -> Result<Vec<Option<ElementBoundingBox>>, EngineError> {
-        if chains.is_empty() {
-            return Ok(Vec::new());
-        }
-        let script = build_bounding_boxes_js(chains);
-        let val = self.eval_in_world("playright", &script, false).await?;
-        let boxes: Vec<Option<ElementBoundingBox>> =
-            serde_json::from_value(val).unwrap_or_else(|_| vec![None; chains.len()]);
-        Ok(boxes)
+            },
+            || async { None },
+        )
+        .await
     }
 
     async fn target_is_secret(
@@ -2757,13 +2773,12 @@ impl EnginePage for WebKitPage {
         fallback_css: Option<&str>,
     ) -> Result<Option<String>, EngineError> {
         let css_json = serde_json::to_string(&fallback_css).unwrap_or("null".into());
-        let extract_js = extract_resilient_selector_fn_js();
         let js = format!(
             r#"(() => {{
   const css = {css_json};
   {WEBKIT_RESOLVE_TARGET_EL_JS}
   if (!el) return null;
-  return ({extract_js}).call(el, css);
+  return ({EXTRACT_RESILIENT_SELECTOR_STUB_FN_JS}).call(el, css);
 }})()"#
         );
         let val = self.eval_in_world("playright", &js, false).await?;
@@ -3031,8 +3046,7 @@ impl EnginePage for WebKitPage {
                 Duration::from_millis(total_ms.saturating_add(2_000)),
             )
             .await?;
-        let raw = res["value_json"].as_str().unwrap_or("null");
-        Ok(serde_json::from_str(raw).unwrap_or(Value::Null))
+        Ok(decode_webkit_eval_value(res))
     }
 
     async fn navigate_frame(
@@ -3630,9 +3644,22 @@ where
     }
 }
 
+fn extract_probe_timing(res: &Value) -> Cow<'_, Value> {
+    if let Some(obj) = res.get("timing").filter(|v| v.is_object()) {
+        Cow::Borrowed(obj)
+    } else if let Some(parsed) = res["timing_json"]
+        .as_str()
+        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+    {
+        Cow::Owned(parsed)
+    } else {
+        Cow::Owned(json!({ "last": 0.0, "now": 1000.0 }))
+    }
+}
+
 /// (pending descriptions, last DOM mutation, now): a probe that did not answer is pending and
 /// never quiet, whatever the ignore patterns say; a closed page has nothing pending.
-fn probe_state(outcome: &ProbeOutcome, globset: &GlobSet) -> (Vec<String>, f64, f64) {
+fn probe_state(outcome: &ProbeOutcome, globset: &GlobSetMatcher) -> (Vec<String>, f64, f64) {
     match outcome {
         ProbeOutcome::PageGone => (Vec::new(), 0.0, 1000.0),
         ProbeOutcome::Unanswered => (vec![PROBE_UNAVAILABLE.to_string()], 0.0, 0.0),
@@ -3650,16 +3677,22 @@ fn probe_state(outcome: &ProbeOutcome, globset: &GlobSet) -> (Vec<String>, f64, 
                         .collect()
                 })
                 .unwrap_or_default();
-            let timing: Value = res["timing_json"]
-                .as_str()
-                .and_then(|s| serde_json::from_str(s).ok())
-                .unwrap_or_else(|| json!({ "last": 0.0, "now": 1000.0 }));
+            let timing = extract_probe_timing(res);
             (
                 pending,
                 timing["last"].as_f64().unwrap_or(0.0),
                 timing["now"].as_f64().unwrap_or(1000.0),
             )
         }
+    }
+}
+
+fn probe_finite_animations(outcome: &ProbeOutcome) -> usize {
+    match outcome {
+        ProbeOutcome::Answer(res) => extract_probe_timing(res)["anims"]
+            .as_u64()
+            .unwrap_or(0) as usize,
+        _ => 0,
     }
 }
 
@@ -3685,6 +3718,144 @@ mod shim_tests {
         assert_eq!(out, "a=\"x__PR_TZ__y\";b=\"Europe/Paris\";");
         let none = fill_emulation_shim("a=__PR_LOCALE__;b=__PR_TZ__;", None, None);
         assert_eq!(none, "a=null;b=null;");
+    }
+
+    #[test]
+    fn media_emulation_shim_discovers_preexisting_and_reconnected_shadow_roots() {
+        let shim = include_str!("media_emulation_shim.js")
+            .replace("__PR_REDUCED_MOTION__", "\"reduce\"")
+            .replace("__PR_FORCED_COLORS__", "null")
+            .replace("__PR_CONTRAST__", "null");
+
+        let harness = format!(
+            r#"
+const observers = [];
+class FakeMutationObserver {{
+  constructor(cb) {{ this.cb = cb; observers.push(this); }}
+  observe() {{}}
+}}
+const makeRule = (mediaText) => ({{ media: {{ mediaText }} }});
+const makeShadow = (host, mediaText) => {{
+  const rule = makeRule(mediaText);
+  return {{
+    host,
+    rule,
+    styleSheets: [{{ cssRules: [rule] }}],
+    adoptedStyleSheets: [],
+    children: [],
+  }};
+}};
+const makeEl = (tag, children = []) => ({{
+  nodeType: 1,
+  tagName: tag.toUpperCase(),
+  children,
+  isConnected: true,
+  shadowRoot: null,
+  get firstElementChild() {{ return this.children.find(c => c.nodeType === 1) || null; }},
+  querySelector() {{ return null; }},
+}});
+
+// 1. Pre-existing open shadow root present BEFORE shim runs.
+const preHost = makeEl('x-preexisting');
+preHost.shadowRoot = makeShadow(preHost, '(prefers-reduced-motion: reduce)');
+const docEl = makeEl('html', [preHost]);
+
+// 2. Web component that will attach, detach (pruned), and reconnect later.
+const reHost = makeEl('x-reconnect');
+reHost.shadowRoot = makeShadow(reHost, '(prefers-reduced-motion: reduce)');
+const reWrapper = makeEl('div', [reHost]);
+
+let qsaStarCalls = 0;
+globalThis.MutationObserver = FakeMutationObserver;
+globalThis.Element = function Element() {{}};
+globalThis.Element.prototype = {{ attachShadow() {{ return null; }} }};
+globalThis.document = {{
+  readyState: 'complete',
+  documentElement: docEl,
+  styleSheets: [],
+  adoptedStyleSheets: [],
+  children: [docEl],
+  querySelectorAll(sel) {{
+    if (sel === '*') qsaStarCalls++;
+    return [];
+  }},
+  createTreeWalker(root) {{
+    const flat = [];
+    const walk = (n) => {{
+      for (const c of (n.children || [])) {{
+        if (c.nodeType === 1) flat.push(c);
+        walk(c);
+      }}
+    }};
+    walk(root);
+    let idx = 0;
+    return {{ nextNode() {{ return idx < flat.length ? flat[idx++] : null; }} }};
+  }},
+}};
+
+{shim}
+
+if (qsaStarCalls !== 0) {{
+  console.error('Unexpected querySelectorAll("*") calls:', qsaStarCalls);
+  process.exit(1);
+}}
+if (preHost.shadowRoot.rule.media.mediaText !== '(min-width: 0px)') {{
+  console.error('Pre-existing shadow root not rewritten:', preHost.shadowRoot.rule.media.mediaText);
+  process.exit(1);
+}}
+
+// Connect reWrapper (containing nested reHost) via MutationObserver along with a style record first.
+const obs = observers[0];
+const styleEl = makeEl('style');
+obs.cb([
+  {{ type: 'childList', addedNodes: [styleEl] }},
+  {{ type: 'childList', addedNodes: [reWrapper] }},
+]);
+if (reHost.shadowRoot.rule.media.mediaText !== '(min-width: 0px)') {{
+  console.error('Nested added shadow root not rewritten after style record:', reHost.shadowRoot.rule.media.mediaText);
+  process.exit(1);
+}}
+
+// Detach reHost and trigger a sync so it gets pruned from trackedShadows AND seenShadows.
+reHost.isConnected = false;
+const reg = globalThis[Symbol.for('playright.mediaEmulation')];
+reg.set('no-preference', null, null);
+// While detached it was pruned (not updated).
+if (reHost.shadowRoot.rule.media.mediaText !== '(min-width: 0px)') {{
+  console.error('Detached shadow root should have been pruned');
+  process.exit(1);
+}}
+
+// Re-connect reHost via MutationObserver and verify it is re-tracked & updated to match current state!
+reHost.isConnected = true;
+obs.cb([{{ type: 'childList', addedNodes: [reWrapper] }}]);
+if (reHost.shadowRoot.rule.media.mediaText !== '(max-width: 0px)') {{
+  console.error('Reconnected shadow root not re-tracked/rewritten:', reHost.shadowRoot.rule.media.mediaText);
+  process.exit(1);
+}}
+
+// Toggle back to reduce and confirm reconnected shadow root stays tracked.
+reg.set('reduce', null, null);
+if (reHost.shadowRoot.rule.media.mediaText !== '(min-width: 0px)') {{
+  console.error('Reconnected shadow root did not update on subsequent set():', reHost.shadowRoot.rule.media.mediaText);
+  process.exit(1);
+}}
+console.log('ok');
+"#
+        );
+
+        let output = std::process::Command::new("node")
+            .arg("-e")
+            .arg(&harness)
+            .output()
+            .expect("node must be available to test media_emulation_shim.js");
+        assert!(
+            output.status.success(),
+            "media_emulation_shim node harness failed: stdout={}, stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "ok");
     }
 }
 
@@ -3740,7 +3911,7 @@ mod settle_probe_tests {
             .await
             .unwrap();
             assert_eq!(calls.load(Ordering::SeqCst), 1, "no retry on a closed page");
-            let (pending, last, now) = probe_state(&out, &GlobSet::empty());
+            let (pending, last, now) = probe_state(&out, &GlobSetMatcher::empty());
             assert!(pending.is_empty());
             assert!(now - last >= 1000.0, "quiet");
         }
@@ -3757,10 +3928,33 @@ mod settle_probe_tests {
 
     #[test]
     fn an_unanswered_probe_is_pending_and_never_quiet_even_with_ignore_globs() {
-        let all = GlobSetBuilder::new().add(Glob::new("**").unwrap()).build().unwrap();
+        let all = GlobSetMatcher::from_patterns(&["**"]).unwrap();
         let (pending, last, now) = probe_state(&ProbeOutcome::Unanswered, &all);
         assert_eq!(pending, vec![PROBE_UNAVAILABLE.to_string()]);
         assert!(now - last < 1.0);
+    }
+
+    #[test]
+    fn decode_webkit_eval_value_supports_direct_value_and_legacy_value_json() {
+        assert_eq!(
+            decode_webkit_eval_value(json!({ "value": { "ok": true, "n": 42 } })),
+            json!({ "ok": true, "n": 42 })
+        );
+        assert_eq!(decode_webkit_eval_value(json!({ "value": null })), Value::Null);
+        assert_eq!(
+            decode_webkit_eval_value(json!({ "value_json": "{\"legacy\":1}" })),
+            json!({ "legacy": 1 })
+        );
+        assert_eq!(decode_webkit_eval_value(json!({})), Value::Null);
+
+        let direct = ProbeOutcome::Answer(json!({
+            "pending": [],
+            "timing": { "last": 12.5, "now": 150.0, "anims": 2 }
+        }));
+        let (pending, last, now) = probe_state(&direct, &GlobSetMatcher::empty());
+        assert!(pending.is_empty());
+        assert_eq!((last, now), (12.5, 150.0));
+        assert_eq!(probe_finite_animations(&direct), 2);
     }
 
     #[tokio::test]
@@ -3800,7 +3994,7 @@ mod settle_probe_tests {
     fn media_emulation_state_merges_and_clears_dimensions() {
         let mut st = MediaEmulationState::default();
         assert!(!st.has_css_feature_overrides());
-        st.apply(Some("print"), Some("reduce"), None, Some("more"));
+        st.apply(Some("print"), None, Some("reduce"), None, Some("more"));
         assert_eq!(st.media.as_deref(), Some("print"));
         assert_eq!(st.reduced_motion.as_deref(), Some("reduce"));
         assert_eq!(st.forced_colors, None);
@@ -3808,14 +4002,14 @@ mod settle_probe_tests {
         assert!(st.has_css_feature_overrides());
 
         // Absent options keep previous values; `"null"` clears only the named dimension.
-        st.apply(None, Some("null"), Some("active"), Some("null"));
+        st.apply(None, None, Some("null"), Some("active"), Some("null"));
         assert_eq!(st.media.as_deref(), Some("print"));
         assert_eq!(st.reduced_motion, None);
         assert_eq!(st.forced_colors.as_deref(), Some("active"));
         assert_eq!(st.contrast, None);
         assert!(st.has_css_feature_overrides());
 
-        st.apply(Some("null"), None, Some("null"), None);
+        st.apply(Some("null"), None, None, Some("null"), None);
         assert_eq!(st, MediaEmulationState::default());
         assert!(!st.has_css_feature_overrides());
     }

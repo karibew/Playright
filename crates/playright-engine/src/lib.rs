@@ -1,6 +1,12 @@
 pub mod dom_js;
 pub mod locator_js;
 pub mod process_mem;
+pub mod shared;
+
+pub use shared::{
+    parse_png_dimensions, parse_webp_dimensions, CachedPatternMatcher, GlobError, GlobMatcher,
+    GlobSetMatcher, MediaEmulationState,
+};
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -220,6 +226,23 @@ pub enum CapturedFrame {
         css_height: u32,
     },
 }
+
+/// Zero-copy borrowed RGBA8 frame view backed by an engine-owned buffer (such as a locked
+/// POSIX SHM ring slot in WebKit). Valid only for the duration of the visitor callback in
+/// [`EnginePage::capture_rgba_zero_copy`].
+#[derive(Debug, Clone, Copy)]
+pub struct BorrowedRgbaFrame<'a> {
+    pub pixels: &'a [u8],
+    pub width: u32,
+    pub height: u32,
+    pub css_width: u32,
+    pub css_height: u32,
+}
+
+/// Higher-ranked visitor closure invoked with a zero-copy [`BorrowedRgbaFrame`] in
+/// [`EnginePage::capture_rgba_zero_copy`].
+pub type BorrowedRgbaVisitor =
+    Box<dyn for<'a> FnOnce(BorrowedRgbaFrame<'a>) -> Result<(), EngineError> + Send + 'static>;
 
 /// A single JPEG frame produced by a push screencast (CDP `Page.startScreencast`).
 #[derive(Debug, Clone)]
@@ -735,13 +758,42 @@ pub trait EnginePage: Send + Sync {
     ) -> Result<(), EngineError>;
 
     async fn capture_frame(&self, opts: CaptureOptions) -> Result<CapturedFrame, EngineError>;
+    /// Optional zero-copy RGBA8 capture fast-path (e.g. WebKit POSIX SHM locked slot).
+    /// Engines that support borrowing raw RGBA8 bytes invoke `visitor` while holding the
+    /// underlying slot lock (typically on a blocking worker) and return `Ok(true)`.
+    /// Engines without zero-copy raw RGBA8 capture return `Ok(false)` without invoking `visitor`,
+    /// signaling callers to fall back to [`EnginePage::capture_frame`].
+    async fn capture_rgba_zero_copy(
+        &self,
+        _opts: CaptureOptions,
+        _visitor: BorrowedRgbaVisitor,
+    ) -> Result<bool, EngineError> {
+        Ok(false)
+    }
+    /// Optional native WebP screenshot fast-path (e.g. Chromium CDP `Page.captureScreenshot`
+    /// with `format: "webp"`), returning `(webp_bytes, width, height)` without PNG->RGBA->WebP
+    /// re-encoding. Engines without native WebP capture return `Ok(None)`.
+    async fn capture_frame_webp(
+        &self,
+        _opts: CaptureOptions,
+        _quality: u8,
+    ) -> Result<Option<(Vec<u8>, u32, u32)>, EngineError> {
+        Ok(None)
+    }
     /// Native viewport JPEG for tracing, already base64 encoded. Engines without native
     /// encoding use the regular capture_frame and image conversion path.
     async fn capture_trace_jpeg(&self, _quality: u8) -> Result<Option<String>, EngineError> {
         Ok(None)
     }
-    async fn capture_page_state(&self) -> Result<(Vec<OriginStorageSnapshot>, ScrollSnapshot, Vec<FormFieldDraft>, bool), EngineError>;
-    async fn extract_framework_overlay(&self) -> Result<Option<(String, String)>, EngineError>;
+    async fn capture_page_state(
+        &self,
+    ) -> Result<(Vec<OriginStorageSnapshot>, ScrollSnapshot, Vec<FormFieldDraft>, bool), EngineError>
+    {
+        shared::capture_page_state_via_page(self).await
+    }
+    async fn extract_framework_overlay(&self) -> Result<Option<(String, String)>, EngineError> {
+        shared::extract_framework_overlay_via_page(self).await
+    }
     async fn wait_for_raf(&self, count: u8) -> Result<(), EngineError>;
     async fn settle_probe(&self, ignore_patterns: &[String]) -> Result<SettleStateSnapshot, EngineError>;
     fn subscribe_events(&self) -> broadcast::Receiver<EngineRawEvent>;
@@ -928,7 +980,9 @@ pub trait EnginePage: Send + Sync {
     async fn locator_bounding_boxes(
         &self,
         chains: &[LocatorChain],
-    ) -> Result<Vec<Option<ElementBoundingBox>>, EngineError>;
+    ) -> Result<Vec<Option<ElementBoundingBox>>, EngineError> {
+        shared::locator_bounding_boxes_via_page(self, chains).await
+    }
 
     /// Returns bounding boxes for every visible element matching any chain in `chains`.
     async fn locator_all_bounding_boxes(

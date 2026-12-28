@@ -41,15 +41,24 @@ function findBunBinary() {
   return null;
 }
 
-function bundleWithBun(bunBin, entryFile, outFile) {
+function bundleWithBun(bunBin, entryFiles, outDir) {
   const res = spawnSync(
     bunBin,
-    ['build', entryFile, '--outfile', outFile, '--target=node', '--format=esm'],
+    [
+      'build',
+      ...entryFiles,
+      '--outdir',
+      outDir,
+      '--target=node',
+      '--format=esm',
+      '--splitting',
+      '--minify',
+    ],
     { cwd: pkgRoot, encoding: 'utf8' }
   );
   if (res.status !== 0) {
     throw new Error(
-      `bun build failed for ${entryFile}:\n${res.stdout}\n${res.stderr}`
+      `bun build failed for ${entryFiles.join(', ')}:\n${res.stdout}\n${res.stderr}`
     );
   }
 }
@@ -87,8 +96,11 @@ function extractBetween(source, startMarker, endMarker) {
 
 const bunBin = findBunBinary();
 if (bunBin) {
-  bundleWithBun(bunBin, path.join(srcDir, 'index.ts'), path.join(distDir, 'index.js'));
-  bundleWithBun(bunBin, path.join(srcDir, 'worker.ts'), path.join(distDir, 'worker.js'));
+  bundleWithBun(
+    bunBin,
+    [path.join(srcDir, 'index.ts'), path.join(srcDir, 'worker.ts')],
+    distDir
+  );
 } else {
   compileViaNodeStrip();
 }

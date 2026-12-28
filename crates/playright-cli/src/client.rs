@@ -11,7 +11,8 @@ use std::time::Duration;
 use playright_daemon::config::RuntimePaths;
 use playright_daemon::remote::REMOTE_TOKEN_FILE;
 use playright_protocol::framing::{
-    read_frame, send_handshake, write_frame, AuthHandshake, AuthHandshakeResponse, WireFormat,
+    read_frame, send_handshake, write_frame, write_frame_with_buf, AuthHandshake,
+    AuthHandshakeResponse, FrameReader, WireFormat,
 };
 use playright_protocol::{
     Command, ErrorCode, ResponseStatus, RpcRequest, RpcResponse, PROTOCOL_VERSION,
@@ -317,6 +318,120 @@ fn resolve_env_or_runtime_token(paths: &RuntimePaths) -> anyhow::Result<String> 
     anyhow::bail!(
         "remote daemon requires a bearer token: set PLAYRIGHT_REMOTE_TOKEN or pass --remote-token-file <path>"
     )
+}
+
+/// Reusable RPC client that keeps a single `ClientStream` + `FrameReader` + write buffer
+/// open across sequential daemon commands, reconnecting transparently on disconnect.
+pub struct PersistentClient {
+    paths: RuntimePaths,
+    stream: Option<ClientStream>,
+    reader: FrameReader,
+    write_buf: Vec<u8>,
+    next_request_id: u64,
+}
+
+impl PersistentClient {
+    pub fn new(paths: RuntimePaths) -> Self {
+        Self {
+            paths,
+            stream: None,
+            reader: FrameReader::new(),
+            write_buf: Vec::with_capacity(512),
+            next_request_id: 1,
+        }
+    }
+
+    pub async fn send(
+        &mut self,
+        session_id: &str,
+        command: Command,
+        auto_spawn: bool,
+    ) -> anyhow::Result<RpcResponse> {
+        let remote = is_remote_configured();
+        let was_reused = self.stream.is_some();
+        let first = self.send_once(session_id, &command, auto_spawn).await;
+        match first {
+            Ok(resp) => {
+                // ProtocolVersionMismatch means the daemon rejected the request BEFORE executing it,
+                // so restarting an older local daemon and re-sending is safe for all commands.
+                if auto_spawn
+                    && !remote
+                    && resp.status == ResponseStatus::Error
+                    && resp
+                        .error
+                        .as_ref()
+                        .is_some_and(|e| e.code == ErrorCode::ProtocolVersionMismatch)
+                {
+                    self.stream = None;
+                    return send_command(&self.paths, session_id, command, true).await;
+                }
+                Ok(resp)
+            }
+            Err(SendOnceError::Connect(err)) => {
+                // Failed before writing any bytes to the socket.
+                self.stream = None;
+                Err(err)
+            }
+            Err(SendOnceError::Transport(err)) => {
+                self.stream = None;
+                if is_idempotent_for_replay(&command) {
+                    if was_reused {
+                        if let Ok(resp) = self.send_once(session_id, &command, auto_spawn).await {
+                            return Ok(resp);
+                        }
+                        self.stream = None;
+                    }
+                    if auto_spawn && !remote {
+                        return send_command(&self.paths, session_id, command, true).await;
+                    }
+                }
+                Err(err)
+            }
+        }
+    }
+
+    async fn send_once(
+        &mut self,
+        session_id: &str,
+        command: &Command,
+        auto_spawn: bool,
+    ) -> Result<RpcResponse, SendOnceError> {
+        if self.stream.is_none() {
+            let remote = is_remote_configured();
+            let s = connect(&self.paths, auto_spawn && !remote)
+                .await
+                .map_err(SendOnceError::Connect)?;
+            self.stream = Some(s);
+        }
+        let req_id = self.next_request_id;
+        self.next_request_id = self.next_request_id.wrapping_add(1).max(1);
+        let req = RpcRequest {
+            protocol_version: PROTOCOL_VERSION,
+            request_id: req_id,
+            session_id: session_id.to_string(),
+            client_pid: Some(std::process::id()),
+            command: command.clone(),
+        };
+        let stream = self.stream.as_mut().expect("connected client stream");
+        write_frame_with_buf(stream, WireFormat::MsgPack, &req, &mut self.write_buf)
+            .await
+            .map_err(|e| SendOnceError::Transport(e.into()))?;
+        let resp: Option<RpcResponse> = self
+            .reader
+            .read_frame(stream, WireFormat::MsgPack)
+            .await
+            .map_err(|e| SendOnceError::Transport(e.into()))?;
+        resp.ok_or_else(|| {
+            SendOnceError::Transport(anyhow::anyhow!(
+                "playrightd closed connection without response"
+            ))
+        })
+    }
+}
+
+enum SendOnceError {
+    Connect(anyhow::Error),
+    Transport(anyhow::Error),
 }
 
 pub async fn send_command_no_retry(
@@ -626,5 +741,96 @@ mod tests {
         assert!(parse_ssh_destination("ssh://user@host:0").is_err());
         assert!(parse_ssh_destination("ssh://user@host/path").is_err());
         assert!(parse_ssh_destination("").is_err());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn persistent_client_never_replays_non_idempotent_commands_after_write() {
+        use playright_protocol::framing::read_handshake;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::net::UnixListener;
+
+        let dir = std::env::temp_dir().join(format!("pr-pc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let paths = RuntimePaths::from_root(dir.clone());
+        let listener = UnixListener::bind(&paths.socket_path).unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_bg = Arc::clone(&accepts);
+
+        let server = tokio::spawn(async move {
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let n = accepts_bg.fetch_add(1, Ordering::SeqCst) + 1;
+                let Ok(fmt) = read_handshake(&mut sock).await else {
+                    continue;
+                };
+                let mut fr = FrameReader::new();
+                let Ok(Some(req)) = fr.read_frame::<_, RpcRequest>(&mut sock, fmt).await else {
+                    continue;
+                };
+                // Connection #1 drops after receiving Click (no response).
+                // Connections #2 and #3 answer Ping once and then close, leaving #2 stale for #3 replay.
+                if matches!(req.command, Command::Ping) && n >= 2 {
+                    let resp = RpcResponse {
+                        protocol_version: PROTOCOL_VERSION,
+                        request_id: req.request_id,
+                        session_id: req.session_id,
+                        status: ResponseStatus::Ok,
+                        elapsed_ms: 0,
+                        data: Some(playright_protocol::ResponsePayload::Ack {
+                            message: "pong".to_string(),
+                        }),
+                        telemetry_delta: None,
+                        error: None,
+                        telemetry_total_recorded: None,
+                        page_url: None,
+                        visited_routes: Vec::new(),
+                    };
+                    let _ = write_frame(&mut sock, fmt, &resp).await;
+                }
+            }
+        });
+
+        let outcome = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut client = PersistentClient::new(paths.clone());
+
+            // 1. Non-idempotent Click must NOT be replayed after socket write + EOF (accepts == 1),
+            //    even when `auto_spawn` is true.
+            let click = Command::Click(playright_protocol::ClickOpts {
+                target: "@1".to_string(),
+                button: playright_protocol::MouseButton::Left,
+                click_count: 1,
+                force: false,
+                snap: false,
+                strict_settle: false,
+                timeout_ms: None,
+            });
+            let err = client.send("s1", click, true).await;
+            assert!(err.is_err(), "expected error when server closed after write");
+            assert_eq!(
+                accepts.load(Ordering::SeqCst),
+                1,
+                "non-idempotent Click must never be replayed"
+            );
+
+            // 2. Establish a warm connection (#2 answers Ping and closes), then verify an
+            //    idempotent Ping on the stale reused stream replays transparently on #3.
+            let warm = client.send("s1", Command::Ping, false).await;
+            assert!(warm.is_ok(), "initial Ping should succeed on connection #2");
+            assert_eq!(accepts.load(Ordering::SeqCst), 2);
+
+            let replayed = client.send("s1", Command::Ping, false).await;
+            assert!(
+                replayed.is_ok(),
+                "idempotent Ping should replay cleanly on stale connection"
+            );
+            assert_eq!(accepts.load(Ordering::SeqCst), 3);
+        })
+        .await;
+
+        server.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+        outcome.expect("persistent_client test timed out");
     }
 }

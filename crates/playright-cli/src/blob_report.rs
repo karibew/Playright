@@ -6,7 +6,6 @@
 //! orders them deterministically by shard index and filename, and combines their test results.
 
 use std::fs;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context};
@@ -110,24 +109,7 @@ pub(crate) fn write_blob_report(
         .with_context(|| format!("failed to write blob report to {}", path.display()))
 }
 
-fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let file_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("report.zip");
-    let tmp = parent.join(format!(
-        ".playright-{}-{file_name}.tmp",
-        std::process::id()
-    ));
-    let mut f = fs::File::create(&tmp)?;
-    f.write_all(data)?;
-    f.sync_all()?;
-    drop(f);
-    fs::rename(&tmp, path).inspect_err(|_| {
-        let _ = fs::remove_file(&tmp);
-    })
-}
+use crate::util::{crc32_ieee, write_atomic};
 
 /// Reads a single blob report from either a `.zip` archive or a raw `.jsonl` file.
 pub(crate) fn read_blob_file(path: &Path) -> anyhow::Result<BlobReport> {
@@ -265,21 +247,6 @@ const ZIP_LOCAL_HEADER_SIG: u32 = 0x0403_4b50;
 const ZIP_CENTRAL_HEADER_SIG: u32 = 0x0201_4b50;
 const ZIP_EOCD_SIG: u32 = 0x0605_4b50;
 const ZIP_METHOD_STORE: u16 = 0;
-
-fn crc32_ieee(data: &[u8]) -> u32 {
-    let mut crc: u32 = 0xFFFF_FFFF;
-    for &byte in data {
-        crc ^= u32::from(byte);
-        for _ in 0..8 {
-            if crc & 1 != 0 {
-                crc = (crc >> 1) ^ 0xEDB8_8320;
-            } else {
-                crc >>= 1;
-            }
-        }
-    }
-    !crc
-}
 
 fn write_single_file_zip(entry_name: &str, data: &[u8]) -> anyhow::Result<Vec<u8>> {
     let name_bytes = entry_name.as_bytes();

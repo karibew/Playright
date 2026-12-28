@@ -6,32 +6,20 @@
 //! 3. Route-to-source mapping via `.playright/impact-map.json` (routes visited at runtime).
 //! 4. Global config / dependency manifest safety net (selects all specs).
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-#[cfg(unix)]
-use std::fs::File;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::test_runner::TestResultEvent;
+use crate::util::{acquire_sibling_lock, write_atomic_0600};
 
 const IMPACT_MAP_VERSION: u32 = 1;
 const MAX_IMPORT_DEPTH: usize = 32;
 const MAX_IMPORT_NODES: usize = 2000;
 const MAX_ROUTES_PER_SPEC: usize = 256;
-
-static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-fn now_unix_millis() -> u128 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0)
-}
 
 fn now_unix_secs_string() -> String {
     let secs = SystemTime::now()
@@ -109,94 +97,6 @@ pub fn validate_git_base_ref(base: &str) -> Result<String> {
         anyhow::bail!("Invalid --base ref '{trimmed}': whitespace or control characters are not allowed");
     }
     Ok(trimmed.to_string())
-}
-
-#[cfg(unix)]
-struct FileLockGuard {
-    _file: File,
-}
-
-#[cfg(unix)]
-impl Drop for FileLockGuard {
-    fn drop(&mut self) {
-        use std::os::unix::io::AsRawFd;
-        unsafe {
-            libc::flock(self._file.as_raw_fd(), libc::LOCK_UN);
-        }
-    }
-}
-
-#[cfg(unix)]
-fn acquire_sibling_lock(target: &Path) -> Result<FileLockGuard> {
-    use std::os::unix::fs::OpenOptionsExt;
-    use std::os::unix::io::AsRawFd;
-
-    if let Some(parent) = target.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let file_name = target
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("impact-map.json");
-    let lock_path = target.with_file_name(format!(".{file_name}.lock"));
-    let file = OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW)
-        .open(&lock_path)
-        .with_context(|| format!("failed to open lock file {}", lock_path.display()))?;
-    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
-    if rc != 0 {
-        anyhow::bail!(
-            "failed to acquire lock on {}: {}",
-            lock_path.display(),
-            std::io::Error::last_os_error()
-        );
-    }
-    Ok(FileLockGuard { _file: file })
-}
-
-fn write_atomic_0600(path: &Path, content: &[u8]) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let base_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("impact-map.json");
-    let pid = std::process::id();
-    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let now_ms = now_unix_millis();
-    let tmp_path = path.with_file_name(format!(".{base_name}.tmp.{pid}.{now_ms}.{seq}"));
-
-    let write_res = (|| -> Result<()> {
-        let mut opts = OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
-        }
-        let mut file = opts
-            .open(&tmp_path)
-            .with_context(|| format!("failed to create temp file {}", tmp_path.display()))?;
-        file.write_all(content)?;
-        file.sync_all()?;
-        Ok(())
-    })();
-
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err);
-    }
-    if let Err(err) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err)
-            .with_context(|| format!("failed to rename temp file to {}", path.display()));
-    }
-    Ok(())
 }
 
 pub fn load_impact_map(path: &Path) -> ImpactMap {
@@ -1160,13 +1060,19 @@ fn route_pattern_matches(pattern: &str, visited: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
     fn make_temp_dir(label: &str) -> PathBuf {
         let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
         let dir = std::env::temp_dir().join(format!(
-            "playright-impact-{label}-{}-{}-{seq}",
+            "playright-impact-{label}-{}-{now_ms}-{seq}",
             std::process::id(),
-            now_unix_millis()
         ));
         fs::create_dir_all(&dir).unwrap();
         dir

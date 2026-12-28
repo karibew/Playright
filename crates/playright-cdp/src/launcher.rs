@@ -778,17 +778,22 @@ mod tests {
     }
 
     fn without_chrome_path<T>(f: impl FnOnce() -> T) -> T {
+        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let prev = std::env::var_os("PLAYRIGHT_CHROME_PATH");
         unsafe {
             std::env::remove_var("PLAYRIGHT_CHROME_PATH");
         }
-        let out = f();
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
         if let Some(v) = prev {
             unsafe {
                 std::env::set_var("PLAYRIGHT_CHROME_PATH", v);
             }
         }
-        out
+        match res {
+            Ok(out) => out,
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
     }
 
     #[test]

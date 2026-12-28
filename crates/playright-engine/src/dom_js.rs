@@ -214,112 +214,6 @@ pub fn rebound_role_for_lost_node(
     }
 }
 
-/// Injected via `Page.addScriptToEvaluateOnNewDocument` on every context/page.
-pub const INIT_BOOTSTRAP_JS: &str = r#"(() => {
-  if (window.__pr_bootstrapped) return;
-  window.__pr_bootstrapped = true;
-  // Native timers, kept before any page or init script (e.g. a fake clock) replaces them:
-  // the daemon's own scripts must keep real time.
-  const nativeNow = performance.now.bind(performance);
-  Object.defineProperty(window, '__pr_native', {
-    value: Object.freeze({
-      setTimeout: window.setTimeout.bind(window),
-      clearTimeout: window.clearTimeout.bind(window),
-      requestAnimationFrame: typeof window.requestAnimationFrame === 'function'
-        ? window.requestAnimationFrame.bind(window) : undefined,
-      now: nativeNow,
-    }),
-    enumerable: false,
-  });
-  window.__pr_last_mutation = nativeNow();
-
-  // Track every password input from document start (including open shadow roots and synchronous
-  // `type = 'text'` toggles before any MutationObserver microtask runs).
-  const seen = (window.__prSecretSeen = window.__prSecretSeen || new WeakSet());
-  const roots = (window.__prSecretRoots = window.__prSecretRoots || new WeakSet());
-  const closedHosts = (window.__prClosedShadowHosts = window.__prClosedShadowHosts || new WeakSet());
-  const isPwInput = (n) => n && n.nodeType === 1 && n.tagName === 'INPUT' && (n.getAttribute('type') || '').toLowerCase() === 'password';
-  const watchSecretRoot = (root) => {
-    if (!root) return;
-    if (!roots.has(root)) {
-      roots.add(root);
-      try {
-        new MutationObserver((records) => {
-          for (const r of records) {
-            if (r.type === 'attributes') {
-              if ((r.oldValue || '').toLowerCase() === 'password' || isPwInput(r.target)) seen.add(r.target);
-            } else {
-              r.addedNodes.forEach((n) => { if (n.nodeType === 1) sweepSecretNode(n); });
-            }
-          }
-        }).observe(root, {
-          subtree: true, childList: true, attributes: true, attributeFilter: ['type'], attributeOldValue: true,
-        });
-      } catch (_) {}
-    }
-    sweepSecretNode(root);
-  };
-  const sweepSecretNode = (node) => {
-    try {
-      if (isPwInput(node)) seen.add(node);
-      if (node.shadowRoot) watchSecretRoot(node.shadowRoot);
-      if (node.querySelectorAll) {
-        node.querySelectorAll('*').forEach((n) => {
-          if (isPwInput(n)) seen.add(n);
-          if (n.shadowRoot) watchSecretRoot(n.shadowRoot);
-        });
-      }
-    } catch (_) {}
-  };
-  try {
-    const origAttach = Element.prototype.attachShadow;
-    if (typeof origAttach === 'function') {
-      Element.prototype.attachShadow = function attachShadow(init) {
-        const sr = origAttach.apply(this, arguments);
-        if (init && init.mode === 'open') watchSecretRoot(sr);
-        else if (init && init.mode === 'closed' && this) closedHosts.add(this);
-        return sr;
-      };
-    }
-    const origSetAttr = Element.prototype.setAttribute;
-    if (typeof origSetAttr === 'function') {
-      Element.prototype.setAttribute = function setAttribute(name, val) {
-        if (this && this.tagName === 'INPUT' && String(name || '').toLowerCase() === 'type') {
-          if (isPwInput(this) || String(val || '').toLowerCase() === 'password') seen.add(this);
-        }
-        return origSetAttr.apply(this, arguments);
-      };
-    }
-    const typeDesc = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'type');
-    if (typeDesc && typeDesc.set) {
-      Object.defineProperty(HTMLInputElement.prototype, 'type', {
-        configurable: true,
-        enumerable: typeDesc.enumerable,
-        get: typeDesc.get,
-        set(v) {
-          if (isPwInput(this) || String(v || '').toLowerCase() === 'password') seen.add(this);
-          return typeDesc.set.call(this, v);
-        },
-      });
-    }
-  } catch (_) {}
-
-  const touch = () => { window.__pr_last_mutation = nativeNow(); };
-  const startObserver = () => {
-    watchSecretRoot(document);
-    const target = document.documentElement || document;
-    if (!target || window.__pr_observer) return;
-    const obs = new MutationObserver(touch);
-    obs.observe(target, { childList: true, subtree: true, attributes: true, characterData: true });
-    window.__pr_observer = obs;
-  };
-  if (document.documentElement) {
-    startObserver();
-  } else {
-    document.addEventListener('DOMContentLoaded', startObserver, { once: true });
-  }
-})();"#;
-
 /// Zero-global main-world password-toggle and closed-shadow-host tracker.
 ///
 /// Holds all state inside a private IIFE closure with uncurried built-ins (leaving zero
@@ -335,6 +229,7 @@ pub const MAIN_WORLD_SECRET_TRACK_JS: &str = r#"(() => {
     const composedPath = uncurry(EventC.prototype.composedPath);
     const elGetAttr = uncurry(Element.prototype.getAttribute);
     const origSetAttr = Element.prototype.setAttribute;
+    const origRemoveAttr = Element.prototype.removeAttribute;
     const origAttach = Element.prototype.attachShadow;
     const sLower = uncurry(String.prototype.toLowerCase);
     const nodeConnDesc = Object.getOwnPropertyDescriptor(Node.prototype, 'isConnected');
@@ -343,6 +238,7 @@ pub const MAIN_WORLD_SECRET_TRACK_JS: &str = r#"(() => {
     const getTag = tagDesc && tagDesc.get ? uncurry(tagDesc.get) : () => '';
     const qsa = uncurry(DocumentFragment.prototype.querySelectorAll);
     const pwSeen = new WeakSetC();
+    const openSeen = new WeakSetC();
     const closedSeen = new WeakSetC();
     const isPw = (el) => {
       try { return !!el && getTag(el) === 'INPUT' && sLower(Str(elGetAttr(el, 'type') || '')) === 'password'; }
@@ -352,6 +248,12 @@ pub const MAIN_WORLD_SECRET_TRACK_JS: &str = r#"(() => {
       try {
         wsAdd(pwSeen, el);
         if (isConn(el)) etDispatch(el, new EventC('__pr_pw_mark', { bubbles: true, composed: true }));
+      } catch (_) {}
+    };
+    const notifyOpen = (el) => {
+      try {
+        wsAdd(openSeen, el);
+        if (isConn(el)) etDispatch(el, new EventC('__pr_open_host', { bubbles: true, composed: true }));
       } catch (_) {}
     };
     const notifyClosed = (el) => {
@@ -365,6 +267,14 @@ pub const MAIN_WORLD_SECRET_TRACK_JS: &str = r#"(() => {
         const hit = this && getTag(this) === 'INPUT' && sLower(Str(name || '')) === 'type'
           && (isPw(this) || sLower(Str(val || '')) === 'password');
         const r = origSetAttr.apply(this, arguments);
+        if (hit) notify(this);
+        return r;
+      };
+    }
+    if (typeof origRemoveAttr === 'function') {
+      Element.prototype.removeAttribute = function removeAttribute(name) {
+        const hit = this && getTag(this) === 'INPUT' && sLower(Str(name || '')) === 'type' && isPw(this);
+        const r = origRemoveAttr.apply(this, arguments);
         if (hit) notify(this);
         return r;
       };
@@ -387,9 +297,10 @@ pub const MAIN_WORLD_SECRET_TRACK_JS: &str = r#"(() => {
       Element.prototype.attachShadow = function attachShadow(init) {
         const sr = origAttach.apply(this, arguments);
         if (init && init.mode === 'open') {
+          if (this) notifyOpen(this);
           try {
-            const list = qsa(sr, 'input');
-            for (let i = 0; i < list.length; i++) if (isPw(list[i])) notify(list[i]);
+            const list = qsa(sr, 'input[type="password" i]');
+            for (let i = 0; i < list.length; i++) notify(list[i]);
           } catch (_) {}
         } else if (init && init.mode === 'closed' && this) {
           notifyClosed(this);
@@ -404,6 +315,7 @@ pub const MAIN_WORLD_SECRET_TRACK_JS: &str = r#"(() => {
         if (t && (wsHas(pwSeen, t) || isPw(t))) notify(t);
         if (path) {
           for (let i = 0; i < path.length; i++) {
+            if (wsHas(openSeen, path[i])) notifyOpen(path[i]);
             if (wsHas(closedSeen, path[i])) notifyClosed(path[i]);
           }
         }
@@ -441,25 +353,38 @@ pub const PLAYRIGHT_WORLD_BOOTSTRAP_JS: &str = r#"(() => {
       if (n && n.nodeType === 1) seen.add(n);
     } catch (_) {}
   }, true);
+  window.addEventListener('__pr_open_host', (e) => {
+    try {
+      const n = e.composedPath ? e.composedPath()[0] : e.target;
+      if (n && n.nodeType === 1 && n.shadowRoot) watchSecretRoot(n.shadowRoot, true);
+    } catch (_) {}
+  }, true);
   window.addEventListener('__pr_closed_host', (e) => {
     try {
       const n = e.composedPath ? e.composedPath()[0] : e.target;
       if (n && n.nodeType === 1) closedHosts.add(n);
     } catch (_) {}
   }, true);
-  const sweepSecretNode = (node) => {
+  const scanDeclarativeShadows = (root) => {
     try {
-      if (isPwInput(node)) seen.add(node);
-      if (node.shadowRoot) watchSecretRoot(node.shadowRoot);
-      if (node.querySelectorAll) {
-        node.querySelectorAll('*').forEach((n) => {
-          if (isPwInput(n)) seen.add(n);
-          if (n.shadowRoot) watchSecretRoot(n.shadowRoot);
-        });
+      const walker = document.createTreeWalker(root, 1);
+      for (let el = walker.nextNode(); el; el = walker.nextNode()) {
+        if (el.shadowRoot) watchSecretRoot(el.shadowRoot, true);
       }
     } catch (_) {}
   };
-  const watchSecretRoot = (root) => {
+  const sweepSecretNode = (node, scanShadows) => {
+    try {
+      if (isPwInput(node)) seen.add(node);
+      if (node.shadowRoot) watchSecretRoot(node.shadowRoot, true);
+      if (node.querySelectorAll && (node.nodeType !== 1 || node.firstElementChild)) {
+        const pws = node.querySelectorAll('input[type="password" i]');
+        for (let i = 0; i < pws.length; i++) seen.add(pws[i]);
+      }
+      if (scanShadows || node.firstElementChild) scanDeclarativeShadows(node);
+    } catch (_) {}
+  };
+  const watchSecretRoot = (root, scanShadows) => {
     if (!root) return;
     if (!roots.has(root)) {
       roots.add(root);
@@ -469,7 +394,10 @@ pub const PLAYRIGHT_WORLD_BOOTSTRAP_JS: &str = r#"(() => {
             if (r.type === 'attributes') {
               if ((r.oldValue || '').toLowerCase() === 'password' || isPwInput(r.target)) seen.add(r.target);
             } else {
-              r.addedNodes.forEach((n) => { if (n.nodeType === 1) sweepSecretNode(n); });
+              for (let i = 0; i < r.addedNodes.length; i++) {
+                const n = r.addedNodes[i];
+                if (n && n.nodeType === 1) sweepSecretNode(n, false);
+              }
             }
           }
         }).observe(root, {
@@ -477,11 +405,11 @@ pub const PLAYRIGHT_WORLD_BOOTSTRAP_JS: &str = r#"(() => {
         });
       } catch (_) {}
     }
-    sweepSecretNode(root);
+    sweepSecretNode(root, !!scanShadows);
   };
   const touch = () => { window.__pr_last_mutation = nativeNow(); };
   const bindObserver = () => {
-    watchSecretRoot(document);
+    watchSecretRoot(document, true);
     const target = document.documentElement || document;
     if (!target) return;
     if (window.__pr_observer && window.__pr_observer_root === target) return;
@@ -676,52 +604,45 @@ pub const FULL_PAGE_PRESCROLL_JS: &str = r#"(async () => {
   return { stops };
 })()"#;
 
+/// Version tag stamped on `globalThis.__prDomHelpers.v` inside the `"playright"` isolated world.
+pub const DOM_HELPERS_VERSION: u32 = 1;
+
 /// Single-pass interactive DOM/ShadowDOM/iframe extractor storing `window.__pr_last_nodes` for backendNodeId binding.
 pub fn build_extract_interactive_js(full_page: bool, max_badges: usize) -> String {
-    build_extract_interactive_js_inner(full_page, max_badges, false)
+    format!(
+        "({})({full_page}, {max_badges}, false)",
+        extract_interactive_fn_js()
+    )
 }
 
 /// Same as [`build_extract_interactive_js`], plus assigns per-document DOM node IDs in
 /// `window.__pr_el_ids` / `window.__pr_node_map` so engines without CDP `backendNodeId`
 /// (WebKit) still have real node identity and detect same-URL reloads.
 pub fn build_extract_interactive_with_node_ids_js(full_page: bool, max_badges: usize) -> String {
-    build_extract_interactive_js_inner(full_page, max_badges, true)
+    format!(
+        "({})({full_page}, {max_badges}, true)",
+        extract_interactive_fn_js()
+    )
 }
 
-fn build_extract_interactive_js_inner(
+/// Compact ~155-byte stub invoking pre-installed `globalThis.__prDomHelpers.extractInteractive(...)`
+/// in the `"playright"` isolated world, returning `LOCATOR_RUNTIME_SENTINEL` if the world needs
+/// bootstrap self-healing.
+pub fn build_extract_interactive_stub_js(
     full_page: bool,
     max_badges: usize,
     assign_js_node_ids: bool,
 ) -> String {
-    let bind_node_ids_js = if assign_js_node_ids {
-        r#"  const elIds = (window.__pr_el_ids = window.__pr_el_ids || new WeakMap());
-  const nodeMap = (window.__pr_node_map = window.__pr_node_map || new Map());
-  if (!window.__pr_node_base) {
-    window.__pr_node_base = (Math.floor(Math.random() * 8000000) + 1) * 1000000;
-    window.__pr_node_seq = 0;
-  }
-  if (nodeMap.size > 512) {
-    for (const [k, v] of nodeMap) {
-      const live = v && typeof v.deref === 'function' ? v.deref() : v;
-      if (!live || !live.isConnected) nodeMap.delete(k);
-    }
-  }
-  for (const item of capped) {
-    let id = elIds.get(item.el);
-    if (!id) {
-      id = window.__pr_node_base + (++window.__pr_node_seq);
-      elIds.set(item.el, id);
-    }
-    nodeMap.set(id, typeof WeakRef === 'function' ? new WeakRef(item.el) : item.el);
-    item.meta.backend_node_id = id;
-  }"#
-    } else {
-        ""
-    };
     format!(
-        r#"(() => {{
-  const FULL_PAGE = {full_page};
-  const MAX_BADGES = {max_badges};
+        "(() => {{ const h = globalThis.__prDomHelpers; return (!h || h.v !== {DOM_HELPERS_VERSION}) ? \"{}\" : h.extractInteractive({full_page}, {max_badges}, {assign_js_node_ids}); }})()",
+        crate::locator_js::LOCATOR_RUNTIME_SENTINEL,
+    )
+}
+
+fn extract_interactive_fn_js() -> &'static str {
+    static JS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        format!(
+            r#"function(FULL_PAGE, MAX_BADGES, ASSIGN_JS_NODE_IDS) {{
   const VW = window.innerWidth || 1280;
   const VH = window.innerHeight || 800;
   const __prIsSecret = {SECRET_FIELD_FN_JS};
@@ -1143,10 +1064,40 @@ fn build_extract_interactive_js_inner(
 
   const capped = items.slice(0, MAX_BADGES);
   window.__pr_last_nodes = capped.map(x => x.el);
-{bind_node_ids_js}
+  if (ASSIGN_JS_NODE_IDS) {{
+    const elIds = (window.__pr_el_ids = window.__pr_el_ids || new WeakMap());
+    const nodeMap = (window.__pr_node_map = window.__pr_node_map || new Map());
+    if (!window.__pr_node_base) {{
+      window.__pr_node_base = (Math.floor(Math.random() * 8000000) + 1) * 1000000;
+      window.__pr_node_seq = 0;
+    }}
+    if (nodeMap.size > 512) {{
+      for (const [k, v] of nodeMap) {{
+        const live = v && typeof v.deref === 'function' ? v.deref() : v;
+        if (!live || !live.isConnected) nodeMap.delete(k);
+      }}
+    }}
+    for (const item of capped) {{
+      let id = elIds.get(item.el);
+      if (!id) {{
+        id = window.__pr_node_base + (++window.__pr_node_seq);
+        elIds.set(item.el, id);
+      }}
+      nodeMap.set(id, typeof WeakRef === 'function' ? new WeakRef(item.el) : item.el);
+      item.meta.backend_node_id = id;
+    }}
+  }} else if (window.__pr_cdp_bnids) {{
+    const bnids = window.__pr_cdp_bnids;
+    for (const item of capped) {{
+      const cached = bnids.get(item.el);
+      if (typeof cached === 'number') item.meta.backend_node_id = cached;
+    }}
+  }}
   return capped.map(x => x.meta);
-}})()"#
-    )
+}}"#
+        )
+    });
+    JS.as_str()
 }
 
 pub fn build_resolve_selector_js(
@@ -1158,13 +1109,34 @@ pub fn build_resolve_selector_js(
     let role_json = serde_json::to_string(&role_name.map(|(r, _)| r)).unwrap_or("null".into());
     let name_json = serde_json::to_string(&role_name.map(|(_, n)| n)).unwrap_or("null".into());
     let text_json = serde_json::to_string(&text_query).unwrap_or("null".into());
-
     format!(
-        r#"(() => {{
-  const css = {css_json};
-  const role = {role_json};
-  const accName = {name_json};
-  const textQuery = {text_json};
+        "({})({css_json}, {role_json}, {name_json}, {text_json})",
+        resolve_selector_fn_js()
+    )
+}
+
+/// Compact ~160-byte stub invoking pre-installed `globalThis.__prDomHelpers.resolveSelector(...)`
+/// in the `"playright"` isolated world, returning `LOCATOR_RUNTIME_SENTINEL` if the world needs
+/// bootstrap self-healing.
+pub fn build_resolve_selector_stub_js(
+    fallback_css: Option<&str>,
+    role_name: Option<(&str, &str)>,
+    text_query: Option<&str>,
+) -> String {
+    let css_json = serde_json::to_string(&fallback_css).unwrap_or("null".into());
+    let role_json = serde_json::to_string(&role_name.map(|(r, _)| r)).unwrap_or("null".into());
+    let name_json = serde_json::to_string(&role_name.map(|(_, n)| n)).unwrap_or("null".into());
+    let text_json = serde_json::to_string(&text_query).unwrap_or("null".into());
+    format!(
+        "(() => {{ const h = globalThis.__prDomHelpers; return (!h || h.v !== {DOM_HELPERS_VERSION}) ? \"{}\" : h.resolveSelector({css_json}, {role_json}, {name_json}, {text_json}); }})()",
+        crate::locator_js::LOCATOR_RUNTIME_SENTINEL,
+    )
+}
+
+fn resolve_selector_fn_js() -> &'static str {
+    static JS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        format!(
+            r#"function(css, role, accName, textQuery) {{
   window.__prAmbiguousTarget = 0;
 
   function allElements(root = document.body) {{
@@ -1700,8 +1672,46 @@ pub fn build_resolve_selector_js(
   }}
 
   return null;
-}})()"#
-    )
+}}"#
+        )
+    });
+    JS.as_str()
+}
+
+/// Compact ~175-byte `Runtime.callFunctionOn` stub invoking pre-installed
+/// `globalThis.__prDomHelpers.checkActionability` on `this` in the `"playright"` isolated world.
+pub const CHECK_ACTIONABILITY_STUB_FN_JS: &str = r#"async function(force, lenient, skipFrameWait) {
+  const h = globalThis.__prDomHelpers;
+  return (!h || h.v !== 1) ? "__PR_NEEDS_RUNTIME__" : await h.checkActionability.call(this, force, lenient, skipFrameWait);
+}"#;
+
+/// Idempotent `"playright"`-world installer for `globalThis.__prDomHelpers` (`extractInteractive`,
+/// `resolveSelector`, `checkActionability`). Pre-installed once per isolated world so repeated
+/// `snap` and actionability calls transmit compact ~155-byte stubs instead of 18-25 KB of JS.
+pub fn dom_helpers_install_js() -> &'static str {
+    static JS: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        format!(
+            r#"(() => {{
+  if (globalThis.__prDomHelpers && globalThis.__prDomHelpers.v === {DOM_HELPERS_VERSION}) return true;
+  Object.defineProperty(globalThis, '__prDomHelpers', {{
+    value: Object.freeze({{
+      v: {DOM_HELPERS_VERSION},
+      extractInteractive: {extract},
+      resolveSelector: {resolve},
+      checkActionability: {action},
+    }}),
+    configurable: true,
+    enumerable: false,
+    writable: false,
+  }});
+  return true;
+}})()"#,
+            extract = extract_interactive_fn_js(),
+            resolve = resolve_selector_fn_js(),
+            action = CHECK_ACTIONABILITY_FN_JS,
+        )
+    });
+    JS.as_str()
 }
 
 /// Evaluates actionability (connected, scrolled into view, 2-frame stable, enabled, hit-test verified) on `this` element.
@@ -2016,7 +2026,10 @@ macro_rules! secret_field_fn_js {
             if (r.type === 'attributes') {
               if ((r.oldValue || '').toLowerCase() === 'password') seen.add(r.target);
             } else {
-              r.addedNodes.forEach((n) => { if (n.nodeType === 1) sweepNode(n); });
+              for (let i = 0; i < r.addedNodes.length; i++) {
+                const n = r.addedNodes[i];
+                if (n && n.nodeType === 1) sweepNode(n);
+              }
             }
           }
         }).observe(root, {
@@ -2031,12 +2044,8 @@ macro_rules! secret_field_fn_js {
       if (node.tagName === 'INPUT' && (node.getAttribute('type') || '').toLowerCase() === 'password') seen.add(node);
       if (node.shadowRoot) watchRoot(node.shadowRoot);
       if (node.querySelectorAll) {
-        node.querySelectorAll('*').forEach((n) => {
-          if (n.tagName === 'INPUT' && (n.getAttribute('type') || '').toLowerCase() === 'password') {
-            seen.add(n);
-          }
-          if (n.shadowRoot) watchRoot(n.shadowRoot);
-        });
+        const pws = node.querySelectorAll('input[type="password" i]');
+        for (let i = 0; i < pws.length; i++) seen.add(pws[i]);
       }
     } catch (_) {}
   };
@@ -2973,5 +2982,185 @@ console.log(resolved.id);
         assert!(js.contains("\"https://app.example.com\""));
         assert!(js.contains("firebaseLocalStorageDb"));
         assert!(js.contains("\"keyPath\":\"fbase_key\""));
+    }
+
+    #[test]
+    fn playright_world_bootstrap_scans_declarative_and_open_shadow_roots_on_non_leaf_mutations() {
+        use std::process::Command;
+
+        let harness = format!(
+            r#"
+const observers = [];
+class FakeMutationObserver {{
+  constructor(cb) {{ this.cb = cb; this.target = null; observers.push(this); }}
+  observe(target) {{ this.target = target; }}
+  disconnect() {{}}
+}}
+const makeEl = (tag, attrs = {{}}, children = [], shadowRoot = null) => {{
+  const el = {{
+    nodeType: 1,
+    tagName: tag.toUpperCase(),
+    attrs: Object.assign({{}}, attrs),
+    children,
+    shadowRoot,
+    get firstElementChild() {{ return this.children.find(c => c.nodeType === 1) || null; }},
+    getAttribute(k) {{ return this.attrs[k] ?? null; }},
+    querySelectorAll(sel) {{
+      const out = [];
+      const walk = (n) => {{
+        for (const c of (n.children || [])) {{
+          if (c.nodeType === 1 && c.tagName === 'INPUT' && (c.getAttribute('type') || '').toLowerCase() === 'password') {{
+            out.push(c);
+          }}
+          walk(c);
+        }}
+      }};
+      walk(this);
+      return out;
+    }},
+  }};
+  return el;
+}};
+
+let walkerCalls = 0;
+const html = makeEl('html', {{}}, []);
+globalThis.MutationObserver = FakeMutationObserver;
+globalThis.performance = {{ now: () => 100 }};
+globalThis.window = globalThis;
+globalThis.addEventListener = () => {{}};
+globalThis.document = {{
+  nodeType: 9,
+  documentElement: html,
+  children: [html],
+  addEventListener() {{}},
+  querySelectorAll(sel) {{ return html.querySelectorAll(sel); }},
+  createTreeWalker(root) {{
+    walkerCalls++;
+    const flat = [];
+    const collect = (n) => {{
+      for (const c of (n.children || [])) {{
+        if (c.nodeType === 1) flat.push(c);
+        collect(c);
+      }}
+    }};
+    collect(root);
+    let idx = 0;
+    return {{ nextNode() {{ return idx < flat.length ? flat[idx++] : null; }} }};
+  }},
+}};
+
+{bootstrap}
+
+const walkerAfterInit = walkerCalls;
+const docSecretObserver = observers.find(o => o.target === globalThis.document);
+if (!docSecretObserver) {{
+  console.error('Missing document secret observer');
+  process.exit(1);
+}}
+
+// 1. Leaf element without children must NOT invoke TreeWalker.
+const leafDiv = makeEl('div', {{}}, []);
+docSecretObserver.cb([{{ type: 'childList', addedNodes: [leafDiv] }}]);
+if (walkerCalls !== walkerAfterInit) {{
+  console.error('Leaf mutation unexpectedly ran TreeWalker:', walkerCalls, walkerAfterInit);
+  process.exit(1);
+}}
+
+// 2. Non-leaf wrapper containing a nested declarative/open shadow host with <input type="password">
+// MUST be scanned so both shadowRoot and password input are tracked.
+const pwInput = makeEl('input', {{ type: 'password' }});
+const nestedShadow = {{
+  nodeType: 11,
+  children: [pwInput],
+  querySelectorAll() {{ return [pwInput]; }},
+}};
+const shadowHost = makeEl('my-login-box', {{}}, [], nestedShadow);
+const wrapper = makeEl('div', {{}}, [shadowHost]);
+docSecretObserver.cb([{{ type: 'childList', addedNodes: [wrapper] }}]);
+
+if (!window.__prSecretRoots.has(nestedShadow)) {{
+  console.error('Nested declarative/open shadowRoot was not registered in __prSecretRoots');
+  process.exit(1);
+}}
+if (!window.__prSecretSeen.has(pwInput)) {{
+  console.error('Password input inside nested shadowRoot was not registered in __prSecretSeen');
+  process.exit(1);
+}}
+console.log('ok');
+"#,
+            bootstrap = PLAYRIGHT_WORLD_BOOTSTRAP_JS,
+        );
+
+        let output = Command::new("node")
+            .arg("-e")
+            .arg(&harness)
+            .output()
+            .expect("node must be available to run dom_js bootstrap test");
+        assert!(
+            output.status.success(),
+            "node harness failed: stdout={}, stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "ok");
+    }
+
+    #[test]
+    fn dom_helper_stubs_are_compact_and_install_cleanly() {
+        let extract_full = build_extract_interactive_js(false, 80);
+        let extract_stub = build_extract_interactive_stub_js(false, 80, false);
+        assert!(extract_full.len() > 12_000, "full extract JS expected >12KB");
+        assert!(extract_stub.len() < 260, "extract stub should be <260B, got {}", extract_stub.len());
+        assert!(extract_stub.contains(crate::locator_js::LOCATOR_RUNTIME_SENTINEL));
+
+        let resolve_full = build_resolve_selector_js(Some("#btn"), Some(("button", "Save")), None);
+        let resolve_stub = build_resolve_selector_stub_js(Some("#btn"), Some(("button", "Save")), None);
+        assert!(resolve_full.len() > 12_000, "full resolve JS expected >12KB");
+        assert!(resolve_stub.len() < 280, "resolve stub should be <280B, got {}", resolve_stub.len());
+        assert!(resolve_stub.contains(crate::locator_js::LOCATOR_RUNTIME_SENTINEL));
+
+        assert!(CHECK_ACTIONABILITY_FN_JS.len() > 4_000);
+        assert!(CHECK_ACTIONABILITY_STUB_FN_JS.len() < 240);
+        assert!(CHECK_ACTIONABILITY_STUB_FN_JS.contains(crate::locator_js::LOCATOR_RUNTIME_SENTINEL));
+
+        let install = dom_helpers_install_js();
+        assert!(install.contains("globalThis.__prDomHelpers"));
+        assert!(install.contains("extractInteractive"));
+        assert!(install.contains("resolveSelector"));
+        assert!(install.contains("checkActionability"));
+
+        // Verify in Node that stub returns sentinel before install and executes after install.
+        let harness = format!(
+            r#"
+globalThis.window = globalThis;
+const before = {resolve_stub};
+if (before !== {sentinel}) {{
+  console.error('Expected sentinel before install, got:', before);
+  process.exit(1);
+}}
+const installed = {install};
+if (installed !== true || !globalThis.__prDomHelpers || globalThis.__prDomHelpers.v !== {ver}) {{
+  console.error('Install failed');
+  process.exit(1);
+}}
+// Idempotent second install
+if ({install} !== true) process.exit(1);
+console.log('ok');
+"#,
+            sentinel = serde_json::to_string(crate::locator_js::LOCATOR_RUNTIME_SENTINEL).unwrap(),
+            ver = DOM_HELPERS_VERSION,
+        );
+        let output = Command::new("node")
+            .arg("-e")
+            .arg(&harness)
+            .output()
+            .expect("node must be available to test dom_helpers_install_js");
+        assert!(
+            output.status.success(),
+            "node harness failed: stdout={}, stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "ok");
     }
 }

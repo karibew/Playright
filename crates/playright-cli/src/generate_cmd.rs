@@ -22,7 +22,7 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-use crate::client::send_command;
+use crate::client::PersistentClient;
 use crate::explore_cmd::{js_string_literal, validate_http_url};
 
 const LLM_HTTP_TIMEOUT_SECS: u64 = 30;
@@ -576,7 +576,7 @@ pub(crate) fn redact_llm_secrets(text: &str, api_key: Option<&str>) -> String {
         Some(key) => text.replace(key, "[REDACTED_API_KEY]"),
         None => text.to_string(),
     };
-    crate::trace_viewer::redact_ai_prompt_secrets(&stripped)
+    playright_daemon::redact::redact_secrets(&stripped)
 }
 
 pub(crate) fn validate_llm_base_url(raw: &str) -> Result<String> {
@@ -1318,24 +1318,25 @@ pub async fn run_generate_command(paths: &RuntimePaths, opts: GenerateOpts) -> R
 
         // Capture live ARIA snapshot context when not in --plan-only mode and a starting URL was provided.
         let mut aria_context: Option<String> = None;
+        let mut client = PersistentClient::new(paths.clone());
         if !opts.plan_only {
             if let Some(ref start_url) = opts.url {
-                let open_resp = send_command(
-                    paths,
-                    &session_id,
-                    Command::Open(OpenOpts {
-                        url: start_url.clone(),
-                        engine: opts.engine,
-                        as_profile: opts.as_profile.clone(),
-                        viewport: None,
-                        snap: true,
-                        strict_settle: false,
-                        timeout_ms: opts.timeout_ms,
-                        wait_until: None,
-                    }),
-                    true,
-                )
-                .await;
+                let open_resp = client
+                    .send(
+                        &session_id,
+                        Command::Open(OpenOpts {
+                            url: start_url.clone(),
+                            engine: opts.engine,
+                            as_profile: opts.as_profile.clone(),
+                            viewport: None,
+                            snap: true,
+                            strict_settle: false,
+                            timeout_ms: opts.timeout_ms,
+                            wait_until: None,
+                        }),
+                        true,
+                    )
+                    .await;
                 if let Ok(resp) = open_resp {
                     if resp.status == ResponseStatus::Ok {
                         session_opened = true;
@@ -1355,16 +1356,16 @@ pub async fn run_generate_command(paths: &RuntimePaths, opts: GenerateOpts) -> R
             Ok(s) => s,
             Err(err) => {
                 if session_opened {
-                    let _ = send_command(
-                        paths,
-                        &session_id,
-                        Command::CloseSession {
-                            target_session: Some(session_id.clone()),
-                            all: false,
-                        },
-                        false,
-                    )
-                    .await;
+                    let _ = client
+                        .send(
+                            &session_id,
+                            Command::CloseSession {
+                                target_session: Some(session_id.clone()),
+                                all: false,
+                            },
+                            false,
+                        )
+                        .await;
                 }
                 return Err(err);
             }
@@ -1384,18 +1385,19 @@ pub async fn run_generate_command(paths: &RuntimePaths, opts: GenerateOpts) -> R
         parse_prompt_to_steps(&opts.prompt, opts.url.as_deref())
     };
 
+    let mut client = PersistentClient::new(paths.clone());
     if steps.is_empty() {
         if session_opened {
-            let _ = send_command(
-                paths,
-                &session_id,
-                Command::CloseSession {
-                    target_session: Some(session_id.clone()),
-                    all: false,
-                },
-                false,
-            )
-            .await;
+            let _ = client
+                .send(
+                    &session_id,
+                    Command::CloseSession {
+                        target_session: Some(session_id.clone()),
+                        all: false,
+                    },
+                    false,
+                )
+                .await;
         }
         anyhow::bail!(
             "could not parse any browser steps from prompt; use quoted targets, e.g. `open \"http://localhost:3000\", fill \"Email\" with \"a@b.com\", click \"Sign in\", verify \"Dashboard\"`"
@@ -1407,16 +1409,16 @@ pub async fn run_generate_command(paths: &RuntimePaths, opts: GenerateOpts) -> R
         if let PlannedStep::Open { url } = step {
             if let Err(err) = validate_http_url(url) {
                 if session_opened {
-                    let _ = send_command(
-                        paths,
-                        &session_id,
-                        Command::CloseSession {
-                            target_session: Some(session_id.clone()),
-                            all: false,
-                        },
-                        false,
-                    )
-                    .await;
+                    let _ = client
+                        .send(
+                            &session_id,
+                            Command::CloseSession {
+                                target_session: Some(session_id.clone()),
+                                all: false,
+                            },
+                            false,
+                        )
+                        .await;
                 }
                 return Err(err).with_context(|| format!("unsafe or invalid URL in prompt `{url}`"));
             }
@@ -1518,7 +1520,8 @@ pub async fn run_generate_command(paths: &RuntimePaths, opts: GenerateOpts) -> R
                     }),
                 };
 
-                let resp = send_command(paths, &session_id, cmd, true)
+                let resp = client
+                    .send(&session_id, cmd, true)
                     .await
                     .with_context(|| format!("live verification failed on step {step:?}"))?;
                 if resp.status != ResponseStatus::Ok {
@@ -1533,16 +1536,16 @@ pub async fn run_generate_command(paths: &RuntimePaths, opts: GenerateOpts) -> R
         }
         .await;
 
-        let _ = send_command(
-            paths,
-            &session_id,
-            Command::CloseSession {
-                target_session: Some(session_id.clone()),
-                all: false,
-            },
-            false,
-        )
-        .await;
+        let _ = client
+            .send(
+                &session_id,
+                Command::CloseSession {
+                    target_session: Some(session_id.clone()),
+                    all: false,
+                },
+                false,
+            )
+            .await;
 
         exec_res?;
         executed_live = true;

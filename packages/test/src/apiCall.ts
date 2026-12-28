@@ -81,6 +81,12 @@ export function removeApiCallObserver(observer: ApiCallObserver): void {
   state().observers.delete(observer);
 }
 
+/** True when an active test scope or API call observer is listening for tracked calls. */
+export function hasActiveApiCallTracking(): boolean {
+  const st = state();
+  return st.observers.size > 0 || st.scopes.getStore() !== undefined;
+}
+
 /**
  * Runs a test (fixtures, hooks and body) so that the calls it makes are the ones
  * `pendingApiCall()` reports, and not those of an earlier body that never stopped.
@@ -116,30 +122,47 @@ export function trackApiCall<T>(
   const scope = st.scopes.getStore();
   const hasObservers = st.observers.size > 0;
   if ((!scope && !hasObservers) || st.calls.getStore()) return fn();
-  const call: ApiCall = { name, stack: '' };
-  const startTime = performance.now();
+  let siteErr: Error | null = null;
+  let cachedStack: string | null = null;
+  const call: ApiCall = {
+    name,
+    get stack(): string {
+      if (cachedStack !== null) return cachedStack;
+      cachedStack = siteErr ? (siteErr.stack ?? '') : '';
+      siteErr = null;
+      return cachedStack;
+    },
+    set stack(val: string) {
+      cachedStack = val;
+      siteErr = null;
+    },
+  };
   let callEvent: ApiCallEvent | null = null;
   if (hasObservers) {
+    const startTime = performance.now();
     let locatorDesc: string | undefined;
     try {
       locatorDesc = describeLocator?.();
     } catch {
       // Ignore
     }
+    siteErr = new Error();
     callEvent = {
       callId: `call@${st.nextCallSeq++}`,
       name,
       locator: locatorDesc,
       args,
-      stack: new Error().stack ?? '',
+      stack: call.stack,
       target,
       startTime,
     };
   }
   const out = st.calls.run(call, fn);
   if (!isThenable(out)) return out;
-  // Still synchronous: the caller's frames are on the stack.
-  call.stack = callEvent ? callEvent.stack : (new Error().stack ?? '');
+  // Still synchronous: capture the Error object without formatting `.stack` on the happy path.
+  if (!callEvent) {
+    siteErr = new Error();
+  }
   if (callEvent) {
     call.locator = callEvent.locator;
   } else {

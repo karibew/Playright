@@ -1,6 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { isTestAbortedError, PlayRightRpcError, type DaemonSocketClient } from './ipc.ts';
+import { abortableDelay, isTestAbortedError, PlayRightRpcError, type DaemonSocketClient } from './ipc.ts';
 import { instrumentApi } from './apiCall.ts';
 import { getTestIdAttribute } from './selectors.ts';
 import {
@@ -9,6 +9,7 @@ import {
   queryHandlesOnHost,
   type HandleHost,
 } from './handles.ts';
+import { guessMimeType } from './utils.ts';
 import type {
   AriaRole,
   ByRoleOptions,
@@ -150,25 +151,6 @@ const SET_INPUT_FILES_FN = `(input, payloads) => {
   input.dispatchEvent(new Event('change', { bubbles: true }));
   return null;
 }`;
-
-/** MIME type from a file name, for in-memory files given without one (common types only). */
-const MIME_BY_EXT: Record<string, string> = {
-  txt: 'text/plain', html: 'text/html', htm: 'text/html', css: 'text/css', csv: 'text/csv',
-  js: 'text/javascript', mjs: 'text/javascript', json: 'application/json', xml: 'application/xml',
-  pdf: 'application/pdf', zip: 'application/zip', gz: 'application/gzip', md: 'text/markdown',
-  png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp',
-  svg: 'image/svg+xml', ico: 'image/vnd.microsoft.icon', bmp: 'image/bmp', avif: 'image/avif',
-  mp3: 'audio/mpeg', wav: 'audio/wav', ogg: 'audio/ogg', mp4: 'video/mp4', webm: 'video/webm',
-  wasm: 'application/wasm', doc: 'application/msword',
-  docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-  xls: 'application/vnd.ms-excel',
-  xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-};
-
-function guessMimeType(name: string): string {
-  const ext = name.includes('.') ? name.split('.').pop()!.toLowerCase() : '';
-  return MIME_BY_EXT[ext] ?? 'application/octet-stream';
-}
 
 export const LOCATOR_BRAND = Symbol.for('playright.LocatorImpl');
 
@@ -1031,7 +1013,7 @@ export class LocatorImpl implements Locator {
           `locator.elementHandle: Timeout ${timeoutMs}ms exceeded waiting for ${this.describe()}`
         );
       }
-      await new Promise((r) => setTimeout(r, 25));
+      await abortableDelay(Number.isFinite(deadline) ? Math.min(25, Math.max(1, deadline - Date.now())) : 25);
     }
   }
 

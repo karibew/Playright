@@ -709,7 +709,7 @@ fn evict(state: &crate::session::DaemonState, r: &Record) -> io::Result<bool> {
     let Some(sid) = r.path.file_stem().and_then(|s| s.to_str()) else {
         return Ok(false);
     };
-    let Ok(mut sessions) = state.sessions.try_lock() else {
+    let Ok(mut sessions) = state.sessions.try_write() else {
         return Ok(false);
     };
     let Ok(mut fast) = state.fast_sessions.try_write() else {
@@ -1228,7 +1228,7 @@ mod tests {
         drop(arc);
         assert_eq!(maintain(&state, false).unwrap().reclaimed_bytes, 0);
         assert_eq!(maintain(&state, true).unwrap().reclaimed_bytes, 3);
-        assert!(state.sessions.lock().await.is_empty());
+        assert!(state.sessions.read().await.is_empty());
         assert!(state.fast_sessions.read().await.is_empty());
         assert!(!shadow.exists());
         assert_eq!(checkpoint(&paths, "one"), shadow);

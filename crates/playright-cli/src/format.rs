@@ -3,86 +3,11 @@ use playright_protocol::{
     TelemetryEvent, TelemetryEventKind,
 };
 
-use playright_protocol::is_sensitive_query_key;
-
-/// Offset just past the next scheme separator that opens an authority: `://` for any scheme, and
-/// for http(s), ws(s) and ftp the colon plus any run of `/` and `\`, the way a browser reads
-/// `https:/u:p@host`, `https:u:p@host` and `https:\\u:p@host`.
-fn next_authority_start(text: &str) -> Option<usize> {
-    for (colon, _) in text.match_indices(':') {
-        let before = &text[..colon];
-        let scheme_start = before
-            .char_indices()
-            .rev()
-            .take_while(|(_, c)| c.is_ascii_alphanumeric())
-            .last()
-            .map_or(colon, |(i, _)| i);
-        let scheme = &before[scheme_start..];
-        let after = &text[colon + 1..];
-        if ["http", "https", "ws", "wss", "ftp"].iter().any(|s| scheme.eq_ignore_ascii_case(s)) {
-            let slashes = after.chars().take_while(|c| matches!(c, '/' | '\\')).count();
-            return Some(colon + 1 + slashes);
-        }
-        if after.starts_with("//") {
-            return Some(colon + 3);
-        }
-    }
-    None
-}
-
 /// Replaces the value of secret-bearing query parameters (`?token=…`, `&code=…`, `*_key=…`)
 /// with `[REDACTED]`, in a URL or in any text that embeds URLs. Host, path and harmless
 /// parameters are left untouched.
 pub fn redact_url_secrets(text: &str) -> String {
-    // `scheme://user:password@host` first: the user info is a credential as a whole.
-    let mut without_userinfo = String::with_capacity(text.len());
-    let mut remaining = text;
-    while let Some(start) = next_authority_start(remaining) {
-        let (head, tail) = remaining.split_at(start);
-        without_userinfo.push_str(head);
-        let authority_end = tail
-            .find(|c: char| c.is_whitespace() || matches!(c, '/' | '\\' | '?' | '#'))
-            .unwrap_or(tail.len());
-        match tail[..authority_end].rfind('@') {
-            Some(at) => {
-                without_userinfo.push_str("[REDACTED]");
-                remaining = &tail[at..];
-            }
-            None => remaining = tail,
-        }
-    }
-    without_userinfo.push_str(remaining);
-    let text = without_userinfo.as_str();
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    // '#' covers OAuth implicit-flow fragments (`#access_token=…`), ';' matrix parameters.
-    while let Some(pos) = rest.find(['?', '&', '#', ';']) {
-        let (head, tail) = rest.split_at(pos + 1);
-        out.push_str(head);
-        let key_len = tail
-            .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '[' | ']' | '%')))
-            .unwrap_or(tail.len());
-        let key = &tail[..key_len];
-        let after_key = &tail[key_len..];
-        if !key.is_empty() && after_key.starts_with('=') && is_sensitive_query_key(key) {
-            let value = &after_key[1..];
-            let value_len = value
-                .find(|c: char| {
-                    c.is_whitespace() || matches!(c, '&' | '#' | '"' | '\'' | '<' | '>' | ')' | '`')
-                })
-                .unwrap_or(value.len());
-            out.push_str(key);
-            out.push('=');
-            if value_len > 0 {
-                out.push_str("[REDACTED]");
-            }
-            rest = &value[value_len..];
-        } else {
-            rest = tail;
-        }
-    }
-    out.push_str(rest);
-    out
+    playright_daemon::redact::redact_url_secrets(text)
 }
 
 /// Human rendering of a daemon response. Secret-looking URL query values are redacted unless

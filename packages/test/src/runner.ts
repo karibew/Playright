@@ -827,18 +827,21 @@ function buildTestFn<Fixtures>(
     writable: false,
   });
 
-  if (!mode.skip) {
-    fnObj.skip = buildTestFn<Fixtures>(customFixtures, { ...mode, skip: true }) as TestType<Fixtures>['skip'];
-  }
-  if (!mode.only) {
-    fnObj.only = buildTestFn<Fixtures>(customFixtures, { ...mode, only: true });
-  }
-  if (!mode.fixme) {
-    fnObj.fixme = buildTestFn<Fixtures>(customFixtures, { ...mode, fixme: true }) as TestType<Fixtures>['fixme'];
-  }
-  if (!mode.fail) {
-    fnObj.fail = buildTestFn<Fixtures>(customFixtures, { ...mode, fail: true }) as TestType<Fixtures>['fail'];
-  }
+  const defineLazyMode = (key: 'skip' | 'only' | 'fixme' | 'fail') => {
+    if (mode[key]) return;
+    let cached: TestType<Fixtures> | undefined;
+    Object.defineProperty(fnObj, key, {
+      enumerable: true,
+      configurable: true,
+      get() {
+        return (cached ??= buildTestFn<Fixtures>(customFixtures, { ...mode, [key]: true }));
+      },
+    });
+  };
+  defineLazyMode('skip');
+  defineLazyMode('only');
+  defineLazyMode('fixme');
+  defineLazyMode('fail');
 
   return fnObj;
 }

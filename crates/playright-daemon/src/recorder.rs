@@ -389,28 +389,27 @@ pub fn value_looks_secret(text: &str) -> bool {
 }
 
 fn decode_base64_lossy(input: &str) -> Option<String> {
-    let mut out = Vec::with_capacity(input.len() * 3 / 4);
-    let mut buf = 0u32;
-    let mut bits = 0u8;
+    use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
+    use base64::Engine as _;
+
+    const LENIENT_B64: GeneralPurpose = GeneralPurpose::new(
+        &base64::alphabet::STANDARD,
+        GeneralPurposeConfig::new()
+            .with_decode_padding_mode(DecodePaddingMode::Indifferent)
+            .with_decode_allow_trailing_bits(true),
+    );
+    let mut clean = Vec::with_capacity(input.len());
     for b in input.bytes() {
-        let val = match b {
-            b'A'..=b'Z' => b - b'A',
-            b'a'..=b'z' => b - b'a' + 26,
-            b'0'..=b'9' => b - b'0' + 52,
-            b'+' | b'-' => 62,
-            b'/' | b'_' => 63,
+        match b {
             b'=' => break,
             b if b.is_ascii_whitespace() => continue,
-            _ => return None,
-        };
-        buf = (buf << 6) | (val as u32);
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            out.push(((buf >> bits) & 0xff) as u8);
+            b'-' => clean.push(b'+'),
+            b'_' => clean.push(b'/'),
+            _ => clean.push(b),
         }
     }
-    Some(String::from_utf8_lossy(&out).into_owned())
+    let decoded = LENIENT_B64.decode(&clean).ok()?;
+    Some(String::from_utf8_lossy(&decoded).into_owned())
 }
 
 fn url_has_credentials_depth(url: &str, depth: u8) -> bool {

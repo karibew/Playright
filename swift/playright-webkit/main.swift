@@ -107,17 +107,25 @@ final class ShmRing {
             throw NSError(domain: "ShmRing", code: 2, userInfo: [NSLocalizedDescriptionKey: "CGContext creation failed"])
         }
 
-        ctx.interpolationQuality = .high
+        let is1to1 = cgImage.width == w && cgImage.height == h
+        ctx.interpolationQuality = is1to1 ? .none : .high
         let rect = CGRect(x: 0, y: 0, width: w, height: h)
+        let alphaInfo = cgImage.alphaInfo
+        let isOpaqueImage = alphaInfo == .none
+            || alphaInfo == .noneSkipFirst
+            || alphaInfo == .noneSkipLast
         if omitBackground {
-            ctx.clear(rect)
+            ctx.setBlendMode(.copy)
+            ctx.draw(cgImage, in: rect)
+            Self.unpremultiplyRgbaInPlace(slot.ptr, pixelCount: w * h)
+        } else if isOpaqueImage {
+            // Opaque full-frame CGImage overwrites every pixel; skip the redundant white fill.
+            ctx.setBlendMode(.copy)
+            ctx.draw(cgImage, in: rect)
         } else {
             ctx.setFillColor(red: 1.0, green: 1.0, blue: 1.0, alpha: 1.0)
             ctx.fill(rect)
-        }
-        ctx.draw(cgImage, in: rect)
-        if omitBackground {
-            Self.unpremultiplyRgbaInPlace(slot.ptr, pixelCount: w * h)
+            ctx.draw(cgImage, in: rect)
         }
         return (slotIdx, slot.name, w, h, stride)
     }
@@ -336,7 +344,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
 
     private struct PendingEval {
         let workItem: DispatchWorkItem
-        let completion: (Result<String, Error>) -> Void
+        let completion: (Result<Any, Error>) -> Void
     }
 
     private weak var server: WebKitServer?
@@ -1154,74 +1162,11 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
             controller.addUserScript(WKUserScript(source: buildPermissionsScript(), injectionTime: .atDocumentStart, forMainFrameOnly: false, in: .page))
         }
 
-        // 1. Isolated PlayRight world MutationObserver for Smart Settle + credential-field tracking
-        let settleScript = """
-        (() => {
-          if (window.__pr_bootstrapped) return;
-          window.__pr_bootstrapped = true;
-          window.__pr_last_mutation = performance.now();
-          const seen = (window.__prSecretSeen = window.__prSecretSeen || new WeakSet());
-          const roots = (window.__prSecretRoots = window.__prSecretRoots || new WeakSet());
-          const closedHosts = (window.__prClosedShadowHosts = window.__prClosedShadowHosts || new WeakSet());
-          const isPwInput = (n) => n && n.nodeType === 1 && n.tagName === 'INPUT' && (n.getAttribute('type') || '').toLowerCase() === 'password';
-          window.addEventListener('__pr_pw_mark', (e) => {
-            try {
-              const n = e.composedPath ? e.composedPath()[0] : e.target;
-              if (n && n.nodeType === 1) seen.add(n);
-            } catch (_) {}
-          }, true);
-          window.addEventListener('__pr_closed_host', (e) => {
-            try {
-              const n = e.composedPath ? e.composedPath()[0] : e.target;
-              if (n && n.nodeType === 1) closedHosts.add(n);
-            } catch (_) {}
-          }, true);
-          const sweepSecretNode = (node) => {
-            try {
-              if (isPwInput(node)) seen.add(node);
-              if (node.shadowRoot) watchSecretRoot(node.shadowRoot);
-              if (node.querySelectorAll) {
-                node.querySelectorAll('*').forEach((n) => {
-                  if (isPwInput(n)) seen.add(n);
-                  if (n.shadowRoot) watchSecretRoot(n.shadowRoot);
-                });
-              }
-            } catch (_) {}
-          };
-          const watchSecretRoot = (root) => {
-            if (!root) return;
-            if (!roots.has(root)) {
-              roots.add(root);
-              try {
-                new MutationObserver((records) => {
-                  for (const r of records) {
-                    if (r.type === 'attributes') {
-                      if ((r.oldValue || '').toLowerCase() === 'password' || isPwInput(r.target)) seen.add(r.target);
-                    } else {
-                      r.addedNodes.forEach((n) => { if (n.nodeType === 1) sweepSecretNode(n); });
-                    }
-                  }
-                }).observe(root, {
-                  subtree: true, childList: true, attributes: true, attributeFilter: ['type'], attributeOldValue: true,
-                });
-              } catch (_) {}
-            }
-            sweepSecretNode(root);
-          };
-          const touch = () => { window.__pr_last_mutation = performance.now(); };
-          const start = () => {
-            watchSecretRoot(document);
-            const target = document.documentElement || document;
-            if (!target || window.__pr_observer) return;
-            const obs = new MutationObserver(touch);
-            obs.observe(target, { childList: true, subtree: true, attributes: true, characterData: true });
-            window.__pr_observer = obs;
-          };
-          if (document.documentElement) start();
-          else document.addEventListener('DOMContentLoaded', start, { once: true });
-        })();
-        """
-        controller.addUserScript(WKUserScript(source: settleScript, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: playrightWorld))
+        // 1. Isolated PlayRight world bootstrap + pre-installed locator runtime (single source of
+        // truth passed from Rust `playright-engine` on startup `ping`).
+        if let bootstrapJs = server?.playrightBootstrapJs, !bootstrapJs.isEmpty {
+            controller.addUserScript(WKUserScript(source: bootstrapJs, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: playrightWorld))
+        }
 
         // 1a-frames. Isolated-world frame lifecycle reporter (runs in every frame, including cross-origin iframes).
         let frameTrackerScript = """
@@ -1285,98 +1230,11 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
         """
         controller.addUserScript(WKUserScript(source: frameTrackerScript, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: playrightWorld))
 
-        // 1b. Page-world synchronous password-toggle tracker (relays DOM references to playrightWorld via composed event, holds no token/state)
-        let secretTrackScript = """
-        (() => {
-          try {
-            const uncurry = (f) => Function.prototype.call.bind(f);
-            const Str = String, WeakSetC = WeakSet, EventC = Event, defProp = Object.defineProperty;
-            const wsAdd = uncurry(WeakSetC.prototype.add), wsHas = uncurry(WeakSetC.prototype.has);
-            const etAdd = uncurry(EventTarget.prototype.addEventListener);
-            const etDispatch = uncurry(EventTarget.prototype.dispatchEvent);
-            const composedPath = uncurry(EventC.prototype.composedPath);
-            const elGetAttr = uncurry(Element.prototype.getAttribute);
-            const origSetAttr = Element.prototype.setAttribute;
-            const origAttach = Element.prototype.attachShadow;
-            const sLower = uncurry(String.prototype.toLowerCase);
-            const nodeConnDesc = Object.getOwnPropertyDescriptor(Node.prototype, 'isConnected');
-            const isConn = nodeConnDesc && nodeConnDesc.get ? uncurry(nodeConnDesc.get) : () => true;
-            const tagDesc = Object.getOwnPropertyDescriptor(Element.prototype, 'tagName');
-            const getTag = tagDesc && tagDesc.get ? uncurry(tagDesc.get) : () => '';
-            const qsa = uncurry(DocumentFragment.prototype.querySelectorAll);
-            const pwSeen = new WeakSetC();
-            const closedSeen = new WeakSetC();
-            const isPw = (el) => {
-              try { return !!el && getTag(el) === 'INPUT' && sLower(Str(elGetAttr(el, 'type') || '')) === 'password'; }
-              catch (_) { return false; }
-            };
-            const notify = (el) => {
-              try {
-                wsAdd(pwSeen, el);
-                if (isConn(el)) etDispatch(el, new EventC('__pr_pw_mark', { bubbles: true, composed: true }));
-              } catch (_) {}
-            };
-            const notifyClosed = (el) => {
-              try {
-                wsAdd(closedSeen, el);
-                if (isConn(el)) etDispatch(el, new EventC('__pr_closed_host', { bubbles: true, composed: true }));
-              } catch (_) {}
-            };
-            if (typeof origSetAttr === 'function') {
-              Element.prototype.setAttribute = function setAttribute(name, val) {
-                const hit = this && getTag(this) === 'INPUT' && sLower(Str(name || '')) === 'type'
-                  && (isPw(this) || sLower(Str(val || '')) === 'password');
-                const r = origSetAttr.apply(this, arguments);
-                if (hit) notify(this);
-                return r;
-              };
-            }
-            const typeDesc = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'type');
-            if (typeDesc && typeDesc.set) {
-              defProp(HTMLInputElement.prototype, 'type', {
-                configurable: true,
-                enumerable: typeDesc.enumerable,
-                get: typeDesc.get,
-                set(v) {
-                  const hit = isPw(this) || sLower(Str(v || '')) === 'password';
-                  const r = typeDesc.set.call(this, v);
-                  if (hit) notify(this);
-                  return r;
-                },
-              });
-            }
-            if (typeof origAttach === 'function') {
-              Element.prototype.attachShadow = function attachShadow(init) {
-                const sr = origAttach.apply(this, arguments);
-                if (init && init.mode === 'open') {
-                  try {
-                    const list = qsa(sr, 'input');
-                    for (let i = 0; i < list.length; i++) if (isPw(list[i])) notify(list[i]);
-                  } catch (_) {}
-                } else if (init && init.mode === 'closed' && this) {
-                  notifyClosed(this);
-                }
-                return sr;
-              };
-            }
-            const onInteract = (e) => {
-              try {
-                const path = composedPath(e);
-                const t = path && path[0];
-                if (t && (wsHas(pwSeen, t) || isPw(t))) notify(t);
-                if (path) {
-                  for (let i = 0; i < path.length; i++) {
-                    if (wsHas(closedSeen, path[i])) notifyClosed(path[i]);
-                  }
-                }
-              } catch (_) {}
-            };
-            etAdd(window, 'focusin', onInteract, true);
-            etAdd(window, 'mousedown', onInteract, true);
-          } catch (_) {}
-        })();
-        """
-        controller.addUserScript(WKUserScript(source: secretTrackScript, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: .page))
+        // 1b. Page-world synchronous password-toggle & shadow-host tracker (single source of truth
+        // passed from Rust `playright-engine` on startup `ping`).
+        if let secretTrackJs = server?.mainWorldSecretTrackJs, !secretTrackJs.isEmpty {
+            controller.addUserScript(WKUserScript(source: secretTrackJs, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: .page))
+        }
 
         // 2. Page-world telemetry, console capture, and fetch/XHR network & route interception bridge
         let patternsJson = encodeJsonString(routePatterns) ?? "[]"
@@ -3405,7 +3263,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
             || msg.contains("Unexpected EOF")
     }
 
-    private func completePendingEval(id: UInt64, result: Result<String, Error>) {
+    private func completePendingEval(id: UInt64, result: Result<Any, Error>) {
         guard let entry = pendingEvals.removeValue(forKey: id) else { return }
         entry.workItem.cancel()
         entry.completion(result)
@@ -3430,7 +3288,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
         return ns.domain == WKError.errorDomain && ns.code == WKError.Code.javaScriptResultTypeIsUnsupported.rawValue
     }
 
-    func evalScript(_ script: String, awaitPromise: Bool, worldName: String, frame: WKFrameInfo? = nil, timeoutMs: Int = 20000, completion: @escaping (Result<String, Error>) -> Void) {
+    func evalScript(_ script: String, awaitPromise: Bool, worldName: String, frame: WKFrameInfo? = nil, timeoutMs: Int = 20000, completion: @escaping (Result<Any, Error>) -> Void) {
         let evalId = nextEvalId
         nextEvalId += 1
         let item = DispatchWorkItem { [weak self] in
@@ -3440,7 +3298,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
         pendingEvals[evalId] = PendingEval(workItem: item, completion: completion)
         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(max(250, timeoutMs)), execute: item)
 
-        let finish: (Result<String, Error>) -> Void = { [weak self] res in
+        let finish: (Result<Any, Error>) -> Void = { [weak self] res in
             self?.completePendingEval(id: evalId, result: res)
         }
 
@@ -3449,9 +3307,9 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
             webView.evaluateJavaScript(script, in: frame, in: world) { res in
                 switch res {
                 case .success(let val):
-                    finish(.success(serializeAnyToJson(val)))
+                    finish(.success(sanitizeForJson(val)))
                 case .failure(let err):
-                    if Self.isUnsupportedResultType(err) { finish(.success(serializeAnyToJson(nil))) }
+                    if Self.isUnsupportedResultType(err) { finish(.success(NSNull())) }
                     else { finish(.failure(self.formatJsError(err))) }
                 }
             }
@@ -3462,18 +3320,18 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
         webView.callAsyncJavaScript(wrapped, arguments: [:], in: frame, in: world) { res in
             switch res {
             case .success(let val):
-                finish(.success(serializeAnyToJson(val)))
+                finish(.success(sanitizeForJson(val)))
             case .failure(let err):
                 if Self.isUnsupportedResultType(err) {
-                    finish(.success(serializeAnyToJson(nil)))
+                    finish(.success(NSNull()))
                 } else if self.isJsSyntaxError(err) {
                     guard self.pendingEvals[evalId] != nil else { return }
                     self.webView.callAsyncJavaScript(script, arguments: [:], in: frame, in: world) { res2 in
                         switch res2 {
                         case .success(let val2):
-                            finish(.success(serializeAnyToJson(val2)))
+                            finish(.success(sanitizeForJson(val2)))
                         case .failure(let err2):
-                            if Self.isUnsupportedResultType(err2) { finish(.success(serializeAnyToJson(nil))) }
+                            if Self.isUnsupportedResultType(err2) { finish(.success(NSNull())) }
                             else { finish(.failure(self.formatJsError(err2))) }
                         }
                     }
@@ -4361,24 +4219,6 @@ private func sanitizeForJson(_ value: Any?) -> Any {
     return String(describing: val)
 }
 
-private func serializeAnyToJson(_ value: Any?) -> String {
-    let clean = sanitizeForJson(value)
-    if clean is NSNull { return "null" }
-    if let arr = clean as? [Any] ?? (clean as? [String: Any]).map({ [$0] }) {
-        if let d = try? JSONSerialization.data(withJSONObject: clean),
-           let s = String(data: d, encoding: .utf8) {
-            return s
-        }
-        _ = arr
-    }
-    if let d = try? JSONSerialization.data(withJSONObject: [clean]),
-       let wrapped = String(data: d, encoding: .utf8),
-       wrapped.count >= 2 {
-        return String(wrapped.dropFirst().dropLast())
-    }
-    return "null"
-}
-
 private func encodeJsonString(_ value: Any) -> String? {
     guard let data = try? JSONSerialization.data(withJSONObject: value) else { return nil }
     return String(data: data, encoding: .utf8)
@@ -4533,6 +4373,11 @@ final class WebKitServer {
     private var pages: [String: WebKitPageHost] = [:]
     private var nextId: UInt64 = 1
 
+    /// Canonical bootstrap scripts pushed from Rust `playright-engine` on `ping`.
+    var playrightBootstrapJs: String = "(() => { if (!window.__pr_bootstrapped) { window.__pr_bootstrapped = true; window.__pr_last_mutation = performance.now(); } })();"
+    var mainWorldSecretTrackJs: String = ""
+    var settleProbeJs: String = "({ last: window.__pr_last_mutation || 0, now: performance.now(), anims: 0 })"
+
     init(socketPath: String, shmRing: ShmRing) {
         self.socketPath = socketPath
         self.shmRing = shmRing
@@ -4653,6 +4498,13 @@ final class WebKitServer {
         }
     }
 
+    func sendOkPreSanitized(id: UInt64, result: Any, to conn: ClientConnection) {
+        let msg: [String: Any] = ["id": id, "ok": true, "result": result]
+        if let data = try? JSONSerialization.data(withJSONObject: msg) {
+            conn.sendFrame(data)
+        }
+    }
+
     func sendErr(id: UInt64, message: String, to conn: ClientConnection) {
         let msg: [String: Any] = ["id": id, "ok": false, "error": message]
         if let data = try? JSONSerialization.data(withJSONObject: msg) {
@@ -4747,6 +4599,15 @@ final class WebKitServer {
 
         switch op {
         case "ping":
+            if let js = params["playright_bootstrap_js"] as? String, !js.isEmpty {
+                playrightBootstrapJs = js
+            }
+            if let js = params["main_world_secret_track_js"] as? String {
+                mainWorldSecretTrackJs = js
+            }
+            if let js = params["settle_probe_js"] as? String, !js.isEmpty {
+                settleProbeJs = js
+            }
             sendOk(id: reqId, result: ["alive": true, "version": 1], to: clientFd)
 
         case "shutdown":
@@ -5147,8 +5008,8 @@ final class WebKitServer {
             let run = {
                 page.evalScript(script, awaitPromise: awaitPromise, worldName: world, timeoutMs: timeoutMs) { res in
                     switch res {
-                    case .success(let jsonStr):
-                        self.sendOk(id: reqId, result: ["value_json": jsonStr], to: clientFd)
+                    case .success(let val):
+                        self.sendOkPreSanitized(id: reqId, result: ["value": val], to: clientFd)
                     case .failure(let err):
                         self.sendErr(id: reqId, message: err.localizedDescription, to: clientFd)
                     }
@@ -5182,8 +5043,8 @@ final class WebKitServer {
             }
             page.evalScript(script, awaitPromise: awaitPromise, worldName: "page", frame: targetFrameInfo, timeoutMs: timeoutMs) { res in
                 switch res {
-                case .success(let jsonStr):
-                    self.sendOk(id: reqId, result: ["value_json": jsonStr], to: clientFd)
+                case .success(let val):
+                    self.sendOkPreSanitized(id: reqId, result: ["value": val], to: clientFd)
                 case .failure(let err):
                     self.sendErr(id: reqId, message: err.localizedDescription, to: clientFd)
                 }
@@ -5258,14 +5119,14 @@ final class WebKitServer {
                     let loadingUrl = page.webView.url?.absoluteString ?? "document"
                     pending.append("NAV \(WebKitPageHost.clip(loadingUrl, 2048))")
                 }
-                page.evalScript("({ last: window.__pr_last_mutation || 0, now: performance.now() })", awaitPromise: false, worldName: "playright", timeoutMs: 300) { res in
+                page.evalScript(self.settleProbeJs, awaitPromise: false, worldName: "playright", timeoutMs: 300) { res in
                     switch res {
-                    case .success(let jsonStr):
-                        self.sendOk(id: reqId, result: ["pending": pending, "timing_json": jsonStr], to: clientFd)
+                    case .success(let val):
+                        self.sendOkPreSanitized(id: reqId, result: ["pending": pending, "timing": val], to: clientFd)
                     case .failure:
                         // The page did not answer: the Rust side reports it not settled (after the
                         // user's ignore patterns, which must not hide it) and retries.
-                        self.sendOk(id: reqId, result: ["pending": pending, "probe_failed": true, "timing_json": "{\"last\":0,\"now\":0}"], to: clientFd)
+                        self.sendOkPreSanitized(id: reqId, result: ["pending": pending, "probe_failed": true, "timing": ["last": 0, "now": 0, "anims": 0]], to: clientFd)
                     }
                 }
             }
@@ -5309,6 +5170,31 @@ final class WebKitServer {
         case "mouse_position":
             guard let page = pageFor(params) else { sendErr(id: reqId, message: "page not found", to: clientFd); return }
             sendOk(id: reqId, result: ["x": page.mouseX, "y": page.mouseY], to: clientFd)
+
+        case "mouse_wheel":
+            guard let page = pageFor(params),
+                  let wheelShimJs = params["wheel_shim_js"] as? String else {
+                sendErr(id: reqId, message: "invalid mouse_wheel args", to: clientFd)
+                return
+            }
+            let dx = (params["delta_x"] as? NSNumber)?.doubleValue ?? 0
+            let dy = (params["delta_y"] as? NSNumber)?.doubleValue ?? 0
+            var mods: [String] = []
+            if page.heldModifiers.contains(.option) { mods.append("Alt") }
+            if page.heldModifiers.contains(.control) { mods.append("Control") }
+            if page.heldModifiers.contains(.command) { mods.append("Meta") }
+            if page.heldModifiers.contains(.shift) { mods.append("Shift") }
+            let wheelArgs: [Any] = [page.mouseX, page.mouseY, dx, dy, mods]
+            let argsJson = encodeJsonString(wheelArgs) ?? "[0,0,0,0,[]]"
+            let script = "(\(wheelShimJs))(..." + argsJson + ")"
+            page.evalScript(script, awaitPromise: false, worldName: "playright", timeoutMs: 10_000) { res in
+                switch res {
+                case .success:
+                    self.sendOk(id: reqId, result: ["ok": true], to: clientFd)
+                case .failure(let err):
+                    self.sendErr(id: reqId, message: err.localizedDescription, to: clientFd)
+                }
+            }
 
         case "mouse_down", "mouse_up":
             guard let page = pageFor(params) else { sendErr(id: reqId, message: "page not found", to: clientFd); return }

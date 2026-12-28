@@ -2,14 +2,13 @@
 //! (`playright flakes` & `playright test --quarantine`).
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command as StdCommand;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use clap::Subcommand;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -20,7 +19,6 @@ const MAX_HISTORY_RUNS: usize = 200;
 const SCORE_WINDOW_RUNS: usize = 20;
 const READY_TO_UNQUARANTINE_STREAK: usize = 5;
 
-static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 static RUN_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Subcommand, Debug, Clone)]
@@ -223,105 +221,7 @@ fn hex_prefix(bytes: &[u8], count: usize) -> String {
 }
 
 /// Advisory file lock (`flock`) protecting read-modify-write updates on history/quarantine files.
-struct FileLockGuard {
-    _file: File,
-}
-
-#[cfg(unix)]
-impl Drop for FileLockGuard {
-    fn drop(&mut self) {
-        use std::os::unix::io::AsRawFd;
-        // SAFETY: self._file is an open valid file descriptor owned by this guard.
-        unsafe {
-            libc::flock(self._file.as_raw_fd(), libc::LOCK_UN);
-        }
-    }
-}
-
-fn acquire_sibling_lock(target: &Path) -> Result<FileLockGuard> {
-    if let Some(parent) = target.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create directory {}", parent.display()))?;
-    }
-    let lock_name = format!(
-        ".{}.lock",
-        target
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("playright")
-    );
-    let lock_path = target.with_file_name(lock_name);
-    let file = {
-        let mut opts = OpenOptions::new();
-        opts.create(true).read(true).write(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-            opts.custom_flags(libc::O_NOFOLLOW);
-        }
-        opts.open(&lock_path)
-            .with_context(|| format!("failed to open lock file {}", lock_path.display()))?
-    };
-    #[cfg(unix)]
-    {
-        use std::os::unix::io::AsRawFd;
-        // SAFETY: `file` is a valid open descriptor.
-        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
-        if rc != 0 {
-            return Err(std::io::Error::last_os_error())
-                .with_context(|| format!("failed to lock {}", lock_path.display()));
-        }
-    }
-    Ok(FileLockGuard { _file: file })
-}
-
-/// Atomic `0600` write using a unique sibling temp filename, `O_EXCL` (`create_new`),
-/// `O_NOFOLLOW`, fsync, rename, and cleanup on error.
-fn write_atomic_0600(path: &Path, content: &[u8]) -> Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .with_context(|| format!("failed to create directory {}", parent.display()))?;
-    }
-    let base_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("playright");
-    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = path.with_file_name(format!(
-        ".{base_name}.tmp.{}.{}.{}",
-        std::process::id(),
-        now_millis(),
-        seq
-    ));
-
-    let mut file = {
-        let mut opts = OpenOptions::new();
-        opts.create_new(true).write(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-            opts.custom_flags(libc::O_NOFOLLOW);
-        }
-        opts.open(&tmp)
-            .with_context(|| format!("failed to create temp file {}", tmp.display()))?
-    };
-
-    let res = (|| -> Result<()> {
-        file.write_all(content)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&tmp, path)
-            .with_context(|| format!("failed to rename {} -> {}", tmp.display(), path.display()))?;
-        Ok(())
-    })();
-
-    if res.is_err() {
-        let _ = fs::remove_file(&tmp);
-    }
-    res
-}
+use crate::util::{acquire_sibling_lock, write_atomic_0600};
 
 pub fn load_history(path: &Path) -> Vec<HistoryRunRecord> {
     let Ok(raw) = fs::read_to_string(path) else {

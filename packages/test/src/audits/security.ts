@@ -5,7 +5,11 @@ import type {
   SecurityFinding,
   SecuritySeverity,
 } from '../types.ts';
-import { redactUrl } from './redact.ts';
+import {
+  BROWSER_STORAGE_SECRET_PATTERNS,
+  redactUrl,
+  SECURITY_AUDIT_URL_KEYS,
+} from './redact.ts';
 
 const SEVERITY_RANK: Record<SecuritySeverity, number> = {
   low: 1,
@@ -32,6 +36,8 @@ export async function runSecurityAudit(
       allowHttpLocalhost: boolean;
       allowedThirdPartyHosts: string[];
       disabled: string[];
+      secretPatterns: ReadonlyArray<{ name: string; source: string; flags: string }>;
+      sensitiveUrlKeys: readonly string[];
     }) => {
       const disabled = new Set(cfg.disabled);
       const findings: SecurityFinding[] = [];
@@ -58,13 +64,10 @@ export async function runSecurityAudit(
       };
 
       // 1. secret-in-storage (getter wrapped in try/catch for opaque origins: data:, about:blank, sandbox)
-      const SECRET_PATTERNS: Array<{ name: string; re: RegExp }> = [
-        { name: 'Stripe live key', re: /\bsk_live_[A-Za-z0-9]{16,}\b/ },
-        { name: 'GitHub token', re: /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b/ },
-        { name: 'AWS access key', re: /\bAKIA[0-9A-Z]{16}\b/ },
-        { name: 'Private key block', re: /-----BEGIN [A-Z ]*PRIVATE KEY-----/ },
-        { name: 'Slack token', re: /\bxox[baprs]-[A-Za-z0-9-]{10,}\b/ },
-      ];
+      const SECRET_PATTERNS = cfg.secretPatterns.map((p) => ({
+        name: p.name,
+        re: new RegExp(p.source, p.flags),
+      }));
       const scanStorage = (getter: () => Storage, label: string) => {
         try {
           const store = getter();
@@ -96,19 +99,7 @@ export async function runSecurityAudit(
       // 2. secret-in-url (inspects both searchParams and OAuth/SPA hash params)
       try {
         const u = new URL(href);
-        const sensitiveKeys = new Set([
-          'password',
-          'passwd',
-          'pwd',
-          'secret',
-          'api_key',
-          'apikey',
-          'access_token',
-          'refresh_token',
-          'id_token',
-          'private_key',
-          'token',
-        ]);
+        const sensitiveKeys = new Set(cfg.sensitiveUrlKeys);
         for (const [k, v] of u.searchParams.entries()) {
           if (sensitiveKeys.has(k.toLowerCase()) && v.trim().length > 0) {
             add(
@@ -271,6 +262,8 @@ export async function runSecurityAudit(
       allowHttpLocalhost,
       allowedThirdPartyHosts,
       disabled: Array.from(disableChecks),
+      secretPatterns: BROWSER_STORAGE_SECRET_PATTERNS,
+      sensitiveUrlKeys: SECURITY_AUDIT_URL_KEYS,
     }
   );
 
