@@ -206,10 +206,7 @@ fn should_use_proxy(proxy: &ProxySpec, target_host: &str) -> bool {
             }
         }
     }
-    if is_loopback_host(&target_lower) && !disable_implicit_loopback_bypass {
-        return false;
-    }
-    true
+    !is_loopback_host(&target_lower) || disable_implicit_loopback_bypass
 }
 
 fn parse_proxy_endpoint(proxy: &ProxySpec) -> Option<(String, u16)> {
