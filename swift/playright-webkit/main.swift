@@ -1958,33 +1958,34 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
             return out;
           };
           const reportRequestStart = (id, method, url, resourceType, reqHeaders, postData, redirectedFrom, credentials) => {
-            const payload = {
-              type: 'request_started',
-              request_id: id,
-              method,
-              url,
-              resource_type: resourceType,
-              request_headers: capObj(reqHeaders),
-              post_data: postData == null ? null : sSlice(Str(postData), 0, MAX_POST),
-            };
+            const payload = NP();
+            payload.type = 'request_started';
+            payload.request_id = id;
+            payload.method = method;
+            payload.url = url;
+            payload.resource_type = resourceType;
+            payload.request_headers = capObj(reqHeaders);
+            payload.post_data = postData == null ? null : sSlice(Str(postData), 0, MAX_POST);
             if (redirectedFrom) payload.redirected_from_request_id = redirectedFrom;
             if (credentials) payload.credentials = credentials;
             postTel(payload);
           };
           const reportHttp = (id, method, url, status, statusText, reqHeaders, postData, respHdrs, preview, redirectedFrom, credentials, fulfilled) => {
-            const base = {
-              method, url, status,
-              status_text: Str(statusText || ''),
-              request_headers: capObj(reqHeaders),
-              response_headers: capObj(respHdrs),
-              post_data: postData == null ? null : sSlice(Str(postData), 0, MAX_POST),
-              request_id: id || null,
-              credentials: credentials || 'same-origin',
-              fulfilled: fulfilled === true,
-            };
+            const base = NP();
+            base.type = status >= 400 ? 'http_failure' : 'http_request';
+            base.method = method;
+            base.url = url;
+            base.status = status;
+            base.status_text = Str(statusText || '');
+            base.request_headers = capObj(reqHeaders);
+            base.response_headers = capObj(respHdrs);
+            base.post_data = postData == null ? null : sSlice(Str(postData), 0, MAX_POST);
+            base.request_id = id || null;
+            base.credentials = credentials || 'same-origin';
+            base.fulfilled = fulfilled === true;
             if (redirectedFrom) base.redirected_from_request_id = redirectedFrom;
-            if (status >= 400) postTel({ type: 'http_failure', ...base, body_preview: preview == null ? null : preview });
-            else postTel({ type: 'http_request', ...base });
+            if (status >= 400) base.body_preview = preview == null ? null : preview;
+            postTel(base);
           };
           // Not awaited by fetch(): the telemetry of a >= 400 response waits (bounded) for the
           // body preview, the others go out at once.
