@@ -165,8 +165,11 @@ export class BrowserContextImpl implements BrowserContext {
   > = new Map();
   private clockImpl: ClockImpl | null = null;
   private tracingImpl: LazyTracing | null = null;
+  private readonly activeWaitForEventCancelers = new Set<(err: Error) => void>();
   private defaultTimeoutOverride?: number;
   private defaultNavigationTimeoutOverride?: number;
+  private readonly initialActionTimeout?: number;
+  private readonly initialNavigationTimeout?: number;
   /** The engine this context runs on (`browserName`). */
   engineName: EngineName = 'chromium';
 
@@ -186,14 +189,24 @@ export class BrowserContextImpl implements BrowserContext {
     return this.defaultNavigationTimeoutOverride;
   }
 
+  getInitialActionTimeout(): number | undefined {
+    return this.initialActionTimeout;
+  }
+
+  getInitialNavigationTimeout(): number | undefined {
+    return this.initialNavigationTimeout;
+  }
+
   get clock(): Clock {
     if (!this.clockImpl) {
       this.clockImpl = new ClockImpl({
         addInitScript: (script) => this.addInitScript(script),
-        pages: () =>
-          this.openPages
-            .filter((p) => !p.isClosed())
-            .map((p) => ({ evaluate: (script: string) => p.evaluate(script) })),
+        evaluateInAllFrames: async (script: string, awaitPromise: boolean) => {
+          const pages = this.openPages.filter((p) => !p.isClosed());
+          await Promise.all(
+            pages.map((p) => p.evaluateInAllFramesMainWorld(script, awaitPromise))
+          );
+        },
         browserName: () => this.engineName,
       });
     }
@@ -391,10 +404,10 @@ export class BrowserContextImpl implements BrowserContext {
       this.recordedVideos.push(primaryVideo);
     }
     if (page.initOptions.actionTimeout !== undefined) {
-      this.defaultTimeoutOverride = page.initOptions.actionTimeout;
+      this.initialActionTimeout = page.initOptions.actionTimeout;
     }
     if (page.initOptions.navigationTimeout !== undefined) {
-      this.defaultNavigationTimeoutOverride = page.initOptions.navigationTimeout;
+      this.initialNavigationTimeout = page.initOptions.navigationTimeout;
     }
     this.serviceWorkerFeed = new PollingFeed({
       socketPath: page.socketPath,
@@ -617,7 +630,7 @@ export class BrowserContextImpl implements BrowserContext {
           this.primaryPage.sessionId,
           item.worker_id,
           typeof item.url === 'string' ? item.url : '',
-          () => this.defaultTimeoutOverride ?? DEFAULT_ACTION_TIMEOUT_MS
+          () => this.defaultTimeoutOverride ?? this.initialActionTimeout ?? DEFAULT_ACTION_TIMEOUT_MS
         );
         this.knownServiceWorkers.set(item.worker_id, w);
         newlyAdded.push(w);
@@ -871,7 +884,8 @@ export class BrowserContextImpl implements BrowserContext {
         : optionsOrPredicate?.predicate;
     const rawTimeout =
       typeof optionsOrPredicate === 'function' ? undefined : optionsOrPredicate?.timeout;
-    const timeout = rawTimeout ?? this.defaultTimeoutOverride ?? DEFAULT_ACTION_TIMEOUT_MS;
+    const timeout =
+      rawTimeout ?? this.defaultTimeoutOverride ?? this.initialActionTimeout ?? DEFAULT_ACTION_TIMEOUT_MS;
     return await raceTestAbort(
       new Promise<unknown>((resolve, reject) => {
         let settled = false;
@@ -879,6 +893,7 @@ export class BrowserContextImpl implements BrowserContext {
           if (settled) return;
           settled = true;
           if (timer) clearTimeout(timer);
+          this.activeWaitForEventCancelers.delete(fail);
           this.off(event, handler);
           resolve(val);
         };
@@ -886,6 +901,7 @@ export class BrowserContextImpl implements BrowserContext {
           if (settled) return;
           settled = true;
           if (timer) clearTimeout(timer);
+          this.activeWaitForEventCancelers.delete(fail);
           this.off(event, handler);
           reject(err);
         };
@@ -907,6 +923,7 @@ export class BrowserContextImpl implements BrowserContext {
             : setTimeout(() => {
                 fail(new TimeoutError(`context.waitForEvent('${event}') timed out after ${timeout}ms`));
               }, timeout);
+        this.activeWaitForEventCancelers.add(fail);
         this.on(event, handler);
       })
     );
@@ -1175,6 +1192,13 @@ export class BrowserContextImpl implements BrowserContext {
       }
     }
     this.closed = true;
+    if (this.activeWaitForEventCancelers.size > 0) {
+      const closedErr = new Error('Target page, context or browser has been closed');
+      for (const cancel of [...this.activeWaitForEventCancelers]) {
+        cancel(closedErr);
+      }
+      this.activeWaitForEventCancelers.clear();
+    }
     this.tracingImpl?.dispose();
     this.stopServiceWorkerFeed();
     for (const sw of this.knownServiceWorkers.values()) {

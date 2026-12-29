@@ -26,6 +26,8 @@ mod har_routing_and_recording;
 mod locator_ops;
 #[path = "browser_dual_engine/locator_text_html.rs"]
 mod locator_text_html;
+#[path = "browser_dual_engine/p0_timeouts_and_clock.rs"]
+mod p0_timeouts_and_clock;
 #[path = "browser_dual_engine/page_set_content.rs"]
 mod page_set_content;
 #[path = "browser_dual_engine/page_tags_and_timeouts.rs"]

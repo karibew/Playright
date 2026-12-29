@@ -179,6 +179,22 @@ const REQUIRED_PARITY_MEMBERS = {
     'removeAllListeners',
     'listenerCount',
   ],
+  Clock: [
+    'install',
+    'fastForward',
+    'pauseAt',
+    'resume',
+    'runFor',
+    'setFixedTime',
+    'setSystemTime',
+  ],
+  BrowserType: [
+    'name',
+    'launch',
+    'connect',
+    'connectOverCDP',
+    'executablePath',
+  ],
   Locator: [
     'locator',
     'describe',
@@ -221,6 +237,7 @@ test('Public API parity surface vs installed Playwright types (coverage report &
     ['Response', pwCoreDts],
     ['Browser', pwCoreDts],
     ['BrowserContext', pwCoreDts],
+    ['Clock', pwCoreDts],
     ['TestInfo', pwTestDts],
     ['Locator', pwCoreDts],
   ];
@@ -232,6 +249,7 @@ test('Public API parity surface vs installed Playwright types (coverage report &
     Response: 0,
     Browser: 0,
     BrowserContext: 0,
+    Clock: 0,
     TestInfo: 0,
     Locator: 0,
   };
@@ -376,6 +394,9 @@ test('Method options parity vs Playwright types & strict unsupported-option reje
   const pwTestDts = fs.readFileSync(pwTestDtsPath, 'utf8');
 
   const optionChecks = [
+    ['browserType.launch', pwCoreDts, 'BrowserType', 'launch', 15],
+    ['request.newContext', pwCoreDts, 'APIRequest', 'newContext', 15],
+    ['clock.install', pwCoreDts, 'Clock', 'install', 0],
     ['browser.newContext', pwCoreDts, 'Browser', 'newContext', 20],
     ['context.clearCookies', pwCoreDts, 'BrowserContext', 'clearCookies', 0],
     ['context.grantPermissions', pwCoreDts, 'BrowserContext', 'grantPermissions', 0],

@@ -1,13 +1,16 @@
+import { assertSupportedOptions } from './optionGuard.ts';
+
 /** What the clock needs from a browser context. */
 export interface ClockHost {
   addInitScript(script: string): Promise<void>;
-  pages(): Array<{ evaluate(script: string): Promise<unknown> }>;
+  evaluateInAllFrames(script: string, awaitPromise: boolean): Promise<void>;
   browserName(): string;
 }
 
 /**
  * `page.clock` / `context.clock`, as Playwright drives it: every call is recorded as an init
- * script (so documents loaded later replay it) and run in the pages already open.
+ * script (so documents loaded later replay it) and run concurrently in the main world of every
+ * open page and attached frame (including already-loaded same-origin and cross-origin iframes).
  */
 export class ClockImpl {
   private installed = false;
@@ -19,6 +22,7 @@ export class ClockImpl {
   }
 
   async install(options: { time?: number | string | Date } = {}): Promise<void> {
+    assertSupportedOptions('clock.install', options);
     await this.installIfNeeded();
     const time = options.time !== undefined ? parseTime(options.time) : Date.now();
     await this.record('install', time);
@@ -60,7 +64,10 @@ export class ClockImpl {
       `globalThis.__prClock && globalThis.__prClock.controller.log(${JSON.stringify(method)}, ${Date.now()}${arg})`
     );
     const call = method === 'resume' ? 'resume()' : `${method}(${param})`;
-    await this.evaluateInPages(`(async () => { await globalThis.__prClock.controller.${call}; })()`);
+    await this.host.evaluateInAllFrames(
+      `(async () => { if (!globalThis.__prClock) return; await globalThis.__prClock.controller.${call}; })()`,
+      true
+    );
   }
 
   private async installIfNeeded(): Promise<void> {
@@ -68,14 +75,15 @@ export class ClockImpl {
     if (!this.installPromise) {
       this.installPromise = (async () => {
         const { CLOCK_SOURCE } = await import('./clockSource.ts');
+        // No trailing semicolon: WebKit wraps expressions as `return await (${script});`.
         const script = `(() => {
       const module = {};
       ${CLOCK_SOURCE}
       if (!globalThis.__prClock)
         globalThis.__prClock = module.exports.inject(globalThis, ${JSON.stringify(this.host.browserName())});
-    })();`;
+    })()`;
         await this.host.addInitScript(script);
-        await this.evaluateInPages(script);
+        await this.host.evaluateInAllFrames(script, false);
         this.installed = true;
       })().catch((err) => {
         this.installPromise = null;
@@ -83,12 +91,6 @@ export class ClockImpl {
       });
     }
     await this.installPromise;
-  }
-
-  private async evaluateInPages(script: string): Promise<void> {
-    for (const page of this.host.pages()) {
-      await page.evaluate(script);
-    }
   }
 }
 
@@ -113,6 +115,7 @@ function parseTicks(value: number | string): number {
 }
 
 function parseTime(time: number | string | Date): number {
+  if (!time) return 0;
   if (typeof time === 'number') return time;
   const date = typeof time === 'string' ? new Date(time) : time;
   if (!Number.isFinite(date.getTime())) throw new Error(`Invalid date: ${time}`);

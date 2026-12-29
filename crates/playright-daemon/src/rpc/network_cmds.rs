@@ -597,6 +597,7 @@ pub(super) async fn dispatch(
         expression,
         await_promise,
         timeout_ms,
+        main_world,
     } => {
         let page_opt = { state.route_pages.read().await.get(&session_id).cloned() };
         let page_res = if let Some(page) = page_opt {
@@ -610,11 +611,17 @@ pub(super) async fn dispatch(
                 .map(|_| Arc::clone(&entry.live.as_ref().unwrap().page))
         };
         let res = match page_res {
-            Ok(page) => page
-                .eval_in_frame(&frame_id, &expression, await_promise, timeout_ms)
-                .await
-                .map(ResponsePayload::EvalResult)
-                .map_err(CodedAppError::from_engine),
+            Ok(page) => {
+                let eval_fut = if main_world {
+                    page.eval_in_frame_main_world(&frame_id, &expression, await_promise, timeout_ms)
+                } else {
+                    page.eval_in_frame(&frame_id, &expression, await_promise, timeout_ms)
+                };
+                eval_fut
+                    .await
+                    .map(ResponsePayload::EvalResult)
+                    .map_err(CodedAppError::from_engine)
+            }
             Err(e) => Err(e),
         };
         (res, None)

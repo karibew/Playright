@@ -16,6 +16,8 @@ mod klarteq_parity_batch1;
 mod klarteq_parity_batch2;
 #[path = "runner_suite/native_esm_loader.rs"]
 mod native_esm_loader;
+#[path = "runner_suite/p0_dropin_unblockers.rs"]
+mod p0_dropin_unblockers;
 #[path = "runner_suite/reporters_list_github.rs"]
 mod reporters_list_github;
 #[path = "runner_suite/runner_integration_fixes.rs"]

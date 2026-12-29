@@ -30,7 +30,18 @@ import {
 } from './ipc.ts';
 import { CookieJar, type StorageStateLike } from './cookieJar.ts';
 import { BrowserCDPSessionImpl } from './cdpSession.ts';
-import { getCachedBrowserVersion, setCachedBrowserVersion, warmEngine } from './warmup.ts';
+import {
+  chromium,
+  webkit,
+  firefox,
+  closeContexts,
+  leaseBrowserContext,
+  loadStorageState,
+  makeBrowser,
+  resolveEngine,
+  setActiveDaemonSocketPath,
+} from './browser.ts';
+import { warmEngine } from './warmup.ts';
 import { BrowserContextImpl } from './browserContext.ts';
 import { assertSupportedOptions } from './optionGuard.ts';
 import { PageImpl, viewportOf } from './page.ts';
@@ -283,18 +294,6 @@ function expandSnapshotPathTemplate(opts: {
   return path.resolve(opts.testDir, expanded);
 }
 
-/** Reads a `storageState` option: a path (relative to the config's directory) or an object. */
-async function loadStorageState(
-  state: string | StorageStateLike | undefined,
-  configDir: string
-): Promise<StorageStateLike | undefined> {
-  if (state === undefined || state === null) return undefined;
-  if (typeof state === 'string') {
-    return JSON.parse(await fs.readFile(path.resolve(configDir, state), 'utf8')) as StorageStateLike;
-  }
-  return state;
-}
-
 type ResolvedVideoConfig = {
   mode: VideoMode;
   size?: { width: number; height: number };
@@ -412,378 +411,7 @@ function shouldRetainTrace(mode: TraceMode, retry: number, attemptFailed: boolea
   }
 }
 
-/**
- * Resolves the target PlayRight engine from explicit `engine` or Playwright's
- * `defaultBrowserType` (from `devices[...]` presets), rejecting `'firefox'` (and any
- * other unsupported engine) with a clear `UnsupportedByEngine` error.
- */
-function resolveContextEngine(
-  fallbackEngine: EngineName,
-  opts?: { engine?: EngineName; defaultBrowserType?: string } | null
-): EngineName {
-  if (opts?.engine) return opts.engine;
-  if (opts?.defaultBrowserType !== undefined) {
-    if (opts.defaultBrowserType === 'chromium') return 'chromium';
-    if (opts.defaultBrowserType === 'webkit') return 'webkit';
-    const raw = String(opts.defaultBrowserType).replace(/[\x00-\x1f\x7f]/g, '').slice(0, 64);
-    throw new PlayRightRpcError({
-      code: 'UnsupportedByEngine',
-      message:
-        `UnsupportedByEngine: PlayRight does not support browser engine "${raw}" ` +
-        `(requested via defaultBrowserType). Use "chromium" or "webkit", or pass an explicit \`engine\` option.`,
-      retryable: false,
-    });
-  }
-  return fallbackEngine;
-}
-
-function resolveEngine(
-  explicitOverride: EngineName | null | undefined,
-  useOpts?: { engine?: EngineName; defaultBrowserType?: string } | null
-): EngineName {
-  if (explicitOverride) return explicitOverride;
-  return resolveContextEngine('chromium', useOpts);
-}
-
-/** Leases a browser context from the daemon with the test's options and seeds its storage. */
-async function leaseBrowserContext(
-  client: DaemonSocketClient,
-  socketPath: string,
-  engine: EngineName,
-  useOpts: PlayRightUseOptions,
-  configDir: string,
-  recordVideo?: RecordVideoOptions
-): Promise<{ sessionId: string; page: PageImpl; context: BrowserContextImpl }> {
-  const rawLease = client.send(
-    'default',
-    'lease_test_context',
-    {
-      engine,
-      viewport: useOpts.viewport
-        ? {
-            width: useOpts.viewport.width,
-            height: useOpts.viewport.height,
-            device_scale_factor: useOpts.deviceScaleFactor ?? 1.0,
-          }
-        : undefined,
-      color_scheme: useOpts.colorScheme,
-      reduced_motion: useOpts.reducedMotion,
-      forced_colors: useOpts.forcedColors,
-      contrast: useOpts.contrast,
-      device_scale_factor: useOpts.deviceScaleFactor,
-      locale: useOpts.locale,
-      timezone_id: useOpts.timezoneId,
-      extra_headers: useOpts.extraHTTPHeaders ?? {},
-      as_profile: useOpts.as,
-      ignore_https_errors: !!useOpts.ignoreHTTPSErrors,
-      offline: !!useOpts.offline,
-      geolocation: useOpts.geolocation ?? undefined,
-      user_agent: useOpts.userAgent,
-      is_mobile: !!useOpts.isMobile,
-      has_touch: !!useOpts.hasTouch,
-      http_credentials: useOpts.httpCredentials ?? undefined,
-      javascript_enabled: useOpts.javaScriptEnabled ?? true,
-      permissions: useOpts.permissions ?? [],
-      accept_downloads: useOpts.acceptDownloads ?? true,
-      proxy: useOpts.proxy ?? undefined,
-      record_video: recordVideo
-        ? {
-            dir: path.resolve(recordVideo.dir),
-            ...(recordVideo.size ? { size: recordVideo.size } : {}),
-          }
-        : undefined,
-    },
-    { privileged: true }
-  );
-  let leaseAborted = false;
-  let leaseResp;
-  try {
-    leaseResp = await raceTestAbort(rawLease);
-  } catch (err) {
-    leaseAborted = true;
-    void rawLease
-      .then(async (lateResp) => {
-        if (!leaseAborted) return;
-        const lateSid = (lateResp.data?.payload as { session_id?: string } | undefined)?.session_id;
-        if (lateSid) {
-          await client.send(lateSid, 'release_test_context', {}, { privileged: true });
-        }
-      })
-      .catch(() => undefined);
-    throw err;
-  }
-  const leased = leaseResp.data?.payload as {
-    session_id: string;
-    viewport?: unknown;
-    video_path?: string | null;
-    browser_version?: string | null;
-  };
-  if (leased.browser_version) {
-    setCachedBrowserVersion(engine, leased.browser_version);
-  }
-  const sessionId = leased.session_id;
-  const page = new PageImpl(client, socketPath, sessionId, {
-    baseURL: useOpts.baseURL,
-    // The daemon reports the viewport it applied: the configured one or its own default.
-    viewport: viewportOf(leased.viewport),
-    actionTimeout: useOpts.actionTimeout,
-    navigationTimeout: useOpts.navigationTimeout,
-    settleMode: useOpts.settleMode,
-    videoPath: leased.video_path ?? null,
-    slowMo: useOpts.launchOptions?.slowMo,
-  });
-  const context = new BrowserContextImpl(page);
-  context.engineName = engine;
-  // `context.request` / `page.request`: the context's own cookies, as in Playwright.
-  context.request = new APIRequestContextImpl({
-    baseURL: useOpts.baseURL,
-    extraHTTPHeaders: useOpts.extraHTTPHeaders,
-    ignoreHTTPSErrors: useOpts.ignoreHTTPSErrors,
-    cookies: contextCookieStore(context),
-  });
-  if (useOpts.recordHar) {
-    await context.startHarRecording(useOpts.recordHar, configDir);
-  }
-  try {
-    const rawState = await loadStorageState(useOpts.storageState as string | StorageStateLike | undefined, configDir);
-    if (Array.isArray(rawState?.cookies) && rawState.cookies.length > 0) {
-      await context.addCookies(rawState.cookies as AddCookieInput[]);
-    }
-    if (Array.isArray(rawState?.origins) && rawState.origins.length > 0) {
-      const origins = rawState.origins
-        .filter((o) => {
-          if (!o || typeof o.origin !== 'string') return false;
-          const hasLs = Array.isArray(o.localStorage) && o.localStorage.length > 0;
-          const hasIdb = Array.isArray(o.indexedDB) && o.indexedDB.length > 0;
-          return hasLs || hasIdb;
-        })
-        .map((o) => ({
-          origin: o.origin,
-          localStorage: Array.isArray(o.localStorage) ? o.localStorage : [],
-          ...(Array.isArray(o.indexedDB) && o.indexedDB.length > 0 ? { indexedDB: o.indexedDB } : {}),
-        }));
-      if (origins.length > 0) {
-        await client.send(sessionId, 'context_seed_storage_origins', { origins });
-      }
-    }
-  } catch (err) {
-    // The caller never gets the lease: give it back now.
-    try {
-      await context.close();
-      await client.send(sessionId, 'release_test_context', {}, { privileged: true });
-    } catch {
-      // Best-effort release
-    }
-    throw err;
-  }
-  return { sessionId, page, context };
-}
-
-/**
- * The `browser` fixture: `newContext()` leases another context, with the given options over
- * `baseUse()` (the options the test's own context was made with), as in Playwright.
- */
-function makeBrowser(args: {
-  client: DaemonSocketClient;
-  socketPath: string;
-  engine: EngineName;
-  configDir: string;
-  baseUse: () => PlayRightUseOptions;
-  mainContext: () => BrowserContextImpl | null;
-  extraContexts: BrowserContextImpl[];
-  extraTracedContexts?: BrowserContextImpl[];
-  autoTrace?: () => {
-    enabled: boolean;
-    screenshots: boolean;
-    snapshots: boolean;
-    sources: boolean;
-    title: string;
-  };
-  browserCdpSessions?: BrowserCDPSessionImpl[];
-  browserTracingState?: { active: boolean };
-  engineError?: Error | null;
-  ensureWarmed?: (targetEngine?: EngineName) => Promise<void>;
-  onVisitedRoutes?: (routes: string[]) => void;
-}): Browser {
-  let tracingPath: string | null = null;
-  let connected = true;
-  const emitter = new SimpleEventEmitter();
-  const browser: Browser = {
-    newContext: async (o: NewContextOptions = {}) => {
-      assertSupportedOptions('browser.newContext', o);
-      if (args.engineError && !o.engine && o.defaultBrowserType === undefined) {
-        throw args.engineError;
-      }
-      const contextEngine = resolveContextEngine(args.engine, o);
-      if (args.ensureWarmed) await args.ensureWarmed(contextEngine);
-      const ctxOpts: PlayRightUseOptions = { ...args.baseUse() };
-      if (!('recordHar' in o)) {
-        delete ctxOpts.recordHar;
-      }
-      for (const [k, v] of Object.entries(o)) {
-        if (k !== 'recordVideo') {
-          (ctxOpts as Record<string, unknown>)[k] = v;
-        }
-      }
-      const extra = await leaseBrowserContext(
-        args.client,
-        args.socketPath,
-        contextEngine,
-        ctxOpts,
-        args.configDir,
-        o.recordVideo
-      );
-      extra.context.setBrowser(browser);
-      extra.context.deferPrimaryPage();
-      extra.context.onClose(async () => {
-        try {
-          const rel = await args.client.send(extra.sessionId, 'release_test_context', {}, { privileged: true });
-          if (Array.isArray(rel.visited_routes) && rel.visited_routes.length > 0) {
-            args.onVisitedRoutes?.(rel.visited_routes);
-          }
-        } catch {
-          // Best-effort release
-        }
-      });
-      const traceCfg = args.autoTrace?.();
-      if (traceCfg?.enabled) {
-        await extra.context.tracing.start({
-          title: traceCfg.title,
-          screenshots: traceCfg.screenshots,
-          snapshots: traceCfg.snapshots,
-          sources: traceCfg.sources,
-        });
-        args.extraTracedContexts?.push(extra.context);
-      }
-      args.extraContexts.push(extra.context);
-      return extra.context;
-    },
-    newPage: async (o?: NewContextOptions) => (await browser.newContext(o)).newPage(),
-    contexts: () => {
-      const main = args.mainContext();
-      return [...(main ? [main] : []), ...args.extraContexts].filter((c) => !c.isClosed());
-    },
-    browserType: () => ({ name: () => args.engine }),
-    version: () => getCachedBrowserVersion(args.engine),
-    isConnected: () => connected,
-    close: async () => {
-      if (!connected) return;
-      connected = false;
-      const toClose = [...args.extraContexts];
-      for (const c of toClose) {
-        if (!c.isClosed()) {
-          await c.close().catch(() => undefined);
-        }
-      }
-      emitter.emitEvent('disconnected', [browser]);
-    },
-    on(event: string, listener: (...a: unknown[]) => unknown) {
-      emitter.addEventListener(event, listener, false);
-      return browser;
-    },
-    once(event: string, listener: (...a: unknown[]) => unknown) {
-      emitter.addEventListener(event, listener, true);
-      return browser;
-    },
-    off(event: string, listener: (...a: unknown[]) => unknown) {
-      emitter.removeEventListener(event, listener);
-      return browser;
-    },
-    addListener(event: string, listener: (...a: unknown[]) => unknown) {
-      emitter.addEventListener(event, listener, false);
-      return browser;
-    },
-    removeListener(event: string, listener: (...a: unknown[]) => unknown) {
-      emitter.removeEventListener(event, listener);
-      return browser;
-    },
-    prependListener(event: string, listener: (...a: unknown[]) => unknown) {
-      emitter.prependEventListener(event, listener, false);
-      return browser;
-    },
-    removeAllListeners(event?: string) {
-      emitter.removeAllEventListeners(event);
-      return browser;
-    },
-    listenerCount(event: string) {
-      return emitter.listenerCount(event);
-    },
-    newBrowserCDPSession: async (): Promise<CDPSession> => {
-      if (args.engineError) throw args.engineError;
-      if (args.ensureWarmed) await args.ensureWarmed();
-      const session = await BrowserCDPSessionImpl.attach({
-        client: args.client,
-        socketPath: args.socketPath,
-        engine: args.engine,
-      });
-      args.browserCdpSessions?.push(session);
-      return session;
-    },
-    startTracing: async (page?: Page, options?: BrowserTracingOptions): Promise<void> => {
-      if (args.engineError) throw args.engineError;
-      if (args.ensureWarmed) await args.ensureWarmed();
-      // Support both standard `startTracing(page?, options?)` and `startTracing(options)` if someone omits `page`.
-      let opts = options;
-      if (
-        opts === undefined &&
-        page !== undefined &&
-        typeof page === 'object' &&
-        page !== null &&
-        !('goto' in page)
-      ) {
-        opts = page as unknown as BrowserTracingOptions;
-      }
-      await args.client.send('default', 'browser_start_tracing', {
-        engine: args.engine,
-        screenshots: !!opts?.screenshots,
-        ...(opts?.categories ? { categories: opts.categories } : {}),
-      });
-      tracingPath = opts?.path ?? null;
-      if (args.browserTracingState) args.browserTracingState.active = true;
-    },
-    stopTracing: async (): Promise<Buffer> => {
-      const outPath = tracingPath;
-      tracingPath = null;
-      if (args.browserTracingState) args.browserTracingState.active = false;
-      const resp = await args.client.send('default', 'browser_stop_tracing', {
-        engine: args.engine,
-      });
-      const b64 = (resp.data?.payload as { base64?: string } | undefined)?.base64;
-      if (typeof b64 !== 'string') {
-        throw new Error('browser.stopTracing: playrightd returned no trace payload');
-      }
-      const buf = Buffer.from(b64, 'base64');
-      if (outPath) {
-        const resolved = path.resolve(outPath);
-        const dir = path.dirname(resolved);
-        await fs.mkdir(dir, { recursive: true });
-        const tmpPath = path.join(
-          dir,
-          `${path.basename(resolved)}.playright-${process.pid}-${randomUUID()}.tmp`
-        );
-        try {
-          await fs.writeFile(tmpPath, buf);
-          await fs.rename(tmpPath, resolved);
-        } catch (err) {
-          await fs.unlink(tmpPath).catch(() => undefined);
-          throw err;
-        }
-      }
-      return buf;
-    },
-  };
-  return browser;
-}
-
-async function closeContexts(contexts: BrowserContextImpl[]): Promise<void> {
-  for (const c of contexts) {
-    try {
-      await c.close();
-    } catch {
-      // Best-effort cleanup
-    }
-  }
-}
+// Browser leasing & `makeBrowser` live in `./browser.ts` (shared with standalone `chromium.launch()`).
 
 function slugify(parts: string[]): string {
   return parts
@@ -892,6 +520,8 @@ const CONTEXT_OPTION_KEYS = [
   'acceptDownloads',
   'proxy',
   'recordHar',
+  'actionTimeout',
+  'navigationTimeout',
   'trace',
   'video',
   'mock',
@@ -1669,6 +1299,7 @@ function createScopedResources(args: {
   const { client, socketPath, engine, engineError, configDir, use, runtime, warmupTimeoutMs } = args;
   const requests: APIRequestContextImpl[] = [];
   const newContext = async (o: APIRequestNewContextOptions = {}) => {
+    assertSupportedOptions('request.newContext', o);
     const jar = new CookieJar();
     const state = await loadStorageState(
       ('storageState' in o ? o.storageState : use.storageState) as string | StorageStateLike | undefined,
@@ -1703,7 +1334,10 @@ function createScopedResources(args: {
       ensureEngineWarmed(runtime, socketPath, targetEngine, warmupTimeoutMs),
   });
   return {
-    builtins: { browser, playwright: { request: { newContext }, selectors } },
+    builtins: {
+      browser,
+      playwright: { chromium, webkit, firefox, request: { newContext }, selectors },
+    },
     async dispose() {
       if (tracing.active) {
         await client
@@ -1907,6 +1541,7 @@ async function executeJob(
     }
   }
 
+  setActiveDaemonSocketPath(job.socketPath);
   if (job.globalHooks) {
     await runGlobalHooks(job.globalHooks, config);
     return { hadFailure: false };
@@ -2028,9 +1663,15 @@ async function executeJob(
 
     // Worker-scope fixtures handed to `beforeAll` / `afterAll`: `request`, `playwright`,
     // `browserName`, `baseURL` (project `use` over config `use`, as for tests).
+    // Prefer `activeProjectCfg?.use` (re-evaluated with `webServer.wait` captured env vars)
+    // over the pre-webServer serialized `job.projectUse`.
+    const liveProjectUse: PlayRightUseOptions = {
+      ...(job.projectUse ?? {}),
+      ...(activeProjectCfg?.use ?? {}),
+    };
     const fileUse: PlayRightUseOptions = {
       ...(config.use ?? {}),
-      ...(job.projectUse ?? {}),
+      ...liveProjectUse,
       ...matrixUse,
     };
     let fileEngine: EngineName = 'chromium';
@@ -2214,11 +1855,6 @@ async function executeJob(
           }
           baseHookFixtures.request = hookRequest ?? undefined;
 
-          const prevAttr = getTestIdAttribute();
-          const appliedFileAttr = fileUse.testIdAttribute;
-          if (appliedFileAttr) {
-            selectors.setTestIdAttribute(appliedFileAttr);
-          }
           const aborted = new Promise<void>((resolve) => {
             if (hookAbort.aborted) resolve();
             else hookAbort.addEventListener('abort', () => resolve(), { once: true });
@@ -2259,13 +1895,7 @@ async function executeJob(
             await inner;
             if (innerError !== undefined) throw innerError;
           };
-          try {
-            await invokeLayer(0);
-          } finally {
-            if (appliedFileAttr && getTestIdAttribute() === appliedFileAttr) {
-              selectors.setTestIdAttribute(prevAttr);
-            }
-          }
+          await invokeLayer(0);
         })();
         const interruption = await Promise.race([running, interrupted]);
         if (interruption) {
@@ -2330,10 +1960,13 @@ async function executeJob(
       const failedSerial = new Set<number>();
       const filePrevTestIdAttr = getTestIdAttribute();
       try {
+        if (fileUse.testIdAttribute !== undefined) {
+          selectors.setTestIdAttribute(fileUse.testIdAttribute);
+        }
         for (const [testIndex, t] of selected.entries()) {
           const useOpts: PlayRightUseOptions = {
             ...(config.use ?? {}),
-            ...(job.projectUse ?? {}),
+            ...liveProjectUse,
             ...t.useOptions,
             ...matrixUse,
           };
@@ -2650,8 +2283,8 @@ async function executeJob(
             };
             beginTestAbortScope();
             const prevTestIdAttr = getTestIdAttribute();
-            if (useOpts.testIdAttribute) {
-              selectors.setTestIdAttribute(useOpts.testIdAttribute);
+            if (t.useOptions.testIdAttribute !== undefined) {
+              selectors.setTestIdAttribute(t.useOptions.testIdAttribute);
             }
             if ((engine === 'webkit' || engine === 'ios-safari') && useOpts.locale && !runtime.warnedWebkitLocale) {
               runtime.warnedWebkitLocale = true;
@@ -2737,6 +2370,7 @@ async function executeJob(
               const extraContexts: BrowserContextImpl[] = [];
               const requestContexts: APIRequestContextImpl[] = [];
               const newRequestContext = async (o: APIRequestNewContextOptions = {}) => {
+                assertSupportedOptions('request.newContext', o);
                 const merged = {
                   baseURL: 'baseURL' in o ? o.baseURL : effectiveUse.baseURL,
                   extraHTTPHeaders: 'extraHTTPHeaders' in o ? o.extraHTTPHeaders : effectiveUse.extraHTTPHeaders,
@@ -2907,7 +2541,13 @@ async function executeJob(
                   baseURL: useOpts.baseURL,
                   browserName: engine,
                   browser,
-                  playwright: { request: { newContext: newRequestContext }, selectors },
+                  playwright: {
+                    chromium,
+                    webkit,
+                    firefox,
+                    request: { newContext: newRequestContext },
+                    selectors,
+                  },
                   storageState: useOpts.storageState,
                   extraHTTPHeaders: useOpts.extraHTTPHeaders,
                   ignoreHTTPSErrors: useOpts.ignoreHTTPSErrors,

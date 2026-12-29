@@ -11,17 +11,28 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use playright_protocol::framing::{read_frame, write_frame, WireFormat::MsgPack};
+use regex_automata::{meta, util::syntax, PatternID};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UnixStream};
-use tokio::sync::Notify;
 use tokio::process::{Child, Command};
+use tokio::sync::{watch, Notify};
+use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
 use crate::{config::DaemonConfig, reaper, session::DaemonState};
 
 pub const SOCKET: &str = "servers.sock";
+
+/// Maximum compiled regex pattern source length (4 KiB).
+const MAX_WAIT_PATTERN_BYTES: usize = 4 * 1024;
+/// Maximum rolling stdout/stderr match window per stream (256 KiB).
+const MAX_WAIT_BUFFER_BYTES: usize = 256 * 1024;
+/// Maximum length of a single captured env value (64 KiB).
+const MAX_CAPTURED_VALUE_BYTES: usize = 64 * 1024;
+/// Maximum NFA/DFA memory per compiled regex (1 MiB).
+const MAX_REGEX_MEMORY_BYTES: usize = 1024 * 1024;
 
 /// How often a queued request rechecks the pool even without a wake-up (a server can die
 /// or go idle without any lease being released).
@@ -35,20 +46,39 @@ pub fn set_spawn_umask(mask: u32) {
     SPAWN_UMASK.store(mask, Ordering::Relaxed);
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RegexSpec {
+    pub source: String,
+    #[serde(default)]
+    pub flags: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WaitSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stdout: Option<RegexSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stderr: Option<RegexSpec>,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Request {
     pub cwd: PathBuf,
     pub command: String,
     pub env: BTreeMap<OsString, OsString>,
+    /// Target HTTP(S) readiness URL, or empty string `""` for wait-only (`webServer.wait`) servers.
     pub url: String,
     pub reuse_existing: bool,
     pub timeout_ms: u64,
     /// Leases this run already holds. A run that holds every slot cannot wait for another.
     #[serde(default)]
     pub held: usize,
+    /// Optional stdout/stderr readiness regexes (`webServer.wait`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait: Option<WaitSpec>,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct Address {
     pub origin: String,
     pub port: u16,
@@ -57,6 +87,9 @@ pub struct Address {
     /// server on a fixed port, which the daemon only borrows.
     #[serde(default)]
     pub managed: bool,
+    /// Named capture groups extracted from `webServer.wait` regexes (uppercased keys).
+    #[serde(default)]
+    pub captured_env: BTreeMap<String, String>,
 }
 
 /// `Queued` may precede the final `Ready` or `Failed`: every slot is leased and this
@@ -66,6 +99,236 @@ pub enum Reply {
     Queued,
     Ready(Address),
     Failed(String),
+}
+
+#[derive(Clone)]
+enum WaitState {
+    Pending,
+    Ready(BTreeMap<String, String>),
+    Failed(String),
+}
+
+struct CompiledWait {
+    stdout: Option<meta::Regex>,
+    stderr: Option<meta::Regex>,
+}
+
+fn is_blocked_captured_env(upper: &str) -> bool {
+    matches!(
+        upper,
+        "PATH"
+            | "NODE_OPTIONS"
+            | "NODE_PATH"
+            | "NODE_TLS_REJECT_UNAUTHORIZED"
+            | "IFS"
+            | "BASH_ENV"
+            | "ENV"
+            | "HOME"
+            | "SHELL"
+            | "USER"
+            | "TMPDIR"
+            | "SSL_CERT_FILE"
+            | "NODE_EXTRA_CA_CERTS"
+            | "OPENSSL_CONF"
+            | "HTTP_PROXY"
+            | "HTTPS_PROXY"
+            | "ALL_PROXY"
+            | "NO_PROXY"
+            | "GIT_SSH_COMMAND"
+            | "GIT_EXEC_PATH"
+            | "PYTHONSTARTUP"
+            | "PYTHONPATH"
+    ) || upper.starts_with("LD_")
+        || upper.starts_with("DYLD_")
+        || upper.starts_with("PLAYRIGHT_")
+        || upper.starts_with("BUN_")
+}
+
+fn is_valid_env_ident(upper: &str) -> bool {
+    let mut chars = upper.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_uppercase() || first == '_')
+        && chars.all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+}
+
+fn compile_js_regex(stream_name: &str, spec: &RegexSpec) -> anyhow::Result<meta::Regex> {
+    anyhow::ensure!(
+        spec.source.len() <= MAX_WAIT_PATTERN_BYTES,
+        "webServer.wait.{stream_name} regex exceeds {MAX_WAIT_PATTERN_BYTES} bytes"
+    );
+    let mut case_insensitive = false;
+    let mut multi_line = false;
+    let mut dot_matches_new_line = false;
+    for ch in spec.flags.chars() {
+        match ch {
+            'i' => case_insensitive = true,
+            'm' => multi_line = true,
+            's' => dot_matches_new_line = true,
+            'g' | 'y' | 'u' | 'v' | 'd' => {}
+            other => {
+                anyhow::bail!("unsupported RegExp flag '{other}' in webServer.wait.{stream_name}");
+            }
+        }
+    }
+    let re = meta::Builder::new()
+        .syntax(
+            syntax::Config::new()
+                .case_insensitive(case_insensitive)
+                .multi_line(multi_line)
+                .crlf(true)
+                .dot_matches_new_line(dot_matches_new_line),
+        )
+        .configure(
+            meta::Config::new()
+                .nfa_size_limit(Some(MAX_REGEX_MEMORY_BYTES))
+                .hybrid_cache_capacity(MAX_REGEX_MEMORY_BYTES),
+        )
+        .build(&spec.source)
+        .map_err(|e| anyhow::anyhow!("invalid webServer.wait.{stream_name} regex: {e}"))?;
+
+    for name in re.group_info().pattern_names(PatternID::ZERO).flatten() {
+        let upper = name.to_ascii_uppercase();
+        anyhow::ensure!(
+            is_valid_env_ident(&upper),
+            "invalid capture group name '{name}' in webServer.wait.{stream_name}"
+        );
+        anyhow::ensure!(
+            !is_blocked_captured_env(&upper),
+            "webServer.wait.{stream_name} cannot capture protected environment variable '{upper}'"
+        );
+    }
+    Ok(re)
+}
+
+fn compile_wait_spec(spec: &WaitSpec) -> anyhow::Result<CompiledWait> {
+    anyhow::ensure!(
+        spec.stdout.is_some() || spec.stderr.is_some(),
+        "webServer.wait must specify at least one of `stdout` or `stderr`"
+    );
+    let stdout = match spec.stdout.as_ref() {
+        Some(s) => Some(compile_js_regex("stdout", s)?),
+        None => None,
+    };
+    let stderr = match spec.stderr.as_ref() {
+        Some(s) => Some(compile_js_regex("stderr", s)?),
+        None => None,
+    };
+    Ok(CompiledWait { stdout, stderr })
+}
+
+fn trim_front_utf8(buf: &mut String, max_bytes: usize) {
+    if buf.len() <= max_bytes {
+        return;
+    }
+    let mut cut = buf.len() - max_bytes;
+    while cut < buf.len() && !buf.is_char_boundary(cut) {
+        cut += 1;
+    }
+    buf.drain(..cut);
+}
+
+fn append_normalized_chunk(buf: &mut String, pending_cr: &mut bool, raw: &[u8]) {
+    let text = String::from_utf8_lossy(raw);
+    for ch in text.chars() {
+        if *pending_cr {
+            *pending_cr = false;
+            if ch == '\n' {
+                buf.push('\n');
+                continue;
+            }
+            buf.push('\r');
+        }
+        if ch == '\r' {
+            *pending_cr = true;
+        } else {
+            buf.push(ch);
+        }
+    }
+    trim_front_utf8(buf, MAX_WAIT_BUFFER_BYTES);
+}
+
+fn extract_named_captures(
+    re: &meta::Regex,
+    haystack: &str,
+    caps: &regex_automata::util::captures::Captures,
+) -> Result<BTreeMap<String, String>, String> {
+    let mut out = BTreeMap::new();
+    for (idx, name_opt) in re
+        .group_info()
+        .pattern_names(PatternID::ZERO)
+        .enumerate()
+    {
+        let Some(name) = name_opt else {
+            continue;
+        };
+        let Some(span) = caps.get_group(idx) else {
+            continue;
+        };
+        let val = &haystack[span.start..span.end];
+        if val.contains('\0') {
+            return Err("webServer.wait captured value contains a NUL byte".to_string());
+        }
+        if val.len() > MAX_CAPTURED_VALUE_BYTES {
+            return Err(format!(
+                "webServer.wait captured value exceeds {MAX_CAPTURED_VALUE_BYTES} bytes"
+            ));
+        }
+        let upper = name.to_ascii_uppercase();
+        if is_blocked_captured_env(&upper) || !is_valid_env_ident(&upper) {
+            return Err(format!(
+                "webServer.wait cannot capture protected environment variable '{upper}'"
+            ));
+        }
+        out.insert(upper, val.to_string());
+    }
+    Ok(out)
+}
+
+async fn match_and_drain_stream<R: AsyncRead + Unpin + Send + 'static>(
+    mut reader: R,
+    re: meta::Regex,
+    stream_name: &'static str,
+) -> Result<BTreeMap<String, String>, String> {
+    let mut buf = String::new();
+    let mut pending_cr = false;
+    let mut chunk = [0u8; 8192];
+    let mut caps = re.create_captures();
+    loop {
+        match reader.read(&mut chunk).await {
+            Ok(0) => {
+                if pending_cr {
+                    buf.push('\r');
+                    trim_front_utf8(&mut buf, MAX_WAIT_BUFFER_BYTES);
+                    re.captures(&buf, &mut caps);
+                    if caps.is_match() {
+                        return extract_named_captures(&re, &buf, &caps);
+                    }
+                }
+                return Err(format!(
+                    "webServer {stream_name} closed before webServer.wait.{stream_name} matched"
+                ));
+            }
+            Ok(n) => {
+                append_normalized_chunk(&mut buf, &mut pending_cr, &chunk[..n]);
+                re.captures(&buf, &mut caps);
+                if caps.is_match() {
+                    let captured = extract_named_captures(&re, &buf, &caps)?;
+                    // Keep draining asynchronously so chatty servers never block or hit SIGPIPE.
+                    tokio::spawn(async move {
+                        let _ = tokio::io::copy(&mut reader, &mut tokio::io::sink()).await;
+                    });
+                    return Ok(captured);
+                }
+            }
+            Err(_) => {
+                return Err(format!(
+                    "failed reading webServer {stream_name} while waiting for webServer.wait.{stream_name}"
+                ));
+            }
+        }
+    }
 }
 
 struct Endpoint {
@@ -128,6 +391,7 @@ impl Endpoint {
             port,
             dynamic: self.port == 0,
             managed: false,
+            captured_env: BTreeMap::new(),
         }
     }
 
@@ -193,6 +457,8 @@ struct Server {
     child: Child,
     leases: usize,
     idle_since: Option<Instant>,
+    wait_rx: Option<watch::Receiver<WaitState>>,
+    wait_task: Option<JoinHandle<()>>,
 }
 
 impl Server {
@@ -201,9 +467,12 @@ impl Server {
         id: u64,
         request: Request,
         key: [u8; 32],
-        endpoint: &Endpoint,
+        endpoint: Option<&Endpoint>,
         port: u16,
+        compiled_wait: Option<CompiledWait>,
     ) -> anyhow::Result<Self> {
+        let has_stdout_wait = compiled_wait.as_ref().is_some_and(|w| w.stdout.is_some());
+        let has_stderr_wait = compiled_wait.as_ref().is_some_and(|w| w.stderr.is_some());
         let umask = SPAWN_UMASK.load(Ordering::Relaxed) as libc::mode_t;
         let mut command = Command::new("/bin/sh");
         command
@@ -212,11 +481,19 @@ impl Server {
             .env_clear()
             .envs(&request.env)
             .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
+            .stdout(if has_stdout_wait {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stderr(if has_stderr_wait {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
             .process_group(0)
             .kill_on_drop(true);
-        if endpoint.port == 0 {
+        if endpoint.is_some_and(|ep| ep.port == 0) {
             command.env("PORT", port.to_string());
         }
         {
@@ -238,9 +515,44 @@ impl Server {
                 });
             }
         }
-        let child = command.spawn()?;
+        let mut child = command.spawn()?;
         let pgid = child.id().expect("just spawned") as i32;
         reaper::track(reaper::Target::Group(pgid));
+
+        let (wait_rx, wait_task) = if let Some(cw) = compiled_wait {
+            let (tx, rx) = watch::channel(WaitState::Pending);
+            let stdout_pipe = child.stdout.take();
+            let stderr_pipe = child.stderr.take();
+            let handle = tokio::spawn(async move {
+                let stdout_fut = async {
+                    match (cw.stdout, stdout_pipe) {
+                        (Some(re), Some(pipe)) => match_and_drain_stream(pipe, re, "stdout").await,
+                        (Some(_), None) => Err("webServer stdout pipe unavailable".to_string()),
+                        (None, _) => Ok(BTreeMap::new()),
+                    }
+                };
+                let stderr_fut = async {
+                    match (cw.stderr, stderr_pipe) {
+                        (Some(re), Some(pipe)) => match_and_drain_stream(pipe, re, "stderr").await,
+                        (Some(_), None) => Err("webServer stderr pipe unavailable".to_string()),
+                        (None, _) => Ok(BTreeMap::new()),
+                    }
+                };
+                let (out_res, err_res) = tokio::join!(stdout_fut, stderr_fut);
+                let final_state = match (out_res, err_res) {
+                    (Ok(mut merged), Ok(err_caps)) => {
+                        merged.extend(err_caps);
+                        WaitState::Ready(merged)
+                    }
+                    (Err(msg), _) | (_, Err(msg)) => WaitState::Failed(msg),
+                };
+                let _ = tx.send(final_state);
+            });
+            (Some(rx), Some(handle))
+        } else {
+            (None, None)
+        };
+
         Ok(Self {
             id,
             key,
@@ -250,10 +562,15 @@ impl Server {
             child,
             leases: 1,
             idle_since: None,
+            wait_rx,
+            wait_task,
         })
     }
 
     fn kill_group(&mut self) {
+        if let Some(handle) = self.wait_task.take() {
+            handle.abort();
+        }
         if self.pgid > 1 {
             unsafe {
                 libc::kill(-self.pgid, libc::SIGKILL);
@@ -390,38 +707,59 @@ impl Pool {
     async fn acquire(
         &mut self,
         request: Request,
-        endpoint: &Endpoint,
+        endpoint: Option<&Endpoint>,
         probed: Option<(u64, bool)>,
         ticket: Option<u64>,
     ) -> anyhow::Result<AcquireDecision> {
         anyhow::ensure!(!self.closed, "daemon shutting down");
         self.sweep().await;
+        // Validate & compile wait regexes BEFORE acquiring or spawning anything.
+        let compiled_wait = match request.wait.as_ref() {
+            Some(spec) => Some(compile_wait_spec(spec)?),
+            None => None,
+        };
+        let key_origin = endpoint
+            .map(|ep| ep.address(ep.port).origin)
+            .unwrap_or_default();
         // Keep only a fingerprint, never a second long-lived copy of the runner's
         // environment. The BTreeMap gives stable ordering. Each run probes its own path.
         let key: [u8; 32] = Sha256::digest(rmp_serde::to_vec(&(
             &request.cwd,
             &request.command,
             &request.env,
-            endpoint.address(endpoint.port).origin,
+            &key_origin,
+            &request.wait,
         ))?)
         .into();
+        let make_address = |port: u16| -> Address {
+            match endpoint {
+                Some(ep) => ep.address(port),
+                None => Address {
+                    origin: String::new(),
+                    port: 0,
+                    dynamic: false,
+                    managed: false,
+                    captured_env: BTreeMap::new(),
+                },
+            }
+        };
         if let Some(server) = self.servers.iter_mut().find(|s| s.key == key) {
             let reused_idle = server.idle_since.is_some();
             server.leases += 1;
             server.idle_since = None;
             return Ok(AcquireDecision::Granted {
                 id: Some(server.id),
-                address: endpoint.address(server.port),
+                address: make_address(server.port),
                 reused_idle,
             });
         }
-        if endpoint.port != 0 {
+        if let Some(ep) = endpoint.filter(|ep| ep.port != 0) {
             anyhow::ensure!(
-                !self.servers.iter().any(|s| s.port == endpoint.port),
+                !self.servers.iter().any(|s| s.port == ep.port),
                 "webServer port {} belongs to a different managed server. Use port 0 for automatic allocation",
-                endpoint.port
+                ep.port
             );
-            let Some((epoch, occupied)) = probed.filter(|(ep, _)| *ep == self.mutation_epoch)
+            let Some((epoch, occupied)) = probed.filter(|(ep_epoch, _)| *ep_epoch == self.mutation_epoch)
             else {
                 return Ok(AcquireDecision::NeedsFixedPortProbe {
                     epoch: self.mutation_epoch,
@@ -432,11 +770,11 @@ impl Pool {
                 anyhow::ensure!(
                     request.reuse_existing,
                     "webServer port {} is already in use",
-                    endpoint.port
+                    ep.port
                 );
                 return Ok(AcquireDecision::Granted {
                     id: None,
-                    address: endpoint.address(endpoint.port),
+                    address: ep.address(ep.port),
                     reused_idle: false,
                 });
             }
@@ -473,10 +811,10 @@ impl Pool {
         if let Some(t) = ticket {
             self.leave(t);
         }
-        let port = if endpoint.port == 0 {
-            self.allocate(endpoint)?
-        } else {
-            endpoint.port
+        let port = match endpoint {
+            Some(ep) if ep.port == 0 => self.allocate(ep)?,
+            Some(ep) => ep.port,
+            None => 0,
         };
         self.next_id += 1;
         self.mutation_epoch += 1;
@@ -487,10 +825,11 @@ impl Pool {
             key,
             endpoint,
             port,
+            compiled_wait,
         )?);
         Ok(AcquireDecision::Granted {
             id: Some(self.next_id),
-            address: endpoint.address(port),
+            address: make_address(port),
             reused_idle: false,
         })
     }
@@ -512,7 +851,7 @@ impl Pool {
     }
 }
 
-type Acquired = (Endpoint, Option<u64>, Address, bool);
+type Acquired = (Option<Endpoint>, Option<u64>, Address, bool);
 
 /// `Ok(None)`: the runner went away while queued.
 async fn acquire(
@@ -521,13 +860,30 @@ async fn acquire(
     stream: &mut UnixStream,
     announced: &mut bool,
 ) -> anyhow::Result<Option<Acquired>> {
-    let endpoint = Endpoint::parse(&req.url)?;
-    if endpoint.port == 0 {
+    let endpoint = if req.url.trim().is_empty() {
+        anyhow::ensure!(
+            req.wait.is_some(),
+            "webServer must specify `url`, `port`, or `wait`"
+        );
+        None
+    } else {
+        Some(Endpoint::parse(&req.url)?)
+    };
+    if endpoint.as_ref().is_some_and(|ep| ep.port == 0) {
         req.env.remove(std::ffi::OsStr::new("PORT"));
     }
     let changed = state.web_servers.lock().await.changed.clone();
     let mut ticket = None;
-    let result = acquire_in_turn(state, &req, &endpoint, stream, &changed, &mut ticket, announced).await;
+    let result = acquire_in_turn(
+        state,
+        &req,
+        endpoint.as_ref(),
+        stream,
+        &changed,
+        &mut ticket,
+        announced,
+    )
+    .await;
     if let Some(t) = ticket {
         state.web_servers.lock().await.leave(t);
     }
@@ -537,7 +893,7 @@ async fn acquire(
 async fn acquire_in_turn(
     state: &DaemonState,
     req: &Request,
-    endpoint: &Endpoint,
+    endpoint: Option<&Endpoint>,
     stream: &mut UnixStream,
     changed: &Notify,
     ticket: &mut Option<u64>,
@@ -565,14 +921,15 @@ async fn acquire_in_turn(
                 reused_idle,
             } => return Ok(Some((id, address, reused_idle))),
             AcquireDecision::NeedsFixedPortProbe { epoch } => {
+                let ep = endpoint.expect("NeedsFixedPortProbe requires endpoint");
                 probes += 1;
                 anyhow::ensure!(
                     probes <= 4,
                     "webServer port {} state kept changing during startup",
-                    endpoint.port
+                    ep.port
                 );
                 let occupied = matches!(
-                    timeout(Duration::from_millis(500), endpoint.connect(endpoint.port)).await,
+                    timeout(Duration::from_millis(500), ep.connect(ep.port)).await,
                     Ok(Ok(_))
                 );
                 probed = Some((epoch, occupied));
@@ -606,33 +963,76 @@ async fn acquire_in_turn(
 async fn wait_ready(
     state: &DaemonState,
     id: Option<u64>,
-    endpoint: &Endpoint,
+    endpoint: Option<&Endpoint>,
     port: u16,
-) -> anyhow::Result<()> {
-    let mut ready = false;
+) -> anyhow::Result<BTreeMap<String, String>> {
+    let mut wait_rx = if let Some(id) = id {
+        let pool = state.web_servers.lock().await;
+        pool.servers
+            .iter()
+            .find(|s| s.id == id)
+            .and_then(|s| s.wait_rx.clone())
+    } else {
+        None
+    };
+
+    let mut captured_env: Option<BTreeMap<String, String>> = if wait_rx.is_some() {
+        None
+    } else {
+        Some(BTreeMap::new())
+    };
+    let mut http_ready = endpoint.is_none();
+
     loop {
+        let wait_snapshot = wait_rx.as_ref().map(|rx| rx.borrow().clone());
+        if let Some(ws) = wait_snapshot {
+            match ws {
+                WaitState::Ready(caps) => {
+                    captured_env = Some(caps);
+                    wait_rx = None;
+                }
+                WaitState::Failed(msg) => {
+                    anyhow::bail!("{msg}");
+                }
+                WaitState::Pending => {}
+            }
+        }
+
         if let Some(id) = id {
             let mut pool = state.web_servers.lock().await;
             let Some(i) = pool.servers.iter().position(|s| s.id == id) else {
                 anyhow::bail!("webServer exited before it was ready");
             };
             if let Some(status) = pool.servers[i].child.try_wait()? {
+                // If regex already matched before exit, still surface exit since the server died.
                 pool.remove(i).await;
                 anyhow::bail!("webServer exited before it was ready ({status})");
             }
         }
-        if ready {
-            return Ok(());
+
+        if http_ready && captured_env.is_some() {
+            return Ok(captured_env.unwrap_or_default());
         }
-        if timeout(Duration::from_secs(2), endpoint.ready(port))
-            .await
-            .unwrap_or(false)
-        {
-            // A competing listener can answer while the child is still exiting
-            // with EADDRINUSE. Recheck the group leader before granting the lease.
-            ready = true;
+
+        if !http_ready {
+            if let Some(ep) = endpoint {
+                if timeout(Duration::from_secs(2), ep.ready(port))
+                    .await
+                    .unwrap_or(false)
+                {
+                    // A competing listener can answer while the child is still exiting
+                    // with EADDRINUSE. Recheck the group leader before granting the lease.
+                    http_ready = true;
+                    continue;
+                }
+            }
         }
-        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        if let Some(rx) = wait_rx.as_mut() {
+            let _ = timeout(Duration::from_millis(50), rx.changed()).await;
+        } else {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
 }
 
@@ -656,14 +1056,15 @@ pub(crate) async fn serve(mut stream: UnixStream, state: Arc<DaemonState>) {
     let mut started_at: Option<Instant> = None;
     for attempt in 0..3 {
         let mut byte = [0];
-        let (endpoint, id, mut address, reused_idle) = match acquire(&state, req.clone(), &mut stream, &mut announced).await {
-            Ok(Some(acquired)) => acquired,
-            Ok(None) => return,
-            Err(err) => {
-                let _ = write_frame(&mut stream, MsgPack, &Reply::Failed(err.to_string())).await;
-                return;
-            }
-        };
+        let (endpoint, id, mut address, reused_idle) =
+            match acquire(&state, req.clone(), &mut stream, &mut announced).await {
+                Ok(Some(acquired)) => acquired,
+                Ok(None) => return,
+                Err(err) => {
+                    let _ = write_frame(&mut stream, MsgPack, &Reply::Failed(err.to_string())).await;
+                    return;
+                }
+            };
         address.managed = id.is_some();
         // Time spent queued does not count against the server's startup timeout; retries share one budget.
         let started = *started_at.get_or_insert_with(Instant::now);
@@ -671,14 +1072,24 @@ pub(crate) async fn serve(mut stream: UnixStream, state: Arc<DaemonState>) {
             .timeout_ms
             .saturating_sub(started.elapsed().as_millis() as u64);
         let dynamic = address.dynamic;
+        let wait_only = endpoint.is_none();
         let port = address.port;
         let ready = tokio::select! {
             _ = stream.read(&mut byte) => None,
-            res = timeout(Duration::from_millis(ms), wait_ready(&state, id, &endpoint, address.port)) => {
+            res = timeout(Duration::from_millis(ms), wait_ready(&state, id, endpoint.as_ref(), address.port)) => {
                 Some(match res {
-                    Ok(Ok(())) => Reply::Ready(address),
+                    Ok(Ok(captured_env)) => {
+                        address.captured_env = captured_env;
+                        Reply::Ready(address)
+                    }
                     Ok(Err(err)) => Reply::Failed(err.to_string()),
-                    Err(_) => Reply::Failed(format!("webServer did not become reachable at {} within {ms}ms", address.origin)),
+                    Err(_) => {
+                        if wait_only {
+                            Reply::Failed(format!("webServer.wait regex did not match within {ms}ms"))
+                        } else {
+                            Reply::Failed(format!("webServer did not become reachable at {} within {ms}ms", address.origin))
+                        }
+                    }
                 })
             }
         };
@@ -689,10 +1100,17 @@ pub(crate) async fn serve(mut stream: UnixStream, state: Arc<DaemonState>) {
             && started.elapsed() < Duration::from_millis(req.timeout_ms)
             && (reused_idle
                 || (dynamic
-                    && matches!(
-                        timeout(Duration::from_millis(100), endpoint.connect(port)).await,
-                        Ok(Ok(_))
-                    )))
+                    && endpoint.as_ref().is_some_and(|ep| {
+                        // Checked async below when endpoint is present
+                        ep.port == 0
+                    })
+                    && match endpoint.as_ref() {
+                        Some(ep) => matches!(
+                            timeout(Duration::from_millis(100), ep.connect(port)).await,
+                            Ok(Ok(_))
+                        ),
+                        None => false,
+                    }))
         {
             if let Some(id) = id {
                 state.web_servers.lock().await.release(id, false).await;
@@ -701,8 +1119,10 @@ pub(crate) async fn serve(mut stream: UnixStream, state: Arc<DaemonState>) {
         }
         let mut keep_warm = false;
         if let Some(reply) = ready {
-            if write_frame(&mut stream, MsgPack, &reply).await.is_ok() && matches!(reply, Reply::Ready(_)) {
-                keep_warm = dynamic;
+            if write_frame(&mut stream, MsgPack, &reply).await.is_ok()
+                && matches!(reply, Reply::Ready(_))
+            {
+                keep_warm = dynamic || wait_only;
                 let _ = stream.read(&mut byte).await;
             }
         }
@@ -731,5 +1151,97 @@ mod tests {
         ] {
             assert!(Endpoint::parse(bad).is_err(), "expected error for {bad:?}");
         }
+    }
+
+    #[test]
+    fn compile_wait_spec_blocks_sensitive_env_names_and_bad_flags() {
+        for blocked in [
+            "path",
+            "PATH",
+            "ld_preload",
+            "DYLD_INSERT_LIBRARIES",
+            "playright_runtime_dir",
+            "NODE_OPTIONS",
+            "node_tls_reject_unauthorized",
+            "BUN_CONFIG_REGISTRY",
+            "HOME",
+            "TMPDIR",
+            "GIT_SSH_COMMAND",
+            "HTTPS_PROXY",
+            "OPENSSL_CONF",
+            "PYTHONPATH",
+        ] {
+            let spec = WaitSpec {
+                stdout: Some(RegexSpec {
+                    source: format!("ready (?<{blocked}>\\w+)"),
+                    flags: String::new(),
+                }),
+                stderr: None,
+            };
+            let err = compile_wait_spec(&spec).err().expect("must reject blocked env");
+            assert!(
+                err.to_string().contains("protected environment variable"),
+                "unexpected error for {blocked}: {err}"
+            );
+        }
+
+        // Empty wait spec fails closed
+        assert!(compile_wait_spec(&WaitSpec::default()).is_err());
+
+        // Unknown flag fails closed
+        let bad_flag = WaitSpec {
+            stdout: Some(RegexSpec {
+                source: "ok".to_string(),
+                flags: "z".to_string(),
+            }),
+            stderr: None,
+        };
+        assert!(compile_wait_spec(&bad_flag).is_err());
+
+        // Valid named captures with JS flags (i, m, s, g) compile cleanly
+        let ok = WaitSpec {
+            stdout: Some(RegexSpec {
+                source: r"^ready port=(?<dyn_port>\d+) tag=(?<server_tag>\w+)$".to_string(),
+                flags: "img".to_string(),
+            }),
+            stderr: None,
+        };
+        assert!(compile_wait_spec(&ok).is_ok());
+    }
+
+    #[test]
+    fn trim_front_utf8_preserves_multibyte_char_boundaries() {
+        let mut s = "é".repeat(200); // 400 bytes
+        trim_front_utf8(&mut s, 101);
+        assert!(s.len() <= 101);
+        assert!(s.chars().all(|c| c == 'é'));
+    }
+
+    #[tokio::test]
+    async fn match_and_drain_stream_extracts_crlf_captures_and_drains_large_tail() {
+        let re = compile_js_regex(
+            "stdout",
+            &RegexSpec {
+                source: r"^READY port=(?<dyn_port>\d+) tag=(?<server_tag>[a-z0-9_-]+)$".to_string(),
+                flags: "mi".to_string(),
+            },
+        )
+        .unwrap();
+        let (mut writer, reader) = tokio::io::duplex(4096);
+        let matcher = tokio::spawn(match_and_drain_stream(reader, re, "stdout"));
+        // Split `\r\n` across chunks to prove boundary normalization.
+        writer.write_all(b"booting...\r").await.unwrap();
+        writer
+            .write_all(b"\nready port=43210 tag=alpha-1\r\n")
+            .await
+            .unwrap();
+        // Write >300 KiB after match to verify continuous background draining never stalls!
+        let big = vec![b'x'; 300 * 1024];
+        writer.write_all(&big).await.unwrap();
+        drop(writer);
+
+        let caps = matcher.await.unwrap().expect("expected regex match");
+        assert_eq!(caps.get("DYN_PORT").map(String::as_str), Some("43210"));
+        assert_eq!(caps.get("SERVER_TAG").map(String::as_str), Some("alpha-1"));
     }
 }

@@ -17,7 +17,7 @@ export interface Selectors {
 
 export const selectors: Selectors = {
   setTestIdAttribute(attributeName: string): void {
-    if (!attributeName || typeof attributeName !== 'string') {
+    if (typeof attributeName !== 'string' || attributeName.trim().length === 0) {
       throw new Error('selectors.setTestIdAttribute: attributeName must be a non-empty string');
     }
     (globalThis as Record<symbol, unknown>)[TEST_ID_ATTR_KEY] = attributeName;

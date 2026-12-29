@@ -75,6 +75,7 @@ export interface FrameHost {
   /** The page's URL matching (globs as in `page.route`). */
   matchesUrl(url: string, matcher: string | RegExp | ((url: URL) => boolean)): boolean;
   defaultTimeout(): number;
+  resolveNavTimeout(override?: number): number;
   handleHost(): HandleHost;
 }
 
@@ -296,7 +297,7 @@ export class FrameImpl implements Frame {
     if (this.isMain) {
       return await this.page().goto(url, options);
     }
-    const timeout = options?.timeout ?? this.tree.host.defaultTimeout();
+    const timeout = this.tree.host.resolveNavTimeout(options?.timeout);
     const res = await this.tree.host.navigateFrame(
       this.frameId,
       url,
@@ -318,11 +319,11 @@ export class FrameImpl implements Frame {
     options?: TimeoutOption
   ): Promise<void> {
     this.assertAttached('waitForLoadState');
-    if (this.isMain && !this.frameId) {
+    if (this.isMain) {
       await this.page().waitForLoadState(state, options);
       return;
     }
-    const timeout = options?.timeout ?? this.tree.host.defaultTimeout();
+    const timeout = this.tree.host.resolveNavTimeout(options?.timeout);
     await this.tree.host.waitForFrameLoadState(this.frameId, state, timeout);
   }
 

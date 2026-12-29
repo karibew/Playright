@@ -4,6 +4,7 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 import { instrumentApi } from './apiCall.ts';
 import { CookieJar } from './cookieJar.ts';
+import { assertSupportedOptions } from './optionGuard.ts';
 import type {
   AddCookieInput,
   APIRequestContext,
@@ -448,6 +449,7 @@ instrumentApi(APIRequestContextImpl.prototype, 'apiRequestContext');
 export async function createStandaloneRequestContext(
   options: APIRequestNewContextOptions = {}
 ): Promise<APIRequestContext> {
+  assertSupportedOptions('request.newContext', options);
   const jar = new CookieJar();
   if (options.storageState) {
     let state: StorageState | undefined;

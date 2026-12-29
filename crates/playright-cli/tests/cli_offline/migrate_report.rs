@@ -376,19 +376,19 @@ test('uses unsupported apis and options', async ({ page, browser }) => {
     assert_eq!(ff["locations"][0]["file"], "playwright.config.ts");
     assert_eq!(ff["locations"][0]["line"], 5);
 
-    // 2. webServer.wait stdout/stderr regex matching
+    // 2. webServer.wait stdout/stderr regex matching (now supported)
     let ws_wait = findings
         .iter()
-        .find(|f| f["id"] == "config_webserver_wait_regex" && f["status"] == "unsupported")
-        .expect("expected config_webserver_wait_regex unsupported finding");
+        .find(|f| f["id"] == "config_webserver_wait_regex" && f["status"] == "supported")
+        .expect("expected config_webserver_wait_regex supported finding");
     assert_eq!(ws_wait["locations"][0]["file"], "playwright.config.ts");
     assert_eq!(ws_wait["locations"][0]["line"], 9);
 
-    // 3. chromium.launch()
+    // 3. chromium.launch() (now supported)
     let launch = findings
         .iter()
-        .find(|f| f["id"] == "api_browser_launch" && f["status"] == "unsupported")
-        .expect("expected api_browser_launch unsupported finding");
+        .find(|f| f["id"] == "api_browser_launch" && f["status"] == "supported")
+        .expect("expected api_browser_launch supported finding");
     assert_eq!(launch["locations"][0]["file"], "tests/bad.spec.ts");
     assert_eq!(launch["locations"][0]["line"], 5);
 
@@ -588,6 +588,9 @@ fn compat_option_guard_drift_flags_zero_supported_options() {
                     format!("await page.{name}({{ {obj} }});")
                 }
             }
+            "browserType.launch" => format!("await chromium.launch({{ {obj} }});"),
+            "request.newContext" => format!("await request.newContext({{ {obj} }});"),
+            "clock.install" => format!("await page.clock.install({{ {obj} }});"),
             m if m.starts_with("frame.") => {
                 let name = &m["frame.".len()..];
                 format!("await frame.{name}('x' as any, {{ {obj} }});")

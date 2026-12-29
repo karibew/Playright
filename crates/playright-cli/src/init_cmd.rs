@@ -402,20 +402,10 @@ pub fn run_codemod(
 }
 
 fn collect_unsupported_warnings(path: &Path, content: &str, warnings: &mut Vec<CodemodWarning>) {
-    const PATTERNS: [(&str, &str); 3] = [
-        (
-            "chromium.launch(",
-            "PlayRight manages Chromium automatically via playrightd; prefer @crewkit/playright test fixtures.",
-        ),
-        (
-            "firefox.launch(",
-            "Firefox is not supported; configure engine: 'chromium' or 'webkit'.",
-        ),
-        (
-            "webkit.launch(",
-            "PlayRight manages WebKit automatically on macOS via playrightd; use engine: 'webkit'.",
-        ),
-    ];
+    const PATTERNS: [(&str, &str); 1] = [(
+        "firefox.launch(",
+        "Firefox is not supported; configure engine: 'chromium' or 'webkit'.",
+    )];
 
     for (idx, line) in mask_js_comments(content).lines().enumerate() {
         for (pat, msg) in PATTERNS {

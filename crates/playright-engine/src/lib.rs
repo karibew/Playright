@@ -1318,6 +1318,20 @@ pub trait EnginePage: Send + Sync {
         ))
     }
 
+    /// Evaluates a JavaScript expression strictly in the frame's main world (never falling back
+    /// to an isolated world). Used by `page.clock` / `context.clock` to patch `Date`/timers in
+    /// already-loaded iframes and OOPIFs.
+    async fn eval_in_frame_main_world(
+        &self,
+        frame_id: &str,
+        expression: &str,
+        await_promise: bool,
+        timeout_ms: Option<u64>,
+    ) -> Result<serde_json::Value, EngineError> {
+        self.eval_in_frame(frame_id, expression, await_promise, timeout_ms)
+            .await
+    }
+
     /// Navigates a specific frame to `url` and waits until `wait_until` (`load` | `domcontentloaded` | `commit` | `networkidle`).
     /// Returns the final URL of the frame.
     async fn navigate_frame(

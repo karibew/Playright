@@ -2389,6 +2389,70 @@ async fn lock_server_gate(
     }
 }
 
+fn parse_wait_regex(
+    field: &str,
+    value: Option<&serde_json::Value>,
+) -> anyhow::Result<Option<web_server::RegexSpec>> {
+    let Some(v) = value else {
+        return Ok(None);
+    };
+    if v.is_null() {
+        return Ok(None);
+    }
+    if let Some(s) = v.as_str() {
+        return Ok(Some(web_server::RegexSpec {
+            source: s.to_string(),
+            flags: String::new(),
+        }));
+    }
+    if let Some(obj) = v.as_object() {
+        let source = obj
+            .get("source")
+            .and_then(|s| s.as_str())
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "webServer.wait.{field} must be a RegExp or string (missing regex source)"
+                )
+            })?
+            .to_string();
+        let flags = obj
+            .get("flags")
+            .and_then(|s| s.as_str())
+            .unwrap_or("")
+            .to_string();
+        return Ok(Some(web_server::RegexSpec { source, flags }));
+    }
+    anyhow::bail!("webServer.wait.{field} must be a RegExp or string");
+}
+
+fn parse_webserver_wait(
+    raw: Option<&serde_json::Value>,
+) -> anyhow::Result<Option<web_server::WaitSpec>> {
+    let Some(v) = raw else {
+        return Ok(None);
+    };
+    if v.is_null() {
+        return Ok(None);
+    }
+    let obj = v
+        .as_object()
+        .ok_or_else(|| anyhow::anyhow!("webServer.wait must be an object with `stdout` and/or `stderr`"))?;
+    for key in obj.keys() {
+        if key != "stdout" && key != "stderr" {
+            anyhow::bail!(
+                "unsupported option '{key}' in webServer.wait (supported: stdout, stderr)"
+            );
+        }
+    }
+    let stdout = parse_wait_regex("stdout", obj.get("stdout"))?;
+    let stderr = parse_wait_regex("stderr", obj.get("stderr"))?;
+    anyhow::ensure!(
+        stdout.is_some() || stderr.is_some(),
+        "webServer.wait must specify at least one of `stdout` or `stderr`"
+    );
+    Ok(Some(web_server::WaitSpec { stdout, stderr }))
+}
+
 async fn lease_server(
     paths: &RuntimePaths,
     cwd: &Path,
@@ -2427,10 +2491,13 @@ async fn lease_server(
     for (key, value) in &ws.env {
         env.insert(key.into(), value.into());
     }
+    let wait_spec = parse_webserver_wait(ws.wait.as_ref())?;
     let resolved_url = if let Some(u) = ws.url {
         u
     } else if let Some(p) = ws.port {
         format!("http://localhost:{p}")
+    } else if wait_spec.is_some() {
+        String::new()
     } else if let Some(p) = ws
         .env
         .get("PORT")
@@ -2438,8 +2505,6 @@ async fn lease_server(
         .filter(|&p| p > 0)
     {
         format!("http://localhost:{p}")
-    } else if ws.wait.is_some() {
-        "http://127.0.0.1:0".to_string()
     } else {
         anyhow::bail!("webServer must specify `url`, `port`, or `wait`");
     };
@@ -2457,6 +2522,7 @@ async fn lease_server(
         reuse_existing: ws.reuse_existing_server,
         timeout_ms: ws.timeout,
         held,
+        wait: wait_spec,
     };
     write_frame(&mut stream, MsgPack, &request).await?;
     let mut reply = read_lease_reply(
@@ -2966,10 +3032,15 @@ pub async fn run_test_command(paths: &RuntimePaths, mut opts: TestCmdOpts) -> an
                 return Err(err);
             }
         };
-        if single && address.dynamic {
+        let has_dynamic_origin =
+            address.dynamic && address.port > 0 && !address.origin.is_empty();
+        if single && has_dynamic_origin {
             extra_env.insert("PORT".to_string(), address.port.to_string());
         }
-        web_server_origins.push(address.dynamic.then_some(address.origin));
+        for (k, v) in address.captured_env {
+            extra_env.insert(k, v);
+        }
+        web_server_origins.push(has_dynamic_origin.then_some(address.origin));
         held += usize::from(address.managed);
         managed_servers.push(lease);
     }
@@ -7461,6 +7532,12 @@ for (const hook of ['beforeAll', 'afterAll', 'beforeEach', 'afterEach']) {{
     throw new Error('Playwright Test did not expect test.' + hook + '() to be called here. Register hooks in a test file, outside configuration imports.');
 }}
 const cfg = {{ ...(m.default ?? m) }};
+const normWaitRe = (v) => v instanceof RegExp ? {{ source: v.source, flags: v.flags }} : v;
+const normWs = (ws) => ws && typeof ws === 'object' && ws.wait && typeof ws.wait === 'object'
+  ? {{ ...ws, wait: {{ ...(ws.wait.stdout !== undefined ? {{ stdout: normWaitRe(ws.wait.stdout) }} : {{}}), ...(ws.wait.stderr !== undefined ? {{ stderr: normWaitRe(ws.wait.stderr) }} : {{}}) }} }}
+  : ws;
+if (Array.isArray(cfg.webServer)) cfg.webServer = cfg.webServer.map(normWs);
+else if (cfg.webServer) cfg.webServer = normWs(cfg.webServer);
 const has = (o) => !!o && (o.testMatch !== undefined || o.testIgnore !== undefined);
 cfg.__hasMatchers = has(cfg) || (cfg.projects ?? []).some(has);
 const hasGrep = (o) => !!o && (o.grep !== undefined || o.grepInvert !== undefined);
@@ -7656,6 +7733,12 @@ async fn load_config_metadata(
              throw new Error('Playwright Test did not expect test.' + hook + '() to be called here. Register hooks in a test file, outside configuration imports.'); \
          }} \
          const cfg = {{ ...(m.default ?? m) }}; \
+         const normWaitRe = (v) => v instanceof RegExp ? {{ source: v.source, flags: v.flags }} : v; \
+         const normWs = (ws) => ws && typeof ws === 'object' && ws.wait && typeof ws.wait === 'object' \
+           ? {{ ...ws, wait: {{ ...(ws.wait.stdout !== undefined ? {{ stdout: normWaitRe(ws.wait.stdout) }} : {{}}), ...(ws.wait.stderr !== undefined ? {{ stderr: normWaitRe(ws.wait.stderr) }} : {{}}) }} }} \
+           : ws; \
+         if (Array.isArray(cfg.webServer)) cfg.webServer = cfg.webServer.map(normWs); \
+         else if (cfg.webServer) cfg.webServer = normWs(cfg.webServer); \
          const has = (o) => !!o && (o.testMatch !== undefined || o.testIgnore !== undefined); \
          cfg.__hasMatchers = has(cfg) || (cfg.projects ?? []).some(has); \
          const hasGrep = (o) => !!o && (o.grep !== undefined || o.grepInvert !== undefined); \
@@ -10065,6 +10148,7 @@ mod tests {
             port: 4321,
             dynamic: false,
             managed: true,
+            captured_env: Default::default(),
         };
         write_frame(&mut server, MsgPack, &Reply::Ready(addr)).await.unwrap();
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);

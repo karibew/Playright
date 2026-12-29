@@ -4230,99 +4230,19 @@ impl EnginePage for ChromiumPage {
         await_promise: bool,
         timeout_ms: Option<u64>,
     ) -> Result<Value, EngineError> {
-        let lookup = |guard: &PageTelemetryState| -> Option<(String, Option<i64>, bool)> {
-            guard.frame_tree.get(frame_id).map(|f| {
-                let is_session_root = f.frame_id == guard.main_frame_id
-                    || guard.oopif_sessions.get(&f.cdp_session_id).map(String::as_str)
-                        == Some(frame_id);
-                (f.cdp_session_id.clone(), f.execution_context_id, is_session_root)
-            })
-        };
+        self.eval_in_frame_inner(frame_id, expression, await_promise, timeout_ms, false)
+            .await
+    }
 
-        let mut target = {
-            let guard = self.telemetry.lock().await;
-            lookup(&guard)
-        };
-        if target.is_none() {
-            let _ = self.list_frames().await;
-            let guard = self.telemetry.lock().await;
-            target = lookup(&guard);
-        }
-        let (mut cdp_sid, mut ctx_id, mut is_session_root) = target.ok_or_else(|| {
-            EngineError::coded(
-                ErrorCode::InvalidRequest,
-                format!("frame '{frame_id}' was detached or not found"),
-                false,
-            )
-        })?;
-
-        // For an in-process subframe whose executionContextCreated hasn't arrived yet, wait briefly.
-        if ctx_id.is_none() && !is_session_root {
-            let wait_deadline = tokio::time::Instant::now() + Duration::from_millis(500);
-            while tokio::time::Instant::now() < wait_deadline {
-                tokio::time::sleep(Duration::from_millis(25)).await;
-                let guard = self.telemetry.lock().await;
-                if let Some((sid, cid, root)) = lookup(&guard) {
-                    cdp_sid = sid;
-                    ctx_id = cid;
-                    is_session_root = root;
-                    if ctx_id.is_some() || is_session_root {
-                        break;
-                    }
-                } else {
-                    break;
-                }
-            }
-        }
-
-        // Last resort for an in-process subframe without a default contextId: create an isolated world.
-        if ctx_id.is_none() && !is_session_root {
-            if let Ok(world_res) = self
-                .conn
-                .call_with_timeout(
-                    Some(&cdp_sid),
-                    "Page.createIsolatedWorld",
-                    Some(json!({
-                        "frameId": frame_id,
-                        "worldName": "playright_frame_eval",
-                        "grantUniveralAccess": false,
-                    })),
-                    Duration::from_secs(2),
-                )
-                .await
-            {
-                ctx_id = world_res["executionContextId"].as_i64();
-            }
-        }
-
-        let mut params = json!({
-            "expression": expression,
-            "awaitPromise": await_promise,
-            "returnByValue": true,
-        });
-        if let Some(cid) = ctx_id {
-            params["contextId"] = json!(cid);
-        }
-
-        let timeout = Duration::from_millis(timeout_ms.unwrap_or(30_000));
-        let res = self
-            .conn
-            .call_with_timeout(Some(&cdp_sid), "Runtime.evaluate", Some(params), timeout)
-            .await?;
-
-        if let Some(exc) = res.get("exceptionDetails") {
-            let msg = exc["exception"]["description"]
-                .as_str()
-                .or_else(|| exc["text"].as_str())
-                .unwrap_or("JS evaluation error");
-            return Err(EngineError::coded(
-                ErrorCode::ScriptEvaluationError,
-                msg.to_string(),
-                false,
-            ));
-        }
-
-        Ok(res["result"]["value"].clone())
+    async fn eval_in_frame_main_world(
+        &self,
+        frame_id: &str,
+        expression: &str,
+        await_promise: bool,
+        timeout_ms: Option<u64>,
+    ) -> Result<Value, EngineError> {
+        self.eval_in_frame_inner(frame_id, expression, await_promise, timeout_ms, true)
+            .await
     }
 
     async fn navigate_frame(
@@ -4910,6 +4830,119 @@ impl EnginePage for ChromiumPage {
         }
         indexed.sort_by_key(|(idx, _)| *idx);
         Ok(indexed.into_iter().map(|(_, d)| d).collect())
+    }
+}
+
+impl ChromiumPage {
+    async fn eval_in_frame_inner(
+        &self,
+        frame_id: &str,
+        expression: &str,
+        await_promise: bool,
+        timeout_ms: Option<u64>,
+        main_world_only: bool,
+    ) -> Result<Value, EngineError> {
+        let lookup = |guard: &PageTelemetryState| -> Option<(String, Option<i64>, bool)> {
+            guard.frame_tree.get(frame_id).map(|f| {
+                let is_session_root = f.frame_id == guard.main_frame_id
+                    || guard.oopif_sessions.get(&f.cdp_session_id).map(String::as_str)
+                        == Some(frame_id);
+                (f.cdp_session_id.clone(), f.execution_context_id, is_session_root)
+            })
+        };
+
+        let mut target = {
+            let guard = self.telemetry.lock().await;
+            lookup(&guard)
+        };
+        if target.is_none() {
+            let _ = self.list_frames().await;
+            let guard = self.telemetry.lock().await;
+            target = lookup(&guard);
+        }
+        let (mut cdp_sid, mut ctx_id, mut is_session_root) = target.ok_or_else(|| {
+            EngineError::coded(
+                ErrorCode::InvalidRequest,
+                format!("frame '{frame_id}' was detached or not found"),
+                false,
+            )
+        })?;
+
+        // For an in-process subframe whose executionContextCreated hasn't arrived yet, wait briefly.
+        if ctx_id.is_none() && !is_session_root {
+            let wait_ms = if main_world_only { 1000 } else { 500 };
+            let wait_deadline = tokio::time::Instant::now() + Duration::from_millis(wait_ms);
+            while tokio::time::Instant::now() < wait_deadline {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                let guard = self.telemetry.lock().await;
+                if let Some((sid, cid, root)) = lookup(&guard) {
+                    cdp_sid = sid;
+                    ctx_id = cid;
+                    is_session_root = root;
+                    if ctx_id.is_some() || is_session_root {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+            }
+        }
+
+        if ctx_id.is_none() && !is_session_root {
+            if main_world_only {
+                return Err(EngineError::coded(
+                    ErrorCode::InvalidRequest,
+                    format!("frame '{frame_id}' main world execution context unavailable"),
+                    false,
+                ));
+            }
+            // Last resort for an in-process subframe without a default contextId: create an isolated world.
+            if let Ok(world_res) = self
+                .conn
+                .call_with_timeout(
+                    Some(&cdp_sid),
+                    "Page.createIsolatedWorld",
+                    Some(json!({
+                        "frameId": frame_id,
+                        "worldName": "playright_frame_eval",
+                        "grantUniveralAccess": false,
+                    })),
+                    Duration::from_secs(2),
+                )
+                .await
+            {
+                ctx_id = world_res["executionContextId"].as_i64();
+            }
+        }
+
+        let mut params = json!({
+            "expression": expression,
+            "awaitPromise": await_promise,
+            "returnByValue": true,
+        });
+        if let Some(cid) = ctx_id {
+            params["contextId"] = json!(cid);
+        }
+
+        let timeout = Duration::from_millis(timeout_ms.unwrap_or(30_000));
+        let res = self
+            .conn
+            .call_with_timeout(Some(&cdp_sid), "Runtime.evaluate", Some(params), timeout)
+            .await?;
+
+        if let Some(exc) = res.get("exceptionDetails") {
+            let msg = exc["exception"]["description"]
+                .as_str()
+                .or_else(|| exc["text"].as_str())
+                .unwrap_or("JS evaluation error");
+            return Err(EngineError::coded(
+                ErrorCode::ScriptEvaluationError,
+                msg.to_string(),
+                false,
+            ));
+        }
+
+        Ok(res["result"]["value"].clone())
     }
 }
 

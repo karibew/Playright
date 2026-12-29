@@ -1,0 +1,540 @@
+//! P0 Tracks B, C, and E runner & standalone programmatic API E2E regressions:
+//! - Track B: `testIdAttribute` `beforeAll` precedence over `config.use` + empty/whitespace rejection.
+//! - Track C: `webServer.wait` (`stdout`/`stderr` RegExp + named capture groups -> `process.env`
+//!   in `globalSetup`, `project.use`, and workers) + blocked protected env var fail-closed guard.
+//! - Track E: Standalone `chromium.launch()` / `webkit.launch()` / `firefox.launch()` in bare
+//!   `node` and `bun` subprocesses (cold auto-start of `playrightd`, concurrent browser isolation,
+//!   zero-handle clean exit, strict option guards) + `globalSetup` `chromium.launch()`.
+
+use std::io::{Read, Write};
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::thread;
+
+use crate::common::{playright_bin, unique_temp_dir, RunnerEnv};
+
+fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .to_path_buf()
+}
+
+fn sdk_dir() -> PathBuf {
+    repo_root().join("packages/test")
+}
+
+fn spawn_simple_http_server() -> (u16, Arc<AtomicBool>) {
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind ephemeral server");
+    let port = listener.local_addr().unwrap().port();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    listener.set_nonblocking(true).ok();
+    thread::spawn(move || {
+        while !stop_bg.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    thread::spawn(move || {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                        let mut buf = [0u8; 4096];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: 43\r\nConnection: close\r\n\r\n<!doctype html><title>P0-OK</title><h1>Hi</h1>";
+                        let _ = stream.write_all(resp.as_bytes());
+                    });
+                }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    (port, stop)
+}
+
+#[test]
+fn p0_track_b_testid_beforeall_precedence_and_empty_rejection() {
+    let env = RunnerEnv::with_shared_daemon("pr-p0b", "testid");
+    let work = &env.project_dir;
+
+    std::fs::write(
+        work.join("playwright.config.ts"),
+        r#"import { defineConfig } from '@playwright/test';
+export default defineConfig({
+  testDir: './tests',
+  workers: 1,
+  use: { testIdAttribute: 'data-qa', screenshot: 'off' },
+});
+"#,
+    )
+    .unwrap();
+
+    std::fs::create_dir_all(work.join("tests")).unwrap();
+    std::fs::write(
+        work.join("tests/01-beforeall.spec.ts"),
+        r#"import { test, expect, selectors } from '@playwright/test';
+
+test.beforeAll(() => {
+  selectors.setTestIdAttribute('data-custom');
+});
+
+test('beforeAll setTestIdAttribute is NOT clobbered by config.use.testIdAttribute', async ({ page }) => {
+  await page.setContent('<div data-qa="wrong">NO</div><div data-custom="right">YES</div>');
+  await expect(page.getByTestId('right')).toHaveText('YES');
+  await expect(page.getByTestId('wrong')).toHaveCount(0);
+});
+
+test.describe('nested test.use overrides beforeAll', () => {
+  test.use({ testIdAttribute: 'data-nested' });
+
+  test('uses nested data-nested attribute', async ({ page }) => {
+    await page.setContent('<div data-custom="no">NO</div><div data-nested="ok">NESTED</div>');
+    await expect(page.getByTestId('ok')).toHaveText('NESTED');
+  });
+});
+
+test('after nested describe, beforeAll attribute still holds', async ({ page }) => {
+  await page.setContent('<div data-custom="still">STILL</div>');
+  await expect(page.getByTestId('still')).toHaveText('STILL');
+});
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        work.join("tests/02-reset.spec.ts"),
+        r#"import { test, expect } from '@playwright/test';
+
+test('next file cleanly resets to config.use.testIdAttribute (data-qa)', async ({ page }) => {
+  await page.setContent('<div data-qa="from-config">CFG</div><div data-custom="leaked">NO</div>');
+  await expect(page.getByTestId('from-config')).toHaveText('CFG');
+  await expect(page.getByTestId('leaked')).toHaveCount(0);
+});
+"#,
+    )
+    .unwrap();
+
+    let out = Command::new(playright_bin())
+        .current_dir(work)
+        .env("PLAYRIGHT_RUNTIME_DIR", &env.runtime_dir)
+        .env("PLAYRIGHT_TEST_PKG_DIR", sdk_dir())
+        .args(["test", "--workers=1"])
+        .output()
+        .expect("run Track B tests");
+    let text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.status.success(), "Track B tests failed:\n{text}");
+
+    // Empty / whitespace test.use({ testIdAttribute: '   ' }) MUST fail loudly, never silently skip.
+    std::fs::write(
+        work.join("tests/03-empty.spec.ts"),
+        r#"import { test } from '@playwright/test';
+test.use({ testIdAttribute: '   ' });
+test('rejects whitespace testIdAttribute', async () => {});
+"#,
+    )
+    .unwrap();
+    let bad = Command::new(playright_bin())
+        .current_dir(work)
+        .env("PLAYRIGHT_RUNTIME_DIR", &env.runtime_dir)
+        .env("PLAYRIGHT_TEST_PKG_DIR", sdk_dir())
+        .args(["test", "--workers=1", "tests/03-empty.spec.ts"])
+        .output()
+        .expect("run whitespace testIdAttribute test");
+    let bad_text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&bad.stdout),
+        String::from_utf8_lossy(&bad.stderr)
+    );
+    assert!(
+        !bad.status.success() && bad_text.contains("non-empty string"),
+        "expected whitespace testIdAttribute to fail loudly:\n{bad_text}"
+    );
+}
+
+#[test]
+fn p0_track_c_webserver_wait_stdout_stderr_captures_and_blocked_env() {
+    let env = RunnerEnv::with_shared_daemon("pr-p0c", "wswait");
+    let work = &env.project_dir;
+
+    // Tiny real Node server binding an ephemeral port (no hardcoded port/url in config!),
+    // announcing port & tag on stdout (with CRLF) + token on stderr, then emitting 300 KiB
+    // of trailing noise to prove continuous pipe draining never blocks the server.
+    std::fs::write(
+        work.join("wait-server.mjs"),
+        r#"import http from 'node:http';
+const server = http.createServer((req, res) => {
+  res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+  res.end('<!doctype html><title>WAIT-SERVER-OK</title><p id="msg">served</p>');
+});
+server.listen(0, '127.0.0.1', () => {
+  const { port } = server.address();
+  process.stdout.write(`booting...\r\nREADY port=${port} tag=p0-wait-ok\r\n`);
+  setTimeout(() => {
+    process.stderr.write('STDERR_TOKEN=tok_42\n');
+    // Emit >280 KiB after readiness to verify continuous background drain.
+    process.stdout.write('x'.repeat(290 * 1024) + '\n');
+  }, 50);
+});
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        work.join("global-setup.ts"),
+        r#"import fs from 'node:fs';
+import path from 'node:path';
+export default async function globalSetup() {
+  const seen = {
+    DYN_PORT: process.env.DYN_PORT ?? null,
+    SERVER_TAG: process.env.SERVER_TAG ?? null,
+    ERR_TOK: process.env.ERR_TOK ?? null,
+  };
+  fs.writeFileSync(path.join(process.cwd(), 'global-setup-env.json'), JSON.stringify(seen));
+}
+"#,
+    )
+    .unwrap();
+
+    std::fs::write(
+        work.join("playwright.config.ts"),
+        r#"import { defineConfig } from '@playwright/test';
+export default defineConfig({
+  testDir: './tests',
+  workers: 1,
+  globalSetup: './global-setup.ts',
+  projects: [
+    {
+      name: 'web',
+      use: {
+        baseURL: `http://127.0.0.1:${process.env.DYN_PORT}`,
+        screenshot: 'off',
+      },
+    },
+  ],
+  webServer: {
+    command: 'node wait-server.mjs',
+    wait: {
+      stdout: /^ready port=(?<dyn_port>\d+) tag=(?<server_tag>[a-z0-9-]+)$/mi,
+      stderr: /STDERR_TOKEN=(?<err_tok>\w+)/,
+    },
+    timeout: 15000,
+  },
+});
+"#,
+    )
+    .unwrap();
+
+    std::fs::create_dir_all(work.join("tests")).unwrap();
+    std::fs::write(
+        work.join("tests/wait.spec.ts"),
+        r#"import { test, expect } from '@playwright/test';
+import fs from 'node:fs';
+import path from 'node:path';
+
+test('wait-only webServer captures stdout+stderr env vars for globalSetup, project.use.baseURL, and workers', async ({ page, baseURL }) => {
+  expect(Number(process.env.DYN_PORT)).toBeGreaterThan(0);
+  expect(process.env.SERVER_TAG).toBe('p0-wait-ok');
+  expect(process.env.ERR_TOK).toBe('tok_42');
+  expect(baseURL).toBe(`http://127.0.0.1:${process.env.DYN_PORT}`);
+
+  const setupSeen = JSON.parse(fs.readFileSync(path.join(process.cwd(), 'global-setup-env.json'), 'utf8'));
+  expect(setupSeen.DYN_PORT).toBe(process.env.DYN_PORT);
+  expect(setupSeen.SERVER_TAG).toBe('p0-wait-ok');
+  expect(setupSeen.ERR_TOK).toBe('tok_42');
+
+  await page.goto('/');
+  await expect(page).toHaveTitle('WAIT-SERVER-OK');
+  await expect(page.locator('#msg')).toHaveText('served');
+});
+"#,
+    )
+    .unwrap();
+
+    let out = Command::new(playright_bin())
+        .current_dir(work)
+        .env("PLAYRIGHT_RUNTIME_DIR", &env.runtime_dir)
+        .env("PLAYRIGHT_TEST_PKG_DIR", sdk_dir())
+        .args(["test", "--workers=1"])
+        .output()
+        .expect("run webServer.wait test");
+    let text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(out.status.success(), "webServer.wait E2E failed:\n{text}");
+
+    // Second run reusing warm wait-only server MUST still receive cached captured_env!
+    let _ = std::fs::remove_file(work.join("global-setup-env.json"));
+    let out2 = Command::new(playright_bin())
+        .current_dir(work)
+        .env("PLAYRIGHT_RUNTIME_DIR", &env.runtime_dir)
+        .env("PLAYRIGHT_TEST_PKG_DIR", sdk_dir())
+        .args(["test", "--workers=1"])
+        .output()
+        .expect("run second warm webServer.wait test");
+    let text2 = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out2.stdout),
+        String::from_utf8_lossy(&out2.stderr)
+    );
+    assert!(out2.status.success(), "warm webServer.wait reuse failed:\n{text2}");
+
+    // Blocked protected capture group (`PATH`, `LD_PRELOAD`, `PLAYRIGHT_*`) MUST fail closed!
+    std::fs::write(
+        work.join("blocked.config.ts"),
+        r#"import { defineConfig } from '@playwright/test';
+export default defineConfig({
+  testDir: './tests',
+  webServer: {
+    command: 'echo ready=/tmp/evil && sleep 5',
+    wait: { stdout: /ready=(?<PATH>.+)/ },
+    timeout: 5000,
+  },
+});
+"#,
+    )
+    .unwrap();
+    let blocked = Command::new(playright_bin())
+        .current_dir(work)
+        .env("PLAYRIGHT_RUNTIME_DIR", &env.runtime_dir)
+        .env("PLAYRIGHT_TEST_PKG_DIR", sdk_dir())
+        .args(["test", "--config", "blocked.config.ts", "--workers=1"])
+        .output()
+        .expect("run blocked capture group test");
+    let blocked_text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&blocked.stdout),
+        String::from_utf8_lossy(&blocked.stderr)
+    );
+    assert!(
+        !blocked.status.success() && blocked_text.contains("protected environment variable"),
+        "expected blocked capture group PATH to fail closed:\n{blocked_text}"
+    );
+}
+
+#[test]
+fn p0_track_e_programmatic_launch_standalone_node_bun_and_global_setup() {
+    let (port, stop) = spawn_simple_http_server();
+    let base_url = format!("http://127.0.0.1:{port}");
+
+    // 1. Fresh empty PLAYRIGHT_RUNTIME_DIR -> bare `node` auto-starts playrightd, runs two
+    //    concurrent `chromium.launch()` instances, closes #1 without harming #2 or daemon,
+    //    and exits cleanly with zero hanging handles!
+    let fresh_rt = unique_temp_dir("pr-p0e-rt", "node");
+    std::fs::create_dir_all(&fresh_rt).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fresh_rt, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    let dist_index = sdk_dir().join("dist/index.js");
+    let standalone_script = format!(
+        r#"import assert from 'node:assert/strict';
+import {{ chromium, webkit, firefox, request }} from {dist_index:?};
+
+const base = {base_url:?};
+
+// Strict unsupported guards
+await assert.rejects(() => firefox.launch(), /UnsupportedByEngine/);
+await assert.rejects(() => chromium.launch({{ bogusOpt: 1 }}), /unsupported option "bogusOpt"/);
+await assert.rejects(() => request.newContext({{ bogusReq: 1 }}), /unsupported option "bogusReq"/);
+
+// Cold auto-bootstrap + first browser
+const b1 = await chromium.launch({{ slowMo: 1 }});
+assert.equal(b1.browserType().name(), 'chromium');
+assert.equal(b1.isConnected(), true);
+assert.ok(b1.version().length > 0, 'browser.version() must be populated at launch');
+
+let disconnected = false;
+b1.on('disconnected', () => {{ disconnected = true; }});
+
+const p1 = await b1.newPage();
+await p1.goto(base);
+assert.equal(await p1.title(), 'P0-OK');
+
+// Second concurrent browser in same process
+const b2 = await chromium.launch();
+const p2 = await b2.newPage();
+await p2.goto(base);
+assert.equal(await p2.title(), 'P0-OK');
+
+// Closing b1 must NOT disconnect b2 or shut down playrightd
+await b1.close();
+assert.equal(b1.isConnected(), false);
+assert.equal(disconnected, true);
+assert.equal(b2.isConnected(), true);
+await p2.reload();
+assert.equal(await p2.title(), 'P0-OK');
+await b2.close();
+assert.equal(b2.isConnected(), false);
+
+// macOS: verify webkit.launch() standalone works too
+if (process.platform === 'darwin') {{
+  const wb = await webkit.launch();
+  assert.equal(wb.browserType().name(), 'webkit');
+  const wp = await wb.newPage();
+  await wp.goto(base);
+  assert.equal(await wp.title(), 'P0-OK');
+  await wb.close();
+}}
+
+console.log('STANDALONE_P0E_OK');
+"#
+    );
+
+    let script_file = fresh_rt.join("standalone.mjs");
+    std::fs::write(&script_file, &standalone_script).unwrap();
+
+    // Run under bare `node` (cold daemon auto-start!)
+    let node_out = Command::new("node")
+        .arg(&script_file)
+        .env("PLAYRIGHT_RUNTIME_DIR", &fresh_rt)
+        .env("PLAYRIGHT_BINARY_PATH", playright_bin())
+        .env_remove("PLAYRIGHT_REMOTE")
+        .env_remove("PLAYRIGHT_SOCKET")
+        .output()
+        .expect("run standalone node chromium.launch()");
+    let node_text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&node_out.stdout),
+        String::from_utf8_lossy(&node_out.stderr)
+    );
+    assert!(
+        node_out.status.success() && node_text.contains("STANDALONE_P0E_OK"),
+        "standalone node chromium.launch() failed:\n{node_text}"
+    );
+
+    // Verify daemon is STILL alive after browser.close() (never shut down shared daemon!).
+    let status_out = Command::new(playright_bin())
+        .args(["daemon", "status"])
+        .env("PLAYRIGHT_RUNTIME_DIR", &fresh_rt)
+        .output()
+        .expect("check daemon status after browser.close()");
+    assert!(
+        status_out.status.success(),
+        "playrightd should still be alive after standalone browser.close():\n{}",
+        String::from_utf8_lossy(&status_out.stderr)
+    );
+
+    // Also run under `bun` reusing the now-warm daemon!
+    if Command::new("bun").arg("--version").output().is_ok_and(|o| o.status.success()) {
+        let bun_out = Command::new("bun")
+            .arg(&script_file)
+            .env("PLAYRIGHT_RUNTIME_DIR", &fresh_rt)
+            .env("PLAYRIGHT_BINARY_PATH", playright_bin())
+            .env_remove("PLAYRIGHT_REMOTE")
+            .env_remove("PLAYRIGHT_SOCKET")
+            .output()
+            .expect("run standalone bun chromium.launch()");
+        let bun_text = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&bun_out.stdout),
+            String::from_utf8_lossy(&bun_out.stderr)
+        );
+        assert!(
+            bun_out.status.success() && bun_text.contains("STANDALONE_P0E_OK"),
+            "standalone bun chromium.launch() failed:\n{bun_text}"
+        );
+    }
+
+    // Stop the temporary standalone daemon cleanly.
+    let _ = Command::new(playright_bin())
+        .args(["daemon", "stop"])
+        .env("PLAYRIGHT_RUNTIME_DIR", &fresh_rt)
+        .output();
+    let _ = std::fs::remove_dir_all(&fresh_rt);
+
+    // 2. `globalSetup` calling `chromium.launch()` to create `storageState` consumed by tests,
+    //    plus `playwright.chromium` & `playwright.request.newContext` option guard inside tests!
+    let env = RunnerEnv::with_shared_daemon("pr-p0e", "gsetup");
+    let work = &env.project_dir;
+
+    std::fs::write(
+        work.join("global-setup.ts"),
+        format!(
+            r#"import {{ chromium }} from '@playwright/test';
+import path from 'node:path';
+
+export default async function globalSetup() {{
+  const browser = await chromium.launch();
+  const ctx = await browser.newContext();
+  await ctx.addCookies([{{ name: 'auth_tok', value: 'from-global-setup', url: {base_url:?} }}]);
+  const page = await ctx.newPage();
+  await page.goto({base_url:?});
+  await ctx.storageState({{ path: path.join(process.cwd(), 'auth-state.json') }});
+  await browser.close();
+}}
+"#
+        ),
+    )
+    .unwrap();
+
+    std::fs::write(
+        work.join("playwright.config.ts"),
+        format!(
+            r#"import {{ defineConfig }} from '@playwright/test';
+export default defineConfig({{
+  testDir: './tests',
+  workers: 1,
+  globalSetup: './global-setup.ts',
+  use: {{
+    baseURL: {base_url:?},
+    storageState: './auth-state.json',
+    screenshot: 'off',
+  }},
+}});
+"#
+        ),
+    )
+    .unwrap();
+
+    std::fs::create_dir_all(work.join("tests")).unwrap();
+    std::fs::write(
+        work.join("tests/gsetup.spec.ts"),
+        r#"import { test, expect } from '@playwright/test';
+
+test('globalSetup chromium.launch() produced storageState and playwright fixture exposes chromium & guarded request', async ({ page, context, playwright }) => {
+  await page.goto('/');
+  const cookies = await context.cookies();
+  expect(cookies.find((c) => c.name === 'auth_tok')?.value).toBe('from-global-setup');
+  expect(playwright.chromium.name()).toBe('chromium');
+  expect(playwright.webkit.name()).toBe('webkit');
+  expect(playwright.firefox.name()).toBe('firefox');
+  await expect(playwright.request.newContext({ bogusReqOpt: 1 } as any)).rejects.toThrow(/bogusReqOpt/);
+});
+"#,
+    )
+    .unwrap();
+
+    let gs_out = Command::new(playright_bin())
+        .current_dir(work)
+        .env("PLAYRIGHT_RUNTIME_DIR", &env.runtime_dir)
+        .env("PLAYRIGHT_TEST_PKG_DIR", sdk_dir())
+        .env("PLAYRIGHT_BINARY_PATH", playright_bin())
+        .args(["test", "--workers=1"])
+        .output()
+        .expect("run globalSetup chromium.launch() test");
+    let gs_text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&gs_out.stdout),
+        String::from_utf8_lossy(&gs_out.stderr)
+    );
+    assert!(gs_out.status.success(), "globalSetup chromium.launch() failed:\n{gs_text}");
+
+    stop.store(true, Ordering::Relaxed);
+}
