@@ -1029,6 +1029,32 @@ pub(crate) async fn stop_daemon_cleanly(paths: &RuntimePaths) -> bool {
     stop_daemon_under_lock(paths).await
 }
 
+/// Polls `predicate` until it returns `true` or `timeout` elapses, stepping the sleep interval
+/// `5ms -> 10ms -> 25ms` so fast daemon exits complete promptly while preserving exact deadlines.
+async fn wait_until_with_backoff<F, Fut>(timeout: std::time::Duration, mut predicate: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let deadline = tokio::time::Instant::now() + timeout;
+    const STEPS_MS: [u64; 3] = [5, 10, 25];
+    let mut step_idx = 0usize;
+    loop {
+        if predicate().await {
+            break;
+        }
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            break;
+        }
+        let delay = std::time::Duration::from_millis(STEPS_MS[step_idx]).min(deadline - now);
+        if step_idx + 1 < STEPS_MS.len() {
+            step_idx += 1;
+        }
+        tokio::time::sleep(delay).await;
+    }
+}
+
 /// Stops the local daemon while the caller ALREADY holds `paths.lock_path` (`flock(LOCK_EX)`).
 /// Never acquires `paths.lock_path` itself (preventing double-flock deadlocks during serialized
 /// version-mismatch auto-restart).
@@ -1049,17 +1075,14 @@ pub(crate) async fn stop_daemon_under_lock(paths: &RuntimePaths) -> bool {
         .await
         {
             graceful = resp.status == ResponseStatus::Ok;
-            for _ in 0..120 {
-                if !is_daemon_instance_locked(paths)
+            wait_until_with_backoff(std::time::Duration::from_secs(3), || async {
+                !is_daemon_instance_locked(paths)
                     && (!paths.socket_path.exists()
                         || tokio::net::UnixStream::connect(&paths.socket_path)
                             .await
                             .is_err())
-                {
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-            }
+            })
+            .await;
         }
     }
 
@@ -1069,23 +1092,16 @@ pub(crate) async fn stop_daemon_under_lock(paths: &RuntimePaths) -> bool {
             if let Ok(pid) = raw_pid.trim().parse::<libc::pid_t>() {
                 if is_playright_pid(pid) && unsafe { libc::kill(pid, 0) } == 0 {
                     let _ = unsafe { libc::kill(pid, libc::SIGTERM) };
-                    for _ in 0..80 {
-                        if !is_daemon_instance_locked(paths) || unsafe { libc::kill(pid, 0) } != 0
-                        {
-                            break;
-                        }
-                        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-                    }
+                    wait_until_with_backoff(std::time::Duration::from_secs(2), || async {
+                        !is_daemon_instance_locked(paths) || unsafe { libc::kill(pid, 0) } != 0
+                    })
+                    .await;
                     if is_daemon_instance_locked(paths) && unsafe { libc::kill(pid, 0) } == 0 {
                         let _ = unsafe { libc::kill(pid, libc::SIGKILL) };
-                        for _ in 0..40 {
-                            if !is_daemon_instance_locked(paths)
-                                || unsafe { libc::kill(pid, 0) } != 0
-                            {
-                                break;
-                            }
-                            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-                        }
+                        wait_until_with_backoff(std::time::Duration::from_secs(1), || async {
+                            !is_daemon_instance_locked(paths) || unsafe { libc::kill(pid, 0) } != 0
+                        })
+                        .await;
                     }
                 }
             }
@@ -3185,5 +3201,29 @@ mod tests {
             }
             _ => panic!("expected Subcommands::Review"),
         }
+    }
+
+    #[tokio::test]
+    async fn wait_until_with_backoff_exits_fast_and_respects_deadline() {
+        let mut attempts = 0usize;
+        let started = tokio::time::Instant::now();
+        wait_until_with_backoff(std::time::Duration::from_secs(1), || {
+            attempts += 1;
+            let done = attempts >= 2;
+            async move { done }
+        })
+        .await;
+        assert_eq!(attempts, 2);
+        assert!(
+            started.elapsed() < std::time::Duration::from_millis(100),
+            "expected fast 5ms first retry, took {:?}",
+            started.elapsed()
+        );
+
+        let deadline_start = tokio::time::Instant::now();
+        wait_until_with_backoff(std::time::Duration::from_millis(30), || async { false }).await;
+        let elapsed = deadline_start.elapsed();
+        assert!(elapsed >= std::time::Duration::from_millis(25));
+        assert!(elapsed < std::time::Duration::from_millis(200));
     }
 }

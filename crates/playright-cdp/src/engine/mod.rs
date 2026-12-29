@@ -557,7 +557,7 @@ impl BrowserEngine for ChromiumEngine {
             "browser-cdp-{}",
             self.next_browser_cdp_id.fetch_add(1, Ordering::Relaxed)
         );
-        sessions.insert(id.clone(), Arc::new(RawCdpSession::new(rx)));
+        sessions.insert(id.clone(), Arc::new(RawCdpSession::new(rx, None)));
         Ok(id)
     }
 
@@ -574,7 +574,7 @@ impl BrowserEngine for ChromiumEngine {
             .get(cdp_session_id)
             .cloned()
             .ok_or_else(|| raw_cdp_session_detached(Some(method)))?;
-        if session.check_detached_browser().await {
+        if session.is_detached() {
             return Err(raw_cdp_session_detached(Some(method)));
         }
         self.conn
@@ -610,11 +610,13 @@ impl BrowserEngine for ChromiumEngine {
             .get(cdp_session_id)
             .cloned()
             .ok_or_else(|| raw_cdp_session_detached(None))?;
-        Ok(session.poll(None, after_seq, timeout_ms).await)
+        Ok(session.poll(after_seq, timeout_ms).await)
     }
 
     async fn browser_cdp_session_detach(&self, cdp_session_id: &str) -> Result<(), EngineError> {
-        self.browser_raw_sessions.lock().await.remove(cdp_session_id);
+        if let Some(session) = self.browser_raw_sessions.lock().await.remove(cdp_session_id) {
+            session.mark_detached();
+        }
         Ok(())
     }
 

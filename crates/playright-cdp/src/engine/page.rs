@@ -2738,7 +2738,7 @@ impl EnginePage for ChromiumPage {
         self.raw_sessions
             .lock()
             .await
-            .insert(id.clone(), Arc::new(RawCdpSession::new(rx)));
+            .insert(id.clone(), Arc::new(RawCdpSession::new(rx, Some(id.clone()))));
         Ok(id)
     }
 
@@ -2749,7 +2749,7 @@ impl EnginePage for ChromiumPage {
         params: Option<Value>,
     ) -> Result<Value, EngineError> {
         let session = self.raw_session(cdp_session_id).await?;
-        if session.check_detached(cdp_session_id).await {
+        if session.is_detached() {
             return Err(raw_cdp_session_detached(Some(method)));
         }
         self.conn
@@ -2775,11 +2775,12 @@ impl EnginePage for ChromiumPage {
         timeout_ms: u64,
     ) -> Result<(Vec<Value>, bool), EngineError> {
         let session = self.raw_session(cdp_session_id).await?;
-        Ok(session.poll(Some(cdp_session_id), after_seq, timeout_ms).await)
+        Ok(session.poll(after_seq, timeout_ms).await)
     }
 
     async fn cdp_session_detach(&self, cdp_session_id: &str) -> Result<(), EngineError> {
-        if self.raw_sessions.lock().await.remove(cdp_session_id).is_some() {
+        if let Some(session) = self.raw_sessions.lock().await.remove(cdp_session_id) {
+            session.mark_detached();
             self.conn.remove_session(cdp_session_id);
             // Already gone when the page closed: nothing left to detach.
             let _ = self

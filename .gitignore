@@ -1,7 +1,6 @@
 # Rust / Cargo
 /target/
 **/*.rs.bk
-Cargo.lock
 
 # Swift / macOS
 .build/
@@ -36,6 +35,7 @@ docs/site/dist/
 *.sock
 *.pid
 *.lock
+!Cargo.lock
 
 # Environment files
 .env

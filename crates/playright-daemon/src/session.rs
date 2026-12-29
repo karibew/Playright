@@ -881,10 +881,14 @@ impl DaemonState {
         self.last_activity_ms.store(ms, Ordering::Relaxed);
     }
 
-    pub fn idle_secs(&self) -> u64 {
+    pub fn idle_duration(&self) -> Duration {
         let now_ms = self.start_time.elapsed().as_millis() as u64;
         let last_ms = self.last_activity_ms.load(Ordering::Relaxed);
-        now_ms.saturating_sub(last_ms) / 1000
+        Duration::from_millis(now_ms.saturating_sub(last_ms))
+    }
+
+    pub fn idle_secs(&self) -> u64 {
+        self.idle_duration().as_secs()
     }
 
     pub fn note_retention_bytes(&self, bytes: u64) {
@@ -3601,25 +3605,26 @@ pub async fn sweeper_loop(state: Arc<DaemonState>) {
 
         let active_servers = state.web_servers.lock().await.sweep().await;
         let workers_idle = state.worker_budget.available_permits() == state.config.daemon.max_workers;
-        let idle = state.idle_secs();
+        let idle_dur = state.idle_duration();
+        let idle = idle_dur.as_secs();
         let shutting_down = workers_idle
             && !active_servers
             && arcs.is_empty()
             && state.config.daemon.idle_timeout_secs > 0
             && idle >= state.config.daemon.idle_timeout_secs;
 
-        let freeze_after = state.config.memory.freeze_after_secs;
-        let hibernate_after = state.config.memory.hibernate_after_secs;
+        let freeze_after = state.config.memory.freeze_after();
+        let hibernate_after = state.config.memory.hibernate_after();
 
         for arc in arcs {
             let Ok(mut entry) = arc.try_lock() else {
                 continue;
             };
-            let idle_secs = entry.last_used.elapsed().as_secs();
+            let entry_idle = entry.last_used.elapsed();
 
             if !entry.pinned
-                && hibernate_after > 0
-                && idle_secs >= hibernate_after
+                && !hibernate_after.is_zero()
+                && entry_idle >= hibernate_after
                 && matches!(
                     entry.state,
                     TabLifecycleState::Hot | TabLifecycleState::Frozen
@@ -3631,8 +3636,8 @@ pub async fn sweeper_loop(state: Arc<DaemonState>) {
             }
 
             if !entry.pinned
-                && freeze_after > 0
-                && idle_secs >= freeze_after
+                && !freeze_after.is_zero()
+                && entry_idle >= freeze_after
                 && entry.state == TabLifecycleState::Hot
             {
                 if let Some(ref live) = entry.live {
@@ -3648,11 +3653,14 @@ pub async fn sweeper_loop(state: Arc<DaemonState>) {
         // Keep the frame and log budgets effective even under continuous traffic (§6.3),
         // gated by a >=20s cooldown or 4 MiB written-bytes watermark so active runs do not
         // re-walk disk every 2s. Full passes (including browser dirs) wait for quiet periods.
-        let full = shutting_down || (idle >= 2 && last_gc.is_none_or(|t| t.elapsed().as_secs() >= 30));
+        let retention_idle = state.config.daemon.retention_idle();
+        let is_quiet_for_retention = idle_dur >= retention_idle;
+        let full = shutting_down
+            || (is_quiet_for_retention && last_gc.is_none_or(|t| t.elapsed().as_secs() >= 30));
         let dirty_watermark_hit = state.retention_dirty_bytes.load(Ordering::Relaxed)
             >= ACTIVE_RETENTION_DIRTY_WATERMARK_BYTES;
         let active_due = dirty_watermark_hit
-            || (idle < 2
+            || (!is_quiet_for_retention
                 && last_active_gc
                     .is_none_or(|t| t.elapsed().as_secs() >= ACTIVE_RETENTION_COOLDOWN_SECS));
         if full || active_due {
