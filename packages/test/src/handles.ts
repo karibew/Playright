@@ -852,6 +852,7 @@ export class ElementHandleImpl<T = any> extends RemoteJSHandleImpl<T> implements
       await host.page().mouse.click(pt.x, pt.y, {
         button: options?.button ?? 'left',
         clickCount: options?.clickCount ?? 1,
+        delay: options?.delay,
       });
     });
   }
@@ -862,6 +863,7 @@ export class ElementHandleImpl<T = any> extends RemoteJSHandleImpl<T> implements
     await this.withModifiers(options?.modifiers, async () => {
       await host.page().mouse.dblclick(pt.x, pt.y, {
         button: options?.button ?? 'left',
+        delay: options?.delay,
       });
     });
   }

@@ -12,7 +12,12 @@ import {
   refreshPageUrls,
 } from './ipc.ts';
 import { hasActiveApiCallTracking, trackApiCall } from './apiCall.ts';
-import { isLocatorLike, LocatorImpl, toStringMatcher } from './locator.ts';
+import {
+  isLocatorLike,
+  LocatorImpl,
+  MAX_SCREENSHOT_STYLE_BYTES,
+  toStringMatcher,
+} from './locator.ts';
 import type { PageImpl } from './page.ts';
 import { isPageBrand, sanitizeForFilePath } from './utils.ts';
 import { assertSupportedOptions } from './optionGuard.ts';
@@ -77,7 +82,22 @@ function clearTransientErrorMeta(ctx: ActiveExpectContext | null): void {
   ctx.lastNearMatches = undefined;
 }
 
-function recordErrorMeta(err: unknown, locatorDesc?: string): never {
+function enrichErrorWithLocator(err: unknown, loc?: LocatorImpl): void {
+  if (!loc?.customDescription || !(err instanceof Error) || isTestAbortedError(err)) return;
+  if (err.message.includes(loc.customDescription)) return;
+  const orig = err.message;
+  const enriched = `${orig}\nLocator: ${loc.toString()}`;
+  err.message = enriched;
+  if (typeof err.stack === 'string') {
+    const idx = err.stack.indexOf(orig);
+    if (idx >= 0) {
+      err.stack = `${err.stack.slice(0, idx)}${enriched}${err.stack.slice(idx + orig.length)}`;
+    }
+  }
+}
+
+function recordErrorMeta(err: unknown, locatorDesc?: string, loc?: LocatorImpl): never {
+  enrichErrorWithLocator(err, loc);
   const ctx = getActiveExpectContext();
   if (ctx) {
     if (locatorDesc) {
@@ -1675,7 +1695,7 @@ class LocatorAssertionsImpl extends BaseValueAssertions implements LocatorAssert
         }
       }
       try {
-        recordErrorMeta(err, this.loc.describe());
+        recordErrorMeta(err, this.loc._describe(), this.loc);
       } catch (recorded) {
         handleSoftOrThrow(recorded, this.soft);
       }
@@ -1708,7 +1728,7 @@ class LocatorAssertionsImpl extends BaseValueAssertions implements LocatorAssert
         const code = (err as { code?: string }).code;
         if (code !== 'ELEMENT_NOT_FOUND') {
           try {
-            recordErrorMeta(err, this.loc.describe());
+            recordErrorMeta(err, this.loc._describe(), this.loc);
           } catch (recorded) {
             handleSoftOrThrow(recorded, this.soft);
             return;
@@ -1726,13 +1746,14 @@ class LocatorAssertionsImpl extends BaseValueAssertions implements LocatorAssert
       await abortableDelay(Math.min(50, Math.max(1, deadline - Date.now())));
     }
     if (ctx) {
-      ctx.lastFailedLocator = this.loc.describe();
+      ctx.lastFailedLocator = this.loc._describe();
       ctx.lastExpected = this.negate ? `not ${expectedDesc}` : expectedDesc;
       ctx.lastActual = received;
     }
+    const locLine = this.loc.customDescription ? `\nLocator: ${this.loc.toString()}` : '';
     handleSoftOrThrow(
       new Error(
-        `expect(locator).${this.negate ? 'not.' : ''}${label} failed after ${budget}ms\n\nExpected: ${this.negate ? 'not ' : ''}${expectedDesc}\nReceived: ${received}`
+        `expect(locator).${this.negate ? 'not.' : ''}${label} failed after ${budget}ms${locLine}\n\nExpected: ${this.negate ? 'not ' : ''}${expectedDesc}\nReceived: ${received}`
       ),
       this.soft
     );
@@ -2086,7 +2107,7 @@ class LocatorAssertionsImpl extends BaseValueAssertions implements LocatorAssert
           `expect(locator).${this.negate ? 'not.' : ''}toMatchAriaSnapshot(expected) failed\n\nError: ${detail}`
         );
         try {
-          recordErrorMeta(wrapped, this.loc.describe());
+          recordErrorMeta(wrapped, this.loc._describe(), this.loc);
         } catch (recorded) {
           handleSoftOrThrow(recorded, this.soft);
         }
@@ -2106,7 +2127,7 @@ class LocatorAssertionsImpl extends BaseValueAssertions implements LocatorAssert
         `expect(locator).${this.negate ? 'not.' : ''}toMatchAriaSnapshot() failed\n\nError: expected argument must be a YAML template string or an options object { name?, timeout? }`
       );
       try {
-        recordErrorMeta(wrapped, this.loc.describe());
+        recordErrorMeta(wrapped, this.loc._describe(), this.loc);
       } catch (recorded) {
         handleSoftOrThrow(recorded, this.soft);
       }
@@ -2135,7 +2156,7 @@ class LocatorAssertionsImpl extends BaseValueAssertions implements LocatorAssert
       const detail = err instanceof Error ? err.message : String(err);
       const wrapped = new Error(`expect(locator).toMatchAriaSnapshot() failed\n\nError: ${detail}`);
       try {
-        recordErrorMeta(wrapped, this.loc.describe());
+        recordErrorMeta(wrapped, this.loc._describe(), this.loc);
       } catch (recorded) {
         handleSoftOrThrow(recorded, this.soft);
       }
@@ -2157,7 +2178,7 @@ class LocatorAssertionsImpl extends BaseValueAssertions implements LocatorAssert
       } catch (err) {
         if (isTestAbortedError(err)) throw err;
         try {
-          recordErrorMeta(err, this.loc.describe());
+          recordErrorMeta(err, this.loc._describe(), this.loc);
         } catch (recorded) {
           handleSoftOrThrow(recorded, this.soft);
         }
@@ -2190,7 +2211,7 @@ class LocatorAssertionsImpl extends BaseValueAssertions implements LocatorAssert
         } catch (writeErr) {
           if (isTestAbortedError(writeErr)) throw writeErr;
           try {
-            recordErrorMeta(writeErr, this.loc.describe());
+            recordErrorMeta(writeErr, this.loc._describe(), this.loc);
           } catch (recorded) {
             handleSoftOrThrow(recorded, this.soft);
           }
@@ -2202,7 +2223,7 @@ class LocatorAssertionsImpl extends BaseValueAssertions implements LocatorAssert
         `expect(locator).toMatchAriaSnapshot() failed\n\nSnapshot: ${snapshotPath}\nError: ${detail}`
       );
       try {
-        recordErrorMeta(wrapped, this.loc.describe());
+        recordErrorMeta(wrapped, this.loc._describe(), this.loc);
       } catch (recorded) {
         handleSoftOrThrow(recorded, this.soft);
       }
@@ -2225,7 +2246,7 @@ class LocatorAssertionsImpl extends BaseValueAssertions implements LocatorAssert
         } catch (writeErr) {
           if (isTestAbortedError(writeErr)) throw writeErr;
           try {
-            recordErrorMeta(writeErr, this.loc.describe());
+            recordErrorMeta(writeErr, this.loc._describe(), this.loc);
           } catch (recorded) {
             handleSoftOrThrow(recorded, this.soft);
           }
@@ -2236,17 +2257,19 @@ class LocatorAssertionsImpl extends BaseValueAssertions implements LocatorAssert
         err.message = `${err.message}\n\nSnapshot: ${snapshotPath}`;
       }
       try {
-        recordErrorMeta(err, this.loc.describe());
+        recordErrorMeta(err, this.loc._describe(), this.loc);
       } catch (recorded) {
         handleSoftOrThrow(recorded, this.soft);
       }
     }
   }
 
-  toMatchScreenshot(
+  async toMatchScreenshot(
     nameOrOpts?: string | VisualDiffOptions,
     opts?: VisualDiffOptions
   ): Promise<void> {
+    const resolvedOpts = typeof nameOrOpts === 'string' ? opts : nameOrOpts;
+    assertSupportedOptions('expect.toHaveScreenshot', resolvedOpts);
     return runMatchScreenshot(
       this.loc.client,
       this.loc.sessionId,
@@ -2254,7 +2277,8 @@ class LocatorAssertionsImpl extends BaseValueAssertions implements LocatorAssert
       nameOrOpts,
       opts,
       this.negate,
-      this.soft
+      this.soft,
+      this.defaultTimeout
     );
   }
 
@@ -2271,7 +2295,8 @@ class LocatorAssertionsImpl extends BaseValueAssertions implements LocatorAssert
       nameOrOpts,
       opts,
       this.negate,
-      this.soft
+      this.soft,
+      this.defaultTimeout
     );
   }
 
@@ -2447,10 +2472,12 @@ class PageAssertionsImpl extends BaseValueAssertions implements PageAssertions {
     );
   }
 
-  toMatchScreenshot(
+  async toMatchScreenshot(
     nameOrOpts?: string | VisualDiffOptions,
     opts?: VisualDiffOptions
   ): Promise<void> {
+    const resolvedOpts = typeof nameOrOpts === 'string' ? opts : nameOrOpts;
+    assertSupportedOptions('expect.toHaveScreenshot', resolvedOpts);
     return runMatchScreenshot(
       this.page.client,
       this.page.sessionId,
@@ -2458,7 +2485,8 @@ class PageAssertionsImpl extends BaseValueAssertions implements PageAssertions {
       nameOrOpts,
       opts,
       this.negate,
-      this.soft
+      this.soft,
+      this.defaultTimeout
     );
   }
 
@@ -2475,7 +2503,8 @@ class PageAssertionsImpl extends BaseValueAssertions implements PageAssertions {
       nameOrOpts,
       opts,
       this.negate,
-      this.soft
+      this.soft,
+      this.defaultTimeout
     );
   }
 
@@ -2536,6 +2565,108 @@ class PageAssertionsImpl extends BaseValueAssertions implements PageAssertions {
   }
 }
 
+/**
+ * Reads `stylePath` (`string | string[]`) resolved relative to `process.cwd()`, verifying every
+ * entry is a regular non-symlink file and enforcing a <= 1 MiB combined CSS cap before RPC.
+ */
+function resolveStylePathCss(stylePath: string | string[]): string {
+  const entries = Array.isArray(stylePath) ? stylePath : [stylePath];
+  if (entries.length === 0) return '';
+  const chunks: string[] = [];
+  let totalBytes = 0;
+  const openFlags =
+    fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0);
+  for (let idx = 0; idx < entries.length; idx++) {
+    const raw = entries[idx];
+    if (typeof raw !== 'string' || raw.length === 0 || raw.includes('\0')) {
+      throw new Error('expect.toHaveScreenshot: stylePath must be a non-empty file path string');
+    }
+    const resolved = path.resolve(process.cwd(), raw);
+    let lst: fs.Stats;
+    try {
+      lst = fs.lstatSync(resolved);
+    } catch (err) {
+      throw new Error(
+        `expect.toHaveScreenshot: failed to stat stylePath "${raw}": ${err instanceof Error ? err.message : String(err)}`
+      );
+    }
+    if (!lst.isFile()) {
+      throw new Error(
+        `expect.toHaveScreenshot: stylePath "${raw}" must be a regular file`
+      );
+    }
+    const sepBytes = idx > 0 ? 1 : 0;
+    if (lst.size + sepBytes > MAX_SCREENSHOT_STYLE_BYTES - totalBytes) {
+      throw new Error(
+        `expect.toHaveScreenshot: stylePath CSS exceeds maximum total size of ${MAX_SCREENSHOT_STYLE_BYTES} bytes`
+      );
+    }
+    let fd: number;
+    try {
+      fd = fs.openSync(resolved, openFlags);
+    } catch (err) {
+      throw new Error(
+        `expect.toHaveScreenshot: failed to open stylePath "${raw}": ${err instanceof Error ? err.message : String(err)}`
+      );
+    }
+    try {
+      const fst = fs.fstatSync(fd);
+      if (!fst.isFile()) {
+        throw new Error(
+          `expect.toHaveScreenshot: stylePath "${raw}" must be a regular file`
+        );
+      }
+      const remaining = MAX_SCREENSHOT_STYLE_BYTES - totalBytes - sepBytes;
+      if (fst.size > remaining) {
+        throw new Error(
+          `expect.toHaveScreenshot: stylePath CSS exceeds maximum total size of ${MAX_SCREENSHOT_STYLE_BYTES} bytes`
+        );
+      }
+      const buf = Buffer.allocUnsafe(remaining + 1);
+      let offset = 0;
+      while (offset <= remaining) {
+        const n = fs.readSync(fd, buf, offset, buf.length - offset, null);
+        if (n <= 0) break;
+        offset += n;
+      }
+      if (offset > remaining) {
+        throw new Error(
+          `expect.toHaveScreenshot: stylePath CSS exceeds maximum total size of ${MAX_SCREENSHOT_STYLE_BYTES} bytes`
+        );
+      }
+      totalBytes += sepBytes + offset;
+      chunks.push(buf.subarray(0, offset).toString('utf8'));
+    } finally {
+      fs.closeSync(fd);
+    }
+  }
+  return chunks.join('\n');
+}
+
+function isMissingBaselineError(err: { message: string }): boolean {
+  return (
+    err.message.includes("A snapshot doesn't exist at") ||
+    err.message.includes('no snapshot exists at')
+  );
+}
+
+function isRetryableScreenshotError(err: unknown): boolean {
+  if (!isPlayRightRpcError(err)) return false;
+  if (
+    err.code !== 'VISUAL_DIFF_FAILED' &&
+    err.code !== 'ELEMENT_NOT_FOUND' &&
+    err.code !== 'ELEMENT_NOT_VISIBLE'
+  ) {
+    return false;
+  }
+  // Never retry a first-run missing baseline that was just written (otherwise the retry would
+  // compare against the freshly written file and falsely pass).
+  if (isMissingBaselineError(err)) {
+    return false;
+  }
+  return true;
+}
+
 async function runMatchScreenshot(
   client: PageImpl['client'],
   sessionId: string,
@@ -2543,7 +2674,8 @@ async function runMatchScreenshot(
   nameOrOpts?: string | VisualDiffOptions,
   maybeOpts?: VisualDiffOptions,
   negate = false,
-  soft = false
+  soft = false,
+  defaultTimeout = 5000
 ): Promise<void> {
   const ctx = getActiveExpectContext();
   if (!soft) {
@@ -2561,6 +2693,35 @@ async function runMatchScreenshot(
     rawName = `${baseTitle}-${seq}`;
   }
 
+  if (opts?.clip !== undefined) {
+    const { x, y, width, height } = opts.clip;
+    if (
+      !Number.isFinite(x) ||
+      !Number.isFinite(y) ||
+      !Number.isFinite(width) ||
+      !Number.isFinite(height) ||
+      width <= 0 ||
+      height <= 0
+    ) {
+      handleSoftOrThrow(
+        new Error('Clipped area is either empty or outside the resulting image'),
+        soft
+      );
+      return;
+    }
+  }
+
+  let resolvedStyle: string | undefined;
+  if (opts?.stylePath !== undefined) {
+    try {
+      const css = resolveStylePathCss(opts.stylePath);
+      if (css.length > 0) resolvedStyle = css;
+    } catch (err) {
+      handleSoftOrThrow(err, soft);
+      return;
+    }
+  }
+
   const specFile = ctx?.testInfo.file ?? 'default.spec.ts';
   const specDir = path.dirname(specFile);
   const specBase = path.basename(specFile);
@@ -2569,17 +2730,19 @@ async function runMatchScreenshot(
   const safeName = rawName
     .replace(/\.(png|webp)$/i, '')
     .replace(/[^a-zA-Z0-9._-]+/g, '-');
+  const omitBackground = !!opts?.omitBackground;
   let baselinePath: string;
   let playwrightBaselinePath: string | undefined;
   if (ctx?.hasSnapshotPathTemplate && typeof ctx.testInfo.snapshotPath === 'function') {
     const nameWithExt = /\.[a-zA-Z0-9]+$/.test(rawName) ? rawName : `${rawName}.png`;
     baselinePath = ctx.testInfo.snapshotPath(nameWithExt);
   } else {
+    const ext = omitBackground ? 'png' : 'webp';
     baselinePath = path.join(
       specDir,
       snapshotDir,
       specBase,
-      `${engine}-${safeName}.webp`
+      `${engine}-${safeName}.${ext}`
     );
     // Playwright's default baseline for a named screenshot, kept by a migrated suite:
     // `<spec>-snapshots/<name>-<project>-<platform>.png` (read only, until PlayRight has its own).
@@ -2595,8 +2758,13 @@ async function runMatchScreenshot(
     .filter((m): m is LocatorImpl => isLocatorLike(m))
     .map((m) => m.chain);
 
-  try {
-    await client.send(sessionId, 'match_screenshot', {
+  const timeout = Math.max(0, opts?.timeout ?? defaultTimeout);
+  const deadline = Date.now() + timeout;
+  const intervals = [50, 100, 100, 200, 250];
+  let attempt = 0;
+
+  const sendMatchScreenshot = (saveArtifacts: boolean) =>
+    client.send(sessionId, 'match_screenshot', {
       locator: locator?.chain,
       baseline_path: baselinePath,
       playwright_baseline_path: playwrightBaselinePath,
@@ -2611,12 +2779,73 @@ async function runMatchScreenshot(
       disable_animations: opts?.animations !== 'allow',
       full_page: !!opts?.fullPage,
       negate,
+      ...(opts?.clip !== undefined
+        ? {
+            clip: {
+              x: opts.clip.x,
+              y: opts.clip.y,
+              width: opts.clip.width,
+              height: opts.clip.height,
+            },
+          }
+        : {}),
+      ...(resolvedStyle !== undefined ? { style: resolvedStyle } : {}),
+      omit_background: omitBackground,
+      ...(opts?.maskColor !== undefined ? { mask_color: opts.maskColor } : {}),
+      ...(opts?.caret !== undefined ? { caret: opts.caret } : {}),
+      ...(opts?.scale !== undefined ? { scale: opts.scale } : {}),
+      save_artifacts: saveArtifacts,
     });
-  } catch (err) {
+
+  while (true) {
+    const saveArtifacts = timeout <= 0;
     try {
-      recordErrorMeta(err, locator ? locator.describe() : 'page.toMatchScreenshot');
-    } catch (recorded) {
-      handleSoftOrThrow(recorded, soft);
+      await sendMatchScreenshot(saveArtifacts);
+      if (!soft) {
+        clearTransientErrorMeta(ctx);
+      }
+      return;
+    } catch (err) {
+      if (isTestAbortedError(err)) throw err;
+      const now = Date.now();
+      if (now < deadline && isRetryableScreenshotError(err)) {
+        const delayMs = Math.min(
+          intervals[Math.min(attempt, intervals.length - 1)],
+          Math.max(1, deadline - now)
+        );
+        attempt++;
+        await abortableDelay(delayMs);
+        continue;
+      }
+      let finalErr: unknown = err;
+      if (
+        !saveArtifacts &&
+        !negate &&
+        isPlayRightRpcError(err) &&
+        err.code === 'VISUAL_DIFF_FAILED' &&
+        !isMissingBaselineError(err)
+      ) {
+        try {
+          await sendMatchScreenshot(true);
+          if (!soft) {
+            clearTransientErrorMeta(ctx);
+          }
+          return;
+        } catch (artifactErr) {
+          if (isTestAbortedError(artifactErr)) throw artifactErr;
+          finalErr = artifactErr;
+        }
+      }
+      try {
+        recordErrorMeta(
+          finalErr,
+          locator ? locator._describe() : 'page.toMatchScreenshot',
+          locator
+        );
+      } catch (recorded) {
+        handleSoftOrThrow(recorded, soft);
+      }
+      return;
     }
   }
 }
@@ -3073,7 +3302,7 @@ function attachCustomMatchers<T extends object>(
  */
 function trackAssertions<T extends object>(target: T, name: string, locator?: LocatorImpl): T {
   if (!hasActiveApiCallTracking()) return target;
-  const describe = locator ? () => locator.describe() : undefined;
+  const describe = locator ? () => locator._describe() : undefined;
   return new Proxy(target, {
     get(t, prop) {
       const value = Reflect.get(t, prop, t);

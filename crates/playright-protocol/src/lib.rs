@@ -6,17 +6,48 @@ use serde::{Deserialize, Serialize};
 
 pub use batch::{parse_batch_step, BatchStep};
 pub use locator::{
-    CookieDeleteSpec, CookieInputSpec, ExposedBindingCallPayload, FileChooserPayloadFile, GeolocationSpec,
-    HttpCredentialsSpec, IndexedDbDatabaseSpec, IndexedDbIndexSpec, IndexedDbRecordSpec,
-    IndexedDbStoreSpec, InterceptedDialogPayload, InterceptedFileChooserPayload,
-    InterceptedRequestPayload, LeaseContextOpts, LocatorActionKind, LocatorAssertionKind,
-    LocatorChain, LocatorQueryKind, LocatorStep, OriginStorageEntrySpec, OriginStorageSeedSpec,
-    PageAssertionKind, RecordVideoSpec, RouteResolution, ScreenshotAnimations, ScreenshotCaret,
-    ScreenshotClip, ScreenshotImageType, ScreenshotScale, SelectOptionSpec, StringMatcher,
-    VideoSizeSpec, WorkerTargetInfo,
+    validate_proxy_spec, CookieDeleteSpec, CookieInputSpec, ExposedBindingCallPayload,
+    FileChooserPayloadFile, GeolocationSpec, HttpCredentialsSpec, IndexedDbDatabaseSpec,
+    IndexedDbIndexSpec, IndexedDbRecordSpec, IndexedDbStoreSpec, InterceptedDialogPayload,
+    InterceptedFileChooserPayload, InterceptedRequestPayload, LeaseContextOpts, LocatorActionKind,
+    LocatorAssertionKind, LocatorChain, LocatorQueryKind, LocatorStep, OriginStorageEntrySpec,
+    OriginStorageSeedSpec, PageAssertionKind, ProxySpec, RecordVideoSpec, RouteResolution,
+    ScreenshotAnimations, ScreenshotCaret, ScreenshotClip, ScreenshotImageType, ScreenshotScale,
+    SelectOptionSpec, StringMatcher, VideoSizeSpec, WorkerTargetInfo,
 };
 
 pub const PROTOCOL_VERSION: u16 = 1;
+
+/// Maximum UTF-8 byte size allowed for screenshot custom CSS (`style` / `stylePath`): 1 MiB.
+pub const MAX_SCREENSHOT_STYLE_BYTES: usize = 1024 * 1024;
+
+/// Rejects CR, LF, and NUL in an HTTP `Referer` header value to prevent header injection.
+pub fn validate_referer_header(referer: &str) -> Result<(), &'static str> {
+    if referer.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+        return Err("invalid referer header: must not contain CR, LF, or NUL characters");
+    }
+    Ok(())
+}
+
+/// Validates HTTP extra header names and values against CRLF/NUL/control injection.
+pub fn validate_extra_headers(
+    headers: &std::collections::BTreeMap<String, String>,
+) -> Result<(), String> {
+    for (k, v) in headers {
+        if k.is_empty() || k.bytes().any(|b| b <= 0x20 || b == 0x7f || b == b':') {
+            return Err(
+                "invalid extra HTTP header name: must be non-empty and must not contain CR, LF, NUL, whitespace, colons, or control characters"
+                    .to_string(),
+            );
+        }
+        if v.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+            return Err(format!(
+                "invalid extra HTTP header value for '{k}': must not contain CR, LF, or NUL characters"
+            ));
+        }
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
@@ -283,7 +314,7 @@ pub enum Command {
     SetPinned {
         pinned: bool,
     },
-    LeaseTestContext(LeaseContextOpts),
+    LeaseTestContext(Box<LeaseContextOpts>),
     ReleaseTestContext {
         #[serde(default)]
         capture_failure_snap: Option<String>,
@@ -372,6 +403,22 @@ pub enum Command {
         full_page: bool,
         #[serde(default)]
         negate: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        clip: Option<ScreenshotClip>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        style: Option<String>,
+        #[serde(default)]
+        omit_background: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mask_color: Option<String>,
+        #[serde(default)]
+        caret: ScreenshotCaret,
+        #[serde(default)]
+        scale: ScreenshotScale,
+        /// When false, skips writing `expected`/`actual`/`diff` files on intermediate polling
+        /// mismatches (defaults to true for backward wire compatibility).
+        #[serde(default = "default_true")]
+        save_artifacts: bool,
     },
     SetViewport {
         width: u32,
@@ -516,6 +563,8 @@ pub enum Command {
         wait_until: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         timeout_ms: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        referer: Option<String>,
     },
     /// Waits for a specific frame to reach a load state (`load`, `domcontentloaded`, `networkidle`).
     WaitForFrameLoadState {
@@ -553,7 +602,14 @@ pub enum Command {
         #[serde(default)]
         geolocation: Option<GeolocationSpec>,
     },
+    ContextSetHttpCredentials {
+        #[serde(default)]
+        http_credentials: Option<HttpCredentialsSpec>,
+    },
     ContextSetExtraHeaders {
+        headers: std::collections::BTreeMap<String, String>,
+    },
+    PageSetExtraHeaders {
         headers: std::collections::BTreeMap<String, String>,
     },
     ContextAddInitScript {
@@ -870,6 +926,9 @@ pub struct OpenOpts {
     /// without the smart settle (network quiet + DOM quiet). Absent: smart settle.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wait_until: Option<String>,
+    /// Optional HTTP `Referer` header sent on the navigation request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub referer: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -1240,7 +1299,17 @@ impl TelemetryEvent {
     /// `Authorization` and form passwords: they are served only on explicit request
     /// (`get_network`, i.e. `request.headers()`), never in failure windows, capsules or reports.
     pub fn without_network_detail(mut self) -> Self {
-        match &mut self.kind {
+        self.kind = self.kind.without_network_detail();
+        self
+    }
+}
+
+impl TelemetryEventKind {
+    /// The event kind without request/response headers and post data. Those carry cookies,
+    /// `Authorization` and form passwords: they are served only on explicit request
+    /// (`get_network`, i.e. `request.headers()`), never in failure windows, capsules or reports.
+    pub fn without_network_detail(mut self) -> Self {
+        match &mut self {
             TelemetryEventKind::HttpFailure { detail, .. }
             | TelemetryEventKind::HttpRequest { detail, .. }
             | TelemetryEventKind::RequestStarted { detail, .. }
@@ -1594,6 +1663,10 @@ pub struct DaemonStatus {
     pub prewarmed_contexts: usize,
     pub max_hot_tabs: usize,
     #[serde(default)]
+    pub active_worker_leases: u32,
+    #[serde(default)]
+    pub active_web_server_leases: u32,
+    #[serde(default)]
     pub headed: bool,
     #[serde(default)]
     pub daemon_version: String,
@@ -1747,6 +1820,150 @@ mod frame_origin_tests {
         }))
         .unwrap();
         assert_eq!(route.frame_origin.as_deref(), Some("http://other.test:81"));
+    }
+
+    #[test]
+    fn telemetry_event_kind_without_network_detail_strips_all_network_variants() {
+        let mut req_headers = std::collections::BTreeMap::new();
+        req_headers.insert("authorization".to_string(), "Bearer SECRET".to_string());
+        req_headers.insert("cookie".to_string(), "sess=SECRET".to_string());
+        let mut resp_headers = std::collections::BTreeMap::new();
+        resp_headers.insert("set-cookie".to_string(), "sid=SECRET".to_string());
+        let make_detail = || NetworkDetail {
+            request_headers: req_headers.clone(),
+            response_headers: resp_headers.clone(),
+            status_text: Some("Unauthorized".to_string()),
+            post_data: Some("password=SECRET".to_string()),
+            frame_origin: Some("http://sub.test".to_string()),
+            extra: None,
+        };
+
+        let http_failure = TelemetryEventKind::HttpFailure {
+            method: "POST".to_string(),
+            url: "http://x/api".to_string(),
+            status: 401,
+            body_preview: Some("denied".to_string()),
+            request_id: Some("r1".to_string()),
+            detail: make_detail(),
+        }
+        .without_network_detail();
+        match http_failure {
+            TelemetryEventKind::HttpFailure {
+                status,
+                body_preview,
+                detail,
+                ..
+            } => {
+                assert_eq!(status, 401);
+                assert_eq!(body_preview.as_deref(), Some("denied"));
+                assert!(detail.request_headers.is_empty());
+                assert!(detail.response_headers.is_empty());
+                assert!(detail.post_data.is_none());
+                assert_eq!(detail.frame_origin.as_deref(), Some("http://sub.test"));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        let http_request = TelemetryEventKind::HttpRequest {
+            method: "GET".to_string(),
+            url: "http://x/ok".to_string(),
+            status: 200,
+            request_id: Some("r2".to_string()),
+            detail: make_detail(),
+        }
+        .without_network_detail();
+        match http_request {
+            TelemetryEventKind::HttpRequest { detail, .. } => {
+                assert!(detail.request_headers.is_empty());
+                assert!(detail.response_headers.is_empty());
+                assert!(detail.post_data.is_none());
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        let req_started = TelemetryEventKind::RequestStarted {
+            method: "POST".to_string(),
+            url: "http://x/start".to_string(),
+            request_id: Some("r3".to_string()),
+            resource_type: Some("fetch".to_string()),
+            detail: make_detail(),
+        }
+        .without_network_detail();
+        match req_started {
+            TelemetryEventKind::RequestStarted { detail, .. } => {
+                assert!(detail.request_headers.is_empty());
+                assert!(detail.response_headers.is_empty());
+                assert!(detail.post_data.is_none());
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        let req_failed = TelemetryEventKind::RequestFailed {
+            method: "POST".to_string(),
+            url: "http://x/fail".to_string(),
+            error_text: "net::ERR_FAILED".to_string(),
+            request_id: Some("r4".to_string()),
+            detail: make_detail(),
+        }
+        .without_network_detail();
+        match req_failed {
+            TelemetryEventKind::RequestFailed { detail, .. } => {
+                assert!(detail.request_headers.is_empty());
+                assert!(detail.response_headers.is_empty());
+                assert!(detail.post_data.is_none());
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        let headers_updated = TelemetryEventKind::RequestHeadersUpdated {
+            request_id: "r5".to_string(),
+            request_headers: req_headers.clone(),
+        }
+        .without_network_detail();
+        match headers_updated {
+            TelemetryEventKind::RequestHeadersUpdated {
+                request_id,
+                request_headers,
+            } => {
+                assert_eq!(request_id, "r5");
+                assert!(request_headers.is_empty());
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        let console_err = TelemetryEventKind::ConsoleError {
+            message: "boom".to_string(),
+            frame_origin: None,
+            args: Vec::new(),
+            location: None,
+        }
+        .without_network_detail();
+        assert!(matches!(
+            console_err,
+            TelemetryEventKind::ConsoleError { message, .. } if message == "boom"
+        ));
+    }
+
+    #[test]
+    fn daemon_status_defaults_active_leases_for_backward_compat() {
+        let old_json = serde_json::json!({
+            "daemon_pid": 42,
+            "uptime_secs": 10,
+            "daemon_rss_bytes": 100,
+            "chromium_pid": null,
+            "chromium_tree_rss_bytes": 0,
+            "total_rss_bytes": 100,
+            "hot_tabs": 0,
+            "frozen_tabs": 0,
+            "cold_tabs": 0,
+            "prewarmed_contexts": 0,
+            "max_hot_tabs": 4,
+            "daemon_version": "1.7.0"
+        });
+        let st: DaemonStatus = serde_json::from_value(old_json).unwrap();
+        assert_eq!(st.active_worker_leases, 0);
+        assert_eq!(st.active_web_server_leases, 0);
+        assert_eq!(st.daemon_version, "1.7.0");
     }
 
     #[test]
@@ -2025,5 +2242,119 @@ mod frame_origin_tests {
         let mp = rmp_serde::to_vec_named(&populated).unwrap();
         let from_mp: RpcResponse = rmp_serde::from_slice(&mp).unwrap();
         assert_eq!(from_mp.visited_routes, vec!["/login", "/dashboard"]);
+    }
+
+    #[test]
+    fn validate_referer_header_rejects_crlf_and_nul() {
+        assert!(validate_referer_header("https://example.com/path?a=1").is_ok());
+        assert!(validate_referer_header("").is_ok());
+        assert!(validate_referer_header("https://example.com/\r\nX-Evil: 1").is_err());
+        assert!(validate_referer_header("https://example.com/\nX-Evil: 1").is_err());
+        assert!(validate_referer_header("https://example.com/\r").is_err());
+        assert!(validate_referer_header("https://example.com/\0bad").is_err());
+    }
+
+    #[test]
+    fn validate_extra_headers_and_page_set_extra_headers_wire_roundtrip() {
+        let mut ok = std::collections::BTreeMap::new();
+        ok.insert("X-Custom-Header".to_string(), "value with spaces".to_string());
+        ok.insert("Accept-Language".to_string(), "en-US,en;q=0.9".to_string());
+        assert!(validate_extra_headers(&ok).is_ok());
+
+        for (k, v) in [
+            ("", "v"),
+            ("X-Bad\r\nInject", "v"),
+            ("X-Bad\nName", "v"),
+            ("X-Bad\0Name", "v"),
+            ("X-Bad Name", "v"),
+            ("X-Bad:Name", "v"),
+            ("X-Ok", "val\r\nEvil: 1"),
+            ("X-Ok", "val\nEvil: 1"),
+            ("X-Ok", "val\r"),
+            ("X-Ok", "val\0nul"),
+        ] {
+            let mut bad = std::collections::BTreeMap::new();
+            bad.insert(k.to_string(), v.to_string());
+            assert!(
+                validate_extra_headers(&bad).is_err(),
+                "expected error for header ({k:?}, {v:?})"
+            );
+        }
+
+        let cmd = Command::PageSetExtraHeaders { headers: ok.clone() };
+        let json_val = serde_json::to_value(&cmd).unwrap();
+        assert_eq!(json_val["type"], "page_set_extra_headers");
+        assert_eq!(json_val["args"]["headers"]["X-Custom-Header"], "value with spaces");
+        let back: Command = serde_json::from_value(json_val).unwrap();
+        match back {
+            Command::PageSetExtraHeaders { headers } => assert_eq!(headers, ok),
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn validate_proxy_spec_and_redacts_passwords_in_debug() {
+        for ok in [
+            "http://127.0.0.1:8080",
+            "https://proxy.example.com:8443",
+            "socks5://127.0.0.1:1080",
+            "http://[::1]:3128",
+            "127.0.0.1:8888",
+            "proxy.internal:3128",
+            "[::1]:8080",
+        ] {
+            let spec = ProxySpec {
+                server: ok.to_string(),
+                bypass: Some(".example.com, localhost, <-loopback>".to_string()),
+                username: Some("proxy-user".to_string()),
+                password: Some("SUPER_SECRET_PROXY_PASS".to_string()),
+            };
+            assert!(validate_proxy_spec(&spec).is_ok(), "expected valid: {ok}");
+            let dbg = format!("{spec:?}");
+            assert!(!dbg.contains("SUPER_SECRET_PROXY_PASS"), "password leaked in Debug: {dbg}");
+            assert!(dbg.contains("[REDACTED]"));
+        }
+
+        for bad in [
+            "",
+            "ftp://127.0.0.1:21",
+            "javascript:alert(1)",
+            "http://127.0.0.1:8080\r\nX-Inject: 1",
+            "http://127.0.0.1:8080\n",
+            "http://127.0.0.1:8080\0",
+            "http://127.0.0.1:8080 extra",
+            "http://127.0.0.1:0",
+            "http://127.0.0.1:99999",
+            "http://user:pass@127.0.0.1:8080",
+            "http://127.0.0.1:8080/path",
+            "http://127.0.0.1:8080;http://evil:80",
+            "onlyhost",
+        ] {
+            let spec = ProxySpec {
+                server: bad.to_string(),
+                bypass: None,
+                username: None,
+                password: None,
+            };
+            assert!(validate_proxy_spec(&spec).is_err(), "expected invalid: {bad:?}");
+        }
+
+        let bad_bypass = ProxySpec {
+            server: "http://127.0.0.1:8080".to_string(),
+            bypass: Some("localhost\r\nX-Inject: 1".to_string()),
+            username: None,
+            password: None,
+        };
+        assert!(validate_proxy_spec(&bad_bypass).is_err());
+
+        let creds = HttpCredentialsSpec {
+            username: "alice".to_string(),
+            password: "TOP_SECRET_HTTP_PASS".to_string(),
+            origin: Some("http://example.com".to_string()),
+            send: Some("always".to_string()),
+        };
+        let creds_dbg = format!("{creds:?}");
+        assert!(!creds_dbg.contains("TOP_SECRET_HTTP_PASS"));
+        assert!(creds_dbg.contains("[REDACTED]"));
     }
 }

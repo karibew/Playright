@@ -1,6 +1,6 @@
 {
   "name": "@crewkit/playright",
-  "version": "1.7.0",
+  "version": "1.8.0",
   "license": "MIT",
   "publishConfig": {
     "access": "public"
@@ -32,6 +32,12 @@
       "import": "./dist/index.js",
       "default": "./dist/index.js"
     },
+    "./reporter": {
+      "types": "./dist/reporter.d.ts",
+      "bun": "./src/reporterTypes.ts",
+      "import": "./dist/reporter.js",
+      "default": "./dist/reporter.js"
+    },
     "./package.json": "./package.json"
   },
   "files": [
@@ -40,6 +46,8 @@
     "src",
     "test.js",
     "test.d.ts",
+    "reporter.js",
+    "reporter.d.ts",
     "README.md",
     "LICENSE",
     "package.json"

@@ -204,7 +204,9 @@ pub struct ChromiumPage {
     pub(super) raw_sessions: Mutex<HashMap<String, Arc<RawCdpSession>>>,
     pub(super) is_mobile: bool,
     pub(super) user_agent: Option<String>,
-    pub(super) http_credentials: Option<HttpCredentialsSpec>,
+    pub(super) context_extra_headers: Arc<Mutex<BTreeMap<String, String>>>,
+    pub(super) http_credentials: Arc<Mutex<Option<HttpCredentialsSpec>>>,
+    pub(super) proxy_credentials: Option<Arc<(String, String)>>,
     pub(super) javascript_enabled: bool,
     pub(super) screencast_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// Tracked CDP remote object handles (`objectId` -> owning session/frame), bounded to `MAX_TRACKED_HANDLES`.
@@ -623,13 +625,25 @@ impl ChromiumPage {
     /// interactive). `raw_rx` was subscribed before the move. Gives up looking for a commit after
     /// 2 s unless the main frame is loading a document meanwhile: a slow server then gets the
     /// whole timeout, and the old document is never taken for the new one.
+    ///
+    /// Returns `Ok(true)` if a real cross-document HTTP navigation committed, or `Ok(false)` for
+    /// same-document (`#hash`/`pushState`) moves, BFCache restores, non-HTTP documents, or
+    /// cancelled/204 navigations.
     pub(super) async fn wait_nav_transition(
         &self,
         prev_url: Option<&str>,
+        marker_id: u64,
         mut ev_rx: broadcast::Receiver<EngineRawEvent>,
         mut raw_rx: mpsc::UnboundedReceiver<CdpEvent>,
         timeout_ms: u64,
-    ) -> Result<(), EngineError> {
+    ) -> Result<bool, EngineError> {
+        enum RawOutcome {
+            Continue,
+            CrossDocCommitted(bool),
+            SameDocCommitted,
+            Ended,
+        }
+        let is_http = |u: &str| u.starts_with("http://") || u.starts_with("https://");
         let start = tokio::time::Instant::now();
         let commit_deadline = start + Duration::from_millis(timeout_ms.min(2000));
         let deadline = start + Duration::from_millis(timeout_ms);
@@ -639,54 +653,142 @@ impl ChromiumPage {
             started: false,
             document: None,
         };
+        let mut saw_http_doc_response = false;
+        let mut saw_bfcache_restore = false;
+        let marker_check_js = format!("window.__pr_nav_marker === {marker_id}");
+        let mut classify_raw = |nav: &mut MainFrameNavigation<'_>, ev: &CdpEvent| -> RawOutcome {
+            if ev.session_id.as_deref() == Some(self.cdp_session_id.as_str()) {
+                let p = &ev.params;
+                let on_main = p["frameId"].as_str() == Some(self.target_id.as_str());
+                match ev.method.as_str() {
+                    "Network.responseReceived"
+                        if on_main && p["type"].as_str() == Some("Document") =>
+                    {
+                        if p["response"]["url"].as_str().is_some_and(is_http) {
+                            saw_http_doc_response = true;
+                        }
+                        return RawOutcome::Continue;
+                    }
+                    "Page.navigatedWithinDocument" if on_main => {
+                        return RawOutcome::SameDocCommitted;
+                    }
+                    "Page.frameNavigated" if p["frame"]["parentId"].is_null() => {
+                        if p["type"].as_str() == Some("BackForwardCacheRestore") {
+                            saw_bfcache_restore = true;
+                            return RawOutcome::CrossDocCommitted(false);
+                        }
+                        let url = p["frame"]["url"].as_str().unwrap_or_default();
+                        return RawOutcome::CrossDocCommitted(saw_http_doc_response || is_http(url));
+                    }
+                    _ => {}
+                }
+            }
+            match nav.signal(ev) {
+                Some(NavigationSignal::Committed(url)) => {
+                    RawOutcome::CrossDocCommitted(saw_http_doc_response || is_http(&url))
+                }
+                // No new document after all (a 204, a cancelled load): the page stays.
+                Some(NavigationSignal::Ended) => RawOutcome::Ended,
+                _ => RawOutcome::Continue,
+            }
+        };
         let mut pending_raw: Option<CdpEvent> = None;
         loop {
             if let Some(ev) = pending_raw.take() {
-                match nav.signal(&ev) {
-                    Some(NavigationSignal::Committed(_)) => {
+                match classify_raw(&mut nav, &ev) {
+                    RawOutcome::CrossDocCommitted(http_nav) => {
                         let elapsed = start.elapsed().as_millis() as u64;
                         let rem = timeout_ms.saturating_sub(elapsed).max(200);
-                        return self.wait_load_event(rem).await;
+                        self.wait_load_event(rem).await?;
+                        return Ok(http_nav);
                     }
-                    Some(NavigationSignal::Ended) => return Ok(()),
-                    _ => {}
+                    RawOutcome::SameDocCommitted | RawOutcome::Ended => return Ok(false),
+                    RawOutcome::Continue => {}
                 }
             }
             while let Ok(ev) = raw_rx.try_recv() {
-                match nav.signal(&ev) {
-                    Some(NavigationSignal::Committed(_)) => {
+                match classify_raw(&mut nav, &ev) {
+                    RawOutcome::CrossDocCommitted(http_nav) => {
                         let elapsed = start.elapsed().as_millis() as u64;
                         let rem = timeout_ms.saturating_sub(elapsed).max(200);
-                        return self.wait_load_event(rem).await;
+                        self.wait_load_event(rem).await?;
+                        return Ok(http_nav);
                     }
-                    // No new document after all (a 204, a cancelled load): the page stays.
-                    Some(NavigationSignal::Ended) => return Ok(()),
-                    _ => {}
+                    RawOutcome::SameDocCommitted | RawOutcome::Ended => return Ok(false),
+                    RawOutcome::Continue => {}
                 }
             }
             while let Ok(ev) = ev_rx.try_recv() {
-                if matches!(ev, EngineRawEvent::FrameNavigated { .. }) {
+                if let EngineRawEvent::FrameNavigated { url } = ev {
+                    while let Ok(raw_ev) = raw_rx.try_recv() {
+                        match classify_raw(&mut nav, &raw_ev) {
+                            RawOutcome::CrossDocCommitted(http_nav) => {
+                                let elapsed = start.elapsed().as_millis() as u64;
+                                let rem = timeout_ms.saturating_sub(elapsed).max(200);
+                                self.wait_load_event(rem).await?;
+                                return Ok(http_nav);
+                            }
+                            RawOutcome::SameDocCommitted | RawOutcome::Ended => return Ok(false),
+                            RawOutcome::Continue => {}
+                        }
+                    }
                     let elapsed = start.elapsed().as_millis() as u64;
                     let rem = timeout_ms.saturating_sub(elapsed).max(200);
-                    return self.wait_load_event(rem).await;
+                    self.wait_load_event(rem).await?;
+                    return Ok(!saw_bfcache_restore && (saw_http_doc_response || is_http(&url)));
                 }
             }
-            if let Ok(marker_alive) = self
-                .eval_internal_json("window.__pr_nav_marker === true", false)
+            let marker_alive = self
+                .eval_internal_json(&marker_check_js, false)
                 .await
-            {
-                if marker_alive.as_bool() != Some(true) {
-                    let elapsed = start.elapsed().as_millis() as u64;
-                    let rem = timeout_ms.saturating_sub(elapsed).max(200);
-                    return self.wait_load_event(rem).await;
+                .ok()
+                .and_then(|v| v.as_bool());
+            if marker_alive == Some(false) {
+                while let Ok(raw_ev) = raw_rx.try_recv() {
+                    match classify_raw(&mut nav, &raw_ev) {
+                        RawOutcome::CrossDocCommitted(http_nav) => {
+                            let elapsed = start.elapsed().as_millis() as u64;
+                            let rem = timeout_ms.saturating_sub(elapsed).max(200);
+                            self.wait_load_event(rem).await?;
+                            return Ok(http_nav);
+                        }
+                        RawOutcome::SameDocCommitted | RawOutcome::Ended => return Ok(false),
+                        RawOutcome::Continue => {}
+                    }
                 }
+                let elapsed = start.elapsed().as_millis() as u64;
+                let rem = timeout_ms.saturating_sub(elapsed).max(200);
+                self.wait_load_event(rem).await?;
+                let cur_http = self
+                    .current_url()
+                    .await
+                    .map(|u| is_http(&u))
+                    .unwrap_or(false);
+                return Ok(!saw_bfcache_restore && (saw_http_doc_response || cur_http));
             }
             if let Some(prev) = prev_url {
                 if let Ok(now) = self.current_url().await {
                     if now != prev {
+                        while let Ok(raw_ev) = raw_rx.try_recv() {
+                            match classify_raw(&mut nav, &raw_ev) {
+                                RawOutcome::CrossDocCommitted(http_nav) => {
+                                    let elapsed = start.elapsed().as_millis() as u64;
+                                    let rem = timeout_ms.saturating_sub(elapsed).max(200);
+                                    self.wait_load_event(rem).await?;
+                                    return Ok(http_nav);
+                                }
+                                RawOutcome::SameDocCommitted | RawOutcome::Ended => return Ok(false),
+                                RawOutcome::Continue => {}
+                            }
+                        }
+                        if marker_alive == Some(true) {
+                            // URL changed within the same JS document (`#hash` / `pushState`).
+                            return Ok(false);
+                        }
                         let elapsed = start.elapsed().as_millis() as u64;
                         let rem = timeout_ms.saturating_sub(elapsed).max(200);
-                        return self.wait_load_event(rem).await;
+                        self.wait_load_event(rem).await?;
+                        return Ok(!saw_bfcache_restore && (saw_http_doc_response || is_http(&now)));
                     }
                 }
             }
@@ -715,10 +817,23 @@ impl ChromiumPage {
                     }
                 }
                 maybe_ev = ev_rx.recv() => {
-                    if matches!(maybe_ev, Ok(EngineRawEvent::FrameNavigated { .. })) {
+                    if let Ok(EngineRawEvent::FrameNavigated { url }) = maybe_ev {
+                        while let Ok(raw_ev) = raw_rx.try_recv() {
+                            match classify_raw(&mut nav, &raw_ev) {
+                                RawOutcome::CrossDocCommitted(http_nav) => {
+                                    let elapsed = start.elapsed().as_millis() as u64;
+                                    let rem = timeout_ms.saturating_sub(elapsed).max(200);
+                                    self.wait_load_event(rem).await?;
+                                    return Ok(http_nav);
+                                }
+                                RawOutcome::SameDocCommitted | RawOutcome::Ended => return Ok(false),
+                                RawOutcome::Continue => {}
+                            }
+                        }
                         let elapsed = start.elapsed().as_millis() as u64;
                         let rem = timeout_ms.saturating_sub(elapsed).max(200);
-                        return self.wait_load_event(rem).await;
+                        self.wait_load_event(rem).await?;
+                        return Ok(!saw_bfcache_restore && (saw_http_doc_response || is_http(&url)));
                     }
                 }
                 _ = tokio::time::sleep(step) => {}
@@ -726,7 +841,8 @@ impl ChromiumPage {
         }
         let elapsed = start.elapsed().as_millis() as u64;
         let rem = timeout_ms.saturating_sub(elapsed).max(200);
-        self.wait_load_event(rem).await
+        self.wait_load_event(rem).await?;
+        Ok(false)
     }
 
     pub(super) async fn resolve_node_object_id(
@@ -851,16 +967,34 @@ impl EnginePage for ChromiumPage {
     }
 
     async fn navigate(&self, url: &str, timeout_ms: u64) -> Result<NavigationOutcome, EngineError> {
+        self.navigate_with_referer(url, None, timeout_ms).await
+    }
+
+    async fn navigate_with_referer(
+        &self,
+        url: &str,
+        referer: Option<&str>,
+        timeout_ms: u64,
+    ) -> Result<NavigationOutcome, EngineError> {
+        if let Some(r) = referer {
+            playright_protocol::validate_referer_header(r)
+                .map_err(|msg| EngineError::coded(ErrorCode::InvalidRequest, msg, false))?;
+        }
         self.release_all_handles().await;
         let rpc_timeout = Duration::from_millis(timeout_ms)
             .saturating_add(Duration::from_secs(5))
             .max(Duration::from_secs(30));
+        let mut params = json!({ "url": url });
+        if let Some(r) = referer.filter(|s| !s.is_empty()) {
+            params["referrer"] = json!(r);
+            params["referrerPolicy"] = json!("unsafeUrl");
+        }
         let res = tokio::time::timeout(
             Duration::from_millis(timeout_ms),
             self.conn.call_with_timeout(
                 Some(&self.cdp_session_id),
                 "Page.navigate",
-                Some(json!({ "url": url })),
+                Some(params),
                 rpc_timeout,
             ),
         )
@@ -907,53 +1041,87 @@ impl EnginePage for ChromiumPage {
         .await
     }
 
-    async fn go_back(&self, timeout_ms: u64) -> Result<(), EngineError> {
+    async fn go_back(&self, timeout_ms: u64) -> Result<bool, EngineError> {
+        static NAV_MARKER_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let hist = self
             .conn
             .call(Some(&self.cdp_session_id), "Page.getNavigationHistory", None)
             .await?;
         let idx = hist["currentIndex"].as_u64().unwrap_or(0) as usize;
         if idx == 0 {
-            return Ok(());
+            return Ok(false);
         }
+        let entry_id = hist["entries"]
+            .as_array()
+            .and_then(|arr| arr.get(idx - 1))
+            .and_then(|e| e["id"].as_i64());
         let prev_url = self.current_url().await.ok();
+        let marker_id = NAV_MARKER_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let _ = self
-            .eval_internal_json("window.__pr_nav_marker = true", false)
+            .eval_internal_json(&format!("window.__pr_nav_marker = {marker_id}"), false)
             .await;
         let ev_rx = self.telemetry.lock().await.events_tx.subscribe();
         let raw_rx = self.conn.subscribe_session(&self.cdp_session_id);
-        self.eval_json("history.back()", false).await?;
+        if let Some(eid) = entry_id {
+            self.conn
+                .call(
+                    Some(&self.cdp_session_id),
+                    "Page.navigateToHistoryEntry",
+                    Some(json!({ "entryId": eid })),
+                )
+                .await?;
+        } else {
+            self.eval_json("history.back()", false).await?;
+        }
         self.release_all_handles().await;
-        self.wait_nav_transition(prev_url.as_deref(), ev_rx, raw_rx, timeout_ms)
+        self.wait_nav_transition(prev_url.as_deref(), marker_id, ev_rx, raw_rx, timeout_ms)
             .await
     }
 
-    async fn go_forward(&self, timeout_ms: u64) -> Result<(), EngineError> {
+    async fn go_forward(&self, timeout_ms: u64) -> Result<bool, EngineError> {
+        static NAV_MARKER_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let hist = self
             .conn
             .call(Some(&self.cdp_session_id), "Page.getNavigationHistory", None)
             .await?;
         let idx = hist["currentIndex"].as_u64().unwrap_or(0) as usize;
-        let count = hist["entries"].as_array().map(|a| a.len()).unwrap_or(0);
+        let entries = hist["entries"].as_array();
+        let count = entries.map(|a| a.len()).unwrap_or(0);
         if idx + 1 >= count {
-            return Ok(());
+            return Ok(false);
         }
+        let entry_id = entries
+            .and_then(|arr| arr.get(idx + 1))
+            .and_then(|e| e["id"].as_i64());
         let prev_url = self.current_url().await.ok();
+        let marker_id = NAV_MARKER_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let _ = self
-            .eval_internal_json("window.__pr_nav_marker = true", false)
+            .eval_internal_json(&format!("window.__pr_nav_marker = {marker_id}"), false)
             .await;
         let ev_rx = self.telemetry.lock().await.events_tx.subscribe();
         let raw_rx = self.conn.subscribe_session(&self.cdp_session_id);
-        self.eval_json("history.forward()", false).await?;
+        if let Some(eid) = entry_id {
+            self.conn
+                .call(
+                    Some(&self.cdp_session_id),
+                    "Page.navigateToHistoryEntry",
+                    Some(json!({ "entryId": eid })),
+                )
+                .await?;
+        } else {
+            self.eval_json("history.forward()", false).await?;
+        }
         self.release_all_handles().await;
-        self.wait_nav_transition(prev_url.as_deref(), ev_rx, raw_rx, timeout_ms)
+        self.wait_nav_transition(prev_url.as_deref(), marker_id, ev_rx, raw_rx, timeout_ms)
             .await
     }
 
     async fn reload(&self, timeout_ms: u64) -> Result<(), EngineError> {
+        static NAV_MARKER_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         self.release_all_handles().await;
+        let marker_id = NAV_MARKER_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let _ = self
-            .eval_internal_json("window.__pr_nav_marker = true", false)
+            .eval_internal_json(&format!("window.__pr_nav_marker = {marker_id}"), false)
             .await;
         let ev_rx = self.telemetry.lock().await.events_tx.subscribe();
         let raw_rx = self.conn.subscribe_session(&self.cdp_session_id);
@@ -977,7 +1145,10 @@ impl EnginePage for ChromiumPage {
                 true,
             )
         })??;
-        self.wait_nav_transition(None, ev_rx, raw_rx, timeout_ms).await
+        let _ = self
+            .wait_nav_transition(None, marker_id, ev_rx, raw_rx, timeout_ms)
+            .await?;
+        Ok(())
     }
 
     async fn add_page_init_script(&self, script: &str) -> Result<(), EngineError> {
@@ -1000,6 +1171,35 @@ impl EnginePage for ChromiumPage {
                     Some(&osid),
                     "Page.addScriptToEvaluateOnNewDocument",
                     Some(json!({ "source": script })),
+                )
+                .await;
+        }
+        Ok(())
+    }
+
+    async fn set_extra_headers(&self, headers: BTreeMap<String, String>) -> Result<(), EngineError> {
+        let ctx_headers = self.context_extra_headers.lock().await.clone();
+        let cur_creds = self.http_credentials.lock().await.clone();
+        let oopif_sids = {
+            let mut guard = self.telemetry.lock().await;
+            guard.page_extra_headers = headers.clone();
+            guard.oopif_sessions.keys().cloned().collect::<Vec<_>>()
+        };
+        let effective = merge_extra_headers(&ctx_headers, &headers, cur_creds.as_ref());
+        self.conn
+            .call(
+                Some(&self.cdp_session_id),
+                "Network.setExtraHTTPHeaders",
+                Some(json!({ "headers": &effective })),
+            )
+            .await?;
+        for osid in oopif_sids {
+            let _ = self
+                .conn
+                .call(
+                    Some(&osid),
+                    "Network.setExtraHTTPHeaders",
+                    Some(json!({ "headers": &effective })),
                 )
                 .await;
         }
@@ -1401,6 +1601,18 @@ impl EnginePage for ChromiumPage {
         button: MouseButton,
         click_count: u8,
     ) -> Result<(), EngineError> {
+        self.mouse_click_with_delay(x, y, button, click_count, 0).await
+    }
+
+    async fn mouse_click_with_delay(
+        &self,
+        x: f64,
+        y: f64,
+        button: MouseButton,
+        click_count: u8,
+        delay_ms: u64,
+    ) -> Result<(), EngineError> {
+        let delay_ms = delay_ms.min(playright_engine::MAX_CLICK_DELAY_MS);
         let btn = match button {
             MouseButton::Left => "left",
             MouseButton::Right => "right",
@@ -1408,7 +1620,7 @@ impl EnginePage for ChromiumPage {
         };
         self.mouse_move(x, y).await?;
         let modifiers = self.mouse.lock().unwrap().modifiers;
-        for count in 1..=click_count {
+        for count in 1..=click_count.max(1) {
             self.conn
                 .call(
                     Some(&self.cdp_session_id),
@@ -1423,6 +1635,9 @@ impl EnginePage for ChromiumPage {
                     })),
                 )
                 .await?;
+            if delay_ms > 0 {
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            }
             self.conn
                 .call(
                     Some(&self.cdp_session_id),
@@ -1437,6 +1652,84 @@ impl EnginePage for ChromiumPage {
                     })),
                 )
                 .await?;
+        }
+        Ok(())
+    }
+
+    async fn mouse_click_with_delay_deadline(
+        &self,
+        x: f64,
+        y: f64,
+        button: MouseButton,
+        click_count: u8,
+        delay_ms: u64,
+        deadline: tokio::time::Instant,
+    ) -> Result<(), EngineError> {
+        let delay_ms = delay_ms.min(playright_engine::MAX_CLICK_DELAY_MS);
+        if delay_ms == 0 {
+            return self.mouse_click(x, y, button, click_count).await;
+        }
+        let btn = match button {
+            MouseButton::Left => "left",
+            MouseButton::Right => "right",
+            MouseButton::Middle => "middle",
+        };
+        self.mouse_move(x, y).await?;
+        let modifiers = self.mouse.lock().unwrap().modifiers;
+        for count in 1..=click_count.max(1) {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return Err(EngineError::coded(
+                    ErrorCode::SettleTimeout,
+                    format!("click timed out before press {count}"),
+                    true,
+                ));
+            }
+            self.conn
+                .call(
+                    Some(&self.cdp_session_id),
+                    "Input.dispatchMouseEvent",
+                    Some(json!({
+                        "type": "mousePressed",
+                        "x": x,
+                        "y": y,
+                        "button": btn,
+                        "modifiers": modifiers,
+                        "clickCount": count,
+                    })),
+                )
+                .await?;
+            let hold_end = now + Duration::from_millis(delay_ms);
+            let timed_out = if hold_end > deadline {
+                tokio::time::sleep_until(deadline).await;
+                true
+            } else {
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                false
+            };
+            let up_res = self
+                .conn
+                .call(
+                    Some(&self.cdp_session_id),
+                    "Input.dispatchMouseEvent",
+                    Some(json!({
+                        "type": "mouseReleased",
+                        "x": x,
+                        "y": y,
+                        "button": btn,
+                        "modifiers": modifiers,
+                        "clickCount": count,
+                    })),
+                )
+                .await;
+            if timed_out {
+                return Err(EngineError::coded(
+                    ErrorCode::SettleTimeout,
+                    format!("click timed out during {delay_ms}ms hold"),
+                    true,
+                ));
+            }
+            up_res?;
         }
         Ok(())
     }
@@ -1477,6 +1770,20 @@ impl EnginePage for ChromiumPage {
         value: &str,
         clear: bool,
     ) -> Result<(), EngineError> {
+        self.fill_target_with_force(x, y, backend_node_id, fallback_css, value, clear, false)
+            .await
+    }
+
+    async fn fill_target_with_force(
+        &self,
+        x: f64,
+        y: f64,
+        backend_node_id: Option<i64>,
+        fallback_css: Option<&str>,
+        value: &str,
+        clear: bool,
+        force: bool,
+    ) -> Result<(), EngineError> {
         const VERIFY_SETTLED_FN: &str = r#"function(expected) {
           const win = this.ownerDocument?.defaultView || window;
           if ('value' in this && this.value !== expected && !this.isContentEditable) {
@@ -1491,7 +1798,9 @@ impl EnginePage for ChromiumPage {
           this.dispatchEvent(new win.Event('change', { bubbles: true }));
         }"#;
 
-        self.mouse_click(x, y, MouseButton::Left, 1).await?;
+        if !force {
+            self.mouse_click(x, y, MouseButton::Left, 1).await?;
+        }
 
         // Resolve the DOM element once and reuse `obj_id` across `Input.insertText` to cut
         // redundant `DOM.resolveNode` + `Runtime.releaseObject` round-trips.
@@ -2985,14 +3294,15 @@ impl EnginePage for ChromiumPage {
     }
 
     async fn set_fetch_patterns(&self, patterns: Vec<String>) -> Result<(), EngineError> {
+        let cur_creds = self.http_credentials.lock().await.clone();
+        let has_proxy_auth = self.proxy_credentials.is_some();
         if patterns.is_empty() {
-            let fallback_fetch = self
-                .http_credentials
-                .as_ref()
-                .map(fetch_enable_params_for_auth);
+            let fallback_fetch =
+                compute_fetch_enable_params(&[], cur_creds.as_ref(), has_proxy_auth);
             let (drained, oopif_sids) = {
                 let mut guard = self.telemetry.lock().await;
                 guard.has_user_routes = false;
+                guard.user_route_patterns.clear();
                 guard.active_fetch_params = fallback_fetch.clone();
                 let items: Vec<InterceptedRequestPayload> =
                     guard.intercept_queue.drain(..).collect();
@@ -3053,30 +3363,13 @@ impl EnginePage for ChromiumPage {
             }
             return Ok(());
         }
-        let mut merged_patterns = patterns;
-        if let Some(auth_pattern) = self
-            .http_credentials
-            .as_ref()
-            .and_then(auth_origin_url_pattern)
-        {
-            if !merged_patterns.iter().any(|p| p == &auth_pattern) {
-                merged_patterns.push(auth_pattern);
-            }
-        }
-        let mut cdp_patterns: Vec<Value> = merged_patterns
-            .into_iter()
-            .map(|p| json!({ "urlPattern": p, "requestStage": "Request" }))
-            .collect();
-        if cdp_patterns.is_empty() && self.http_credentials.is_some() {
-            cdp_patterns.push(json!({ "urlPattern": "*", "requestStage": "Request" }));
-        }
-        let enable_params = json!({
-            "patterns": cdp_patterns,
-            "handleAuthRequests": self.http_credentials.is_some(),
-        });
+        let enable_params =
+            compute_fetch_enable_params(&patterns, cur_creds.as_ref(), has_proxy_auth)
+                .expect("non-empty patterns always produces Fetch.enable params");
         let oopif_sids: Vec<String> = {
             let mut guard = self.telemetry.lock().await;
             guard.has_user_routes = true;
+            guard.user_route_patterns = patterns;
             guard.active_fetch_params = Some(enable_params.clone());
             guard.oopif_sessions.keys().cloned().collect()
         };
@@ -3114,21 +3407,93 @@ impl EnginePage for ChromiumPage {
         intercept_id: &str,
         resolution: RouteResolution,
     ) -> Result<(), EngineError> {
+        let cur_creds = self.http_credentials.lock().await.clone();
         // Before the request goes on: its response may be reported as soon as it does.
-        let (pending_auth_headers, target_sid) = {
+        let (pending_auth_headers, target_sid, effective_continue_headers) = {
             let mut guard = self.telemetry.lock().await;
             let rewritten_url = match &resolution {
                 RouteResolution::Continue { url, .. } => url.as_deref(),
                 _ => None,
             };
+            if matches!(
+                &resolution,
+                RouteResolution::Continue {
+                    headers: Some(_),
+                    ..
+                }
+            ) {
+                guard.mark_intercept_headers_overridden(intercept_id);
+            }
             guard.settle_intercept(intercept_id, rewritten_url);
             let auth = guard.pending_auth_intercept_headers.remove(intercept_id);
             let sid = guard
                 .intercept_sessions
                 .remove(intercept_id)
                 .unwrap_or_else(|| self.cdp_session_id.clone());
-            (auth, sid)
+
+            let effective_hdrs = match &resolution {
+                RouteResolution::Fulfill { .. } | RouteResolution::Abort { .. } => {
+                    guard.auth_request_meta.remove(intercept_id);
+                    None
+                }
+                RouteResolution::Continue {
+                    url,
+                    method,
+                    headers,
+                    post_data_base64,
+                } => {
+                    let target_origin_matches = match (url.as_deref(), cur_creds.as_ref()) {
+                        (Some(rewritten), Some(creds)) => creds
+                            .origin
+                            .as_deref()
+                            .is_none_or(|o| origins_match(o, rewritten)),
+                        _ => true,
+                    };
+                    let effective = match (headers, &auth) {
+                        (Some(hdrs), Some(auth_hdrs)) => {
+                            let mut merged = hdrs.clone();
+                            if target_origin_matches
+                                && !merged.keys().any(|k| k.eq_ignore_ascii_case("authorization"))
+                            {
+                                if let Some(auth_val) = auth_hdrs.get("Authorization") {
+                                    merged.insert("Authorization".to_string(), auth_val.clone());
+                                }
+                            }
+                            Some(merged)
+                        }
+                        (Some(hdrs), None) => Some(hdrs.clone()),
+                        (None, Some(auth_hdrs)) if target_origin_matches => Some(auth_hdrs.clone()),
+                        (None, _) => None,
+                    };
+                    if let Some(meta) = guard.auth_request_meta.get_mut(intercept_id) {
+                        if let Some(u) = url {
+                            meta.url = u.clone();
+                        }
+                        if let Some(m) = method {
+                            meta.method = m.clone();
+                        }
+                        if let Some(ref hdrs) = effective {
+                            meta.headers = hdrs.clone();
+                        }
+                        if let Some(b64) = post_data_base64 {
+                            match base64::engine::general_purpose::STANDARD.decode(b64) {
+                                Ok(bytes) => {
+                                    meta.post_data = Some(bytes);
+                                    meta.post_data_incomplete = false;
+                                }
+                                Err(_) => {
+                                    meta.post_data = None;
+                                    meta.post_data_incomplete = true;
+                                }
+                            }
+                        }
+                    }
+                    effective
+                }
+            };
+            (auth, sid, effective_hdrs)
         };
+        let _ = pending_auth_headers;
         match resolution {
             RouteResolution::Fulfill {
                 status,
@@ -3169,39 +3534,17 @@ impl EnginePage for ChromiumPage {
             RouteResolution::Continue {
                 url,
                 method,
-                headers,
+                headers: _,
                 post_data_base64,
             } => {
                 let mut params = json!({ "requestId": intercept_id });
-                let target_origin_matches = match (url.as_deref(), self.http_credentials.as_ref()) {
-                    (Some(rewritten), Some(creds)) => creds
-                        .origin
-                        .as_deref()
-                        .is_none_or(|o| origins_match(o, rewritten)),
-                    _ => true,
-                };
                 if let Some(u) = url {
                     params["url"] = json!(u);
                 }
                 if let Some(m) = method {
                     params["method"] = json!(m);
                 }
-                let effective_headers = match (headers, pending_auth_headers) {
-                    (Some(mut hdrs), Some(auth_hdrs)) => {
-                        if target_origin_matches
-                            && !hdrs.keys().any(|k| k.eq_ignore_ascii_case("authorization"))
-                        {
-                            if let Some(auth_val) = auth_hdrs.get("Authorization") {
-                                hdrs.insert("Authorization".to_string(), auth_val.clone());
-                            }
-                        }
-                        Some(hdrs)
-                    }
-                    (Some(hdrs), None) => Some(hdrs),
-                    (None, Some(auth_hdrs)) if target_origin_matches => Some(auth_hdrs),
-                    (None, _) => None,
-                };
-                if let Some(hdrs) = effective_headers {
+                if let Some(hdrs) = effective_continue_headers {
                     let cdp_headers: Vec<Value> = hdrs
                         .into_iter()
                         .map(|(name, value)| json!({ "name": name, "value": value }))
@@ -3987,6 +4330,22 @@ impl EnginePage for ChromiumPage {
         wait_until: Option<&str>,
         timeout_ms: Option<u64>,
     ) -> Result<String, EngineError> {
+        self.navigate_frame_with_referer(frame_id, url, None, wait_until, timeout_ms)
+            .await
+    }
+
+    async fn navigate_frame_with_referer(
+        &self,
+        frame_id: &str,
+        url: &str,
+        referer: Option<&str>,
+        wait_until: Option<&str>,
+        timeout_ms: Option<u64>,
+    ) -> Result<String, EngineError> {
+        if let Some(r) = referer {
+            playright_protocol::validate_referer_header(r)
+                .map_err(|msg| EngineError::coded(ErrorCode::InvalidRequest, msg, false))?;
+        }
         let total_ms = timeout_ms.unwrap_or(30_000);
         let started = tokio::time::Instant::now();
         let deadline = started + Duration::from_millis(total_ms);
@@ -4017,15 +4376,21 @@ impl EnginePage for ChromiumPage {
             )
         })?;
 
+        let mut nav_params = json!({
+            "url": url,
+            "frameId": frame_id,
+        });
+        if let Some(r) = referer.filter(|s| !s.is_empty()) {
+            nav_params["referrer"] = json!(r);
+            nav_params["referrerPolicy"] = json!("unsafeUrl");
+        }
+
         let nav_res = self
             .conn
             .call_with_timeout(
                 Some(&cdp_sid),
                 "Page.navigate",
-                Some(json!({
-                    "url": url,
-                    "frameId": frame_id,
-                })),
+                Some(nav_params),
                 Duration::from_millis(total_ms),
             )
             .await?;

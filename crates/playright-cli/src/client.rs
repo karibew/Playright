@@ -1,7 +1,9 @@
 use std::fs::OpenOptions;
+use std::io::Read;
 use std::net::Ipv6Addr;
 use std::os::unix::io::AsRawFd;
 use std::os::unix::process::CommandExt;
+use std::path::Path;
 use std::pin::Pin;
 use std::process::{Command as StdCommand, Stdio};
 use std::sync::Arc;
@@ -22,6 +24,101 @@ use tokio::net::{TcpStream, UnixStream};
 
 pub const DEFAULT_REMOTE_PORT: u16 = 9444;
 const REMOTE_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_DAEMON_VERSION_MARKER_BYTES: usize = 64;
+const MAX_DISPLAY_VERSION_CHARS: usize = 64;
+const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Reads `<runtime_dir>/daemon.version` without following symlinks (`O_NOFOLLOW`), requiring a
+/// regular file owned by the current effective UID and at most 64 bytes of control-free UTF-8.
+/// Any missing, symlinked, wrong-owner, oversized, or malformed marker returns `None` so the
+/// caller falls back safely to `Command::Status`.
+pub(crate) fn read_daemon_version_marker(path: &Path) -> Option<String> {
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = opts.open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > MAX_DAEMON_VERSION_MARKER_BYTES as u64 {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.uid() != unsafe { libc::geteuid() } {
+            return None;
+        }
+    }
+    let mut buf = Vec::with_capacity(MAX_DAEMON_VERSION_MARKER_BYTES + 1);
+    file.take((MAX_DAEMON_VERSION_MARKER_BYTES + 1) as u64)
+        .read_to_end(&mut buf)
+        .ok()?;
+    if buf.len() > MAX_DAEMON_VERSION_MARKER_BYTES {
+        return None;
+    }
+    let text = std::str::from_utf8(&buf).ok()?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    Some(trimmed.to_string())
+}
+
+/// Strips ANSI escape sequences (CSI/OSC/standalone ESC) and all control characters from an
+/// untrusted version string returned by a daemon, clamping to at most 64 chars.
+pub(crate) fn sanitize_version_for_display(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len().min(MAX_DISPLAY_VERSION_CHARS));
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    // CSI: parameter/intermediate bytes 0x20..=0x3F followed by final byte 0x40..=0x7E.
+                    for next in chars.by_ref() {
+                        if ('@'..='~').contains(&next) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    // OSC: terminated by BEL (\x07) or ST (\x1b\\).
+                    while let Some(next) = chars.next() {
+                        if next == '\x07' {
+                            break;
+                        }
+                        if next == '\x1b' && chars.peek() == Some(&'\\') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                Some(next) if ('@'..='_').contains(&next) => {
+                    chars.next();
+                }
+                _ => {}
+            }
+            continue;
+        }
+        if c.is_control() {
+            continue;
+        }
+        if out.chars().count() >= MAX_DISPLAY_VERSION_CHARS {
+            break;
+        }
+        out.push(c);
+    }
+    let trimmed = out.trim();
+    if trimmed.is_empty() {
+        "unknown".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RemoteEndpoint {
@@ -434,6 +531,28 @@ enum SendOnceError {
     Transport(anyhow::Error),
 }
 
+/// Sends a single RPC directly to the local daemon UDS without checking `PLAYRIGHT_REMOTE`,
+/// spawning, or acquiring `paths.lock_path`. Used by `stop_daemon_under_lock`.
+pub async fn send_local_uds_command_direct(
+    paths: &RuntimePaths,
+    session_id: &str,
+    command: Command,
+) -> anyhow::Result<RpcResponse> {
+    let stream = UnixStream::connect(&paths.socket_path).await?;
+    let mut client = ClientStream::Unix(stream);
+    send_handshake(&mut client, WireFormat::MsgPack).await?;
+    let req = RpcRequest {
+        protocol_version: PROTOCOL_VERSION,
+        request_id: 1,
+        session_id: session_id.to_string(),
+        client_pid: Some(std::process::id()),
+        command,
+    };
+    write_frame(&mut client, WireFormat::MsgPack, &req).await?;
+    let resp: Option<RpcResponse> = read_frame(&mut client, WireFormat::MsgPack).await?;
+    resp.ok_or_else(|| anyhow::anyhow!("playrightd closed connection without response"))
+}
+
 pub async fn send_command_no_retry(
     paths: &RuntimePaths,
     session_id: &str,
@@ -565,27 +684,7 @@ async fn connect_remote(remote: &RemoteConfig) -> anyhow::Result<ClientStream> {
     }
 }
 
-pub async fn connect(paths: &RuntimePaths, auto_spawn: bool) -> anyhow::Result<ClientStream> {
-    if let Some(remote) = resolve_remote_config(paths)? {
-        // NEVER auto-spawn a local daemon when --remote / PLAYRIGHT_REMOTE is configured.
-        return connect_remote(&remote).await;
-    }
-
-    if let Ok(stream) = UnixStream::connect(&paths.socket_path).await {
-        let mut client = ClientStream::Unix(stream);
-        send_handshake(&mut client, WireFormat::MsgPack).await?;
-        return Ok(client);
-    }
-    if !auto_spawn {
-        anyhow::bail!(
-            "playrightd is not running (no socket at {})",
-            paths.socket_path.display()
-        );
-    }
-
-    paths.ensure_dirs()?;
-
-    // Acquire exclusive flock so 10 concurrent cold starts boot only ONE daemon.
+async fn acquire_cli_op_lock(paths: &RuntimePaths) -> anyhow::Result<Arc<std::fs::File>> {
     let lock_file = Arc::new(
         OpenOptions::new()
             .create(true)
@@ -594,7 +693,6 @@ pub async fn connect(paths: &RuntimePaths, auto_spawn: bool) -> anyhow::Result<C
             .truncate(false)
             .open(&paths.lock_path)?,
     );
-
     let lock_clone = Arc::clone(&lock_file);
     tokio::task::spawn_blocking(move || unsafe {
         if libc::flock(lock_clone.as_raw_fd(), libc::LOCK_EX) != 0 {
@@ -603,14 +701,123 @@ pub async fn connect(paths: &RuntimePaths, auto_spawn: bool) -> anyhow::Result<C
         Ok(())
     })
     .await??;
+    Ok(lock_file)
+}
 
-    // Re-check inside lock in case a sibling just booted playrightd.
-    if let Ok(stream) = UnixStream::connect(&paths.socket_path).await {
-        let mut client = ClientStream::Unix(stream);
+enum VersionCheckOutcome {
+    Reuse,
+    StoppedForRestart { old_version: String },
+    DeadSocket,
+}
+
+async fn probe_status_on_stream(stream: UnixStream) -> anyhow::Result<Option<RpcResponse>> {
+    let mut client = ClientStream::Unix(stream);
+    tokio::time::timeout(VERSION_PROBE_TIMEOUT, async {
         send_handshake(&mut client, WireFormat::MsgPack).await?;
-        return Ok(client);
-    }
+        let req = RpcRequest {
+            protocol_version: PROTOCOL_VERSION,
+            request_id: 1,
+            session_id: "default".to_string(),
+            client_pid: Some(std::process::id()),
+            command: Command::Status,
+        };
+        write_frame(&mut client, WireFormat::MsgPack, &req).await?;
+        let resp: Option<RpcResponse> = read_frame(&mut client, WireFormat::MsgPack).await?;
+        Ok::<Option<RpcResponse>, anyhow::Error>(resp)
+    })
+    .await
+    .map_err(|_| anyhow::anyhow!("timed out querying running playrightd status"))?
+}
 
+/// Verifies the version of a currently listening local daemon while the caller holds
+/// `paths.lock_path`. Stops it cleanly via `stop_daemon_under_lock` if stale and idle, refuses
+/// with a clear error if stale and busy, or returns `Reuse` if it already matches this binary.
+async fn verify_or_restart_under_lock(
+    paths: &RuntimePaths,
+    stream: UnixStream,
+) -> anyhow::Result<VersionCheckOutcome> {
+    let probe = probe_status_on_stream(stream).await;
+    match probe {
+        Ok(Some(resp)) => {
+            if resp.status == ResponseStatus::Ok {
+                if let Some(playright_protocol::ResponsePayload::Status(st)) = resp.data {
+                    if st.daemon_version == env!("CARGO_PKG_VERSION") {
+                        return Ok(VersionCheckOutcome::Reuse);
+                    }
+                    let old_ver = sanitize_version_for_display(&st.daemon_version);
+                    let new_ver = env!("CARGO_PKG_VERSION");
+                    let is_busy = st.hot_tabs > 0
+                        || st.frozen_tabs > 0
+                        || st.active_worker_leases > 0
+                        || st.active_web_server_leases > 0;
+                    if is_busy {
+                        anyhow::bail!(
+                            "running playrightd version {old_ver} does not match CLI version {new_ver} \
+                             and is currently busy (hot_tabs={}, frozen_tabs={}, active_worker_leases={}, active_web_server_leases={}); \
+                             refusing to auto-restart while sessions or leases are active. \
+                             Wait for them to finish or run `playright daemon stop` to restart manually.",
+                            st.hot_tabs,
+                            st.frozen_tabs,
+                            st.active_worker_leases,
+                            st.active_web_server_leases,
+                        );
+                    }
+                    let stopped = crate::stop_daemon_under_lock(paths).await;
+                    if crate::is_daemon_instance_locked(paths)
+                        || UnixStream::connect(&paths.socket_path).await.is_ok()
+                    {
+                        let detail = if stopped {
+                            ""
+                        } else {
+                            " (stop did not confirm shutdown)"
+                        };
+                        anyhow::bail!(
+                            "stale playrightd version {old_ver} did not exit after stop request{detail}; \
+                             refusing to unlink live socket {}. Stop the process manually and retry.",
+                            paths.socket_path.display()
+                        );
+                    }
+                    return Ok(VersionCheckOutcome::StoppedForRestart {
+                        old_version: old_ver,
+                    });
+                }
+            }
+            if resp.status == ResponseStatus::Error
+                && resp
+                    .error
+                    .as_ref()
+                    .is_some_and(|e| e.code == ErrorCode::ProtocolVersionMismatch)
+            {
+                return Ok(VersionCheckOutcome::Reuse);
+            }
+            if UnixStream::connect(&paths.socket_path).await.is_err() {
+                return Ok(VersionCheckOutcome::DeadSocket);
+            }
+            let detail = resp
+                .error
+                .map(|e| e.message)
+                .unwrap_or_else(|| "unexpected Status response".to_string());
+            anyhow::bail!(
+                "failed to verify running playrightd version ({detail}); run `playright daemon stop` if the daemon is unresponsive"
+            );
+        }
+        Ok(None) | Err(_) => {
+            if UnixStream::connect(&paths.socket_path).await.is_err() {
+                return Ok(VersionCheckOutcome::DeadSocket);
+            }
+            let detail = match probe {
+                Err(e) => e.to_string(),
+                Ok(None) => "daemon closed connection during Status probe".to_string(),
+                Ok(Some(_)) => unreachable!(),
+            };
+            anyhow::bail!(
+                "failed to verify running playrightd version ({detail}); run `playright daemon stop` if the daemon is unresponsive"
+            );
+        }
+    }
+}
+
+async fn spawn_and_connect_under_lock(paths: &RuntimePaths) -> anyhow::Result<ClientStream> {
     if paths.socket_path.exists() {
         let _ = std::fs::remove_file(&paths.socket_path);
     }
@@ -628,7 +835,6 @@ pub async fn connect(paths: &RuntimePaths, auto_spawn: bool) -> anyhow::Result<C
     let mut delay = 10u64;
     while tokio::time::Instant::now() < deadline {
         if let Ok(stream) = UnixStream::connect(&paths.socket_path).await {
-            drop(lock_file);
             let mut client = ClientStream::Unix(stream);
             send_handshake(&mut client, WireFormat::MsgPack).await?;
             return Ok(client);
@@ -637,12 +843,146 @@ pub async fn connect(paths: &RuntimePaths, auto_spawn: bool) -> anyhow::Result<C
         delay = (delay * 2).min(50);
     }
 
-    drop(lock_file);
     anyhow::bail!(
         "timed out waiting for playrightd to bind {} (check {})",
         paths.socket_path.display(),
         playright_daemon::retention::log_path(paths).display()
     )
+}
+
+pub async fn connect(paths: &RuntimePaths, auto_spawn: bool) -> anyhow::Result<ClientStream> {
+    if let Some(remote) = resolve_remote_config(paths)? {
+        // NEVER auto-spawn or auto-restart a local daemon when --remote / PLAYRIGHT_REMOTE is configured.
+        return connect_remote(&remote).await;
+    }
+
+    // Fast path:
+    // - `auto_spawn == false` (`daemon status`, `daemon stop`, `Command::Shutdown`) NEVER restarts.
+    // - `auto_spawn == true` with matching `daemon.version` connects with 0 extra Status RPCs.
+    let marker_matches = read_daemon_version_marker(&paths.daemon_version_path).as_deref()
+        == Some(env!("CARGO_PKG_VERSION"));
+    if !auto_spawn || marker_matches {
+        if let Ok(stream) = UnixStream::connect(&paths.socket_path).await {
+            let mut client = ClientStream::Unix(stream);
+            send_handshake(&mut client, WireFormat::MsgPack).await?;
+            return Ok(client);
+        }
+        if !auto_spawn {
+            anyhow::bail!(
+                "playrightd is not running (no socket at {})",
+                paths.socket_path.display()
+            );
+        }
+    }
+
+    paths.ensure_dirs()?;
+
+    // Acquire exclusive flock so concurrent cold starts and stale-daemon upgrades serialize cleanly.
+    let lock_file = acquire_cli_op_lock(paths).await?;
+
+    // Re-check inside lock in case a sibling just booted or upgraded playrightd.
+    if read_daemon_version_marker(&paths.daemon_version_path).as_deref()
+        == Some(env!("CARGO_PKG_VERSION"))
+    {
+        if let Ok(stream) = UnixStream::connect(&paths.socket_path).await {
+            drop(lock_file);
+            let mut client = ClientStream::Unix(stream);
+            send_handshake(&mut client, WireFormat::MsgPack).await?;
+            return Ok(client);
+        }
+    }
+
+    // If a local daemon is currently listening with a missing, invalid, or mismatched marker,
+    // verify its real version via `Command::Status` under the lock.
+    if let Ok(stream) = UnixStream::connect(&paths.socket_path).await {
+        match verify_or_restart_under_lock(paths, stream).await? {
+            VersionCheckOutcome::Reuse => {
+                let fresh = UnixStream::connect(&paths.socket_path).await?;
+                drop(lock_file);
+                let mut client = ClientStream::Unix(fresh);
+                send_handshake(&mut client, WireFormat::MsgPack).await?;
+                return Ok(client);
+            }
+            VersionCheckOutcome::StoppedForRestart { old_version } => {
+                let client = spawn_and_connect_under_lock(paths).await?;
+                drop(lock_file);
+                eprintln!(
+                    "playright: restarted stale daemon {} -> {}",
+                    old_version,
+                    env!("CARGO_PKG_VERSION")
+                );
+                return Ok(client);
+            }
+            VersionCheckOutcome::DeadSocket => {}
+        }
+    }
+
+    let client = spawn_and_connect_under_lock(paths).await?;
+    drop(lock_file);
+    Ok(client)
+}
+
+/// Serialized start entry point for `playright daemon start [--listen <addr>]`.
+/// When `--listen` is set and a stale idle daemon is already running, atomically restarts it
+/// with TCP listen enabled under `paths.lock_path`; refuses cleanly if the running daemon is
+/// either current-version or stale-and-busy.
+pub async fn connect_for_daemon_start(
+    paths: &RuntimePaths,
+    listen: Option<&str>,
+    allow_remote_bind: bool,
+) -> anyhow::Result<ClientStream> {
+    let Some(listen_addr) = listen else {
+        return connect(paths, true).await;
+    };
+
+    paths.ensure_dirs()?;
+    let lock_file = acquire_cli_op_lock(paths).await?;
+
+    let mut restarted_from: Option<String> = None;
+    if crate::is_daemon_instance_locked(paths) || paths.socket_path.exists() {
+        if read_daemon_version_marker(&paths.daemon_version_path).as_deref()
+            == Some(env!("CARGO_PKG_VERSION"))
+            && (crate::is_daemon_instance_locked(paths)
+                || UnixStream::connect(&paths.socket_path).await.is_ok())
+        {
+            anyhow::bail!(
+                "playrightd is already running; run `playright daemon stop` before starting with --listen"
+            );
+        }
+        if let Ok(stream) = UnixStream::connect(&paths.socket_path).await {
+            match verify_or_restart_under_lock(paths, stream).await? {
+                VersionCheckOutcome::Reuse => {
+                    anyhow::bail!(
+                        "playrightd is already running; run `playright daemon stop` before starting with --listen"
+                    );
+                }
+                VersionCheckOutcome::StoppedForRestart { old_version } => {
+                    restarted_from = Some(old_version);
+                }
+                VersionCheckOutcome::DeadSocket => {}
+            }
+        } else if crate::is_daemon_instance_locked(paths) {
+            anyhow::bail!(
+                "playrightd is already running; run `playright daemon stop` before starting with --listen"
+            );
+        }
+    }
+
+    std::env::set_var("PLAYRIGHT_DAEMON_LISTEN", listen_addr);
+    if allow_remote_bind {
+        std::env::set_var("PLAYRIGHT_DAEMON_ALLOW_REMOTE_BIND", "1");
+    }
+
+    let client = spawn_and_connect_under_lock(paths).await?;
+    drop(lock_file);
+    if let Some(old_version) = restarted_from {
+        eprintln!(
+            "playright: restarted stale daemon {} -> {}",
+            old_version,
+            env!("CARGO_PKG_VERSION")
+        );
+    }
+    Ok(client)
 }
 
 fn spawn_detached_daemon(paths: &RuntimePaths) -> anyhow::Result<()> {
@@ -755,6 +1095,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let paths = RuntimePaths::from_root(dir.clone());
+        std::fs::write(&paths.daemon_version_path, env!("CARGO_PKG_VERSION")).unwrap();
         let listener = UnixListener::bind(&paths.socket_path).unwrap();
         let accepts = Arc::new(AtomicUsize::new(0));
         let accepts_bg = Arc::clone(&accepts);
@@ -832,5 +1173,60 @@ mod tests {
         server.abort();
         let _ = std::fs::remove_dir_all(&dir);
         outcome.expect("persistent_client test timed out");
+    }
+
+    #[test]
+    fn sanitize_version_for_display_strips_ansi_controls_and_clamps() {
+        assert_eq!(
+            sanitize_version_for_display("0.0.1-stale\x1b[31m\n"),
+            "0.0.1-stale"
+        );
+        assert_eq!(
+            sanitize_version_for_display("\x1b]0;evil-title\x071.2.3\r\n\x00"),
+            "1.2.3"
+        );
+        assert_eq!(sanitize_version_for_display(""), "unknown");
+        assert_eq!(sanitize_version_for_display("\x1b[31m\n\t"), "unknown");
+        let long = "a".repeat(100);
+        assert_eq!(sanitize_version_for_display(&long).len(), 64);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_daemon_version_marker_rejects_symlinks_oversized_and_controls() {
+        let dir = std::env::temp_dir().join(format!("pr-ver-marker-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let regular = dir.join("daemon.version");
+        std::fs::write(&regular, "1.8.0\n").unwrap();
+        assert_eq!(read_daemon_version_marker(&regular).as_deref(), Some("1.8.0"));
+
+        // Symlink must be rejected (O_NOFOLLOW).
+        let link = dir.join("symlink.version");
+        std::os::unix::fs::symlink(&regular, &link).unwrap();
+        assert_eq!(read_daemon_version_marker(&link), None);
+
+        // Oversized (> 64 bytes) must be rejected.
+        let big = dir.join("big.version");
+        std::fs::write(&big, "1".repeat(65)).unwrap();
+        assert_eq!(read_daemon_version_marker(&big), None);
+
+        // Embedded control characters must be rejected.
+        let ctrl = dir.join("ctrl.version");
+        std::fs::write(&ctrl, "1.8.0\x1b[31m").unwrap();
+        assert_eq!(read_daemon_version_marker(&ctrl), None);
+
+        // Missing file returns None.
+        assert_eq!(read_daemon_version_marker(&dir.join("missing")), None);
+
+        // FIFO (named pipe) must return None immediately without blocking (O_NONBLOCK).
+        let fifo = dir.join("fifo.version");
+        let fifo_c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        let rc = unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo failed");
+        assert_eq!(read_daemon_version_marker(&fifo), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

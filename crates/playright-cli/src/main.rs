@@ -745,6 +745,11 @@ enum Subcommands {
         #[arg(long)]
         keep_playwright: bool,
     },
+    /// Audit a Playwright repository for drop-in compatibility with PlayRight (read-only)
+    Compat {
+        /// Target directory to scan (defaults to current working directory)
+        path: Option<String>,
+    },
     /// Migrate an existing Playwright repository to @crewkit/playright, or audit compatibility with `--report`
     Migrate {
         /// Optional target directory (positional shorthand for `--dir`)
@@ -882,6 +887,7 @@ enum DaemonSubcommand {
     },
     Stop,
     Restart,
+    Status,
     Logs,
 }
 
@@ -914,7 +920,7 @@ async fn ensure_daemon_headed_mode(paths: &RuntimePaths, suppress_log: bool) -> 
 }
 
 #[cfg(unix)]
-fn is_daemon_instance_locked(paths: &RuntimePaths) -> bool {
+pub(crate) fn is_daemon_instance_locked(paths: &RuntimePaths) -> bool {
     use std::os::unix::io::AsRawFd;
     let instance_lock_path = paths.runtime_dir.join("daemon-instance.lock");
     if !instance_lock_path.exists() {
@@ -939,7 +945,7 @@ fn is_daemon_instance_locked(paths: &RuntimePaths) -> bool {
 }
 
 #[cfg(not(unix))]
-fn is_daemon_instance_locked(paths: &RuntimePaths) -> bool {
+pub(crate) fn is_daemon_instance_locked(paths: &RuntimePaths) -> bool {
     paths.socket_path.exists()
 }
 
@@ -990,7 +996,10 @@ fn is_playright_pid(_pid: libc::pid_t) -> bool {
 }
 
 pub(crate) async fn stop_daemon_cleanly(paths: &RuntimePaths) -> bool {
-    if !paths.socket_path.exists() && !paths.pid_path.exists() {
+    if !paths.socket_path.exists()
+        && !paths.pid_path.exists()
+        && !paths.daemon_version_path.exists()
+    {
         return false;
     }
 
@@ -1017,9 +1026,17 @@ pub(crate) async fn stop_daemon_cleanly(paths: &RuntimePaths) -> bool {
         }
     };
 
-    if !is_daemon_instance_locked(paths) {
-        let _ = std::fs::remove_file(&paths.socket_path);
-        let _ = std::fs::remove_file(&paths.pid_path);
+    stop_daemon_under_lock(paths).await
+}
+
+/// Stops the local daemon while the caller ALREADY holds `paths.lock_path` (`flock(LOCK_EX)`).
+/// Never acquires `paths.lock_path` itself (preventing double-flock deadlocks during serialized
+/// version-mismatch auto-restart).
+pub(crate) async fn stop_daemon_under_lock(paths: &RuntimePaths) -> bool {
+    if !paths.socket_path.exists()
+        && !paths.pid_path.exists()
+        && !paths.daemon_version_path.exists()
+    {
         return false;
     }
 
@@ -1027,13 +1044,18 @@ pub(crate) async fn stop_daemon_cleanly(paths: &RuntimePaths) -> bool {
     if paths.socket_path.exists() {
         if let Ok(Ok(resp)) = tokio::time::timeout(
             std::time::Duration::from_secs(2),
-            send_command_no_retry(paths, "default", Command::Shutdown, false),
+            crate::client::send_local_uds_command_direct(paths, "default", Command::Shutdown),
         )
         .await
         {
             graceful = resp.status == ResponseStatus::Ok;
             for _ in 0..120 {
-                if !is_daemon_instance_locked(paths) && !paths.socket_path.exists() {
+                if !is_daemon_instance_locked(paths)
+                    && (!paths.socket_path.exists()
+                        || tokio::net::UnixStream::connect(&paths.socket_path)
+                            .await
+                            .is_err())
+                {
                     break;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(25)).await;
@@ -1073,6 +1095,7 @@ pub(crate) async fn stop_daemon_cleanly(paths: &RuntimePaths) -> bool {
     if !is_daemon_instance_locked(paths) {
         let _ = std::fs::remove_file(&paths.socket_path);
         let _ = std::fs::remove_file(&paths.pid_path);
+        let _ = std::fs::remove_file(&paths.daemon_version_path);
     }
     graceful
 }
@@ -1175,6 +1198,9 @@ fn dispatch_cli() -> anyhow::Result<()> {
             keep_playwright,
             cli.json,
         ),
+        Subcommands::Compat { path } => {
+            migrate_report::run_migrate_report(path.as_deref(), cli.json, cli.quiet)
+        }
         Subcommands::Migrate {
             path,
             dir,
@@ -1340,6 +1366,7 @@ async fn real_main(cli: Cli, paths: RuntimePaths, effective_headed: bool) -> any
         Subcommands::Init { .. }
             | Subcommands::Fix { verify: false, .. }
             | Subcommands::Codemod { .. }
+            | Subcommands::Compat { .. }
             | Subcommands::Migrate { .. }
             | Subcommands::Install { .. }
             | Subcommands::Upgrade { .. }
@@ -1369,7 +1396,8 @@ async fn real_main(cli: Cli, paths: RuntimePaths, effective_headed: bool) -> any
             }
             | Subcommands::Daemon {
                 action:
-                    DaemonSubcommand::Stop
+                    DaemonSubcommand::Status
+                    | DaemonSubcommand::Stop
                     | DaemonSubcommand::Logs
                     | DaemonSubcommand::Run { .. }
                     | DaemonSubcommand::Connect { .. }
@@ -1929,6 +1957,7 @@ async fn real_main(cli: Cli, paths: RuntimePaths, effective_headed: bool) -> any
             if selected_engine == Some(EngineArg::Both) {
                 pre_cmds.push(Command::Open(OpenOpts {
                     wait_until: None,
+                    referer: None,
                     url: url.clone(),
                     engine: Some(EngineKind::Chromium),
                     as_profile: as_profile.clone(),
@@ -1948,6 +1977,7 @@ async fn real_main(cli: Cli, paths: RuntimePaths, effective_headed: bool) -> any
             } else {
                 Command::Open(OpenOpts {
                     wait_until: None,
+                    referer: None,
                     url,
                     engine: explicit_single_engine,
                     as_profile,
@@ -2250,6 +2280,7 @@ async fn real_main(cli: Cli, paths: RuntimePaths, effective_headed: bool) -> any
         | Subcommands::Init { .. }
         | Subcommands::Fix { .. }
         | Subcommands::Codemod { .. }
+        | Subcommands::Compat { .. }
         | Subcommands::Migrate { .. } => {
             unreachable!()
         }
@@ -2347,18 +2378,13 @@ async fn handle_daemon_cmd(
                 .is_some_and(|v| !v.trim().is_empty());
             if let Some(ref listen_addr) = listen {
                 playright_daemon::remote::validate_tcp_bind_addr(listen_addr, allow_remote_bind)?;
-                if is_daemon_instance_locked(paths) {
-                    anyhow::bail!(
-                        "playrightd is already running; run `playright daemon stop` before starting with --listen"
-                    );
-                }
-                paths.ensure_dirs()?;
-                std::env::set_var("PLAYRIGHT_DAEMON_LISTEN", listen_addr);
-                if allow_remote_bind {
-                    std::env::set_var("PLAYRIGHT_DAEMON_ALLOW_REMOTE_BIND", "1");
-                }
             }
-            let _ = connect(paths, true).await?;
+            let _ = crate::client::connect_for_daemon_start(
+                paths,
+                listen.as_deref(),
+                allow_remote_bind,
+            )
+            .await?;
             if has_listen {
                 let addr_file = paths
                     .runtime_dir
@@ -2426,7 +2452,10 @@ async fn handle_daemon_cmd(
                 }
                 return Ok(());
             }
-            if !paths.socket_path.exists() && !paths.pid_path.exists() {
+            if !paths.socket_path.exists()
+                && !paths.pid_path.exists()
+                && !paths.daemon_version_path.exists()
+            {
                 if !json {
                     println!("playrightd is not running.");
                 }
@@ -2454,6 +2483,15 @@ async fn handle_daemon_cmd(
             }
             let _ = stop_daemon_cleanly(paths).await;
             let _ = connect(paths, true).await?;
+            let resp = send_command(paths, "default", Command::Status, false).await?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&resp)?);
+            } else {
+                println!("{}", format_response_human(&resp, false));
+            }
+            Ok(())
+        }
+        DaemonSubcommand::Status => {
             let resp = send_command(paths, "default", Command::Status, false).await?;
             if json {
                 println!("{}", serde_json::to_string_pretty(&resp)?);
@@ -2887,6 +2925,28 @@ mod tests {
         assert!(validate_codegen_browser(Some("webkit")).is_err());
         assert!(validate_codegen_target(Some("playwright-test")).is_ok());
         assert!(validate_codegen_target(Some("python")).is_err());
+    }
+
+    #[test]
+    fn cli_parses_compat_positional_and_json() {
+        let parsed = Cli::try_parse_from(["playright", "compat", "./e2e", "--json"])
+            .expect("parse compat ./e2e --json");
+        assert!(parsed.json);
+        match parsed.command {
+            Subcommands::Compat { path } => {
+                assert_eq!(path.as_deref(), Some("./e2e"));
+            }
+            _ => panic!("expected Subcommands::Compat"),
+        }
+
+        let defaults = Cli::try_parse_from(["playright", "compat"]).expect("parse compat defaults");
+        assert!(!defaults.json);
+        match defaults.command {
+            Subcommands::Compat { path } => {
+                assert!(path.is_none());
+            }
+            _ => panic!("expected Subcommands::Compat"),
+        }
     }
 
     #[test]

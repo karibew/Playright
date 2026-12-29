@@ -644,6 +644,7 @@ pub(super) struct OopifInitSnapshot {
     pub(super) page_init_scripts: Vec<String>,
     pub(super) context_init_scripts: Option<Arc<Mutex<Vec<String>>>>,
     pub(super) context_extra_headers: Option<Arc<Mutex<BTreeMap<String, String>>>>,
+    pub(super) page_extra_headers: BTreeMap<String, String>,
     pub(super) context_offline: Option<Arc<AtomicBool>>,
     pub(super) context_geolocation: Option<Arc<Mutex<Option<GeolocationSpec>>>>,
     pub(super) origin_seeds: Option<OriginSeedMap>,
@@ -763,8 +764,11 @@ pub(super) async fn initialize_oopif_session(
         Some(arc) => arc.lock().await.clone(),
         None => BTreeMap::new(),
     };
-    let effective_headers =
-        merge_always_auth_headers(&raw_headers, snap.http_credentials.as_ref());
+    let effective_headers = merge_extra_headers(
+        &raw_headers,
+        &snap.page_extra_headers,
+        snap.http_credentials.as_ref(),
+    );
     if !effective_headers.is_empty() {
         let _ = conn_f
             .call_with_timeout(
@@ -1090,9 +1094,15 @@ pub(super) async fn cdp_session_event_router(
                     let mut has_request_extra_info = false;
                     let mut has_response_extra_info = false;
                     let mut response_extra_headers = BTreeMap::new();
+                    let headers_overridden_by_route =
+                        guard.take_early_header_override(&req_id, is_redirect);
                     if !is_redirect {
                         if let Some(extra) = guard.early_request_headers.remove(&req_id) {
-                            request_headers.extend(extra);
+                            if headers_overridden_by_route && !extra.is_empty() {
+                                request_headers = extra;
+                            } else {
+                                request_headers.extend(extra);
+                            }
                             has_request_extra_info = true;
                         }
                         if let Some(extra_resp) = guard.early_response_headers.remove(&req_id) {
@@ -1216,6 +1226,7 @@ pub(super) async fn cdp_session_event_router(
                             response_extra_headers,
                             pending_skipped_request_extra,
                             pending_skipped_response_extra,
+                            headers_overridden_by_route,
                         },
                     );
                 }
@@ -1265,9 +1276,16 @@ pub(super) async fn cdp_session_event_router(
                             pending.pending_skipped_request_extra -= 1;
                             continue;
                         }
-                        pending.detail.request_headers.extend(headers.clone());
+                        if !headers.is_empty() {
+                            if pending.headers_overridden_by_route {
+                                pending.detail.request_headers = headers.clone();
+                            } else {
+                                pending.detail.request_headers.extend(headers.clone());
+                            }
+                        }
                         pending.got_request_extra = true;
                         let hop_id = pending.hop_id.clone();
+                        let updated_headers = pending.detail.request_headers.clone();
                         let ready = if pending.got_request_extra && pending.got_response_extra {
                             guard.pending_extra_info.remove(&req_id)
                         } else {
@@ -1276,7 +1294,7 @@ pub(super) async fn cdp_session_event_router(
                         let _ = guard.events_tx.send(EngineRawEvent::Telemetry(
                             TelemetryEventKind::RequestHeadersUpdated {
                                 request_id: hop_id,
-                                request_headers: headers,
+                                request_headers: updated_headers,
                             },
                         ));
                         ready
@@ -1285,22 +1303,41 @@ pub(super) async fn cdp_session_event_router(
                             req.pending_skipped_request_extra -= 1;
                             continue;
                         }
-                        req.request_headers.extend(headers.clone());
+                        if !headers.is_empty() {
+                            if req.headers_overridden_by_route {
+                                req.request_headers = headers.clone();
+                            } else {
+                                req.request_headers.extend(headers.clone());
+                            }
+                        }
                         req.has_request_extra_info = true;
                         let hop_id = req.active_hop_id.clone();
+                        let updated_headers = req.request_headers.clone();
                         if let Some(err) = guard.pending_error_bodies.get_mut(&req_id) {
-                            err.detail.request_headers.extend(headers.clone());
+                            if !headers.is_empty() {
+                                if err.headers_overridden_by_route {
+                                    err.detail.request_headers = headers.clone();
+                                } else {
+                                    err.detail.request_headers.extend(headers.clone());
+                                }
+                            }
                             err.got_request_extra = true;
                         }
                         let _ = guard.events_tx.send(EngineRawEvent::Telemetry(
                             TelemetryEventKind::RequestHeadersUpdated {
                                 request_id: hop_id,
-                                request_headers: headers,
+                                request_headers: updated_headers,
                             },
                         ));
                         None
                     } else if let Some(err) = guard.pending_error_bodies.get_mut(&req_id) {
-                        err.detail.request_headers.extend(headers);
+                        if !headers.is_empty() {
+                            if err.headers_overridden_by_route {
+                                err.detail.request_headers = headers;
+                            } else {
+                                err.detail.request_headers.extend(headers);
+                            }
+                        }
                         err.got_request_extra = true;
                         None
                     } else {
@@ -1408,6 +1445,7 @@ pub(super) async fn cdp_session_event_router(
                     mut got_request_extra,
                     mut got_response_extra,
                     mut response_extra_headers,
+                    headers_overridden_by_route,
                 ) = match guard.in_flight.get(&req_id) {
                     Some(r) => (
                         r.method.clone(),
@@ -1423,6 +1461,7 @@ pub(super) async fn cdp_session_event_router(
                         r.has_request_extra_info,
                         r.has_response_extra_info,
                         r.response_extra_headers.clone(),
+                        r.headers_overridden_by_route,
                     ),
                     None => (
                         "GET".to_string(),
@@ -1441,10 +1480,15 @@ pub(super) async fn cdp_session_event_router(
                         false,
                         false,
                         BTreeMap::new(),
+                        false,
                     ),
                 };
                 if let Some(extra_req) = guard.early_request_headers.remove(&req_id) {
-                    request_headers.extend(extra_req);
+                    if headers_overridden_by_route && !extra_req.is_empty() {
+                        request_headers = extra_req;
+                    } else {
+                        request_headers.extend(extra_req);
+                    }
                     got_request_extra = true;
                 }
                 if let Some(extra_resp) = guard.early_response_headers.remove(&req_id) {
@@ -1480,6 +1524,7 @@ pub(super) async fn cdp_session_event_router(
                             has_extra_info,
                             got_request_extra,
                             got_response_extra,
+                            headers_overridden_by_route,
                         },
                     );
                 } else if has_extra_info && (!got_request_extra || !got_response_extra) {
@@ -1509,6 +1554,7 @@ pub(super) async fn cdp_session_event_router(
                         got_response_extra,
                         pending_skipped_request_extra,
                         pending_skipped_response_extra,
+                        headers_overridden_by_route,
                         deadline: tokio::time::Instant::now() + Duration::from_millis(150),
                     };
                     let evicted = guard.stash_pending_extra_info(req_id, pending);
@@ -1531,6 +1577,7 @@ pub(super) async fn cdp_session_event_router(
                         got_response_extra: true,
                         pending_skipped_request_extra: 0,
                         pending_skipped_response_extra: 0,
+                        headers_overridden_by_route,
                         deadline: tokio::time::Instant::now(),
                     };
                     emit_http_request_event(&conn, &sid, &state_arc, req_id, pending).await;
@@ -1543,6 +1590,7 @@ pub(super) async fn cdp_session_event_router(
                     if guard.ignored_requests.remove(&req_id) {
                         guard.early_request_headers.remove(&req_id);
                         guard.early_response_headers.remove(&req_id);
+                        guard.early_header_overrides.remove(&req_id);
                         continue;
                     }
                     let err_info = guard.pending_error_bodies.remove(&req_id);
@@ -1551,7 +1599,9 @@ pub(super) async fn cdp_session_event_router(
                     guard.early_request_headers.remove(&req_id);
                     guard.early_response_headers.remove(&req_id);
                     guard.early_rewrites.remove(&req_id);
-                    guard.attempted_auth_requests.remove(&req_id);
+                    guard.early_header_overrides.remove(&req_id);
+                    guard.attempted_auth_requests.remove(&format!("proxy:{req_id}"));
+                    guard.attempted_auth_requests.remove(&format!("server:{req_id}"));
                     if let Some(err) = err_info {
                         if err.has_extra_info && (!err.got_request_extra || !err.got_response_extra)
                         {
@@ -1577,6 +1627,7 @@ pub(super) async fn cdp_session_event_router(
                                 got_response_extra: err.got_response_extra,
                                 pending_skipped_request_extra,
                                 pending_skipped_response_extra,
+                                headers_overridden_by_route: err.headers_overridden_by_route,
                                 deadline: tokio::time::Instant::now() + Duration::from_millis(150),
                             };
                             let evicted = guard.stash_pending_extra_info(req_id.clone(), pending);
@@ -1595,6 +1646,7 @@ pub(super) async fn cdp_session_event_router(
                                 got_response_extra: true,
                                 pending_skipped_request_extra: 0,
                                 pending_skipped_response_extra: 0,
+                                headers_overridden_by_route: err.headers_overridden_by_route,
                                 deadline: tokio::time::Instant::now(),
                             };
                             (Some(ready), None)
@@ -1632,7 +1684,8 @@ pub(super) async fn cdp_session_event_router(
                 guard.early_request_headers.remove(&req_id);
                 guard.early_response_headers.remove(&req_id);
                 guard.early_rewrites.remove(&req_id);
-                guard.attempted_auth_requests.remove(&req_id);
+                guard.attempted_auth_requests.remove(&format!("proxy:{req_id}"));
+                guard.attempted_auth_requests.remove(&format!("server:{req_id}"));
                 let maybe_err = guard.pending_error_bodies.remove(&req_id);
                 if let Some(err) = maybe_err {
                     let hop_id = removed
@@ -2171,6 +2224,7 @@ pub(super) async fn cdp_session_event_router(
                             page_init_scripts: guard.page_init_scripts.clone(),
                             context_init_scripts: guard.context_init_scripts.clone(),
                             context_extra_headers: guard.context_extra_headers.clone(),
+                            page_extra_headers: guard.page_extra_headers.clone(),
                             context_offline: guard.context_offline.clone(),
                             context_geolocation: guard.context_geolocation.clone(),
                             origin_seeds: guard.origin_seeds.clone(),
@@ -2430,10 +2484,101 @@ pub(super) async fn cdp_session_event_router(
             }
             "Fetch.requestPaused" => {
                 let intercept_id = ev.params["requestId"].as_str().unwrap_or_default().to_string();
+                let is_response_stage = ev.params.get("responseStatusCode").is_some()
+                    || ev.params.get("responseErrorReason").is_some();
+                if is_response_stage {
+                    if !intercept_id.is_empty() {
+                        let replay_req = {
+                            let mut guard = state_arc.lock().await;
+                            guard.auth_request_meta.remove(&intercept_id);
+                            guard.pending_basic_auth_response_retry.remove(&intercept_id)
+                        };
+                        let conn_clone = Arc::clone(&conn);
+                        let sid_clone = sid.clone();
+                        if let Some(req) = replay_req {
+                            tokio::spawn(async move {
+                                if let Some(resp) =
+                                    basic_auth_replay::execute_http_basic_replay(&conn_clone, req)
+                                        .await
+                                {
+                                    let _ = conn_clone
+                                        .call(
+                                            Some(&sid_clone),
+                                            "Fetch.fulfillRequest",
+                                            Some(basic_auth_replay::response_to_fulfill_params(
+                                                intercept_id,
+                                                resp,
+                                            )),
+                                        )
+                                        .await;
+                                } else {
+                                    let _ = conn_clone
+                                        .call(
+                                            Some(&sid_clone),
+                                            "Fetch.continueResponse",
+                                            Some(json!({ "requestId": intercept_id })),
+                                        )
+                                        .await;
+                                }
+                            });
+                        } else {
+                            tokio::spawn(async move {
+                                let _ = conn_clone
+                                    .call(
+                                        Some(&sid_clone),
+                                        "Fetch.continueResponse",
+                                        Some(json!({ "requestId": intercept_id })),
+                                    )
+                                    .await;
+                            });
+                        }
+                    }
+                    continue;
+                }
+
                 let url = ev.params["request"]["url"].as_str().unwrap_or_default().to_string();
                 let method = ev.params["request"]["method"].as_str().unwrap_or("GET").to_string();
                 let resource_type = ev.params["resourceType"].as_str().unwrap_or("Other").to_string();
+                let has_post_data = ev.params["request"]["hasPostData"]
+                    .as_bool()
+                    .unwrap_or(false);
                 let post_data = ev.params["request"]["postData"].as_str().map(ToString::to_string);
+                let (post_data_bytes, post_data_incomplete) = if let Some(ref s) = post_data {
+                    (Some(s.as_bytes().to_vec()), false)
+                } else if let Some(entries) = ev.params["request"]["postDataEntries"].as_array() {
+                    if entries.is_empty() {
+                        (None, has_post_data)
+                    } else {
+                        let mut decoded = Vec::new();
+                        let mut complete = true;
+                        for entry in entries {
+                            if let Some(b64) = entry["bytes"].as_str() {
+                                if let Ok(chunk) =
+                                    base64::engine::general_purpose::STANDARD.decode(b64)
+                                {
+                                    decoded.extend_from_slice(&chunk);
+                                } else {
+                                    complete = false;
+                                    break;
+                                }
+                            } else {
+                                complete = false;
+                                break;
+                            }
+                        }
+                        if complete {
+                            (Some(decoded), false)
+                        } else {
+                            (None, true)
+                        }
+                    }
+                } else {
+                    (None, has_post_data)
+                };
+                let network_id = ev.params["networkId"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
                 let mut headers = BTreeMap::new();
                 if let Some(obj) = ev.params["request"]["headers"].as_object() {
                     for (k, v) in obj {
@@ -2444,6 +2589,60 @@ pub(super) async fn cdp_session_event_router(
                 }
                 if !intercept_id.is_empty() {
                     let mut guard = state_arc.lock().await;
+                    // Capture request metadata for zero-`HttpAuthCache` HTTP Basic auth replay
+                    // when `http_credentials` is active in default `send: 'unauthorized'` mode.
+                    if guard
+                        .http_credentials
+                        .as_ref()
+                        .is_some_and(|c| c.send.as_deref() != Some("always"))
+                    {
+                        let is_navigation = resource_type.eq_ignore_ascii_case("Document");
+                        let site_origin = guard
+                            .frame_tree
+                            .get(&guard.main_frame_id)
+                            .map(|f| f.url.as_str())
+                            .filter(|u| !u.is_empty() && *u != "about:blank")
+                            .and_then(extract_url_origin)
+                            .or_else(|| {
+                                headers
+                                    .iter()
+                                    .find(|(k, _)| k.eq_ignore_ascii_case("origin"))
+                                    .and_then(|(_, v)| extract_url_origin(v))
+                            })
+                            .or_else(|| {
+                                headers
+                                    .iter()
+                                    .find(|(k, _)| k.eq_ignore_ascii_case("referer"))
+                                    .and_then(|(_, v)| extract_url_origin(v))
+                            });
+                        while guard.auth_request_meta.len() >= EARLY_HEADERS_MAX {
+                            match guard.auth_request_meta_order.pop_front() {
+                                Some(old) => {
+                                    guard.auth_request_meta.remove(&old);
+                                }
+                                None => break,
+                            }
+                        }
+                        guard.auth_request_meta.insert(
+                            intercept_id.clone(),
+                            AuthRequestMeta {
+                                url: url.clone(),
+                                method: method.clone(),
+                                headers: headers.clone(),
+                                post_data: post_data_bytes,
+                                post_data_incomplete,
+                                site_origin,
+                                is_navigation,
+                            },
+                        );
+                        guard.auth_request_meta_order.push_back(intercept_id.clone());
+                        if guard.auth_request_meta_order.len() > EARLY_HEADERS_MAX * 4 {
+                            let st = &mut *guard;
+                            let live = &st.auth_request_meta;
+                            st.auth_request_meta_order.retain(|k| live.contains_key(k));
+                        }
+                    }
+
                     let mut injected_auth = false;
                     if let Some(ref creds) = guard.http_credentials {
                         if creds.send.as_deref() == Some("always")
@@ -2460,9 +2659,14 @@ pub(super) async fn cdp_session_event_router(
                             injected_auth = true;
                         }
                     }
-                    // Internal pause for origin-scoped `httpCredentials: { send: 'always' }`
-                    // when no user route handlers are active.
-                    if !guard.has_user_routes {
+                    // Internal pause for `httpCredentials` / `proxy` auth when either no user
+                    // route handlers are active or the paused URL does not match any user pattern.
+                    let matches_user_route = guard.has_user_routes
+                        && guard
+                            .user_route_patterns
+                            .iter()
+                            .any(|p| cdp_url_pattern_matches(p, &url));
+                    if !matches_user_route {
                         drop(guard);
                         let mut params = json!({ "requestId": intercept_id });
                         if injected_auth {
@@ -2500,10 +2704,6 @@ pub(super) async fn cdp_session_event_router(
                         } else {
                             None
                         };
-                        let network_id = ev.params["networkId"]
-                            .as_str()
-                            .filter(|s| !s.is_empty())
-                            .map(ToString::to_string);
                         let req_frame_id = ev.params["frameId"]
                             .as_str()
                             .filter(|s| !s.is_empty())
@@ -2556,19 +2756,27 @@ pub(super) async fn cdp_session_event_router(
             "Fetch.authRequired" => {
                 let request_id = ev.params["requestId"].as_str().unwrap_or_default().to_string();
                 if !request_id.is_empty() {
+                    let source = ev.params["authChallenge"]["source"].as_str();
+                    let scheme = ev.params["authChallenge"]["scheme"]
+                        .as_str()
+                        .unwrap_or_default();
                     let challenge_origin = ev.params["authChallenge"]["origin"]
                         .as_str()
                         .unwrap_or_default();
+                    let req_url_param = ev.params["request"]["url"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string();
+                    let req_method_param = ev.params["request"]["method"]
+                        .as_str()
+                        .unwrap_or("GET")
+                        .to_string();
                     let response = {
                         let mut guard = state_arc.lock().await;
                         let st = &mut *guard;
-                        let creds_match = st.http_credentials.as_ref().and_then(|creds| {
-                            let origin_ok = match creds.origin.as_deref() {
-                                None => true,
-                                Some(expected) => origins_match(expected, challenge_origin),
-                            };
-                            if !origin_ok || st.attempted_auth_requests.contains(&request_id) {
-                                return None;
+                        let mut record_attempt = |key: String| -> bool {
+                            if st.attempted_auth_requests.contains(&key) {
+                                return false;
                             }
                             while st.attempted_auth_requests.len() >= EARLY_HEADERS_MAX {
                                 match st.attempted_auth_order.pop_front() {
@@ -2578,14 +2786,149 @@ pub(super) async fn cdp_session_event_router(
                                     None => break,
                                 }
                             }
-                            st.attempted_auth_requests.insert(request_id.clone());
-                            st.attempted_auth_order.push_back(request_id.clone());
+                            st.attempted_auth_requests.insert(key.clone());
+                            st.attempted_auth_order.push_back(key);
                             if st.attempted_auth_order.len() > EARLY_HEADERS_MAX * 4 {
                                 let live = &st.attempted_auth_requests;
                                 st.attempted_auth_order.retain(|k| live.contains(k));
                             }
-                            Some((creds.username.clone(), creds.password.clone()))
-                        });
+                            true
+                        };
+                        // STRICTLY gate on `authChallenge.source`:
+                        // - "Proxy" uses ONLY per-context proxy.{username,password}
+                        // - "Server" uses ONLY http_credentials (matching origin). For HTTP Basic
+                        //   auth under default `send: 'unauthorized'`, cancel native auth and
+                        //   replay the request once at `Response` stage via `Fetch.fulfillRequest`
+                        //   so Chromium's `net::HttpAuthCache` is NEVER populated and
+                        //   `setHTTPCredentials(null)` revokes access immediately without touching
+                        //   cookies.
+                        // - Unknown/missing source fails closed with CancelAuth.
+                        let creds_match = match source {
+                            Some("Proxy") => {
+                                let creds = st.proxy_credentials.clone();
+                                creds.and_then(|p| {
+                                    if record_attempt(format!("proxy:{request_id}")) {
+                                        Some((p.0.clone(), p.1.clone()))
+                                    } else {
+                                        None
+                                    }
+                                })
+                            }
+                            Some("Server") => {
+                                let creds = st.http_credentials.clone();
+                                let meta = st.auth_request_meta.remove(&request_id);
+                                let proxy_spec = st.proxy_spec.clone();
+                                let browser_context_id = st.browser_context_id.clone();
+                                creds.and_then(|c| {
+                                    let req_url = if !req_url_param.is_empty() {
+                                        req_url_param.clone()
+                                    } else {
+                                        meta.as_ref().map(|m| m.url.clone()).unwrap_or_default()
+                                    };
+                                    let req_method = if !req_method_param.is_empty() {
+                                        req_method_param.clone()
+                                    } else {
+                                        meta.as_ref()
+                                            .map(|m| m.method.clone())
+                                            .unwrap_or_else(|| "GET".to_string())
+                                    };
+                                    // Fail closed on any origin mismatch between the auth challenge,
+                                    // the actual request URL, and `creds.origin`.
+                                    let challenge_matches_req = !req_url.is_empty()
+                                        && !challenge_origin.is_empty()
+                                        && origins_match(challenge_origin, &req_url);
+                                    let origin_ok = match c.origin.as_deref() {
+                                        None => true,
+                                        Some(expected) => {
+                                            origins_match(expected, challenge_origin)
+                                                && (req_url.is_empty()
+                                                    || origins_match(expected, &req_url))
+                                        }
+                                    };
+                                    if !origin_ok {
+                                        return None;
+                                    }
+                                    let can_use_meta_for_replay = match &meta {
+                                        Some(m) => {
+                                            !m.post_data_incomplete
+                                                && (m.url.is_empty()
+                                                    || origins_match(&m.url, &req_url))
+                                        }
+                                        None => false,
+                                    };
+                                    let use_http_basic_replay = scheme.eq_ignore_ascii_case("basic")
+                                        && c.send.as_deref() != Some("always")
+                                        && challenge_matches_req
+                                        && can_use_meta_for_replay
+                                        && basic_auth_replay::can_replay_http_basic(
+                                            &req_url,
+                                            proxy_spec.as_deref(),
+                                        );
+                                    if use_http_basic_replay {
+                                        let m = meta.expect("verified Some above");
+                                        if record_attempt(format!("server:{request_id}")) {
+                                            while st.pending_basic_auth_response_retry.len()
+                                                >= EARLY_HEADERS_MAX
+                                            {
+                                                match st
+                                                    .pending_basic_auth_response_retry_order
+                                                    .pop_front()
+                                                {
+                                                    Some(old) => {
+                                                        st.pending_basic_auth_response_retry
+                                                            .remove(&old);
+                                                    }
+                                                    None => break,
+                                                }
+                                            }
+                                            st.pending_basic_auth_response_retry.insert(
+                                                request_id.clone(),
+                                                basic_auth_replay::ReplayRequest {
+                                                    url: req_url,
+                                                    method: req_method,
+                                                    headers: m.headers,
+                                                    post_data: m.post_data,
+                                                    authorization_header: basic_auth_header(
+                                                        &c.username,
+                                                        &c.password,
+                                                    ),
+                                                    proxy: proxy_spec,
+                                                    browser_context_id,
+                                                    site_origin: m.site_origin,
+                                                    is_navigation: m.is_navigation,
+                                                },
+                                            );
+                                            st.pending_basic_auth_response_retry_order
+                                                .push_back(request_id.clone());
+                                            if st.pending_basic_auth_response_retry_order.len()
+                                                > EARLY_HEADERS_MAX * 4
+                                            {
+                                                let live = &st.pending_basic_auth_response_retry;
+                                                st.pending_basic_auth_response_retry_order
+                                                    .retain(|k| live.contains_key(k));
+                                            }
+                                        }
+                                        // Return CancelAuth so Chromium NEVER populates
+                                        // `net::HttpAuthCache`; `Response`-stage `Fetch.requestPaused`
+                                        // replays the request once with `Authorization: Basic ...`
+                                        // and fulfills with the upstream response.
+                                        return None;
+                                    }
+                                    if !challenge_origin.is_empty()
+                                        && !req_url.is_empty()
+                                        && !origins_match(challenge_origin, &req_url)
+                                    {
+                                        return None;
+                                    }
+                                    if record_attempt(format!("server:{request_id}")) {
+                                        Some((c.username, c.password))
+                                    } else {
+                                        None
+                                    }
+                                })
+                            }
+                            _ => None,
+                        };
                         match creds_match {
                             Some((username, password)) => json!({
                                 "response": "ProvideCredentials",

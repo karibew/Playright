@@ -78,6 +78,9 @@ pub async fn run_auth_login(
                 user_agent: None,
                 http_credentials: None,
                 javascript_enabled: true,
+                accept_downloads: true,
+                offline: false,
+                proxy: None,
             })
             .await
             .map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -303,6 +306,9 @@ pub async fn run_record(paths: &RuntimePaths, opts: RecordOpts<'_>) -> anyhow::R
                 user_agent: None,
                 http_credentials: None,
                 javascript_enabled: true,
+                accept_downloads: true,
+                offline: false,
+                proxy: None,
             })
             .await
             .map_err(|e| anyhow::anyhow!("{e}"))?;

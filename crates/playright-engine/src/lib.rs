@@ -13,6 +13,9 @@ use std::path::PathBuf;
 
 use async_trait::async_trait;
 
+/// Maximum allowed hold duration (`delay_ms`) for click/dblclick actions: 60 seconds.
+pub const MAX_CLICK_DELAY_MS: u64 = 60_000;
+
 /// Private scratch root shared by the engines of this process, if managed.
 pub static DOWNLOAD_ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
@@ -26,7 +29,7 @@ pub fn next_url_seq() -> u64 {
 use playright_protocol::{
     EngineKind, ErrorCode, GeolocationSpec, HandleArg, HandlePropertyEntry, HttpCredentialsSpec,
     InterceptedRequestPayload, LocatorAssertionKind, LocatorChain, LocatorQueryKind, MouseButton,
-    PageAssertionKind, RemoteHandleDescriptor, RouteResolution, SelectOptionSpec,
+    PageAssertionKind, ProxySpec, RemoteHandleDescriptor, RouteResolution, SelectOptionSpec,
     TelemetryEventKind, ViewportConfig,
 };
 use serde::{Deserialize, Serialize};
@@ -75,6 +78,12 @@ pub struct ContextOptions {
     pub http_credentials: Option<HttpCredentialsSpec>,
     #[serde(default = "default_true")]
     pub javascript_enabled: bool,
+    #[serde(default = "default_true")]
+    pub accept_downloads: bool,
+    #[serde(default)]
+    pub offline: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<ProxySpec>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -633,6 +642,17 @@ pub trait EngineContext: Send + Sync {
             false,
         ))
     }
+    /// `context.setHTTPCredentials(httpCredentials)` (`None` clears the credentials).
+    async fn set_http_credentials(
+        &self,
+        _http_credentials: Option<HttpCredentialsSpec>,
+    ) -> Result<(), EngineError> {
+        Err(EngineError::coded(
+            ErrorCode::UnsupportedByEngine,
+            "context.setHTTPCredentials() is not supported by this engine".to_string(),
+            false,
+        ))
+    }
     async fn new_page_context(&self) -> Result<Box<dyn EngineContext>, EngineError>;
     async fn claim_popup_context(&self, timeout_ms: u64) -> Result<Option<Box<dyn EngineContext>>, EngineError>;
     async fn dispose(&self) -> Result<(), EngineError>;
@@ -642,6 +662,15 @@ pub trait EngineContext: Send + Sync {
 pub trait EnginePage: Send + Sync {
     fn page_id(&self) -> &str;
     async fn navigate(&self, url: &str, timeout_ms: u64) -> Result<NavigationOutcome, EngineError>;
+    /// Navigates the main frame to `url` with an optional HTTP `Referer` header.
+    async fn navigate_with_referer(
+        &self,
+        url: &str,
+        _referer: Option<&str>,
+        timeout_ms: u64,
+    ) -> Result<NavigationOutcome, EngineError> {
+        self.navigate(url, timeout_ms).await
+    }
     /// `page.setContent(html, { timeout, waitUntil })`: replaces the current document's HTML
     /// markup and waits for `"commit"`, `"domcontentloaded"`, or `"load"`.
     async fn set_content(
@@ -650,8 +679,14 @@ pub trait EnginePage: Send + Sync {
         wait_until: &str,
         timeout_ms: u64,
     ) -> Result<(), EngineError>;
-    async fn go_back(&self, timeout_ms: u64) -> Result<(), EngineError>;
-    async fn go_forward(&self, timeout_ms: u64) -> Result<(), EngineError>;
+    /// Navigates back in history. Returns `true` when an HTTP cross-document navigation
+    /// occurred (`false` for history boundary, same-document `#hash`/`pushState`, BFCache, or
+    /// non-HTTP documents).
+    async fn go_back(&self, timeout_ms: u64) -> Result<bool, EngineError>;
+    /// Navigates forward in history. Returns `true` when an HTTP cross-document navigation
+    /// occurred (`false` for history boundary, same-document `#hash`/`pushState`, BFCache, or
+    /// non-HTTP documents).
+    async fn go_forward(&self, timeout_ms: u64) -> Result<bool, EngineError>;
     async fn reload(&self, timeout_ms: u64) -> Result<(), EngineError>;
     async fn set_viewport(&self, viewport: ViewportConfig) -> Result<(), EngineError>;
     async fn set_lifecycle_state(&self, state: LifecycleState) -> Result<(), EngineError>;
@@ -670,6 +705,18 @@ pub trait EnginePage: Send + Sync {
         Ok(())
     }
     async fn add_page_init_script(&self, script: &str) -> Result<(), EngineError>;
+    /// `page.setExtraHTTPHeaders(headers)`: sets page-scoped extra HTTP headers overlaid on top
+    /// of context-level extra headers for this page (and its OOPIFs) without affecting sibling tabs.
+    async fn set_extra_headers(
+        &self,
+        _headers: BTreeMap<String, String>,
+    ) -> Result<(), EngineError> {
+        Err(EngineError::coded(
+            ErrorCode::UnsupportedByEngine,
+            "page.setExtraHTTPHeaders() is not supported by this engine".to_string(),
+            false,
+        ))
+    }
 
     async fn extract_interactive(
         &self,
@@ -722,6 +769,75 @@ pub trait EnginePage: Send + Sync {
         button: MouseButton,
         click_count: u8,
     ) -> Result<(), EngineError>;
+    /// Dispatches `click_count` click(s) at `(x, y)`, holding `delay_ms` between each `mousedown`
+    /// and `mouseup` (clamped to [`MAX_CLICK_DELAY_MS`]).
+    async fn mouse_click_with_delay(
+        &self,
+        x: f64,
+        y: f64,
+        button: MouseButton,
+        click_count: u8,
+        delay_ms: u64,
+    ) -> Result<(), EngineError> {
+        let delay_ms = delay_ms.min(MAX_CLICK_DELAY_MS);
+        if delay_ms == 0 {
+            return self.mouse_click(x, y, button, click_count).await;
+        }
+        self.mouse_move(x, y).await?;
+        for count in 1..=click_count.max(1) {
+            self.mouse_down(button, count).await?;
+            tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+            self.mouse_up(button, count).await?;
+        }
+        Ok(())
+    }
+    /// Dispatches `click_count` click(s) at `(x, y)`, holding `delay_ms` between each `mousedown`
+    /// and `mouseup`, bounded by `deadline` and guaranteeing `mouse_up` runs even if `deadline`
+    /// expires mid-hold.
+    async fn mouse_click_with_delay_deadline(
+        &self,
+        x: f64,
+        y: f64,
+        button: MouseButton,
+        click_count: u8,
+        delay_ms: u64,
+        deadline: tokio::time::Instant,
+    ) -> Result<(), EngineError> {
+        let delay_ms = delay_ms.min(MAX_CLICK_DELAY_MS);
+        if delay_ms == 0 {
+            return self.mouse_click(x, y, button, click_count).await;
+        }
+        self.mouse_move(x, y).await?;
+        for count in 1..=click_count.max(1) {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return Err(EngineError::coded(
+                    ErrorCode::SettleTimeout,
+                    format!("click timed out before press {count}"),
+                    true,
+                ));
+            }
+            self.mouse_down(button, count).await?;
+            let hold_end = now + std::time::Duration::from_millis(delay_ms);
+            let timed_out = if hold_end > deadline {
+                tokio::time::sleep_until(deadline).await;
+                true
+            } else {
+                tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                false
+            };
+            let up_res = self.mouse_up(button, count).await;
+            if timed_out {
+                return Err(EngineError::coded(
+                    ErrorCode::SettleTimeout,
+                    format!("click timed out during {delay_ms}ms hold"),
+                    true,
+                ));
+            }
+            up_res?;
+        }
+        Ok(())
+    }
     /// `locator.tap()`: dispatches a single-point touch tap (`touchStart` + `touchEnd`) at
     /// `(x, y)` in CSS pixels, carrying the currently held modifier keys. Chromium only.
     async fn touchscreen_tap(&self, _x: f64, _y: f64) -> Result<(), EngineError> {
@@ -741,6 +857,22 @@ pub trait EnginePage: Send + Sync {
         value: &str,
         clear: bool,
     ) -> Result<(), EngineError>;
+    /// Fills a target input/textarea/contenteditable element; when `force == true`, focuses the
+    /// element directly without dispatching a pointer click that could hit a covering overlay.
+    #[allow(clippy::too_many_arguments)]
+    async fn fill_target_with_force(
+        &self,
+        x: f64,
+        y: f64,
+        backend_node_id: Option<i64>,
+        fallback_css: Option<&str>,
+        value: &str,
+        clear: bool,
+        _force: bool,
+    ) -> Result<(), EngineError> {
+        self.fill_target(x, y, backend_node_id, fallback_css, value, clear)
+            .await
+    }
 
     async fn type_text(&self, text: &str, delay_ms: u64) -> Result<(), EngineError>;
     async fn key_press(&self, key_chord: &str) -> Result<(), EngineError>;
@@ -1200,6 +1332,19 @@ pub trait EnginePage: Send + Sync {
             "frame.goto() is not supported by this engine".to_string(),
             false,
         ))
+    }
+
+    /// Navigates a specific frame to `url` with an optional HTTP `Referer` header.
+    async fn navigate_frame_with_referer(
+        &self,
+        frame_id: &str,
+        url: &str,
+        _referer: Option<&str>,
+        wait_until: Option<&str>,
+        timeout_ms: Option<u64>,
+    ) -> Result<String, EngineError> {
+        self.navigate_frame(frame_id, url, wait_until, timeout_ms)
+            .await
     }
 
     /// Waits for a specific frame to reach `state` (`load` | `domcontentloaded` | `networkidle`).

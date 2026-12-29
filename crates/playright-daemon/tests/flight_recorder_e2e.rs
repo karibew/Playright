@@ -17,7 +17,7 @@ use playright_daemon::rpc::handle_connection;
 use playright_daemon::session::{DaemonState, sweeper_loop};
 use playright_protocol::framing::{WireFormat, read_frame, send_handshake, write_frame};
 use playright_protocol::{
-    Command, EngineKind, ExportFlightRecordOpts, FillOpts, LeaseContextOpts, LocatorActionKind,
+    Command, EngineKind, ExportFlightRecordOpts, FillOpts, LocatorActionKind,
     LocatorAssertionKind, LocatorChain, LocatorStep, MouseButton, NetworkDetail, OpenOpts,
     ResponsePayload, ResponseStatus, RpcRequest, RpcResponse, StringMatcher, TabLifecycleState,
     TelemetryEventKind, PROTOCOL_VERSION,
@@ -251,7 +251,7 @@ async fn attempt0_failure_materializes_show_trace_zip_and_capsule_while_passing_
         fmt,
         1,
         "default",
-        Command::LeaseTestContext(LeaseContextOpts::default()),
+        Command::LeaseTestContext(Box::default()),
     )
     .await;
     assert_eq!(lease_pass.status, ResponseStatus::Ok, "{lease_pass:?}");
@@ -274,6 +274,7 @@ async fn attempt0_failure_materializes_show_trace_zip_and_capsule_while_passing_
             strict_settle: false,
             timeout_ms: Some(5000),
             wait_until: None,
+            referer: None,
         }),
     )
     .await;
@@ -316,7 +317,7 @@ async fn attempt0_failure_materializes_show_trace_zip_and_capsule_while_passing_
         fmt,
         10,
         "default",
-        Command::LeaseTestContext(LeaseContextOpts::default()),
+        Command::LeaseTestContext(Box::default()),
     )
     .await;
     let fail_sid = match lease_fail.data {
@@ -340,6 +341,7 @@ async fn attempt0_failure_materializes_show_trace_zip_and_capsule_while_passing_
             strict_settle: false,
             timeout_ms: Some(5000),
             wait_until: None,
+            referer: None,
         }),
     )
     .await;
@@ -379,6 +381,7 @@ async fn attempt0_failure_materializes_show_trace_zip_and_capsule_while_passing_
             locator: pw_chain,
             action: LocatorActionKind::Fill {
                 value: "locator-pw-secret-888".to_string(),
+                force: false,
             },
             timeout_ms: Some(3000),
             settle_mode: None,
@@ -417,6 +420,7 @@ async fn attempt0_failure_materializes_show_trace_zip_and_capsule_while_passing_
             action: LocatorActionKind::Click {
                 button: MouseButton::Left,
                 click_count: 1,
+                delay_ms: 0,
                 force: false,
                 modifiers: Vec::new(),
                 trial: false,
@@ -666,6 +670,7 @@ async fn attempt0_failure_materializes_show_trace_zip_and_capsule_while_passing_
             strict_settle: false,
             timeout_ms: Some(5000),
             wait_until: None,
+            referer: None,
         }),
     )
     .await;

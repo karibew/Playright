@@ -7,7 +7,7 @@ use crate::session::{CodedAppError, DaemonState};
 
 use super::helpers::{
     cdp_session_page, cookie_matches_urls, cookie_to_pw_json, is_known_permission,
-    normalize_origin, parse_cookie_inputs, validate_geolocation,
+    normalize_origin, parse_cookie_inputs, validate_geolocation, validate_http_credentials,
 };
 use super::DispatchResult;
 
@@ -624,7 +624,16 @@ pub(super) async fn dispatch(
         url,
         wait_until,
         timeout_ms,
+        referer,
     } => {
+        if let Some(ref r) = referer {
+            if let Err(msg) = playright_protocol::validate_referer_header(r) {
+                return (
+                    Err(CodedAppError::simple(ErrorCode::InvalidRequest, msg, false)),
+                    None,
+                );
+            }
+        }
         let page_opt = { state.route_pages.read().await.get(&session_id).cloned() };
         let page_res = if let Some(page) = page_opt {
             Ok(page)
@@ -638,7 +647,13 @@ pub(super) async fn dispatch(
         };
         let res = match page_res {
             Ok(page) => page
-                .navigate_frame(&frame_id, &url, wait_until.as_deref(), timeout_ms)
+                .navigate_frame_with_referer(
+                    &frame_id,
+                    &url,
+                    referer.as_deref(),
+                    wait_until.as_deref(),
+                    timeout_ms,
+                )
                 .await
                 .map(|final_url| {
                     ResponsePayload::QueryResult(serde_json::json!({ "url": final_url }))
@@ -961,7 +976,36 @@ pub(super) async fn dispatch(
         .await;
         (res, None)
     }
+    Command::ContextSetHttpCredentials {
+        mut http_credentials,
+    } => {
+        let arc = state.get_or_create_session(&session_id).await;
+        let mut entry = arc.lock().await;
+        let res = async {
+            if let Some(ref mut creds) = http_credentials {
+                validate_http_credentials(creds)?;
+            }
+            let _ = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
+            let live = entry.live.as_ref().unwrap();
+            live.context
+                .set_http_credentials(http_credentials.clone())
+                .await
+                .map_err(CodedAppError::from_engine)?;
+            entry.http_credentials = http_credentials;
+            Ok(ResponsePayload::Ack {
+                message: "http credentials updated".to_string(),
+            })
+        }
+        .await;
+        (res, None)
+    }
     Command::ContextSetExtraHeaders { headers } => {
+        if let Err(msg) = playright_protocol::validate_extra_headers(&headers) {
+            return (
+                Err(CodedAppError::simple(ErrorCode::InvalidRequest, msg, false)),
+                None,
+            );
+        }
         let arc = state.get_or_create_session(&session_id).await;
         let mut entry = arc.lock().await;
         let res = async {
@@ -973,6 +1017,29 @@ pub(super) async fn dispatch(
                 .map_err(CodedAppError::from_engine)?;
             Ok(ResponsePayload::Ack {
                 message: "extra headers updated".to_string(),
+            })
+        }
+        .await;
+        (res, None)
+    }
+    Command::PageSetExtraHeaders { headers } => {
+        if let Err(msg) = playright_protocol::validate_extra_headers(&headers) {
+            return (
+                Err(CodedAppError::simple(ErrorCode::InvalidRequest, msg, false)),
+                None,
+            );
+        }
+        let arc = state.get_or_create_session(&session_id).await;
+        let mut entry = arc.lock().await;
+        let res = async {
+            let _ = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
+            let live = entry.live.as_ref().unwrap();
+            live.page
+                .set_extra_headers(headers)
+                .await
+                .map_err(CodedAppError::from_engine)?;
+            Ok(ResponsePayload::Ack {
+                message: "page extra headers updated".to_string(),
             })
         }
         .await;

@@ -510,7 +510,7 @@ async fn dispatch_command(
             locator_cmds::handle_locator_query(state, session_id, cmd).await
         }
         Command::LeaseTestContext(opts) => {
-            session_cmds::handle_lease_test_context(state, opts, client_pid, peer_pid).await
+            session_cmds::handle_lease_test_context(state, *opts, client_pid, peer_pid).await
         }
         cmd @ Command::ReleaseTestContext { .. } => {
             session_cmds::handle_release_test_context(state, session_id, cmd, visited_routes_out)
@@ -619,7 +619,9 @@ async fn dispatch_command(
             | Command::ContextClearPermissions
             | Command::ContextSetOffline { .. }
             | Command::ContextSetGeolocation { .. }
+            | Command::ContextSetHttpCredentials { .. }
             | Command::ContextSetExtraHeaders { .. }
+            | Command::PageSetExtraHeaders { .. }
             | Command::ContextAddInitScript { .. }
             | Command::ContextSeedStorageOrigins { .. }
             | Command::ContextStorageState { .. }) => {

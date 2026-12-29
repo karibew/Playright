@@ -220,7 +220,7 @@ function main() {
     for (const sub of ['bin', 'dist', 'src']) {
       fs.cpSync(path.join(pkgRoot, sub), path.join(testStage, sub), { recursive: true });
     }
-    for (const extraFile of ['test.js', 'test.d.ts']) {
+    for (const extraFile of ['test.js', 'test.d.ts', 'reporter.js', 'reporter.d.ts']) {
       const p = path.join(pkgRoot, extraFile);
       if (fs.existsSync(p)) {
         fs.copyFileSync(p, path.join(testStage, extraFile));

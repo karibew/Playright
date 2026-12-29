@@ -12,8 +12,8 @@ use crate::session::{CaptureOutput, CodedAppError, DaemonState};
 use crate::settle::wait_for_smart_settle;
 
 use super::helpers::{
-    attach_http_status, build_cached_capsule, drain_session_telemetry, validate_geolocation,
-    validate_http_credentials,
+    attach_http_status, build_cached_capsule, drain_session_telemetry, is_known_permission,
+    validate_geolocation, validate_http_credentials,
 };
 use super::DispatchResult;
 
@@ -67,6 +67,32 @@ pub(super) async fn handle_lease_test_context(
             return (Err(e), None);
         }
     }
+    if let Some(bad) = opts.permissions.iter().find(|p| !is_known_permission(p)) {
+        return (
+            Err(CodedAppError::simple(
+                ErrorCode::InvalidRequest,
+                format!("Unknown permission: {bad}"),
+                false,
+            )),
+            None,
+        );
+    }
+    if let Some(ref proxy) = opts.proxy {
+        if let Err(msg) = playright_protocol::validate_proxy_spec(proxy) {
+            return (
+                Err(CodedAppError::simple(ErrorCode::InvalidRequest, msg, false)),
+                None,
+            );
+        }
+    }
+    if !opts.extra_headers.is_empty() {
+        if let Err(msg) = playright_protocol::validate_extra_headers(&opts.extra_headers) {
+            return (
+                Err(CodedAppError::simple(ErrorCode::InvalidRequest, msg, false)),
+                None,
+            );
+        }
+    }
     let test_sid = match state.allocate_lease_session_id().await {
         Ok(id) => id,
         Err(e) => return (Err(e), None),
@@ -88,6 +114,9 @@ pub(super) async fn handle_lease_test_context(
     entry.user_agent = opts.user_agent.clone();
     entry.http_credentials = opts.http_credentials.clone();
     entry.javascript_enabled = opts.javascript_enabled;
+    entry.accept_downloads = opts.accept_downloads;
+    entry.offline = opts.offline;
+    entry.proxy = opts.proxy.clone();
     entry.record_video = opts.record_video.clone();
     entry.sync_meta();
     let effective_viewport = match (opts.viewport.as_ref(), opts.device_scale_factor) {
@@ -132,6 +161,12 @@ pub(super) async fn handle_lease_test_context(
         if let Some(geo) = opts.geolocation {
             live.context
                 .set_geolocation(Some(geo))
+                .await
+                .map_err(CodedAppError::from_engine)?;
+        }
+        if !opts.permissions.is_empty() {
+            live.context
+                .grant_permissions(&opts.permissions, None)
                 .await
                 .map_err(CodedAppError::from_engine)?;
         }
@@ -525,6 +560,14 @@ pub(super) async fn dispatch_other(
         (res, None)
     }
     Command::Open(opts) => {
+        if let Some(ref referer) = opts.referer {
+            if let Err(msg) = playright_protocol::validate_referer_header(referer) {
+                return (
+                    Err(CodedAppError::simple(ErrorCode::InvalidRequest, msg, false)),
+                    None,
+                );
+            }
+        }
         let arc = match state.get_or_create_session_checked(&session_id).await {
             Ok(a) => a,
             Err(e) => return (Err(e), None),
@@ -548,7 +591,12 @@ pub(super) async fn dispatch_other(
             let outcome = {
                 let (failed_epoch, first) = {
                     let live = entry.live.as_ref().unwrap();
-                    (live.engine_epoch, live.page.navigate(&opts.url, timeout).await)
+                    (
+                        live.engine_epoch,
+                        live.page
+                            .navigate_with_referer(&opts.url, opts.referer.as_deref(), timeout)
+                            .await,
+                    )
                 };
                 match first {
                     Ok(o) => o,
@@ -565,7 +613,7 @@ pub(super) async fn dispatch_other(
                             .await?;
                         let live = entry.live.as_ref().unwrap();
                         live.page
-                            .navigate(&opts.url, timeout)
+                            .navigate_with_referer(&opts.url, opts.referer.as_deref(), timeout)
                             .await
                             .map_err(CodedAppError::from_engine)?
                     }
@@ -869,7 +917,7 @@ pub(super) async fn dispatch_other(
             let rehydrated = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
             let timeout = timeout_ms.unwrap_or(state.config.settle.default_timeout_ms);
             let url_before = entry.url.clone();
-            let (settled, warning) = state
+            let (settled, warning, navigated) = state
                 .navigate_history(&mut entry, direction, timeout, strict_settle, wait_until.as_deref())
                 .await?;
             let url_after = if let Some(ref live) = entry.live {
@@ -904,7 +952,14 @@ pub(super) async fn dispatch_other(
                 )
                 .await?;
             let mut capsule = capsule;
-            attach_http_status(&mut capsule, &entry).await;
+            if navigated {
+                attach_http_status(&mut capsule, &entry).await;
+                if capsule.http_status.is_none()
+                    && (capsule.url.starts_with("http://") || capsule.url.starts_with("https://"))
+                {
+                    capsule.http_status = Some(200);
+                }
+            }
             Ok(ResponsePayload::Capsule(capsule))
         }
         .await;

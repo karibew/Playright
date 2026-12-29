@@ -198,6 +198,17 @@ pub(super) fn extract_url_origin(raw: &str) -> Option<String> {
     Some(format!("{scheme_lc}://{norm_authority}"))
 }
 
+#[derive(Debug)]
+pub(super) struct AuthRequestMeta {
+    pub(super) url: String,
+    pub(super) method: String,
+    pub(super) headers: BTreeMap<String, String>,
+    pub(super) post_data: Option<Vec<u8>>,
+    pub(super) post_data_incomplete: bool,
+    pub(super) site_origin: Option<String>,
+    pub(super) is_navigation: bool,
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct PendingOriginSeed {
     pub(super) script: String,
@@ -245,6 +256,9 @@ pub(super) struct TrackedRequest {
     /// Prior redirect hops on this same CDP `requestId` whose `responseReceivedExtraInfo` had
     /// not arrived yet when `redirectResponse` fired.
     pub(super) pending_skipped_response_extra: u32,
+    /// True when `route.continue({ headers })` overrode this request's headers, so authoritative
+    /// `Network.requestWillBeSentExtraInfo` replaces (rather than unions with) pre-route headers.
+    pub(super) headers_overridden_by_route: bool,
 }
 
 /// A `Network.responseReceived(hasExtraInfo=true)` (or 4xx/5xx `loadingFinished`) waiting briefly
@@ -264,6 +278,7 @@ pub(super) struct PendingExtraInfoResponse {
     pub(super) got_response_extra: bool,
     pub(super) pending_skipped_request_extra: u32,
     pub(super) pending_skipped_response_extra: u32,
+    pub(super) headers_overridden_by_route: bool,
     pub(super) deadline: tokio::time::Instant,
 }
 
@@ -302,6 +317,7 @@ pub(super) struct PendingErrorBody {
     pub(super) has_extra_info: bool,
     pub(super) got_request_extra: bool,
     pub(super) got_response_extra: bool,
+    pub(super) headers_overridden_by_route: bool,
 }
 
 pub(super) const MAX_HEADERS: usize = 100;
@@ -384,6 +400,9 @@ pub(super) struct PageTelemetryState {
     /// `route.continue({ url })` rewrites of requests Chrome has not reported yet, by
     /// `Network` request id.
     pub(super) early_rewrites: HashMap<String, String>,
+    /// `route.continue({ headers })` markers for requests Chrome has not reported yet, by
+    /// `Network` request id.
+    pub(super) early_header_overrides: HashSet<String>,
     pub(super) intercept_dialogs: bool,
     pub(super) next_dialog_id: u64,
     /// Pending intercepted JS dialogs `(dialog_id, originating_cdp_session_id)` in FIFO order across frames.
@@ -419,12 +438,30 @@ pub(super) struct PageTelemetryState {
     pub(super) browser_context_id: String,
     /// HTTP Basic/Digest credentials configured on the context, if any.
     pub(super) http_credentials: Option<HttpCredentialsSpec>,
-    /// `Fetch.authRequired` request IDs we already supplied credentials for (prevents infinite 401 loops).
+    /// Per-context HTTP/SOCKS proxy credentials `(username, password)`, if any.
+    pub(super) proxy_credentials: Option<Arc<(String, String)>>,
+    /// Per-context proxy configuration (server/bypass/credentials) for zero-`HttpAuthCache` HTTP Basic replay.
+    pub(super) proxy_spec: Option<Arc<ProxySpec>>,
+    /// `Fetch.authRequired` request IDs we already supplied credentials for, prefixed by
+    /// `"proxy:"` or `"server:"` so a single request traversing both a 407 proxy and a 401
+    /// origin answers each challenge once without infinite loops.
     pub(super) attempted_auth_requests: HashSet<String>,
     /// Arrival order for `attempted_auth_requests`, to bound memory if `Fetch.RequestId` differs from `Network.RequestId`.
     pub(super) attempted_auth_order: VecDeque<String>,
+    /// Pending `Response`-stage `401` pauses (`fetch_request_id -> ReplayRequest`) queued by
+    /// `Fetch.authRequired` (`source == "Server"`, `scheme == "basic"`) to replay without
+    /// populating Chromium's `net::HttpAuthCache`.
+    pub(super) pending_basic_auth_response_retry: HashMap<String, basic_auth_replay::ReplayRequest>,
+    pub(super) pending_basic_auth_response_retry_order: VecDeque<String>,
+    /// `Fetch.requestPaused` (`Request` stage) metadata captured when `http_credentials` is active
+    /// in default `send: 'unauthorized'` mode.
+    pub(super) auth_request_meta: HashMap<String, AuthRequestMeta>,
+    pub(super) auth_request_meta_order: VecDeque<String>,
     /// Whether `page.route()` / `context.route()` has active user patterns on this page.
     pub(super) has_user_routes: bool,
+    /// Active user `page.route()` / `context.route()` URL patterns so `set_http_credentials`
+    /// can recompute `Fetch.enable` without losing user routes.
+    pub(super) user_route_patterns: Vec<String>,
     /// Paused intercept headers that received origin-scoped `send: 'always'` Basic `Authorization`,
     /// preserved across `RouteResolution::Continue` when the caller omits `headers`.
     pub(super) pending_auth_intercept_headers: HashMap<String, BTreeMap<String, String>>,
@@ -452,6 +489,7 @@ pub(super) struct PageTelemetryState {
     pub(super) context_init_scripts: Option<Arc<Mutex<Vec<String>>>>,
     pub(super) page_init_scripts: Vec<String>,
     pub(super) context_extra_headers: Option<Arc<Mutex<BTreeMap<String, String>>>>,
+    pub(super) page_extra_headers: BTreeMap<String, String>,
     pub(super) context_offline: Option<Arc<AtomicBool>>,
     pub(super) context_geolocation: Option<Arc<Mutex<Option<GeolocationSpec>>>>,
     pub(super) has_touch: bool,
@@ -567,6 +605,21 @@ impl PageTelemetryState {
         } else if self.early_rewrites.len() < EARLY_HEADERS_MAX {
             self.early_rewrites.insert(network_id, url.to_string());
         }
+    }
+
+    pub(super) fn mark_intercept_headers_overridden(&mut self, intercept_id: &str) {
+        let Some(network_id) = self.intercept_network_ids.get(intercept_id).cloned() else {
+            return;
+        };
+        if let Some(req) = self.in_flight.get_mut(&network_id) {
+            req.headers_overridden_by_route = true;
+        } else if self.early_header_overrides.len() < EARLY_HEADERS_MAX {
+            self.early_header_overrides.insert(network_id);
+        }
+    }
+
+    pub(super) fn take_early_header_override(&mut self, req_id: &str, redirect: bool) -> bool {
+        self.early_header_overrides.remove(req_id) && !redirect
     }
 
     /// The rewrite settled for `req_id` before Chrome reported it, now that it does. A redirect
@@ -729,6 +782,7 @@ impl PageTelemetryState {
             intercept_sessions: HashMap::new(),
             intercept_network_ids: HashMap::new(),
             early_rewrites: HashMap::new(),
+            early_header_overrides: HashSet::new(),
             intercept_dialogs: false,
             next_dialog_id: 1,
             pending_dialogs: VecDeque::new(),
@@ -755,9 +809,16 @@ impl PageTelemetryState {
             frames: HashSet::new(),
             browser_context_id: String::new(),
             http_credentials: None,
+            proxy_credentials: None,
+            proxy_spec: None,
             attempted_auth_requests: HashSet::new(),
             attempted_auth_order: VecDeque::new(),
+            pending_basic_auth_response_retry: HashMap::new(),
+            pending_basic_auth_response_retry_order: VecDeque::new(),
+            auth_request_meta: HashMap::new(),
+            auth_request_meta_order: VecDeque::new(),
             has_user_routes: false,
+            user_route_patterns: Vec::new(),
             pending_auth_intercept_headers: HashMap::new(),
             worker_ua_override: None,
             worker_locale: None,
@@ -773,6 +834,7 @@ impl PageTelemetryState {
             context_init_scripts: None,
             page_init_scripts: Vec::new(),
             context_extra_headers: None,
+            page_extra_headers: BTreeMap::new(),
             context_offline: None,
             context_geolocation: None,
             has_touch: false,
@@ -936,6 +998,70 @@ pub(super) fn merge_always_auth_headers(
     out
 }
 
+pub(super) fn merge_extra_headers(
+    context_headers: &BTreeMap<String, String>,
+    page_headers: &BTreeMap<String, String>,
+    http_credentials: Option<&HttpCredentialsSpec>,
+) -> BTreeMap<String, String> {
+    let mut merged = context_headers.clone();
+    for (k, v) in page_headers {
+        let existing_keys: Vec<String> = merged
+            .keys()
+            .filter(|ek| ek.eq_ignore_ascii_case(k))
+            .cloned()
+            .collect();
+        for ek in existing_keys {
+            merged.remove(&ek);
+        }
+        merged.insert(k.clone(), v.clone());
+    }
+    merge_always_auth_headers(&merged, http_credentials)
+}
+
+/// Linear-time matcher for CDP `Fetch.RequestPattern.urlPattern` (`*` matches any sequence of
+/// characters, `?` matches any single character, `\` escapes the next character; empty matches all).
+pub(super) fn cdp_url_pattern_matches(pattern: &str, url: &str) -> bool {
+    if pattern.is_empty() || pattern == "*" {
+        return true;
+    }
+    let p: Vec<char> = pattern.chars().collect();
+    let s: Vec<char> = url.chars().collect();
+    let (mut pi, mut si) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_si = 0usize;
+
+    while si < s.len() {
+        if pi < p.len() && p[pi] == '\\' && pi + 1 < p.len() {
+            if p[pi + 1] == s[si] {
+                pi += 2;
+                si += 1;
+                continue;
+            }
+        } else if pi < p.len() && p[pi] == '*' {
+            star_pi = Some(pi);
+            star_si = si;
+            pi += 1;
+            continue;
+        } else if pi < p.len() && (p[pi] == '?' || p[pi] == s[si]) {
+            pi += 1;
+            si += 1;
+            continue;
+        }
+
+        if let Some(sp) = star_pi {
+            star_si += 1;
+            si = star_si;
+            pi = sp + 1;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
 pub(super) fn auth_origin_url_pattern(creds: &HttpCredentialsSpec) -> Option<String> {
     if creds.send.as_deref() != Some("always") {
         return None;
@@ -949,17 +1075,124 @@ pub(super) fn auth_origin_url_pattern(creds: &HttpCredentialsSpec) -> Option<Str
     Some(format!("{normalized}*"))
 }
 
-pub(super) fn fetch_enable_params_for_auth(creds: &HttpCredentialsSpec) -> Value {
-    if let Some(pattern) = auth_origin_url_pattern(creds) {
-        return json!({
-            "handleAuthRequests": true,
-            "patterns": [{ "urlPattern": pattern, "requestStage": "Request" }],
-        });
+pub(super) fn extract_proxy_credentials(
+    proxy: Option<&ProxySpec>,
+) -> Option<Arc<(String, String)>> {
+    let p = proxy?;
+    if p.username.is_some() || p.password.is_some() {
+        Some(Arc::new((
+            p.username.clone().unwrap_or_default(),
+            p.password.clone().unwrap_or_default(),
+        )))
+    } else {
+        None
     }
-    json!({
-        "handleAuthRequests": true,
-        "patterns": [{ "urlPattern": "*", "requestStage": "Request" }],
-    })
+}
+
+pub(super) fn format_cdp_proxy_bypass_list(bypass: &str) -> String {
+    bypass
+        .split([',', ';'])
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(|t| {
+            if t.starts_with('.') {
+                format!("*{t}")
+            } else {
+                t.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+pub(super) fn auth_challenge_response_url_pattern(creds: &HttpCredentialsSpec) -> Option<String> {
+    if creds.send.as_deref() == Some("always") {
+        return None;
+    }
+    match creds.origin.as_deref() {
+        Some(origin) => {
+            let normalized = extract_url_origin(origin)
+                .unwrap_or_else(|| origin.trim().trim_end_matches('/').to_string());
+            if normalized.is_empty() {
+                Some("*".to_string())
+            } else {
+                Some(format!("{normalized}*"))
+            }
+        }
+        None => Some("*".to_string()),
+    }
+}
+
+pub(super) fn compute_fetch_enable_params(
+    user_patterns: &[String],
+    http_credentials: Option<&HttpCredentialsSpec>,
+    has_proxy_auth: bool,
+) -> Option<Value> {
+    let need_auth = http_credentials.is_some() || has_proxy_auth;
+    let resp_pattern = http_credentials.and_then(auth_challenge_response_url_pattern);
+
+    if user_patterns.is_empty() {
+        if !need_auth {
+            return None;
+        }
+        let req_pattern = if !has_proxy_auth {
+            http_credentials
+                .and_then(auth_origin_url_pattern)
+                .or_else(|| {
+                    http_credentials.and_then(|c| {
+                        c.origin.as_deref().and_then(|o| {
+                            let norm = extract_url_origin(o)
+                                .unwrap_or_else(|| o.trim().trim_end_matches('/').to_string());
+                            (!norm.is_empty()).then(|| format!("{norm}*"))
+                        })
+                    })
+                })
+                .unwrap_or_else(|| "*".to_string())
+        } else {
+            "*".to_string()
+        };
+        let mut patterns = vec![json!({ "urlPattern": req_pattern, "requestStage": "Request" })];
+        if let Some(rp) = resp_pattern {
+            patterns.push(json!({ "urlPattern": rp, "requestStage": "Response" }));
+        }
+        return Some(json!({
+            "handleAuthRequests": true,
+            "patterns": patterns,
+        }));
+    }
+
+    let mut merged = user_patterns.to_vec();
+    if has_proxy_auth {
+        if !merged.iter().any(|p| p == "*") {
+            merged.push("*".to_string());
+        }
+    } else if let Some(auth_pattern) = http_credentials
+        .and_then(auth_origin_url_pattern)
+        .or_else(|| http_credentials.and_then(auth_challenge_response_url_pattern))
+    {
+        if !merged.iter().any(|p| p == &auth_pattern || p == "*") {
+            merged.push(auth_pattern);
+        }
+    }
+    let mut cdp_patterns: Vec<Value> = merged
+        .into_iter()
+        .map(|p| json!({ "urlPattern": p, "requestStage": "Request" }))
+        .collect();
+    if cdp_patterns.is_empty() && need_auth {
+        cdp_patterns.push(json!({ "urlPattern": "*", "requestStage": "Request" }));
+    }
+    if let Some(rp) = resp_pattern {
+        cdp_patterns.push(json!({ "urlPattern": rp, "requestStage": "Response" }));
+    }
+    Some(json!({
+        "patterns": cdp_patterns,
+        "handleAuthRequests": need_auth,
+    }))
+}
+
+#[cfg(test)]
+pub(super) fn fetch_enable_params_for_auth(creds: &HttpCredentialsSpec) -> Value {
+    compute_fetch_enable_params(&[], Some(creds), false).expect("auth fetch params")
 }
 
 pub(super) static SETTLE_GLOB_CACHE: CachedPatternMatcher<Arc<GlobSetMatcher>> = CachedPatternMatcher::new();

@@ -48,6 +48,7 @@ pub struct EncodedScreenshot {
 pub enum ScreenshotEncoding {
     Png,
     Jpeg { quality: u8 },
+    Webp,
 }
 
 /// Default Playwright screenshot mask overlay color (`#FF00FF`).
@@ -1142,8 +1143,9 @@ pub fn parse_css_color(input: &str) -> Result<Rgba<u8>, VisionError> {
 }
 
 /// Crops, masks, optionally scales to CSS pixel resolution, and encodes a `CapturedFrame`
-/// as PNG or JPEG for `page.screenshot()` / `locator.screenshot()`.
-pub fn prepare_screenshot_frame(
+/// as PNG, JPEG, or lossless WebP for `page.screenshot()`, `locator.screenshot()`, and
+/// `expect.toHaveScreenshot()`.
+pub fn prepare_screenshot_encoded_frame(
     frame: &CapturedFrame,
     crop: Option<CropRect>,
     masks: &[CropRect],
@@ -1203,6 +1205,9 @@ pub fn prepare_screenshot_frame(
                     ScreenshotEncoding::Jpeg { quality } => {
                         encode_rgba_slice_jpeg(pixels, *width, *height, quality)?
                     }
+                    ScreenshotEncoding::Webp => {
+                        encode_rgba_slice_lossless_webp(pixels, *width, *height)?
+                    }
                 };
                 return Ok(EncodedScreenshot {
                     bytes,
@@ -1244,6 +1249,9 @@ pub fn prepare_screenshot_frame(
         ScreenshotEncoding::Jpeg { quality } => {
             encode_rgba_slice_jpeg(final_img.as_raw(), width, height, quality)?
         }
+        ScreenshotEncoding::Webp => {
+            encode_rgba_slice_lossless_webp(final_img.as_raw(), width, height)?
+        }
     };
 
     Ok(EncodedScreenshot {
@@ -1251,6 +1259,19 @@ pub fn prepare_screenshot_frame(
         width,
         height,
     })
+}
+
+/// Crops, masks, optionally scales to CSS pixel resolution, and encodes a `CapturedFrame`
+/// as PNG or JPEG for `page.screenshot()` / `locator.screenshot()`.
+pub fn prepare_screenshot_frame(
+    frame: &CapturedFrame,
+    crop: Option<CropRect>,
+    masks: &[CropRect],
+    mask_color: Rgba<u8>,
+    css_scale: bool,
+    encoding: ScreenshotEncoding,
+) -> Result<EncodedScreenshot, VisionError> {
+    prepare_screenshot_encoded_frame(frame, crop, masks, mask_color, css_scale, encoding)
 }
 
 /// Decodes a `CapturedFrame`, scales it to fit within `max_width x max_height` (preserving aspect
@@ -1363,6 +1384,34 @@ pub fn diff_webp_images_ex(
 ) -> Result<VisualDiffReport, VisionError> {
     let expected = image::load_from_memory_with_format(expected_webp, ImageFormat::WebP)?.to_rgba8();
     let actual = image::load_from_memory_with_format(actual_webp, ImageFormat::WebP)?.to_rgba8();
+    if expected.dimensions() != actual.dimensions() {
+        return Err(VisionError::DimensionMismatch {
+            expected_w: expected.width(),
+            expected_h: expected.height(),
+            actual_w: actual.width(),
+            actual_h: actual.height(),
+        });
+    }
+
+    diff::diff_rgba_images_ex(
+        &expected,
+        &actual,
+        threshold,
+        ignore_antialiasing,
+        encode_zero_diff,
+    )
+}
+
+/// Perceptual YIQ color difference between any two encoded images (PNG or WebP).
+pub fn diff_images_ex(
+    expected_bytes: &[u8],
+    actual_bytes: &[u8],
+    threshold: f64,
+    ignore_antialiasing: bool,
+    encode_zero_diff: bool,
+) -> Result<VisualDiffReport, VisionError> {
+    let expected = image::load_from_memory(expected_bytes)?.to_rgba8();
+    let actual = image::load_from_memory(actual_bytes)?.to_rgba8();
     if expected.dimensions() != actual.dimensions() {
         return Err(VisionError::DimensionMismatch {
             expected_w: expected.width(),
@@ -1810,5 +1859,78 @@ mod enclosing_rect_tests {
         assert!(annotate_and_encode_webp_rgba_slice(&rgba[..4], w, h, w, h, &[], false).is_err());
         assert!(annotate_and_encode_dual_webp_rgba_slice(&rgba, 0, h, 0, h, &[]).is_err());
         assert!(annotate_and_encode_png_rgba_slice(&rgba[..4], w, h, w, h, &[], false).is_err());
+    }
+
+    #[test]
+    fn prepare_screenshot_encoded_frame_preserves_alpha_png_crops_masks_and_scales() {
+        // 2x Retina 40x20 RGBA8 frame representing 20x10 CSS pixels, fully transparent except a red box.
+        let mut pixels = vec![0u8; 40 * 20 * 4];
+        for y in 4..12 {
+            for x in 4..12 {
+                let off = (y * 40 + x) * 4;
+                pixels[off..off + 4].copy_from_slice(&[220, 20, 60, 255]);
+            }
+        }
+        let frame = CapturedFrame::Rgba8 {
+            pixels,
+            width: 40,
+            height: 20,
+            css_width: 20,
+            css_height: 10,
+        };
+
+        // Cropped CSS-scaled alpha-preserving PNG with custom green mask.
+        let shot = prepare_screenshot_encoded_frame(
+            &frame,
+            Some(CropRect {
+                x: 0.0,
+                y: 0.0,
+                width: 10.0,
+                height: 8.0,
+            }),
+            &[CropRect {
+                x: 2.0,
+                y: 2.0,
+                width: 4.0,
+                height: 4.0,
+            }],
+            Rgba([0, 255, 0, 255]),
+            true,
+            ScreenshotEncoding::Png,
+        )
+        .unwrap();
+        assert!(shot.bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert_eq!((shot.width, shot.height), (10, 8));
+        let (dw, dh, rgba) = decode_image_to_rgba(&shot.bytes).unwrap();
+        assert_eq!((dw, dh), (10, 8));
+        // Corner pixel (0, 0) remains fully transparent (alpha == 0).
+        assert_eq!(&rgba[0..4], &[0, 0, 0, 0]);
+        // Masked interior pixel (3, 3) is solid green.
+        let m_off = (3 * 10 + 3) * 4;
+        assert_eq!(&rgba[m_off..m_off + 4], &[0, 255, 0, 255]);
+
+        // Lossless WebP encoding + cross-format diff_images_ex (PNG vs WebP) matches identically.
+        let webp_shot = prepare_screenshot_encoded_frame(
+            &frame,
+            Some(CropRect {
+                x: 0.0,
+                y: 0.0,
+                width: 10.0,
+                height: 8.0,
+            }),
+            &[CropRect {
+                x: 2.0,
+                y: 2.0,
+                width: 4.0,
+                height: 4.0,
+            }],
+            Rgba([0, 255, 0, 255]),
+            true,
+            ScreenshotEncoding::Webp,
+        )
+        .unwrap();
+        assert!(webp_shot.bytes.starts_with(b"RIFF"));
+        let report = diff_images_ex(&shot.bytes, &webp_shot.bytes, 0.0, false, false).unwrap();
+        assert_eq!(report.diff_pixels, 0);
     }
 }

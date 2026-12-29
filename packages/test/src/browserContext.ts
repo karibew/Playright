@@ -9,6 +9,7 @@ import type { HarRecorder } from './har.ts';
 import { DaemonSocketClient, raceTestAbort, TimeoutError } from './ipc.ts';
 import {
   DEFAULT_ACTION_TIMEOUT_MS,
+  normalizeExtraHTTPHeaders,
   resolveInitScriptSource,
   sameUrlMatcher,
   toCdpFetchPattern,
@@ -35,6 +36,7 @@ import type {
   EngineName,
   ExposeBindingOptions,
   Geolocation,
+  HttpCredentials,
   Page,
   RecordHarOptions,
   Request,
@@ -743,6 +745,34 @@ export class BrowserContextImpl implements BrowserContext {
     return this.off(event, listener);
   }
 
+  prependListener(event: 'page', listener: (page: Page) => void | Promise<void>): this;
+  prependListener(event: 'serviceworker', listener: (worker: Worker) => void | Promise<void>): this;
+  prependListener(event: 'close', listener: (context: BrowserContext) => void | Promise<void>): this;
+  prependListener(event: 'console', listener: (message: ConsoleMessage) => void | Promise<void>): this;
+  prependListener(event: 'pageerror', listener: (error: Error) => void | Promise<void>): this;
+  prependListener(event: 'dialog', listener: (dialog: Dialog) => void | Promise<void>): this;
+  prependListener(event: 'request', listener: (request: Request) => void | Promise<void>): this;
+  prependListener(event: 'response', listener: (response: Response) => void | Promise<void>): this;
+  prependListener(event: 'requestfinished', listener: (request: Request) => void | Promise<void>): this;
+  prependListener(event: 'requestfailed', listener: (request: Request) => void | Promise<void>): this;
+  prependListener(event: string, listener: (...args: unknown[]) => void): this;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  prependListener(event: string, listener: (...args: any[]) => unknown): this {
+    this.emitter.prependEventListener(event, listener, false);
+    if (event === 'page') {
+      for (const p of this.activePages()) {
+        p.ensurePopupLoop();
+      }
+    } else if (event === 'serviceworker') {
+      this.ensureServiceWorkerFeed();
+    } else if (FORWARDED_PAGE_EVENTS.has(event)) {
+      for (const p of this.activePages()) {
+        this.attachForwarder(p, event, false);
+      }
+    }
+    return this;
+  }
+
   setBrowser(browser: Browser): void {
     this.browserRef = browser;
   }
@@ -990,8 +1020,18 @@ export class BrowserContextImpl implements BrowserContext {
     });
   }
 
+  async setHTTPCredentials(httpCredentials: HttpCredentials | null): Promise<void> {
+    await this.primaryPage.client.send(
+      this.primaryPage.sessionId,
+      'context_set_http_credentials',
+      {
+        http_credentials: httpCredentials === null ? null : httpCredentials,
+      }
+    );
+  }
+
   async setExtraHTTPHeaders(headers: Record<string, string>): Promise<void> {
-    const copy: Record<string, string> = { ...headers };
+    const copy = normalizeExtraHTTPHeaders('browserContext.setExtraHTTPHeaders', headers);
     await this.primaryPage.client.send(this.primaryPage.sessionId, 'context_set_extra_headers', {
       headers: copy,
     });

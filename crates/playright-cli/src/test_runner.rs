@@ -532,7 +532,10 @@ fn expand_project_runs_for_matrix(
     let mut cell_map: HashMap<String, MatrixCellMeta> = HashMap::new();
 
     for run in runs {
-        if run.name.as_ref().is_some_and(|n| dep_targets.contains(n)) {
+        if run.is_teardown
+            || run.teardown.as_deref().is_some_and(|t| !t.is_empty())
+            || run.name.as_ref().is_some_and(|n| dep_targets.contains(n))
+        {
             expanded.push(run);
             continue;
         }
@@ -553,6 +556,13 @@ fn expand_project_runs_for_matrix(
                 name: Some(synth_name),
                 r#use: Some(merged_use),
                 dependencies: run.dependencies.clone(),
+                teardown: run.teardown.clone(),
+                teardown_for: run.teardown_for.clone(),
+                is_teardown: run.is_teardown,
+                retries: run.retries,
+                timeout: run.timeout,
+                test_dir: run.test_dir.clone(),
+                output_dir: run.output_dir.clone(),
                 files: run.files.clone(),
                 all_files: run.all_files.clone(),
                 unfiltered: run.unfiltered,
@@ -694,6 +704,39 @@ where
     parse_workers_value(&val).map_err(serde::de::Error::custom)
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(untagged)]
+enum LoadedGlobalHook {
+    Single(String),
+    Multiple(Vec<String>),
+}
+
+impl LoadedGlobalHook {
+    fn into_resolved(self, config_dir: &Path) -> anyhow::Result<Vec<String>> {
+        let items = match self {
+            LoadedGlobalHook::Single(s) => vec![s],
+            LoadedGlobalHook::Multiple(v) => v,
+        };
+        let mut out = Vec::with_capacity(items.len());
+        for raw in items {
+            if raw.contains('\0') {
+                anyhow::bail!("invalid global hook path: NUL byte is not allowed");
+            }
+            if raw.trim().is_empty() {
+                continue;
+            }
+            let path = Path::new(&raw);
+            let abs = if path.is_absolute() {
+                path.to_path_buf()
+            } else {
+                config_dir.join(path)
+            };
+            out.push(abs.to_string_lossy().to_string());
+        }
+        Ok(out)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct LoadedConfigMeta {
@@ -709,8 +752,8 @@ struct LoadedConfigMeta {
     report_slow_tests: Option<Option<RawReportSlowTests>>,
     projects: Option<Vec<LoadedProjectMeta>>,
     web_server: Option<LoadedWebServerField>,
-    global_setup: Option<String>,
-    global_teardown: Option<String>,
+    global_setup: Option<LoadedGlobalHook>,
+    global_teardown: Option<LoadedGlobalHook>,
     output_dir: Option<String>,
     #[allow(dead_code)]
     snapshot_dir: Option<String>,
@@ -993,7 +1036,16 @@ async fn ensure_daemon_with_launch_options(
     }
 
     let already_running = UnixStream::connect(&paths.socket_path).await.is_ok();
-    if !already_running && requested.has_launch_time_options() {
+    let pre_pid = if already_running {
+        std::fs::read_to_string(&paths.pid_path)
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+    } else {
+        None
+    };
+    // Always export launch-time env vars before `connect(paths, true)` so both cold starts AND
+    // transparent auto-restarts of a stale idle daemon inherit the configured launch options.
+    if requested.has_launch_time_options() {
         let json_val = requested.to_env_json(resolved_channel_path.as_deref());
         std::env::set_var("PLAYRIGHT_LAUNCH_OPTIONS_JSON", json_val.to_string());
         if let Some(ref ch) = requested.channel {
@@ -1016,16 +1068,19 @@ async fn ensure_daemon_with_launch_options(
     if already_running && requested.has_launch_time_options() {
         if let Ok(resp) = send_command_no_retry(paths, "default", Command::Status, false).await {
             if let Some(ResponsePayload::Status(st)) = resp.data {
-                let info = st.launch_info.unwrap_or(DaemonLaunchInfo {
-                    headless: !st.headed,
-                    ..DaemonLaunchInfo::default()
-                });
-                let diffs = requested.diff_against_running(&info);
-                if !diffs.is_empty() {
-                    eprintln!(
-                        "[playright] warning: shared playrightd is already running with different launch options ({}); restart with `playright daemon stop` to apply them (slowMo is still applied per-context)",
-                        diffs.join(", ")
-                    );
+                let daemon_was_reused = pre_pid.is_none_or(|old| old == st.daemon_pid);
+                if daemon_was_reused {
+                    let info = st.launch_info.unwrap_or(DaemonLaunchInfo {
+                        headless: !st.headed,
+                        ..DaemonLaunchInfo::default()
+                    });
+                    let diffs = requested.diff_against_running(&info);
+                    if !diffs.is_empty() {
+                        eprintln!(
+                            "[playright] warning: shared playrightd is already running with different launch options ({}); restart with `playright daemon stop` to apply them (slowMo is still applied per-context)",
+                            diffs.join(", ")
+                        );
+                    }
                 }
             }
         }
@@ -1061,6 +1116,16 @@ struct LoadedProjectMeta {
     r#use: serde_json::Value,
     #[serde(default)]
     dependencies: Vec<String>,
+    #[serde(default)]
+    teardown: Option<String>,
+    #[serde(default)]
+    retries: Option<usize>,
+    #[serde(default)]
+    timeout: Option<u64>,
+    #[serde(rename = "testDir", default)]
+    test_dir: Option<String>,
+    #[serde(rename = "outputDir", default)]
+    output_dir: Option<String>,
     #[serde(rename = "repeatEach", default)]
     repeat_each: Option<usize>,
     #[serde(rename = "fullyParallel", default)]
@@ -1073,10 +1138,20 @@ struct ProjectRun {
     name: Option<String>,
     r#use: Option<serde_json::Value>,
     dependencies: Vec<String>,
+    teardown: Option<String>,
+    /// Setup project names whose `teardown` targets this project.
+    teardown_for: Vec<String>,
+    /// True when this project is referenced as another project's `teardown` (and not explicitly
+    /// selected standalone via `--project=<this>`).
+    is_teardown: bool,
+    retries: Option<usize>,
+    timeout: Option<u64>,
+    test_dir: Option<PathBuf>,
+    output_dir: Option<PathBuf>,
     files: Vec<String>,
     /// Every file the project matches, ignoring what the command line narrowed.
     all_files: Vec<String>,
-    /// Runs as a dependency: file targets, line filters and `--grep` do not apply.
+    /// Runs as a dependency or teardown: file targets, line filters and `--grep` do not apply.
     unfiltered: bool,
     /// Run tests within a spec file concurrently across available workers.
     fully_parallel: bool,
@@ -1084,6 +1159,342 @@ struct ProjectRun {
     matrix_cell: Option<MatrixCellMeta>,
     /// Per-project engine override (used by `--matrix` cells).
     engine_override: Option<EngineKind>,
+}
+
+/// Strips ANSI CSI/OSC escape sequences and control characters, truncating to 64 chars
+/// for safe error display.
+fn sanitize_engine_label(raw: &str) -> String {
+    let mut out = String::new();
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    for c in chars.by_ref() {
+                        if ('@'..='~').contains(&c) {
+                            break;
+                        }
+                    }
+                }
+                Some(']') => {
+                    chars.next();
+                    while let Some(c) = chars.next() {
+                        if c == '\x07' || (c == '\x1b' && chars.peek() == Some(&'\\')) {
+                            if c == '\x1b' {
+                                chars.next();
+                            }
+                            break;
+                        }
+                    }
+                }
+                _ => {}
+            }
+            continue;
+        }
+        if ch.is_control() {
+            continue;
+        }
+        out.push(ch);
+        if out.chars().count() >= 64 {
+            break;
+        }
+    }
+    out
+}
+
+fn parse_config_engine_name(raw: &str, source_field: &str) -> anyhow::Result<EngineKind> {
+    match raw {
+        "chromium" => Ok(EngineKind::Chromium),
+        "webkit" => Ok(EngineKind::WebKit),
+        "ios-safari" | "ios" => Ok(EngineKind::IosSafari),
+        other => {
+            let safe = sanitize_engine_label(other);
+            anyhow::bail!(
+                "UnsupportedByEngine: PlayRight does not support browser engine \"{safe}\" (configured via {source_field}). Use \"chromium\" or \"webkit\", or pass `--browser chromium`."
+            );
+        }
+    }
+}
+
+fn engine_kind_to_str(kind: EngineKind) -> &'static str {
+    match kind {
+        EngineKind::Chromium => "chromium",
+        EngineKind::WebKit => "webkit",
+        EngineKind::IosSafari => "ios-safari",
+    }
+}
+
+/// Resolves and validates `use.engine` / `use.browserName` / `use.defaultBrowserType`
+/// for a project (or top-level config when no projects are configured).
+/// When `cli_override` is set, CLI `--engine`/`--browser` always takes precedence.
+/// When `project_use` specifies `browserName` or `defaultBrowserType` without `engine`,
+/// injects `"engine"` into `project_use` so it overrides top-level `config.use.engine`
+/// while still allowing per-test `test.use({ engine })` overrides inside specs.
+fn resolve_use_engine_config(
+    top_use: Option<&serde_json::Value>,
+    project_use: Option<&mut serde_json::Value>,
+    cli_override: Option<EngineKind>,
+    validate_unsupported: bool,
+) -> anyhow::Result<Option<EngineKind>> {
+    if let Some(ov) = cli_override {
+        return Ok(Some(ov));
+    }
+
+    let proj_ref = project_use.as_deref();
+    fn pick(val: Option<&serde_json::Value>) -> Option<(&str, &'static str)> {
+        let obj = val?.as_object()?;
+        if let Some(s) = obj.get("engine").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+            return Some((s, "use.engine"));
+        }
+        if let Some(s) = obj.get("browserName").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+            return Some((s, "use.browserName"));
+        }
+        if let Some(s) = obj
+            .get("defaultBrowserType")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        {
+            return Some((s, "use.defaultBrowserType"));
+        }
+        None
+    }
+
+    let picked = pick(proj_ref).or_else(|| pick(top_use));
+    let Some((raw, field)) = picked else {
+        return Ok(None);
+    };
+
+    match parse_config_engine_name(raw, field) {
+        Ok(kind) => {
+            if let Some(serde_json::Value::Object(map)) = project_use {
+                let has_explicit_engine = map
+                    .get("engine")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| !s.is_empty());
+                let proj_picked = map
+                    .get("browserName")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        map.get("defaultBrowserType")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                    });
+                if !has_explicit_engine && proj_picked.is_some() {
+                    map.insert(
+                        "engine".to_string(),
+                        serde_json::Value::String(engine_kind_to_str(kind).to_string()),
+                    );
+                }
+            }
+            Ok(Some(kind))
+        }
+        Err(err) => {
+            if validate_unsupported {
+                Err(err)
+            } else {
+                Ok(None)
+            }
+        }
+    }
+}
+
+/// Lexically normalizes `.` and `..` components without touching the filesystem.
+fn normalize_lexical(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if !matches!(
+                    out.components().next_back(),
+                    None | Some(Component::RootDir) | Some(Component::Prefix(_))
+                ) {
+                    out.pop();
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// Returns the canonicalized form of `path`, or of its nearest existing ancestor if `path`
+/// does not exist yet (e.g. a per-project `outputDir` that will be created at runtime).
+fn canonicalize_nearest_existing(path: &Path) -> Option<PathBuf> {
+    let mut cur = Some(path);
+    while let Some(p) = cur {
+        if p.exists() {
+            return p.canonicalize().ok();
+        }
+        cur = p.parent();
+    }
+    None
+}
+
+/// Resolves a per-project `testDir` or `outputDir` relative to `config_dir`, rejecting NUL
+/// bytes, relative `..` escape outside `config_dir`, and symlink traversal outside `config_dir`.
+fn resolve_project_dir(
+    config_dir: &Path,
+    raw: &str,
+    field_name: &str,
+    project_name: &str,
+) -> anyhow::Result<PathBuf> {
+    if raw.contains('\0') {
+        anyhow::bail!(
+            "invalid `{field_name}` in project '{project_name}': NUL byte is not allowed"
+        );
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!(
+            "invalid `{field_name}` in project '{project_name}': path cannot be empty"
+        );
+    }
+    let canon_root = config_dir
+        .canonicalize()
+        .unwrap_or_else(|_| config_dir.to_path_buf());
+    let raw_path = Path::new(trimmed);
+
+    // Rebase absolute paths written via `path.join(__dirname, ...)` (which on macOS may spell
+    // `/var/folders/...` instead of `/private/var/folders/...`) onto `canon_root`.
+    let (joined, treat_as_confined) = if raw_path.is_absolute() {
+        if let Ok(rel) = raw_path.strip_prefix(config_dir) {
+            (canon_root.join(rel), true)
+        } else if let Ok(rel) = raw_path.strip_prefix(&canon_root) {
+            (canon_root.join(rel), true)
+        } else {
+            (raw_path.to_path_buf(), false)
+        }
+    } else {
+        (canon_root.join(raw_path), true)
+    };
+
+    let normalized = normalize_lexical(&joined);
+
+    if treat_as_confined {
+        if !normalized.starts_with(&canon_root) {
+            anyhow::bail!(
+                "invalid `{field_name}` in project '{project_name}': path '{trimmed}' escapes config directory {}",
+                canon_root.display()
+            );
+        }
+        if let Ok(rel) = normalized.strip_prefix(&canon_root) {
+            let mut cur = canon_root.clone();
+            for comp in rel.components() {
+                cur.push(comp);
+                if let Ok(meta) = std::fs::symlink_metadata(&cur) {
+                    if meta.file_type().is_symlink() {
+                        let target_canon = cur.canonicalize().map_err(|_| {
+                            anyhow::anyhow!(
+                                "invalid `{field_name}` in project '{project_name}': broken symlink '{}'",
+                                trimmed
+                            )
+                        })?;
+                        if !target_canon.starts_with(&canon_root) {
+                            anyhow::bail!(
+                                "invalid `{field_name}` in project '{project_name}': symlink '{}' escapes config directory {}",
+                                trimmed,
+                                canon_root.display()
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(existing_canon) = canonicalize_nearest_existing(&normalized) {
+            if !existing_canon.starts_with(&canon_root) {
+                anyhow::bail!(
+                    "invalid `{field_name}` in project '{project_name}': symlink traversal escapes config directory {}",
+                    canon_root.display()
+                );
+            }
+        }
+        Ok(normalized)
+    } else {
+        // Explicit absolute path outside `config_dir`: reject any non-system symlink at any
+        // existing component (including ancestors of a not-yet-created `outputDir`).
+        let mut cur = PathBuf::new();
+        for (depth, comp) in normalized.components().enumerate() {
+            cur.push(comp);
+            // Depth 0 is `/`; depth 1 may be macOS system symlinks (`/tmp`, `/var`, `/etc`).
+            if depth >= 2 {
+                if let Ok(meta) = std::fs::symlink_metadata(&cur) {
+                    if meta.file_type().is_symlink() {
+                        anyhow::bail!(
+                            "invalid `{field_name}` in project '{project_name}': symlink traversal is not allowed for '{trimmed}'"
+                        );
+                    }
+                }
+            }
+        }
+        if let Some(existing_canon) = canonicalize_nearest_existing(&normalized) {
+            if existing_canon.starts_with(&canon_root) {
+                return Ok(existing_canon);
+            }
+        }
+        Ok(normalized)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ProjectAction {
+    Run { ignore_max_failures: bool },
+    SkipDependencyFailed { dep: String },
+    SkipStopped { is_global_timeout: bool },
+    SkipTeardownNotTriggered,
+    SkipEmpty,
+}
+
+/// Decides whether a scheduled `ProjectRun` should run or be skipped, enforcing Playwright's
+/// `projects[].teardown` invariants across setup failure and `--max-failures`.
+fn decide_project_action(
+    run: &ProjectRun,
+    stop_reason: Option<StopReason>,
+    started_projects: &HashSet<String>,
+    failed_projects: &HashSet<String>,
+) -> ProjectAction {
+    if matches!(stop_reason, Some(StopReason::GlobalTimeout(_))) {
+        return ProjectAction::SkipStopped {
+            is_global_timeout: true,
+        };
+    }
+
+    if run.is_teardown {
+        let triggered = run
+            .teardown_for
+            .iter()
+            .any(|setup_name| started_projects.contains(setup_name));
+        if !triggered {
+            return ProjectAction::SkipTeardownNotTriggered;
+        }
+        if run.files.is_empty() {
+            return ProjectAction::SkipEmpty;
+        }
+        return ProjectAction::Run {
+            ignore_max_failures: true,
+        };
+    }
+
+    if stop_reason.is_some() {
+        return ProjectAction::SkipStopped {
+            is_global_timeout: false,
+        };
+    }
+
+    if run.files.is_empty() {
+        return ProjectAction::SkipEmpty;
+    }
+
+    if let Some(dep) = run.dependencies.iter().find(|d| failed_projects.contains(*d)) {
+        return ProjectAction::SkipDependencyFailed { dep: dep.clone() };
+    }
+
+    ProjectAction::Run {
+        ignore_max_failures: false,
+    }
 }
 
 /// 1-based shard selector (`current` in `1..=total`).
@@ -1170,13 +1581,16 @@ fn parse_shard_config(val: &serde_json::Value) -> anyhow::Result<Option<ShardSpe
     }
 }
 
-/// Applies `shard` across all non-dependency `(project, file)` pairs in deterministic order.
-/// Projects that are active dependencies of another project with files are excluded from
-/// sharding here (their `files` are cleared so the dependency closure step restores them
-/// whole if and only if a dependent project still has files on this shard).
+/// Applies `shard` across all non-dependency, non-teardown `(project, file)` pairs in
+/// deterministic order. Projects that are active dependencies or teardown projects are
+/// excluded from sharding here (their `files` are cleared so the dependency/teardown closure
+/// restores them whole if and only if a dependent/setup project still has files on this shard).
 /// Returns the names of projects that had files before sharding and were emptied by it.
 fn apply_shard(project_runs: &mut [ProjectRun], shard: ShardSpec) -> HashSet<String> {
     let dep_projects = dependencies_to_run_whole(project_runs.iter().filter_map(|p| {
+        if p.is_teardown {
+            return None;
+        }
         Some((p.name.as_deref()?, p.dependencies.as_slice(), !p.files.is_empty()))
     }));
 
@@ -1186,7 +1600,7 @@ fn apply_shard(project_runs: &mut [ProjectRun], shard: ShardSpec) -> HashSet<Str
 
     let mut shardable: Vec<(usize, usize)> = Vec::new();
     for (pi, run) in project_runs.iter().enumerate() {
-        if run.name.as_deref().is_some_and(|n| dep_projects.contains(n)) {
+        if run.is_teardown || run.name.as_deref().is_some_and(|n| dep_projects.contains(n)) {
             continue;
         }
         for fi in 0..run.files.len() {
@@ -1213,13 +1627,15 @@ fn apply_shard(project_runs: &mut [ProjectRun], shard: ShardSpec) -> HashSet<Str
     emptied
 }
 
-/// Orders `projects` so that every project comes after its dependencies, keeping only the
-/// selected project (if any) and what it depends on.
+/// Orders `projects` so that every project comes after its dependencies and every `teardown`
+/// project comes after its setup project and all transitive dependents of that setup project.
+/// Keeps only the selected project (if `only` is `Some`), its transitive dependencies, and
+/// any `teardown` projects attached to selected setup projects.
 fn order_projects(
     projects: &[LoadedProjectMeta],
     only: Option<&str>,
 ) -> anyhow::Result<Vec<(usize, LoadedProjectMeta)>> {
-    // Names resolve dependencies. Configuration positions identify projects,
+    // Names resolve dependencies and teardowns. Configuration positions identify projects,
     // including multiple unnamed entries that share the empty display name.
     let mut by_name = HashMap::new();
     for (i, p) in projects.iter().enumerate() {
@@ -1234,35 +1650,184 @@ fn order_projects(
             anyhow::bail!("project '{wanted}' not found. Available projects: {}", names.join(", "));
         }
     }
-    fn visit(
-        index: usize,
-        projects: &[LoadedProjectMeta],
-        by_name: &HashMap<&str, usize>,
-        state: &mut [Option<bool>],
-        out: &mut Vec<(usize, LoadedProjectMeta)>,
-    ) -> anyhow::Result<()> {
-        let project = &projects[index];
-        match state[index] {
-            Some(true) => return Ok(()),
-            Some(false) => anyhow::bail!("project dependency cycle involving '{}'", project.name),
-            None => {}
-        }
-        state[index] = Some(false);
-        for dep in &project.dependencies {
+
+    let n = projects.len();
+    let mut dep_edges: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut teardown_target: Vec<Option<usize>> = vec![None; n];
+    for (i, p) in projects.iter().enumerate() {
+        for dep in &p.dependencies {
             let Some(&target) = by_name.get(dep.as_str()) else {
                 anyhow::bail!("unknown project '{dep}' listed in `dependencies`");
             };
-            visit(target, projects, by_name, state, out)?;
+            dep_edges[i].push(target);
         }
-        state[index] = Some(true);
-        out.push((index, project.clone()));
+        if let Some(td) = p.teardown.as_deref().filter(|s| !s.is_empty()) {
+            let Some(&target) = by_name.get(td) else {
+                anyhow::bail!(
+                    "unknown project '{td}' listed in `teardown` of project '{}'",
+                    p.name
+                );
+            };
+            if target == i {
+                anyhow::bail!(
+                    "project teardown cycle involving '{}': a project cannot be its own teardown",
+                    p.name
+                );
+            }
+            teardown_target[i] = Some(target);
+        }
+    }
+
+    // Validate dependency graph acyclicity first and collect reverse edges to compute
+    // transitive dependents of every setup project.
+    fn check_dep_cycle(
+        idx: usize,
+        projects: &[LoadedProjectMeta],
+        dep_edges: &[Vec<usize>],
+        state: &mut [u8],
+    ) -> anyhow::Result<()> {
+        match state[idx] {
+            2 => return Ok(()),
+            1 => anyhow::bail!("project dependency cycle involving '{}'", projects[idx].name),
+            _ => {}
+        }
+        state[idx] = 1;
+        for &d in &dep_edges[idx] {
+            check_dep_cycle(d, projects, dep_edges, state)?;
+        }
+        state[idx] = 2;
         Ok(())
     }
-    let mut state = vec![None; projects.len()];
+    let mut dep_state = vec![0u8; n];
+    for i in 0..n {
+        check_dep_cycle(i, projects, &dep_edges, &mut dep_state)?;
+    }
+
+    // Direct reverse dependency adjacency: rev_deps[u] = projects that directly depend on u.
+    let mut rev_deps: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (i, deps) in dep_edges.iter().enumerate() {
+        for &d in deps {
+            rev_deps[d].push(i);
+        }
+    }
+    // Transitive dependents of each project i.
+    let mut trans_dependents: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for i in 0..n {
+        let mut seen = vec![false; n];
+        let mut stack = rev_deps[i].clone();
+        while let Some(d) = stack.pop() {
+            if !seen[d] {
+                seen[d] = true;
+                trans_dependents[i].push(d);
+                stack.extend_from_slice(&rev_deps[d]);
+            }
+        }
+    }
+
+    // Unified execution predecessor graph: prereqs[v] lists every project u that must finish
+    // before v starts.
+    let mut prereqs: Vec<Vec<usize>> = dep_edges.clone();
+    for i in 0..n {
+        if let Some(td) = teardown_target[i] {
+            prereqs[td].push(i);
+            for &dep_proj in &trans_dependents[i] {
+                if dep_proj != td {
+                    prereqs[td].push(dep_proj);
+                }
+                // Inner teardown finishes before outer teardown (LIFO stack unwind).
+                if let Some(inner_td) = teardown_target[dep_proj] {
+                    if inner_td != td {
+                        prereqs[td].push(inner_td);
+                    }
+                }
+            }
+        }
+    }
+    for list in &mut prereqs {
+        list.sort_unstable();
+        list.dedup();
+    }
+
+    // Validate unified dependency + teardown graph acyclicity across all projects.
+    fn check_unified_cycle(
+        idx: usize,
+        projects: &[LoadedProjectMeta],
+        prereqs: &[Vec<usize>],
+        state: &mut [u8],
+    ) -> anyhow::Result<()> {
+        match state[idx] {
+            2 => return Ok(()),
+            1 => anyhow::bail!(
+                "project dependency/teardown cycle involving '{}'",
+                projects[idx].name
+            ),
+            _ => {}
+        }
+        state[idx] = 1;
+        for &p in &prereqs[idx] {
+            check_unified_cycle(p, projects, prereqs, state)?;
+        }
+        state[idx] = 2;
+        Ok(())
+    }
+    let mut uni_state = vec![0u8; n];
+    for i in 0..n {
+        check_unified_cycle(i, projects, &prereqs, &mut uni_state)?;
+    }
+
+    // Compute selected project closure (all projects when `only` is None; otherwise `wanted`,
+    // its transitive dependencies, and any teardown projects of selected setup projects).
+    let mut selected = vec![only.is_none(); n];
+    if let Some(wanted) = only {
+        let mut queue: Vec<usize> = projects
+            .iter()
+            .enumerate()
+            .filter_map(|(i, p)| (p.name == wanted).then_some(i))
+            .collect();
+        while let Some(u) = queue.pop() {
+            if selected[u] {
+                continue;
+            }
+            selected[u] = true;
+            for &d in &dep_edges[u] {
+                if !selected[d] {
+                    queue.push(d);
+                }
+            }
+            if let Some(td) = teardown_target[u] {
+                if !selected[td] {
+                    queue.push(td);
+                }
+            }
+        }
+    }
+
+    // Topological emit of selected projects respecting `prereqs` (restricted to selected).
+    fn emit_topo(
+        idx: usize,
+        projects: &[LoadedProjectMeta],
+        prereqs: &[Vec<usize>],
+        selected: &[bool],
+        visited: &mut [bool],
+        out: &mut Vec<(usize, LoadedProjectMeta)>,
+    ) {
+        if visited[idx] || !selected[idx] {
+            return;
+        }
+        visited[idx] = true;
+        for &p in &prereqs[idx] {
+            if selected[p] {
+                emit_topo(p, projects, prereqs, selected, visited, out);
+            }
+        }
+        out.push((idx, projects[idx].clone()));
+    }
+
+    let mut visited = vec![false; n];
     let mut out = Vec::new();
-    for (i, p) in projects.iter().enumerate() {
-        if only.is_none_or(|f| f == p.name) {
-            visit(i, projects, &by_name, &mut state, &mut out)?;
+    for i in 0..n {
+        if selected[i] {
+            emit_topo(i, projects, &prereqs, &selected, &mut visited, &mut out);
         }
     }
     Ok(out)
@@ -1315,7 +1880,12 @@ struct WorkerJobPayload {
     project_use: Option<serde_json::Value>,
     engine_override: Option<EngineKind>,
     update_snapshots: bool,
-    retries: usize,
+    /// CLI `--retries` override (supersedes `project.retries` and `config.retries`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retries: Option<usize>,
+    /// Per-project `projects[].retries` override when CLI `--retries` is not set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    project_retries: Option<usize>,
     forbid_only: bool,
     results_dir: String,
     retention_dir: PathBuf,
@@ -1356,9 +1926,12 @@ struct WorkerJobPayload {
     /// Playwright's `testInfo.repeatEachIndex`: which repetition of its tests the job runs.
     #[serde(default)]
     repeat_each_index: usize,
-    /// CLI `--timeout` override (ms), superseding `config.timeout`.
+    /// CLI `--timeout` override (ms), superseding `project.timeout` and `config.timeout`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     timeout_ms: Option<u64>,
+    /// Per-project `projects[].timeout` override (ms) when CLI `--timeout` is not set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    project_timeout_ms: Option<u64>,
     /// Resolved config metadata (user `config.metadata` merged with `captureGitInfo`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     metadata: Option<serde_json::Map<String, serde_json::Value>>,
@@ -1429,10 +2002,53 @@ impl TestKey {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(untagged)]
+enum GlobalHookWire {
+    Single(String),
+    Multiple(Vec<String>),
+}
+
+impl GlobalHookWire {
+    fn from_resolved(mut items: Vec<String>) -> Option<Self> {
+        match items.len() {
+            0 => None,
+            1 => Some(Self::Single(items.remove(0))),
+            _ => Some(Self::Multiple(items)),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 struct GlobalHooksPayload {
-    setup: Option<String>,
-    teardown: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    setup: Option<GlobalHookWire>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    teardown: Option<GlobalHookWire>,
+}
+
+fn apply_project_job_overrides(
+    job: &mut WorkerJobPayload,
+    run: &ProjectRun,
+    cli_output_dir_set: bool,
+) {
+    if job.retries.is_none() {
+        job.project_retries = run.retries;
+    }
+    if job.timeout_ms.is_none() {
+        job.project_timeout_ms = run.timeout;
+    }
+    if !cli_output_dir_set {
+        if let Some(ref proj_out) = run.output_dir {
+            job.results_dir = proj_out.to_string_lossy().to_string();
+        }
+    }
+    if run.unfiltered {
+        job.grep = None;
+        job.grep_invert = None;
+        job.line_filter = None;
+        job.line_filters = HashMap::new();
+    }
 }
 
 /// Everything needed to start a JS process that can import the SDK and the user's files.
@@ -1504,8 +2120,10 @@ impl JsLauncher {
             }
         } else {
             let pkg_index = resolve_index_entrypoint(&self.pkg_dir, false);
+            let pkg_reporter = resolve_reporter_entrypoint(&self.pkg_dir, false);
             cmd.arg(build_node_register_hooks_import_arg(
                 &pkg_index,
+                &pkg_reporter,
                 self.tsconfig_path.as_deref(),
             ));
         }
@@ -2256,7 +2874,22 @@ pub async fn run_test_command(paths: &RuntimePaths, mut opts: TestCmdOpts) -> an
     // Ensure warm playrightd is already running before spawning worker processes
     // (`--list` only loads spec files and never touches a browser or webServer).
     if !opts.list {
-        let requested_launch = extract_requested_launch_options(&cfg_meta, opts.project.as_deref());
+        let mut requested_launch =
+            extract_requested_launch_options(&cfg_meta, opts.project.as_deref());
+        // Chromium launch-time options (such as `use.channel: "chrome"`) do not apply when
+        // CLI `--browser webkit` / `--engine webkit` explicitly targets a non-Chromium engine.
+        if matches!(
+            opts.engine_override,
+            Some(EngineKind::WebKit | EngineKind::IosSafari)
+        ) {
+            requested_launch.channel = None;
+            requested_launch.executable_path = None;
+            requested_launch.devtools = None;
+            requested_launch.args = None;
+            requested_launch.ignore_default_args = None;
+            requested_launch.proxy_server = None;
+            requested_launch.proxy_bypass = None;
+        }
         ensure_daemon_with_launch_options(paths, &requested_launch).await?;
     }
 
@@ -2342,11 +2975,57 @@ pub async fn run_test_command(paths: &RuntimePaths, mut opts: TestCmdOpts) -> an
     }
     drop(gate);
 
-    let (mut spec_files, line_filters) = match discover_specs(
+    // Determine & validate project executions early (cycles, unknown teardown, invalid testDir/outputDir)
+    // before walking spec files.
+    let ordered_projects = match cfg_meta.projects.as_deref() {
+        Some(list) => match order_projects(list, opts.project.as_deref()) {
+            Ok(v) => v,
+            Err(err) => {
+                eprintln!("{err}");
+                shutdown_servers(managed_servers).await;
+                return Ok(1);
+            }
+        },
+        None => Vec::new(),
+    };
+    let mut resolved_project_dirs: Vec<(Option<PathBuf>, Option<PathBuf>)> =
+        Vec::with_capacity(ordered_projects.len());
+    for (_, p) in &ordered_projects {
+        let proj_test_dir = match p.test_dir.as_deref() {
+            Some(raw) => match resolve_project_dir(&config_dir, raw, "testDir", &p.name) {
+                Ok(dir) => Some(dir),
+                Err(err) => {
+                    eprintln!("{err}");
+                    shutdown_servers(managed_servers).await;
+                    return Ok(1);
+                }
+            },
+            None => None,
+        };
+        let proj_output_dir = match p.output_dir.as_deref() {
+            Some(raw) => match resolve_project_dir(&config_dir, raw, "outputDir", &p.name) {
+                Ok(dir) => Some(dir),
+                Err(err) => {
+                    eprintln!("{err}");
+                    shutdown_servers(managed_servers).await;
+                    return Ok(1);
+                }
+            },
+            None => None,
+        };
+        resolved_project_dirs.push((proj_test_dir, proj_output_dir));
+    }
+    let extra_project_test_dirs: Vec<PathBuf> = resolved_project_dirs
+        .iter()
+        .filter_map(|(td, _)| td.clone())
+        .collect();
+
+    let (mut spec_files, line_filters) = match discover_specs_with_extra_dirs(
         &cwd,
         &config_dir,
         &opts.targets,
         cfg_meta.test_dir.as_deref(),
+        &extra_project_test_dirs,
         cfg_meta.has_matchers,
     ) {
         Ok(v) => v,
@@ -2430,7 +3109,7 @@ pub async fn run_test_command(paths: &RuntimePaths, mut opts: TestCmdOpts) -> an
         .iter()
         .any(|r| r.name == "list")
         .then(|| Arc::new(LiveListReporter::new(list_base.clone(), machine_stdout)));
-    let retries = opts.retries.or(cfg_meta.retries).unwrap_or(0);
+    let cli_output_dir_set = opts.output_dir.is_some();
     let results_dir = match opts.output_dir.as_deref() {
         Some(dir) => cwd.join(dir),
         None => match cfg_meta.output_dir.as_deref() {
@@ -2477,18 +3156,6 @@ pub async fn run_test_command(paths: &RuntimePaths, mut opts: TestCmdOpts) -> an
         extra_env,
     };
 
-    // Determine project executions: dependencies first, each with its own file set.
-    let ordered_projects = match cfg_meta.projects.as_deref() {
-        Some(list) => match order_projects(list, opts.project.as_deref()) {
-            Ok(v) => v,
-            Err(err) => {
-                eprintln!("{err}");
-                shutdown_servers(managed_servers).await;
-                return Ok(1);
-            }
-        },
-        None => Vec::new(),
-    };
     let project_files: Option<HashMap<String, Vec<String>>> = match config_path.as_deref() {
         Some(cp) if cfg_meta.has_matchers => {
             let pre_res = match prematched_projects.as_ref() {
@@ -2516,7 +3183,7 @@ pub async fn run_test_command(paths: &RuntimePaths, mut opts: TestCmdOpts) -> an
     };
     // File targets, `file:line`, `--grep`, `--grep-invert`, `--last-failed`, `--only-changed`,
     // and `--shard` narrow what the user asked to run. A project that is only there because
-    // another one depends on it (auth setup…) still runs whole.
+    // another one depends on it (auth setup…) or as its teardown still runs whole.
     let narrowed = !opts.targets.is_empty()
         || opts.grep.is_some()
         || opts.grep_invert.is_some()
@@ -2524,16 +3191,19 @@ pub async fn run_test_command(paths: &RuntimePaths, mut opts: TestCmdOpts) -> an
         || opts.only_changed.is_some()
         || opts.impacted
         || shard.is_some();
-    let has_dependencies = ordered_projects.iter().any(|(_, p)| !p.dependencies.is_empty());
+    let has_dependencies_or_teardowns = ordered_projects
+        .iter()
+        .any(|(_, p)| !p.dependencies.is_empty() || p.teardown.as_deref().is_some_and(|s| !s.is_empty()));
     let (all_spec_files, all_project_files) = if narrowed
-        && has_dependencies
+        && has_dependencies_or_teardowns
         && (!opts.targets.is_empty() || opts.only_changed.is_some() || opts.impacted)
     {
-        let (all, _) = match discover_specs(
+        let (all, _) = match discover_specs_with_extra_dirs(
             &cwd,
             &config_dir,
             &[],
             cfg_meta.test_dir.as_deref(),
+            &extra_project_test_dirs,
             cfg_meta.has_matchers,
         ) {
             Ok(v) => v,
@@ -2580,13 +3250,64 @@ pub async fn run_test_command(paths: &RuntimePaths, mut opts: TestCmdOpts) -> an
         Some(map) => map.get("").cloned().unwrap_or_default(),
         None => spec_files.iter().map(|f| f.to_string_lossy().to_string()).collect(),
     };
+    let default_base_dir_canon =
+        resolve_default_test_dir(&cwd, &config_dir, cfg_meta.test_dir.as_deref())
+            .canonicalize()
+            .unwrap_or_else(|_| resolve_default_test_dir(&cwd, &config_dir, cfg_meta.test_dir.as_deref()));
+
+    // Map teardown project name -> list of setup project names that target it.
+    let mut teardown_for_map: HashMap<String, Vec<String>> = HashMap::new();
+    for (_, p) in &ordered_projects {
+        if let Some(td) = p.teardown.as_deref().filter(|s| !s.is_empty()) {
+            teardown_for_map
+                .entry(td.to_string())
+                .or_default()
+                .push(p.name.clone());
+        }
+    }
+
+    let filter_files_for_dir = |files: Vec<String>, dir_opt: Option<&Path>| -> Vec<String> {
+        let scope = match dir_opt {
+            Some(d) => d.canonicalize().unwrap_or_else(|_| d.to_path_buf()),
+            None if !extra_project_test_dirs.is_empty() => default_base_dir_canon.clone(),
+            None => return files,
+        };
+        files
+            .into_iter()
+            .filter(|f| {
+                let fp = Path::new(f);
+                let canon = fp.canonicalize().unwrap_or_else(|_| fp.to_path_buf());
+                canon.starts_with(&scope)
+            })
+            .collect()
+    };
+
     let mut project_runs: Vec<ProjectRun> = if ordered_projects.is_empty() {
+        if !opts.list {
+            if let Err(err) = resolve_use_engine_config(
+                cfg_meta.r#use.as_ref(),
+                None,
+                opts.engine_override,
+                true,
+            ) {
+                eprintln!("{err}");
+                shutdown_servers(managed_servers).await;
+                return Ok(1);
+            }
+        }
         vec![ProjectRun {
             project_index: None,
             repeat_each: None,
             name: opts.project.clone(),
             r#use: None,
             dependencies: Vec::new(),
+            teardown: None,
+            teardown_for: Vec::new(),
+            is_teardown: false,
+            retries: None,
+            timeout: None,
+            test_dir: None,
+            output_dir: None,
             files: default_files,
             all_files: Vec::new(),
             unfiltered: false,
@@ -2595,28 +3316,57 @@ pub async fn run_test_command(paths: &RuntimePaths, mut opts: TestCmdOpts) -> an
             engine_override: None,
         }]
     } else {
-        ordered_projects
+        let mut runs = Vec::with_capacity(ordered_projects.len());
+        for ((index, p), (proj_test_dir, proj_output_dir)) in ordered_projects
             .into_iter()
-            .map(|(index, p)| ProjectRun {
+            .zip(resolved_project_dirs)
+        {
+            let mut proj_use = p.r#use;
+            if let Err(err) = resolve_use_engine_config(
+                cfg_meta.r#use.as_ref(),
+                Some(&mut proj_use),
+                opts.engine_override,
+                !opts.list && parsed_matrix.is_none(),
+            ) {
+                eprintln!("{err}");
+                shutdown_servers(managed_servers).await;
+                return Ok(1);
+            }
+            let raw_files = match project_files.as_ref() {
+                Some(map) => map.get(&index.to_string()).cloned().unwrap_or_default(),
+                None => default_files.clone(),
+            };
+            let raw_all_files = match all_project_files.as_ref() {
+                Some(map) => map.get(&index.to_string()).cloned().unwrap_or_default(),
+                None => all_default_files.clone(),
+            };
+            let files = filter_files_for_dir(raw_files, proj_test_dir.as_deref());
+            let all_files = filter_files_for_dir(raw_all_files, proj_test_dir.as_deref());
+            let teardown_for = teardown_for_map.remove(&p.name).unwrap_or_default();
+            let is_teardown =
+                !teardown_for.is_empty() && opts.project.as_deref() != Some(p.name.as_str());
+            runs.push(ProjectRun {
                 project_index: Some(index),
                 repeat_each: p.repeat_each,
-                files: match project_files.as_ref() {
-                    Some(map) => map.get(&index.to_string()).cloned().unwrap_or_default(),
-                    None => default_files.clone(),
-                },
-                all_files: match all_project_files.as_ref() {
-                    Some(map) => map.get(&index.to_string()).cloned().unwrap_or_default(),
-                    None => all_default_files.clone(),
-                },
+                files,
+                all_files,
                 name: Some(p.name),
-                r#use: Some(p.r#use),
+                r#use: Some(proj_use),
                 dependencies: p.dependencies,
+                teardown: p.teardown.filter(|s| !s.is_empty()),
+                teardown_for,
+                is_teardown,
+                retries: p.retries,
+                timeout: p.timeout,
+                test_dir: proj_test_dir,
+                output_dir: proj_output_dir,
                 unfiltered: false,
                 fully_parallel: p.fully_parallel.or(cfg_meta.fully_parallel).unwrap_or(false),
                 matrix_cell: None,
                 engine_override: None,
-            })
-            .collect()
+            });
+        }
+        runs
     };
     let mut matrix_cells_by_project: HashMap<String, MatrixCellMeta> = HashMap::new();
     if let Some(ref pm) = parsed_matrix {
@@ -2755,7 +3505,8 @@ pub async fn run_test_command(paths: &RuntimePaths, mut opts: TestCmdOpts) -> an
         project_use: None,
         engine_override: opts.engine_override,
         update_snapshots: opts.update_snapshots,
-        retries,
+        retries: opts.retries,
+        project_retries: None,
         forbid_only: opts.forbid_only,
         results_dir: results_dir.to_string_lossy().to_string(),
         retention_dir: paths.runtime_dir.canonicalize()?.join("retention-v1"),
@@ -2773,6 +3524,7 @@ pub async fn run_test_command(paths: &RuntimePaths, mut opts: TestCmdOpts) -> an
         only_test_ids: Vec::new(),
         repeat_each_index: 0,
         timeout_ms: opts.timeout_ms,
+        project_timeout_ms: None,
         metadata: (!resolved_metadata.is_empty()).then(|| resolved_metadata.clone()),
         matrix_cell: None,
     };
@@ -2782,7 +3534,7 @@ pub async fn run_test_command(paths: &RuntimePaths, mut opts: TestCmdOpts) -> an
         || !line_filters.is_empty();
 
     if opts.list {
-        if narrowed && has_dependencies {
+        if narrowed && has_dependencies_or_teardowns {
             resolve_dependency_closure(
                 &launcher,
                 &worker_script,
@@ -2818,12 +3570,7 @@ pub async fn run_test_command(paths: &RuntimePaths, mut opts: TestCmdOpts) -> an
                 list_only: true,
                 ..job_template.clone()
             };
-            if run.unfiltered {
-                job.grep = None;
-                job.grep_invert = None;
-                job.line_filter = None;
-                job.line_filters = HashMap::new();
-            }
+            apply_project_job_overrides(&mut job, run, cli_output_dir_set);
             let items = collect_listed_tests(&launcher, &worker_script, &job).await?;
             for item in items {
                 unique_files.insert(item.file.clone());
@@ -2866,16 +3613,31 @@ pub async fn run_test_command(paths: &RuntimePaths, mut opts: TestCmdOpts) -> an
     let next_worker_index = Arc::new(AtomicUsize::new(0));
 
     // globalSetup runs once, after the web servers are up and before any worker starts.
-    let resolve_hook = |raw: &Option<String>| {
-        raw.as_deref().map(|p| {
-            let path = Path::new(p);
-            let abs = if path.is_absolute() { path.to_path_buf() } else { config_dir.join(path) };
-            abs.to_string_lossy().to_string()
-        })
+    let setup_hooks = match cfg_meta.global_setup {
+        Some(h) => match h.into_resolved(&config_dir) {
+            Ok(v) => v,
+            Err(err) => {
+                eprintln!("{err}");
+                shutdown_servers(managed_servers).await;
+                return Ok(1);
+            }
+        },
+        None => Vec::new(),
+    };
+    let teardown_hooks = match cfg_meta.global_teardown {
+        Some(h) => match h.into_resolved(&config_dir) {
+            Ok(v) => v,
+            Err(err) => {
+                eprintln!("{err}");
+                shutdown_servers(managed_servers).await;
+                return Ok(1);
+            }
+        },
+        None => Vec::new(),
     };
     let hooks = GlobalHooksPayload {
-        setup: resolve_hook(&cfg_meta.global_setup),
-        teardown: resolve_hook(&cfg_meta.global_teardown),
+        setup: GlobalHookWire::from_resolved(setup_hooks),
+        teardown: GlobalHookWire::from_resolved(teardown_hooks),
     };
     let mut global_hooks: Option<GlobalHooksProcess> = None;
     if hooks.setup.is_some() || hooks.teardown.is_some() {
@@ -2895,11 +3657,11 @@ pub async fn run_test_command(paths: &RuntimePaths, mut opts: TestCmdOpts) -> an
     }
 
     let mut run_whole: Option<HashSet<String>> = None;
-    if narrowed && has_dependencies {
-        // As in Playwright, a project brings in its dependencies only when the filters leave
-        // it a test to run. Files alone tell that for file targets; `--grep`, `--grep-invert`,
-        // `file:line`, and project-level `grep`/`grepInvert` need the files loaded (after
-        // globalSetup, whose env they may read at import).
+    if narrowed && has_dependencies_or_teardowns {
+        // As in Playwright, a project brings in its dependencies (and their teardowns) only when
+        // the filters leave it a test to run. Files alone tell that for file targets; `--grep`,
+        // `--grep-invert`, `file:line`, and project-level `grep`/`grepInvert` need the files
+        // loaded (after globalSetup, whose env they may read at import).
         run_whole = Some(
             resolve_dependency_closure(
                 &launcher,
@@ -2918,14 +3680,22 @@ pub async fn run_test_command(paths: &RuntimePaths, mut opts: TestCmdOpts) -> an
 
     // How many times each project runs its tests: its `repeatEach`, else the config's, else 1.
     // As in Playwright, `--repeat-each` replaces that for the projects the run is about, not
-    // for those that only run because another one depends on them.
-    // When the filters narrowed the run, the projects run whole for another one's sake are
-    // exactly the dependencies of projects with selected tests, worked out above.
-    // Otherwise every project with files brings in its dependencies, transitively.
+    // for those that only run because another one depends on them (or as their teardown).
     let depended_on: HashSet<String> = run_whole.unwrap_or_else(|| {
-        dependencies_to_run_whole(project_runs.iter().filter_map(|p| {
+        let mut whole = dependencies_to_run_whole(project_runs.iter().filter_map(|p| {
+            if p.is_teardown {
+                return None;
+            }
             Some((p.name.as_deref()?, p.dependencies.as_slice(), !p.files.is_empty()))
-        }))
+        }));
+        for p in &project_runs {
+            if p.is_teardown {
+                if let Some(ref name) = p.name {
+                    whole.insert(name.clone());
+                }
+            }
+        }
+        whole
     });
     let repeat_each_of = |run: &ProjectRun| -> usize {
         let configured = run.repeat_each.or(cfg_meta.repeat_each);
@@ -2967,39 +3737,59 @@ pub async fn run_test_command(paths: &RuntimePaths, mut opts: TestCmdOpts) -> an
             .with_quarantine(cwd.clone(), quarantined_set),
     );
 
+    let mut started_projects: HashSet<String> = HashSet::new();
     let mut failed_projects: HashSet<String> = HashSet::new();
     for (run, repeat_each) in project_runs.into_iter().zip(project_repeats) {
-        if stop.is_stopped() {
-            break;
-        }
-        if run.files.is_empty() {
-            let filtered_out = run.name.as_ref().is_some_and(|n| emptied_by_filters.contains(n));
-            if let (Some(name), true, false) = (run.name.as_deref(), project_files.is_some(), filtered_out) {
-                eprintln!("Warning: project '{name}' matched no test files (check its testMatch / testIgnore).");
-            }
-            continue;
-        }
-        if let Some(dep) = run.dependencies.iter().find(|d| failed_projects.contains(*d)) {
-            let name = run.name.clone().unwrap_or_default();
-            eprintln!("Project '{name}' skipped: its dependency '{dep}' failed.");
-            // Reports must show that these files did not run: one skipped entry per file.
-            for file in &run.files {
-                let entry = TestResultEvent::file_entry(
-                    &cwd,
-                    file,
-                    &format!("project skipped: dependency '{dep}' failed"),
-                    name.clone(),
-                    "skipped",
-                    format!("Project '{name}' did not run because its dependency '{dep}' failed."),
-                );
-                if let Some(ref ll) = live_list {
-                    ll.on_result(&entry);
+        let ignore_max_failures = match decide_project_action(
+            &run,
+            stop.reason(),
+            &started_projects,
+            &failed_projects,
+        ) {
+            ProjectAction::Run {
+                ignore_max_failures,
+            } => ignore_max_failures,
+            ProjectAction::SkipStopped {
+                is_global_timeout: true,
+            } => break,
+            ProjectAction::SkipStopped {
+                is_global_timeout: false,
+            } => continue,
+            ProjectAction::SkipTeardownNotTriggered => continue,
+            ProjectAction::SkipEmpty => {
+                let filtered_out = run
+                    .name
+                    .as_ref()
+                    .is_some_and(|n| emptied_by_filters.contains(n));
+                if let (Some(name), true, false) =
+                    (run.name.as_deref(), project_files.is_some(), filtered_out)
+                {
+                    eprintln!("Warning: project '{name}' matched no test files (check its testMatch / testIgnore).");
                 }
-                all_results.push(entry);
+                continue;
             }
-            failed_projects.insert(name);
-            continue;
-        }
+            ProjectAction::SkipDependencyFailed { dep } => {
+                let name = run.name.clone().unwrap_or_default();
+                eprintln!("Project '{name}' skipped: its dependency '{dep}' failed.");
+                // Reports must show that these files did not run: one skipped entry per file.
+                for file in &run.files {
+                    let entry = TestResultEvent::file_entry(
+                        &cwd,
+                        file,
+                        &format!("project skipped: dependency '{dep}' failed"),
+                        name.clone(),
+                        "skipped",
+                        format!("Project '{name}' did not run because its dependency '{dep}' failed."),
+                    );
+                    if let Some(ref ll) = live_list {
+                        ll.on_result(&entry);
+                    }
+                    all_results.push(entry);
+                }
+                failed_projects.insert(name);
+                continue;
+            }
+        };
         let parallel_candidates: Vec<String> = if worker_count > 1 {
             if run.fully_parallel {
                 run.files.clone()
@@ -3039,12 +3829,7 @@ pub async fn run_test_command(paths: &RuntimePaths, mut opts: TestCmdOpts) -> an
                 collect_units: true,
                 ..job_template.clone()
             };
-            if run.unfiltered {
-                collect_job.grep = None;
-                collect_job.grep_invert = None;
-                collect_job.line_filter = None;
-                collect_job.line_filters = HashMap::new();
-            }
+            apply_project_job_overrides(&mut collect_job, &run, cli_output_dir_set);
             collect_execution_units(&launcher, &worker_script, &collect_job).await
         } else {
             None
@@ -3081,11 +3866,9 @@ pub async fn run_test_command(paths: &RuntimePaths, mut opts: TestCmdOpts) -> an
                         repeat_each_index,
                         ..job_template.clone()
                     };
-                    if run.unfiltered {
-                        job.grep = None;
-                        job.grep_invert = None;
-                        job.line_filter = None;
-                        job.line_filters = HashMap::new();
+                    apply_project_job_overrides(&mut job, &run, cli_output_dir_set);
+                    if ignore_max_failures {
+                        job.max_failures = None;
                     }
                     jobs.push(job);
                 }
@@ -3123,11 +3906,9 @@ pub async fn run_test_command(paths: &RuntimePaths, mut opts: TestCmdOpts) -> an
                         repeat_each_index,
                         ..job_template.clone()
                     };
-                    if run.unfiltered {
-                        job.grep = None;
-                        job.grep_invert = None;
-                        job.line_filter = None;
-                        job.line_filters = HashMap::new();
+                    apply_project_job_overrides(&mut job, &run, cli_output_dir_set);
+                    if ignore_max_failures {
+                        job.max_failures = None;
                     }
                     jobs.push(job);
                 }
@@ -3165,6 +3946,11 @@ pub async fn run_test_command(paths: &RuntimePaths, mut opts: TestCmdOpts) -> an
             }
         };
         monitor.update(Phase::Running, slots);
+        let effective_stop = if ignore_max_failures {
+            stop.for_teardown()
+        } else {
+            Arc::clone(&stop)
+        };
         let (project_results, crash_msgs) = run_jobs_on_worker_slots(
             &launcher,
             &worker_script,
@@ -3173,11 +3959,19 @@ pub async fn run_test_command(paths: &RuntimePaths, mut opts: TestCmdOpts) -> an
             slots,
             machine_stdout,
             &next_worker_index,
-            &stop,
+            &effective_stop,
             live_list.as_ref(),
         )
         .await;
         drop(lease);
+        // Record that this project actually executed (>= 1 test result or worker crash) so its
+        // `teardown` project runs even if setup failed, crashed, or tripped `--max-failures`,
+        // while a setup project with 0 matching tests under `--grep` does not trigger teardown.
+        if !project_results.is_empty() || !crash_msgs.is_empty() {
+            if let Some(ref name) = run.name {
+                started_projects.insert(name.clone());
+            }
+        }
         let mut project_failed = project_results
             .iter()
             .any(|r| r.status == "failed" && !stop.is_quarantined(r));
@@ -3446,8 +4240,25 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 const TARGET_URL = pathToFileURL(__PR_INDEX_JSON__).href;
+const REPORTER_TARGET_URL = pathToFileURL(__PR_REPORTER_JSON__).href;
 const TSCONFIG_PATH = __PR_TSCONFIG_JSON__;
-const PR_SPECS = new Set(['@crewkit/playright', '@crewkit/playright/test', '@playright/test', '@playright/test/test', '@playwright/test', '@playwright/test/test']);
+const PR_SPECS = new Set([
+  '@crewkit/playright',
+  '@crewkit/playright/test',
+  '@playright/test',
+  '@playright/test/test',
+  '@playwright/test',
+  '@playwright/test/test',
+  'playwright',
+  'playwright/test',
+  'playwright-core',
+]);
+const PR_REPORTER_SPECS = new Set([
+  '@crewkit/playright/reporter',
+  '@playright/test/reporter',
+  '@playwright/test/reporter',
+  'playwright/reporter',
+]);
 function skipJsCommentOrString(src, i) {
   const ch = src[i];
   const next = src[i + 1];
@@ -3822,6 +4633,9 @@ registerHooks({
     if (PR_SPECS.has(specifier)) {
       return { url: TARGET_URL, shortCircuit: true };
     }
+    if (PR_REPORTER_SPECS.has(specifier)) {
+      return { url: REPORTER_TARGET_URL, shortCircuit: true };
+    }
     const mapped = resolveTsPathMapping(specifier);
     if (mapped) {
       const url = pathToFileURL(mapped).href;
@@ -3933,8 +4747,14 @@ registerHooks({
   }
 });"#;
 
-fn build_node_register_hooks_import_arg(pkg_index: &Path, tsconfig_path: Option<&Path>) -> String {
+fn build_node_register_hooks_import_arg(
+    pkg_index: &Path,
+    pkg_reporter: &Path,
+    tsconfig_path: Option<&Path>,
+) -> String {
     let index_json = serde_json::to_string(&pkg_index.to_string_lossy().to_string())
+        .unwrap_or_else(|_| "\"\"".to_string());
+    let reporter_json = serde_json::to_string(&pkg_reporter.to_string_lossy().to_string())
         .unwrap_or_else(|_| "\"\"".to_string());
     let tsconfig_json = match tsconfig_path {
         Some(p) => serde_json::to_string(&p.to_string_lossy().to_string())
@@ -3943,6 +4763,7 @@ fn build_node_register_hooks_import_arg(pkg_index: &Path, tsconfig_path: Option<
     };
     let hook_code = NODE_REGISTER_HOOKS
         .replace("__PR_INDEX_JSON__", &index_json)
+        .replace("__PR_REPORTER_JSON__", &reporter_json)
         .replace("__PR_TSCONFIG_JSON__", &tsconfig_json);
     format!(
         "--import=data:text/javascript;base64,{}",
@@ -4106,10 +4927,15 @@ async fn resolve_dependency_closure(
     has_text_or_line_filter: bool,
     last_failed: bool,
 ) -> HashSet<String> {
+    let needs_collect = |p: &ProjectRun| {
+        !p.is_teardown
+            && (!p.dependencies.is_empty()
+                || p.teardown.as_deref().is_some_and(|t| !t.is_empty()))
+    };
     let selected_files = if has_project_grep || (last_failed && has_text_or_line_filter) {
         let mut per_project = HashMap::new();
         for (index, p) in project_runs.iter().enumerate() {
-            if p.dependencies.is_empty() {
+            if !needs_collect(p) {
                 continue;
             }
             let Some(name) = p.name.as_ref() else { continue };
@@ -4135,7 +4961,7 @@ async fn resolve_dependency_closure(
     } else if has_text_or_line_filter {
         let files: Vec<String> = project_runs
             .iter()
-            .filter(|p| !p.dependencies.is_empty())
+            .filter(|p| needs_collect(p))
             .flat_map(|p| p.files.iter().cloned())
             .collect::<HashSet<String>>()
             .into_iter()
@@ -4151,6 +4977,9 @@ async fn resolve_dependency_closure(
     };
 
     let needed = dependencies_to_run_whole(project_runs.iter().enumerate().filter_map(|(index, p)| {
+        if p.is_teardown {
+            return None;
+        }
         let name = p.name.as_deref()?;
         let selects = match selected_files.for_project(index) {
             Some(selected) => p.files.iter().any(|f| selected.contains(f)),
@@ -4163,7 +4992,7 @@ async fn resolve_dependency_closure(
         if run.name.as_ref().is_some_and(|n| needed.contains(n)) {
             run.files = std::mem::take(&mut run.all_files);
             run.unfiltered = true;
-        } else if !run.dependencies.is_empty() {
+        } else if needs_collect(run) {
             if let Some(selected) = selected_files.for_project(index) {
                 // The collect pass loaded these files: a file the filters leave no test in
                 // would only start workers (once per repetition) that run nothing.
@@ -4178,6 +5007,59 @@ async fn resolve_dependency_closure(
         }
     }
 
+    // Pull in teardown projects (and any transitive dependencies/teardowns of those teardowns)
+    // for every setup project that will actually run on this narrowed slice / shard.
+    let needed_teardowns = teardowns_to_run_whole(project_runs, &needed);
+    for run in project_runs.iter_mut() {
+        if run.name.as_ref().is_some_and(|n| needed_teardowns.contains(n)) {
+            run.files = std::mem::take(&mut run.all_files);
+            run.unfiltered = true;
+        } else if run.is_teardown {
+            run.files.clear();
+        }
+    }
+
+    let mut all_whole = needed;
+    all_whole.extend(needed_teardowns);
+    all_whole
+}
+
+/// Computes teardown projects (and any transitive dependencies/chained teardowns of those
+/// teardowns) that must run whole because at least one of their setup projects is active.
+fn teardowns_to_run_whole(
+    project_runs: &[ProjectRun],
+    needed_deps: &HashSet<String>,
+) -> HashSet<String> {
+    let by_name: HashMap<&str, &ProjectRun> = project_runs
+        .iter()
+        .filter_map(|p| Some((p.name.as_deref()?, p)))
+        .collect();
+    let mut queue: Vec<&str> = Vec::new();
+    for run in project_runs {
+        if run.is_teardown {
+            continue;
+        }
+        let is_active = !run.files.is_empty()
+            || run.name.as_deref().is_some_and(|n| needed_deps.contains(n));
+        if is_active {
+            if let Some(td) = run.teardown.as_deref().filter(|s| !s.is_empty()) {
+                queue.push(td);
+            }
+        }
+    }
+    let mut needed = HashSet::new();
+    while let Some(name) = queue.pop() {
+        if needed.insert(name.to_string()) {
+            if let Some(run) = by_name.get(name) {
+                for dep in &run.dependencies {
+                    queue.push(dep.as_str());
+                }
+                if let Some(td) = run.teardown.as_deref().filter(|s| !s.is_empty()) {
+                    queue.push(td);
+                }
+            }
+        }
+    }
     needed
 }
 
@@ -4389,6 +5271,21 @@ impl RunStopState {
 
     fn is_stopped(&self) -> bool {
         self.reason().is_some()
+    }
+
+    /// Creates a child stop state for running `projects[].teardown` after `--max-failures`
+    /// has already tripped, preserving any `--global-timeout` deadline and quarantine config.
+    fn for_teardown(&self) -> Arc<Self> {
+        Arc::new(Self {
+            max_failures: None,
+            failures: AtomicUsize::new(0),
+            global_timeout_ms: self.global_timeout_ms,
+            global_deadline: self.global_deadline,
+            reason: Mutex::new(None),
+            notify: tokio::sync::Notify::new(),
+            quarantine_cwd: self.quarantine_cwd.clone(),
+            quarantined: self.quarantined.clone(),
+        })
     }
 }
 
@@ -5931,6 +6828,25 @@ fn resolve_index_entrypoint(pkg_dir: &Path, is_bun: bool) -> PathBuf {
     src_index
 }
 
+fn resolve_reporter_entrypoint(pkg_dir: &Path, is_bun: bool) -> PathBuf {
+    let dist_reporter = pkg_dir.join("dist").join("reporter.js");
+    let src_reporter = pkg_dir.join("src").join("reporterTypes.ts");
+    let root_reporter = pkg_dir.join("reporter.js");
+    if (!is_bun || is_inside_node_modules(pkg_dir)) && dist_reporter.exists() {
+        return dist_reporter;
+    }
+    if pkg_dir.join("src").join("worker.ts").exists() && src_reporter.exists() {
+        return src_reporter;
+    }
+    if dist_reporter.exists() {
+        return dist_reporter;
+    }
+    if root_reporter.exists() {
+        return root_reporter;
+    }
+    dist_reporter
+}
+
 pub(crate) fn resolve_test_package_dir(cwd: &Path, paths: &RuntimePaths) -> anyhow::Result<PathBuf> {
     if let Ok(env_dir) = std::env::var("PLAYRIGHT_TEST_PKG_DIR") {
         let p = PathBuf::from(&env_dir);
@@ -6128,16 +7044,32 @@ fn ensure_runtime_symlink(paths: &RuntimePaths, pkg_dir: &Path) -> anyhow::Resul
     let primary_link = nm_root.join("@crewkit").join("playright");
     let legacy_link = nm_root.join("@playright").join("test");
     let pw_compat_link = nm_root.join("@playwright").join("test");
+    let pw_bare_link = nm_root.join("playwright");
+    let pw_core_link = nm_root.join("playwright-core");
     let _ = ensure_symlink_alias(&primary_link, pkg_dir)?;
     let _ = ensure_symlink_alias(&legacy_link, pkg_dir)?;
     let _ = ensure_symlink_alias(&pw_compat_link, pkg_dir)?;
-    // Write a Bun `--preload` plugin so `@playwright/test` / `@playright/test` / `@crewkit/playright`
+    let _ = ensure_symlink_alias(&pw_bare_link, pkg_dir)?;
+    let _ = ensure_symlink_alias(&pw_core_link, pkg_dir)?;
+    // Write a Bun `--preload` plugin so `@playwright/test`, `playwright`, `playwright/test`,
+    // `playwright-core`, `@playwright/test/reporter`, `@playright/test`, and `@crewkit/playright`
     // resolve to PlayRight's SDK BEFORE any local `node_modules/@playwright/test` installed in the repo.
     let bun_index = resolve_index_entrypoint(pkg_dir, true);
+    let bun_reporter = resolve_reporter_entrypoint(pkg_dir, true);
     let target_json = serde_json::to_string(&bun_index.to_string_lossy().as_ref())?;
+    let reporter_target_json = serde_json::to_string(&bun_reporter.to_string_lossy().as_ref())?;
     let preload_src = format!(
         "import {{ plugin }} from 'bun';\n\
+         import {{ createRequire }} from 'node:module';\n\
          const TARGET = {target_json};\n\
+         const REPORTER_TARGET = {reporter_target_json};\n\
+         const sdkMod = await import(TARGET);\n\
+         const sdkExports = {{ ...sdkMod, default: sdkMod.default ?? sdkMod }};\n\
+         let reporterExports = {{ default: {{}} }};\n\
+         try {{\n\
+           const repMod = await import(REPORTER_TARGET);\n\
+           reporterExports = {{ ...repMod, default: repMod.default ?? repMod }};\n\
+         }} catch {{}}\n\
          const SPECS = [\n\
            '@crewkit/playright',\n\
            '@crewkit/playright/test',\n\
@@ -6145,18 +7077,34 @@ fn ensure_runtime_symlink(paths: &RuntimePaths, pkg_dir: &Path) -> anyhow::Resul
            '@playright/test/test',\n\
            '@playwright/test',\n\
            '@playwright/test/test',\n\
+           'playwright',\n\
+           'playwright/test',\n\
+           'playwright-core',\n\
+         ];\n\
+         const REPORTER_SPECS = [\n\
+           '@crewkit/playright/reporter',\n\
+           '@playright/test/reporter',\n\
+           '@playwright/test/reporter',\n\
+           'playwright/reporter',\n\
          ];\n\
          plugin({{\n\
            name: 'playright-sdk-alias',\n\
            setup(build) {{\n\
              for (const spec of SPECS) {{\n\
-               build.module(spec, async () => {{\n\
-                 const mod = await import(TARGET);\n\
-                 return {{ exports: {{ ...mod, default: mod.default ?? mod }}, loader: 'object' }};\n\
-               }});\n\
+               build.module(spec, () => ({{ exports: sdkExports, loader: 'object' }}));\n\
+             }}\n\
+             for (const spec of REPORTER_SPECS) {{\n\
+               build.module(spec, () => ({{ exports: reporterExports, loader: 'object' }}));\n\
              }}\n\
            }},\n\
-         }});\n"
+         }});\n\
+         // Prime CJS module cache for every virtual specifier before any user ESM import runs.\n\
+         // Without this, Bun throws `TypeError: Requested module is already fetched.` when a\n\
+         // worker loads an ESM spec and later a CJS spec requiring the same virtual specifier.\n\
+         const primeRequire = createRequire(import.meta.url);\n\
+         for (const spec of [...SPECS, ...REPORTER_SPECS]) {{\n\
+           try {{ primeRequire(spec); }} catch {{}}\n\
+         }}\n"
     );
     let preload_path = paths.runtime_dir.join("bun-preload.mjs");
     let needs_write = std::fs::read_to_string(&preload_path)
@@ -6446,7 +7394,8 @@ async fn load_config_and_match_metadata(
         }
     } else {
         let pkg_index = resolve_index_entrypoint(pkg_dir, false);
-        cmd.arg(build_node_register_hooks_import_arg(&pkg_index, None));
+        let pkg_reporter = resolve_reporter_entrypoint(pkg_dir, false);
+        cmd.arg(build_node_register_hooks_import_arg(&pkg_index, &pkg_reporter, None));
     }
 
     let skip_base_walk = explicit_targets.is_some();
@@ -6503,9 +7452,13 @@ if (cfg.__hasMatchers) {{
   const seen = new Set();
   const visitedDirs = new Set();
   const candidates = [];
-  const walk = (dir) => {{
+  let realConfigDir = configDir;
+  try {{ realConfigDir = fs.realpathSync(configDir); }} catch {{}}
+  const isInsideDir = (target, root) => target === root || target.startsWith(root + path.sep);
+  const walk = (dir, confinedRoot = null) => {{
     let realDir = dir;
     try {{ realDir = fs.realpathSync(dir); }} catch {{ return; }}
+    if (confinedRoot && !isInsideDir(realDir, confinedRoot)) return;
     if (visitedDirs.has(realDir)) return;
     visitedDirs.add(realDir);
     let entries;
@@ -6515,12 +7468,19 @@ if (cfg.__hasMatchers) {{
       const p = path.join(dir, ent.name);
       let isDir = ent.isDirectory();
       if (ent.isSymbolicLink()) {{
+        if (confinedRoot) {{
+          try {{
+            const linkReal = fs.realpathSync(p);
+            if (!isInsideDir(linkReal, confinedRoot)) continue;
+          }} catch {{ continue; }}
+        }}
         try {{ isDir = fs.statSync(p).isDirectory(); }} catch {{ continue; }}
       }}
-      if (isDir) walk(p);
+      if (isDir) walk(p, confinedRoot);
       else if (isSource(ent.name)) {{
         let canon = p;
         try {{ canon = fs.realpathSync(p); }} catch {{}}
+        if (confinedRoot && !isInsideDir(canon, confinedRoot)) continue;
         if (!seen.has(canon)) {{ seen.add(canon); candidates.push(canon); }}
       }}
     }}
@@ -6535,6 +7495,31 @@ if (cfg.__hasMatchers) {{
         : fs.existsSync(path.join(cwd, 'e2e')) ? path.join(cwd, 'e2e')
         : configDir;
       walk(baseDir);
+      for (const p of cfg.projects ?? []) {{
+        if (typeof p?.testDir === 'string' && p.testDir.trim() && !p.testDir.includes('\0')) {{
+          const rawTd = p.testDir.trim();
+          const projDir = path.isAbsolute(rawTd) ? rawTd : path.resolve(realConfigDir, rawTd);
+          // Match Rust `resolve_project_dir`: never pre-walk relative `..`/symlink escapes outside `configDir`.
+          let realProj;
+          try {{ realProj = fs.realpathSync(projDir); }} catch {{ continue; }}
+          if (!path.isAbsolute(rawTd) && (!isInsideDir(projDir, realConfigDir) || !isInsideDir(realProj, realConfigDir))) {{
+            continue;
+          }}
+          if (path.isAbsolute(rawTd)) {{
+            let hasSymlink = false;
+            const segs = path.resolve(rawTd).split(path.sep).filter(Boolean);
+            let cur = path.parse(path.resolve(rawTd)).root;
+            for (let idx = 0; idx < segs.length; idx++) {{
+              cur = path.join(cur, segs[idx]);
+              if (idx >= 1) {{
+                try {{ if (fs.lstatSync(cur).isSymbolicLink()) {{ hasSymlink = true; break; }} }} catch {{}}
+              }}
+            }}
+            if (hasSymlink) continue;
+          }}
+          walk(realProj, path.isAbsolute(rawTd) ? realProj : realConfigDir);
+        }}
+      }}
     }} catch {{}}
   }}
   for (const f of input.extraFiles ?? []) {{
@@ -6634,7 +7619,8 @@ async fn load_config_metadata(
         }
     } else {
         let pkg_index = resolve_index_entrypoint(pkg_dir, false);
-        cmd.arg(build_node_register_hooks_import_arg(&pkg_index, None));
+        let pkg_reporter = resolve_reporter_entrypoint(pkg_dir, false);
+        cmd.arg(build_node_register_hooks_import_arg(&pkg_index, &pkg_reporter, None));
     }
     // The config is imported in a separate process. Hooks registered here
     // (including by imported helpers) would otherwise disappear silently.
@@ -6696,6 +7682,27 @@ fn split_spec_target_line(raw: &str) -> (&str, Option<u32>) {
 
 type LineFilterMap = HashMap<String, Vec<u32>>;
 
+fn resolve_default_test_dir(cwd: &Path, config_dir: &Path, config_test_dir: Option<&str>) -> PathBuf {
+    if let Some(td) = config_test_dir {
+        let td_path = Path::new(td);
+        if td_path.is_absolute() {
+            td_path.to_path_buf()
+        } else {
+            config_dir.join(td_path)
+        }
+    } else if config_dir.join("tests").exists() {
+        config_dir.join("tests")
+    } else if config_dir.join("e2e").exists() {
+        config_dir.join("e2e")
+    } else if cwd.join("tests").exists() {
+        cwd.join("tests")
+    } else if cwd.join("e2e").exists() {
+        cwd.join("e2e")
+    } else {
+        config_dir.to_path_buf()
+    }
+}
+
 fn discover_specs(
     cwd: &Path,
     config_dir: &Path,
@@ -6703,30 +7710,22 @@ fn discover_specs(
     config_test_dir: Option<&str>,
     any_source_file: bool,
 ) -> anyhow::Result<(Vec<PathBuf>, LineFilterMap)> {
+    discover_specs_with_extra_dirs(cwd, config_dir, targets, config_test_dir, &[], any_source_file)
+}
+
+fn discover_specs_with_extra_dirs(
+    cwd: &Path,
+    config_dir: &Path,
+    targets: &[String],
+    config_test_dir: Option<&str>,
+    extra_project_test_dirs: &[PathBuf],
+    any_source_file: bool,
+) -> anyhow::Result<(Vec<PathBuf>, LineFilterMap)> {
     let mut files = Vec::new();
     let mut line_filters: HashMap<String, Vec<u32>> = HashMap::new();
     let mut seen = HashSet::new();
 
-    let default_base_dir = || {
-        if let Some(td) = config_test_dir {
-            let td_path = Path::new(td);
-            if td_path.is_absolute() {
-                td_path.to_path_buf()
-            } else {
-                config_dir.join(td_path)
-            }
-        } else if config_dir.join("tests").exists() {
-            config_dir.join("tests")
-        } else if config_dir.join("e2e").exists() {
-            config_dir.join("e2e")
-        } else if cwd.join("tests").exists() {
-            cwd.join("tests")
-        } else if cwd.join("e2e").exists() {
-            cwd.join("e2e")
-        } else {
-            config_dir.to_path_buf()
-        }
-    };
+    let default_base_dir = || resolve_default_test_dir(cwd, config_dir, config_test_dir);
 
     let push_line = |map: &mut HashMap<String, Vec<u32>>, canon: &Path, ln: u32| {
         let entry = map.entry(canon.to_string_lossy().to_string()).or_default();
@@ -6738,6 +7737,9 @@ fn discover_specs(
     if targets.is_empty() {
         let base_dir = default_base_dir();
         walk_specs(&base_dir, &mut files, &mut seen, any_source_file);
+        for extra in extra_project_test_dirs {
+            walk_specs(extra, &mut files, &mut seen, any_source_file);
+        }
     } else {
         let mut all_discovered: Option<Vec<PathBuf>> = None;
         for raw in targets {
@@ -6761,6 +7763,9 @@ fn discover_specs(
                     let mut all = Vec::new();
                     let mut s = HashSet::new();
                     walk_specs(&default_base_dir(), &mut all, &mut s, any_source_file);
+                    for extra in extra_project_test_dirs {
+                        walk_specs(extra, &mut all, &mut s, any_source_file);
+                    }
                     all.sort();
                     all
                 });
@@ -8443,6 +9448,11 @@ mod tests {
             name: name.to_string(),
             r#use: serde_json::Value::Null,
             dependencies: deps.iter().map(|d| d.to_string()).collect(),
+            teardown: None,
+            retries: None,
+            timeout: None,
+            test_dir: None,
+            output_dir: None,
             repeat_each: None,
             fully_parallel: None,
         }
@@ -8957,6 +9967,13 @@ mod tests {
             name: Some(name.to_string()),
             r#use: None,
             dependencies: deps.iter().map(|s| s.to_string()).collect(),
+            teardown: None,
+            teardown_for: Vec::new(),
+            is_teardown: false,
+            retries: None,
+            timeout: None,
+            test_dir: None,
+            output_dir: None,
             files: files.iter().map(|s| s.to_string()).collect(),
             all_files: files.iter().map(|s| s.to_string()).collect(),
             unfiltered: false,
@@ -9289,6 +10306,13 @@ mod tests {
                 name: Some("setup".to_string()),
                 r#use: Some(serde_json::json!({ "baseURL": "http://localhost:3000" })),
                 dependencies: Vec::new(),
+                teardown: None,
+                teardown_for: Vec::new(),
+                is_teardown: false,
+                retries: None,
+                timeout: None,
+                test_dir: None,
+                output_dir: None,
                 files: vec!["auth.setup.ts".to_string()],
                 all_files: vec!["auth.setup.ts".to_string()],
                 unfiltered: false,
@@ -9302,6 +10326,13 @@ mod tests {
                 name: Some("app".to_string()),
                 r#use: Some(serde_json::json!({ "baseURL": "http://localhost:3000", "colorScheme": "light" })),
                 dependencies: vec!["setup".to_string()],
+                teardown: None,
+                teardown_for: Vec::new(),
+                is_teardown: false,
+                retries: None,
+                timeout: None,
+                test_dir: None,
+                output_dir: None,
                 files: vec!["home.spec.ts".to_string()],
                 all_files: vec!["home.spec.ts".to_string()],
                 unfiltered: false,
@@ -9339,6 +10370,63 @@ mod tests {
             cell_map["app-mobile-dark-chromium"].base_project.as_deref(),
             Some("app")
         );
+    }
+
+    #[test]
+    fn expand_project_runs_for_matrix_preserves_standalone_teardown_pair() {
+        let cells = parse_matrix_spec("desktop,mobile x light x chromium", None, true)
+            .expect("2-cell matrix")
+            .cells;
+        let runs = vec![
+            ProjectRun {
+                project_index: None,
+                repeat_each: None,
+                name: Some("standalone-setup".to_string()),
+                r#use: None,
+                dependencies: Vec::new(),
+                teardown: Some("cleanup".to_string()),
+                teardown_for: Vec::new(),
+                is_teardown: false,
+                retries: None,
+                timeout: None,
+                test_dir: None,
+                output_dir: None,
+                files: vec!["setup.spec.ts".to_string()],
+                all_files: vec!["setup.spec.ts".to_string()],
+                unfiltered: false,
+                fully_parallel: false,
+                matrix_cell: None,
+                engine_override: None,
+            },
+            ProjectRun {
+                project_index: None,
+                repeat_each: None,
+                name: Some("cleanup".to_string()),
+                r#use: None,
+                dependencies: Vec::new(),
+                teardown: None,
+                teardown_for: vec!["standalone-setup".to_string()],
+                is_teardown: true,
+                retries: None,
+                timeout: None,
+                test_dir: None,
+                output_dir: None,
+                files: vec!["cleanup.spec.ts".to_string()],
+                all_files: vec!["cleanup.spec.ts".to_string()],
+                unfiltered: true,
+                fully_parallel: false,
+                matrix_cell: None,
+                engine_override: None,
+            },
+        ];
+
+        let (expanded, cell_map) = expand_project_runs_for_matrix(runs, &cells);
+        assert_eq!(expanded.len(), 2);
+        assert_eq!(expanded[0].name.as_deref(), Some("standalone-setup"));
+        assert!(expanded[0].matrix_cell.is_none());
+        assert_eq!(expanded[1].name.as_deref(), Some("cleanup"));
+        assert_eq!(expanded[1].teardown_for, vec!["standalone-setup".to_string()]);
+        assert!(cell_map.is_empty());
     }
 
     #[cfg(unix)]
@@ -9387,7 +10475,13 @@ mod tests {
             }
 
             let nm = rt_dir.join("node_modules");
-            for rel in ["@crewkit/playright", "@playright/test", "@playwright/test"] {
+            for rel in [
+                "@crewkit/playright",
+                "@playright/test",
+                "@playwright/test",
+                "playwright",
+                "playwright-core",
+            ] {
                 let link = nm.join(rel);
                 assert_eq!(
                     link.canonicalize().expect("canonicalize symlink"),
@@ -9569,7 +10663,8 @@ mod tests {
             project_use: None,
             engine_override: None,
             update_snapshots: false,
-            retries: 0,
+            retries: None,
+            project_retries: None,
             forbid_only: false,
             results_dir: "test-results".to_string(),
             retention_dir: PathBuf::from("/tmp"),
@@ -9587,6 +10682,7 @@ mod tests {
             only_test_ids: Vec::new(),
             repeat_each_index: 0,
             timeout_ms: Some(30_000),
+            project_timeout_ms: None,
             metadata: None,
             matrix_cell: None,
         };
@@ -9780,5 +10876,763 @@ mod tests {
         assert!(!pre_explicit.candidates.contains(&canon_b_str));
 
         let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn t2_1_module_hooks_and_bun_preload_intercept_bare_playwright_and_reporter() {
+        let root = std::env::temp_dir().join(format!(
+            "playright-t21-hooks-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let pkg_dir = root.join("fake-sdk");
+        std::fs::create_dir_all(pkg_dir.join("dist")).unwrap();
+        std::fs::write(
+            pkg_dir.join("package.json"),
+            r#"{"name":"@crewkit/playright","type":"module","exports":{".":"./dist/index.js","./test":"./dist/index.js","./reporter":"./dist/reporter.js"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            pkg_dir.join("dist").join("index.js"),
+            "export const PLAYRIGHT_SENTINEL = 'sdk-index-ok';\nexport default { PLAYRIGHT_SENTINEL };\n",
+        )
+        .unwrap();
+        std::fs::write(
+            pkg_dir.join("dist").join("reporter.js"),
+            "export const REPORTER_SENTINEL = 'sdk-reporter-ok';\nexport default { REPORTER_SENTINEL };\n",
+        )
+        .unwrap();
+
+        let paths = RuntimePaths::from_root(root.join("rt"));
+        paths.ensure_dirs().unwrap();
+        let nm_root = ensure_runtime_symlink(&paths, &pkg_dir).unwrap();
+
+        // Verify all 5 symlinks exist and point to pkg_dir.
+        let pkg_canon = pkg_dir.canonicalize().unwrap();
+        for rel in [
+            "@crewkit/playright",
+            "@playright/test",
+            "@playwright/test",
+            "playwright",
+            "playwright-core",
+        ] {
+            assert_eq!(
+                nm_root.join(rel).canonicalize().unwrap(),
+                pkg_canon,
+                "symlink {rel} must point to fake-sdk"
+            );
+        }
+
+        // Verify bun-preload.mjs contains all required specifiers.
+        let preload = std::fs::read_to_string(paths.runtime_dir.join("bun-preload.mjs")).unwrap();
+        for spec in [
+            "'playwright'",
+            "'playwright/test'",
+            "'playwright-core'",
+            "'@playwright/test/reporter'",
+        ] {
+            assert!(
+                preload.contains(spec),
+                "bun-preload.mjs missing specifier {spec}:\n{preload}"
+            );
+        }
+
+        // Verify NODE_REGISTER_HOOKS contains all required specifiers.
+        for spec in [
+            "'playwright'",
+            "'playwright/test'",
+            "'playwright-core'",
+            "'@playwright/test/reporter'",
+        ] {
+            assert!(
+                NODE_REGISTER_HOOKS.contains(spec),
+                "NODE_REGISTER_HOOKS missing specifier {spec}"
+            );
+        }
+
+        // Live ESM + CJS interception check under isolated temp dir (zero playwright installed).
+        let esm_probe = root.join("probe.mjs");
+        std::fs::write(
+            &esm_probe,
+            "import * as pw from 'playwright';\n\
+             import * as pwt from 'playwright/test';\n\
+             import * as pwc from 'playwright-core';\n\
+             import * as rep from '@playwright/test/reporter';\n\
+             console.log(JSON.stringify({ esm: [pw.PLAYRIGHT_SENTINEL, pwt.PLAYRIGHT_SENTINEL, pwc.PLAYRIGHT_SENTINEL, rep.REPORTER_SENTINEL] }));\n",
+        )
+        .unwrap();
+        let cjs_probe = root.join("probe.cjs");
+        std::fs::write(
+            &cjs_probe,
+            "const pw = require('playwright');\n\
+             const pwt = require('playwright/test');\n\
+             const pwc = require('playwright-core');\n\
+             const rep = require('@playwright/test/reporter');\n\
+             console.log(JSON.stringify({ cjs: [pw.PLAYRIGHT_SENTINEL, pwt.PLAYRIGHT_SENTINEL, pwc.PLAYRIGHT_SENTINEL, rep.REPORTER_SENTINEL] }));\n",
+        )
+        .unwrap();
+
+        let expected = serde_json::json!([
+            "sdk-index-ok",
+            "sdk-index-ok",
+            "sdk-index-ok",
+            "sdk-reporter-ok"
+        ]);
+
+        // Test Node if available and >= 22.18.0
+        let path_var = std::env::var_os("PATH").unwrap_or_default();
+        if let Some(node_bin) = std::env::split_paths(&path_var).find_map(|d| {
+            let p = d.join("node");
+            if p.is_file() {
+                let s = p.to_string_lossy().to_string();
+                node_meets_min_version(&s).ok().map(|()| s)
+            } else {
+                None
+            }
+        }) {
+            let import_arg = build_node_register_hooks_import_arg(
+                &resolve_index_entrypoint(&pkg_dir, false),
+                &resolve_reporter_entrypoint(&pkg_dir, false),
+                None,
+            );
+            for (key, probe) in [("esm", &esm_probe), ("cjs", &cjs_probe)] {
+                let out = std::process::Command::new(&node_bin)
+                    .current_dir(&root)
+                    .env("NODE_PATH", build_node_path_env(&nm_root))
+                    .arg(&import_arg)
+                    .arg(probe)
+                    .output()
+                    .expect("run node probe");
+                assert!(
+                    out.status.success(),
+                    "node {key} probe failed: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                let val: serde_json::Value =
+                    serde_json::from_slice(&out.stdout).expect("parse node probe JSON");
+                assert_eq!(val[key], expected, "node {key} interception mismatch");
+            }
+        }
+
+        // Test Bun if available
+        if let Some(bun_bin) = std::env::split_paths(&path_var).find_map(|d| {
+            let p = d.join("bun");
+            p.is_file().then(|| p.to_string_lossy().to_string())
+        }) {
+            let preload_path = bun_preload_path(&nm_root).expect("bun-preload.mjs");
+            for (key, probe) in [("esm", &esm_probe), ("cjs", &cjs_probe)] {
+                let out = std::process::Command::new(&bun_bin)
+                    .current_dir(&root)
+                    .env("NODE_PATH", build_node_path_env(&nm_root))
+                    .args(["--no-install", "--preload"])
+                    .arg(&preload_path)
+                    .arg(probe)
+                    .output()
+                    .expect("run bun probe");
+                assert!(
+                    out.status.success(),
+                    "bun {key} probe failed: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                let val: serde_json::Value =
+                    serde_json::from_slice(&out.stdout).expect("parse bun probe JSON");
+                assert_eq!(val[key], expected, "bun {key} interception mismatch");
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn t2_1_use_default_browser_type_maps_chromium_webkit_and_rejects_firefox() {
+        let mut wk_use = serde_json::json!({ "defaultBrowserType": "webkit" });
+        let resolved =
+            resolve_use_engine_config(None, Some(&mut wk_use), None, true).expect("webkit ok");
+        assert_eq!(resolved, Some(EngineKind::WebKit));
+        assert_eq!(wk_use["engine"], "webkit");
+
+        let mut ch_use = serde_json::json!({ "defaultBrowserType": "chromium" });
+        let resolved =
+            resolve_use_engine_config(None, Some(&mut ch_use), None, true).expect("chromium ok");
+        assert_eq!(resolved, Some(EngineKind::Chromium));
+        assert_eq!(ch_use["engine"], "chromium");
+
+        // Explicit `engine` takes precedence over `defaultBrowserType`.
+        let mut override_use =
+            serde_json::json!({ "engine": "chromium", "defaultBrowserType": "firefox" });
+        let resolved = resolve_use_engine_config(None, Some(&mut override_use), None, true)
+            .expect("explicit engine wins");
+        assert_eq!(resolved, Some(EngineKind::Chromium));
+
+        // Explicit `browserName` takes precedence over `defaultBrowserType`.
+        let mut bname_use =
+            serde_json::json!({ "browserName": "webkit", "defaultBrowserType": "chromium" });
+        let resolved = resolve_use_engine_config(None, Some(&mut bname_use), None, true)
+            .expect("browserName wins");
+        assert_eq!(resolved, Some(EngineKind::WebKit));
+        assert_eq!(bname_use["engine"], "webkit");
+
+        // `defaultBrowserType: 'firefox'` rejects cleanly with UnsupportedByEngine.
+        let mut ff_use = serde_json::json!({ "defaultBrowserType": "firefox" });
+        let err = resolve_use_engine_config(None, Some(&mut ff_use), None, true)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("UnsupportedByEngine") && err.contains("firefox"),
+            "unexpected error: {err}"
+        );
+
+        // CLI `--browser chromium` overrides config `defaultBrowserType: 'firefox'`.
+        let resolved_cli = resolve_use_engine_config(
+            None,
+            Some(&mut ff_use),
+            Some(EngineKind::Chromium),
+            true,
+        )
+        .expect("CLI override wins");
+        assert_eq!(resolved_cli, Some(EngineKind::Chromium));
+
+        // Top-level config `use.defaultBrowserType: 'firefox'` rejects when no project overrides it.
+        let top_ff = serde_json::json!({ "defaultBrowserType": "firefox\x1b[31m\n" });
+        let err_top = resolve_use_engine_config(Some(&top_ff), None, None, true)
+            .unwrap_err()
+            .to_string();
+        assert!(err_top.contains("UnsupportedByEngine"));
+        assert!(!err_top.contains('\x1b'), "must sanitize control chars: {err_top:?}");
+        assert!(!err_top.contains("[31m"), "must strip CSI escape sequence params: {err_top:?}");
+    }
+
+    #[test]
+    fn t2_2_projects_teardown_ordering_project_filter_and_cycle_validation() {
+        let with_teardown = |name: &str, deps: &[&str], td: Option<&str>| {
+            let mut p = project(name, deps);
+            p.teardown = td.map(ToString::to_string);
+            p
+        };
+
+        // Even when `cleanup` is listed FIRST in config, it runs LAST (after setup & all dependents).
+        let cfg = [
+            with_teardown("cleanup", &[], None),
+            with_teardown("app-b", &["setup"], None),
+            with_teardown("setup", &[], Some("cleanup")),
+            with_teardown("app-a", &["setup"], None),
+            with_teardown("unrelated", &[], None),
+        ];
+        let ordered = order_projects(&cfg, None).unwrap();
+        let pos = |n: &str| names(&ordered).iter().position(|x| *x == n).unwrap();
+        assert!(pos("setup") < pos("app-a"));
+        assert!(pos("setup") < pos("app-b"));
+        assert!(pos("app-a") < pos("cleanup"));
+        assert!(pos("app-b") < pos("cleanup"));
+
+        // `--project=app-a` dependency closure pulls in BOTH `setup` AND `cleanup`, excluding `app-b`/`unrelated`.
+        let only_app = order_projects(&cfg, Some("app-a")).unwrap();
+        assert_eq!(names(&only_app), ["setup", "app-a", "cleanup"]);
+
+        // Explicit `--project=cleanup` runs `cleanup` standalone.
+        let only_cleanup = order_projects(&cfg, Some("cleanup")).unwrap();
+        assert_eq!(names(&only_cleanup), ["cleanup"]);
+
+        // Nested setups unwind LIFO: setup1 -> setup2 -> app -> td2 -> td1.
+        let nested = [
+            with_teardown("td1", &[], None),
+            with_teardown("td2", &[], None),
+            with_teardown("app", &["setup2"], None),
+            with_teardown("setup2", &["setup1"], Some("td2")),
+            with_teardown("setup1", &[], Some("td1")),
+        ];
+        assert_eq!(
+            names(&order_projects(&nested, Some("app")).unwrap()),
+            ["setup1", "setup2", "app", "td2", "td1"]
+        );
+
+        // Unknown teardown target fails fast.
+        let unknown = [with_teardown("setup", &[], Some("missing-td"))];
+        let err = order_projects(&unknown, None).unwrap_err().to_string();
+        assert!(err.contains("missing-td") && err.contains("teardown"), "{err}");
+
+        // Self-teardown fails fast.
+        let self_td = [with_teardown("setup", &[], Some("setup"))];
+        let err = order_projects(&self_td, None).unwrap_err().to_string();
+        assert!(err.contains("cycle") && err.contains("setup"), "{err}");
+
+        // Mutual teardown cycle fails fast.
+        let mutual = [
+            with_teardown("a", &[], Some("b")),
+            with_teardown("b", &[], Some("a")),
+        ];
+        let err = order_projects(&mutual, None).unwrap_err().to_string();
+        assert!(err.contains("cycle"), "{err}");
+
+        // Dependency + teardown cycle (`app` depends on both `setup` and `cleanup`) fails fast.
+        let dep_td_cycle = [
+            with_teardown("setup", &[], Some("cleanup")),
+            with_teardown("cleanup", &[], None),
+            with_teardown("app", &["setup", "cleanup"], None),
+        ];
+        let err = order_projects(&dep_td_cycle, None).unwrap_err().to_string();
+        assert!(err.contains("cycle"), "{err}");
+    }
+
+    #[test]
+    fn t2_2_projects_teardown_scheduler_handles_setup_failure_and_max_failures() {
+        let mk_run = |name: &str,
+                      deps: &[&str],
+                      td: Option<&str>,
+                      is_td: bool,
+                      td_for: &[&str],
+                      files: &[&str]| ProjectRun {
+            project_index: None,
+            repeat_each: None,
+            name: Some(name.to_string()),
+            r#use: None,
+            dependencies: deps.iter().map(|s| s.to_string()).collect(),
+            teardown: td.map(ToString::to_string),
+            teardown_for: td_for.iter().map(|s| s.to_string()).collect(),
+            is_teardown: is_td,
+            retries: None,
+            timeout: None,
+            test_dir: None,
+            output_dir: None,
+            files: files.iter().map(|s| s.to_string()).collect(),
+            all_files: files.iter().map(|s| s.to_string()).collect(),
+            unfiltered: false,
+            fully_parallel: false,
+            matrix_cell: None,
+            engine_override: None,
+        };
+
+        let setup = mk_run("setup", &[], Some("cleanup"), false, &[], &["s.ts"]);
+        let app = mk_run("app", &["setup"], None, false, &[], &["a.spec.ts"]);
+        let app2 = mk_run("app2", &["setup"], None, false, &[], &["b.spec.ts"]);
+        let cleanup = mk_run("cleanup", &[], None, true, &["setup"], &["c.ts"]);
+
+        // 1. Teardown NEVER runs standalone if setup never started.
+        let empty_set = HashSet::new();
+        assert_eq!(
+            decide_project_action(&cleanup, None, &empty_set, &empty_set),
+            ProjectAction::SkipTeardownNotTriggered
+        );
+
+        // 2. Setup failed -> app skipped, cleanup STILL runs!
+        let started = HashSet::from(["setup".to_string()]);
+        let failed = HashSet::from(["setup".to_string()]);
+        assert_eq!(
+            decide_project_action(&app, None, &started, &failed),
+            ProjectAction::SkipDependencyFailed {
+                dep: "setup".to_string()
+            }
+        );
+        assert_eq!(
+            decide_project_action(&cleanup, None, &started, &failed),
+            ProjectAction::Run {
+                ignore_max_failures: true
+            }
+        );
+
+        // 3. `--max-failures=1` tripped during `app` -> `app2` skipped, `cleanup` STILL runs!
+        let stop = RunStopState::new(Some(1), None, None);
+        stop.record_failure();
+        assert_eq!(stop.reason(), Some(StopReason::MaxFailures(1)));
+        assert_eq!(
+            decide_project_action(&app2, stop.reason(), &started, &empty_set),
+            ProjectAction::SkipStopped {
+                is_global_timeout: false
+            }
+        );
+        assert_eq!(
+            decide_project_action(&cleanup, stop.reason(), &started, &empty_set),
+            ProjectAction::Run {
+                ignore_max_failures: true
+            }
+        );
+        // `for_teardown()` clears MaxFailures stop state so cleanup workers execute cleanly.
+        let td_stop = stop.for_teardown();
+        assert!(!td_stop.is_stopped());
+
+        // 4. `--max-failures=1` tripped BEFORE `setup` started -> `setup` skipped AND `cleanup` skipped.
+        assert_eq!(
+            decide_project_action(&setup, stop.reason(), &empty_set, &empty_set),
+            ProjectAction::SkipStopped {
+                is_global_timeout: false
+            }
+        );
+        assert_eq!(
+            decide_project_action(&cleanup, stop.reason(), &empty_set, &empty_set),
+            ProjectAction::SkipTeardownNotTriggered
+        );
+    }
+
+    #[test]
+    fn t2_2_projects_teardown_coupled_across_shards() {
+        let mk_run = |name: &str,
+                      deps: &[&str],
+                      td: Option<&str>,
+                      is_td: bool,
+                      td_for: &[&str],
+                      files: &[&str]| ProjectRun {
+            project_index: None,
+            repeat_each: None,
+            name: Some(name.to_string()),
+            r#use: None,
+            dependencies: deps.iter().map(|s| s.to_string()).collect(),
+            teardown: td.map(ToString::to_string),
+            teardown_for: td_for.iter().map(|s| s.to_string()).collect(),
+            is_teardown: is_td,
+            retries: None,
+            timeout: None,
+            test_dir: None,
+            output_dir: None,
+            files: files.iter().map(|s| s.to_string()).collect(),
+            all_files: files.iter().map(|s| s.to_string()).collect(),
+            unfiltered: false,
+            fully_parallel: false,
+            matrix_cell: None,
+            engine_override: None,
+        };
+
+        // Shard 1/2 gets `a.spec.ts` -> both `setup` and `cleanup` are restored whole.
+        let mut s1 = vec![
+            mk_run("setup", &[], Some("cleanup"), false, &[], &["setup.ts"]),
+            mk_run("app", &["setup"], None, false, &[], &["b.spec.ts", "a.spec.ts"]),
+            mk_run("cleanup", &[], None, true, &["setup"], &["teardown.ts"]),
+        ];
+        apply_shard(&mut s1, ShardSpec { current: 1, total: 2 });
+        assert!(s1[0].files.is_empty(), "setup excluded from direct sharding");
+        assert_eq!(s1[1].files, ["a.spec.ts"]);
+        assert!(s1[2].files.is_empty(), "cleanup excluded from direct sharding");
+
+        let needed_deps = dependencies_to_run_whole(s1.iter().filter_map(|p| {
+            if p.is_teardown {
+                return None;
+            }
+            Some((p.name.as_deref()?, p.dependencies.as_slice(), !p.files.is_empty()))
+        }));
+        assert!(needed_deps.contains("setup"));
+        let needed_tds = teardowns_to_run_whole(&s1, &needed_deps);
+        assert!(needed_tds.contains("cleanup"));
+
+        // Shard 3/3 gets 0 app files -> neither `setup` nor `cleanup` is needed.
+        let mut s3 = vec![
+            mk_run("setup", &[], Some("cleanup"), false, &[], &["setup.ts"]),
+            mk_run("app", &["setup"], None, false, &[], &["b.spec.ts", "a.spec.ts"]),
+            mk_run("cleanup", &[], None, true, &["setup"], &["teardown.ts"]),
+        ];
+        apply_shard(&mut s3, ShardSpec { current: 3, total: 3 });
+        assert!(s3.iter().all(|p| p.files.is_empty()));
+        let needed_deps3 = dependencies_to_run_whole(s3.iter().filter_map(|p| {
+            if p.is_teardown {
+                return None;
+            }
+            Some((p.name.as_deref()?, p.dependencies.as_slice(), !p.files.is_empty()))
+        }));
+        assert!(needed_deps3.is_empty());
+        assert!(teardowns_to_run_whole(&s3, &needed_deps3).is_empty());
+    }
+
+    #[test]
+    fn t2_2_per_project_overrides_and_path_traversal_guards() {
+        let meta: LoadedConfigMeta = serde_json::from_str(
+            r#"{
+                "retries": 1,
+                "projects": [
+                    {
+                        "name": "mobile",
+                        "testDir": "./e2e/mobile",
+                        "outputDir": "./artifacts/mobile",
+                        "retries": 3,
+                        "timeout": 45000,
+                        "teardown": "cleanup"
+                    }
+                ]
+            }"#,
+        )
+        .expect("parse project overrides");
+        let p = &meta.projects.as_ref().unwrap()[0];
+        assert_eq!(p.test_dir.as_deref(), Some("./e2e/mobile"));
+        assert_eq!(p.output_dir.as_deref(), Some("./artifacts/mobile"));
+        assert_eq!(p.retries, Some(3));
+        assert_eq!(p.timeout, Some(45_000));
+        assert_eq!(p.teardown.as_deref(), Some("cleanup"));
+
+        // Path resolution & security traversal rejection
+        let root = std::env::temp_dir().join(format!(
+            "playright-t22-dirs-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let cfg_dir = root.join("project");
+        let outside_dir = root.join("outside");
+        std::fs::create_dir_all(cfg_dir.join("e2e/mobile")).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        let ok_td = resolve_project_dir(&cfg_dir, "./e2e/mobile", "testDir", "mobile").unwrap();
+        assert_eq!(ok_td, cfg_dir.canonicalize().unwrap().join("e2e/mobile"));
+
+        let ok_out =
+            resolve_project_dir(&cfg_dir, "./artifacts/mobile", "outputDir", "mobile").unwrap();
+        assert_eq!(
+            ok_out,
+            cfg_dir.canonicalize().unwrap().join("artifacts/mobile")
+        );
+
+        // NUL byte rejected
+        assert!(resolve_project_dir(&cfg_dir, "./e2e\0bad", "testDir", "mobile").is_err());
+        // Relative `..` escape outside config_dir rejected
+        assert!(resolve_project_dir(&cfg_dir, "../outside", "testDir", "mobile").is_err());
+        assert!(resolve_project_dir(&cfg_dir, "../../etc", "outputDir", "mobile").is_err());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(&outside_dir, cfg_dir.join("escape-link")).unwrap();
+            assert!(
+                resolve_project_dir(&cfg_dir, "./escape-link", "testDir", "mobile").is_err(),
+                "relative symlink escaping config_dir must be rejected"
+            );
+            assert!(
+                resolve_project_dir(&cfg_dir, "./escape-link/nested", "outputDir", "mobile")
+                    .is_err(),
+                "symlink ancestor escaping config_dir must be rejected"
+            );
+            let abs_link = root.join("abs-escape-link");
+            symlink(&outside_dir, &abs_link).unwrap();
+            assert!(
+                resolve_project_dir(
+                    &cfg_dir,
+                    &abs_link.join("nested").to_string_lossy(),
+                    "outputDir",
+                    "mobile"
+                )
+                .is_err(),
+                "absolute ancestor symlink must be rejected"
+            );
+        }
+
+        // Verify `apply_project_job_overrides` precedence against CLI `--retries` / `--timeout` / `--output`.
+        let run = ProjectRun {
+            project_index: Some(0),
+            repeat_each: None,
+            name: Some("mobile".to_string()),
+            r#use: None,
+            dependencies: Vec::new(),
+            teardown: None,
+            teardown_for: Vec::new(),
+            is_teardown: false,
+            retries: Some(3),
+            timeout: Some(45_000),
+            test_dir: Some(ok_td),
+            output_dir: Some(ok_out.clone()),
+            files: vec!["a.spec.ts".to_string()],
+            all_files: vec!["a.spec.ts".to_string()],
+            unfiltered: false,
+            fully_parallel: false,
+            matrix_cell: None,
+            engine_override: None,
+        };
+        let template = WorkerJobPayload {
+            socket_path: "/tmp/s.sock".to_string(),
+            web_server_origins: Vec::new(),
+            config_path: None,
+            spec_files: Vec::new(),
+            grep: None,
+            grep_invert: None,
+            line_filter: None,
+            line_filters: HashMap::new(),
+            project_name: None,
+            project_index: None,
+            project_use: None,
+            engine_override: None,
+            update_snapshots: false,
+            retries: None,
+            project_retries: None,
+            forbid_only: false,
+            results_dir: "/top/test-results".to_string(),
+            retention_dir: PathBuf::from("/tmp"),
+            global_hooks: None,
+            worker_index: 0,
+            worker_index_stride: 1,
+            max_failures: None,
+            parallel_index: 0,
+            exclude_tests: Vec::new(),
+            include_tests: Vec::new(),
+            resume_attempts: Vec::new(),
+            collect_only: false,
+            list_only: false,
+            collect_units: false,
+            only_test_ids: Vec::new(),
+            repeat_each_index: 0,
+            timeout_ms: None,
+            project_timeout_ms: None,
+            metadata: None,
+            matrix_cell: None,
+        };
+
+        // Without CLI flags: per-project retries/timeout/outputDir apply.
+        let mut job_proj = template.clone();
+        apply_project_job_overrides(&mut job_proj, &run, false);
+        assert_eq!(job_proj.retries, None);
+        assert_eq!(job_proj.project_retries, Some(3));
+        assert_eq!(job_proj.timeout_ms, None);
+        assert_eq!(job_proj.project_timeout_ms, Some(45_000));
+        assert_eq!(job_proj.results_dir, ok_out.to_string_lossy());
+
+        // With CLI flags: CLI retries/timeout/outputDir win.
+        let mut job_cli = WorkerJobPayload {
+            retries: Some(1),
+            timeout_ms: Some(10_000),
+            ..template
+        };
+        apply_project_job_overrides(&mut job_cli, &run, true);
+        assert_eq!(job_cli.retries, Some(1));
+        assert_eq!(job_cli.project_retries, None);
+        assert_eq!(job_cli.timeout_ms, Some(10_000));
+        assert_eq!(job_cli.project_timeout_ms, None);
+        assert_eq!(job_cli.results_dir, "/top/test-results");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn t2_2_global_setup_and_teardown_accept_single_string_or_array() {
+        let cfg_dir = Path::new("/workspace/e2e");
+
+        // Single strings
+        let single: LoadedConfigMeta = serde_json::from_str(
+            r#"{ "globalSetup": "./setup.ts", "globalTeardown": "/abs/teardown.ts" }"#,
+        )
+        .expect("parse single global hooks");
+        let setup_list = single.global_setup.unwrap().into_resolved(cfg_dir).unwrap();
+        let td_list = single.global_teardown.unwrap().into_resolved(cfg_dir).unwrap();
+        assert_eq!(setup_list, ["/workspace/e2e/./setup.ts"]);
+        assert_eq!(td_list, ["/abs/teardown.ts"]);
+        let wire_single = GlobalHooksPayload {
+            setup: GlobalHookWire::from_resolved(setup_list),
+            teardown: GlobalHookWire::from_resolved(td_list),
+        };
+        let wire_json = serde_json::to_value(&wire_single).unwrap();
+        assert_eq!(wire_json["setup"], "/workspace/e2e/./setup.ts");
+        assert_eq!(wire_json["teardown"], "/abs/teardown.ts");
+
+        // Arrays preserve exact order
+        let arr: LoadedConfigMeta = serde_json::from_str(
+            r#"{
+                "globalSetup": ["./first.ts", "./second.ts"],
+                "globalTeardown": ["./td-1.ts", "./td-2.ts"]
+            }"#,
+        )
+        .expect("parse array global hooks");
+        let setup_arr = arr.global_setup.unwrap().into_resolved(cfg_dir).unwrap();
+        let td_arr = arr.global_teardown.unwrap().into_resolved(cfg_dir).unwrap();
+        assert_eq!(setup_arr, ["/workspace/e2e/./first.ts", "/workspace/e2e/./second.ts"]);
+        assert_eq!(td_arr, ["/workspace/e2e/./td-1.ts", "/workspace/e2e/./td-2.ts"]);
+        let wire_arr = GlobalHooksPayload {
+            setup: GlobalHookWire::from_resolved(setup_arr),
+            teardown: GlobalHookWire::from_resolved(td_arr),
+        };
+        let arr_json = serde_json::to_value(&wire_arr).unwrap();
+        assert_eq!(
+            arr_json["setup"],
+            serde_json::json!(["/workspace/e2e/./first.ts", "/workspace/e2e/./second.ts"])
+        );
+        assert_eq!(
+            arr_json["teardown"],
+            serde_json::json!(["/workspace/e2e/./td-1.ts", "/workspace/e2e/./td-2.ts"])
+        );
+
+        // Empty array yields None (no hook process spawned)
+        let empty: LoadedConfigMeta =
+            serde_json::from_str(r#"{ "globalSetup": [], "globalTeardown": [] }"#)
+                .expect("parse empty array global hooks");
+        assert_eq!(
+            GlobalHookWire::from_resolved(empty.global_setup.unwrap().into_resolved(cfg_dir).unwrap()),
+            None
+        );
+
+        // NUL byte rejected
+        let nul = LoadedGlobalHook::Multiple(vec!["./ok.ts".to_string(), "./bad\0.ts".to_string()]);
+        assert!(nul.into_resolved(cfg_dir).is_err());
+    }
+
+    #[tokio::test]
+    async fn t2_2_load_config_prematch_blocks_project_test_dir_escape_and_symlinks() {
+        let Ok((runtime_bin, is_bun)) = detect_js_runtime() else {
+            return;
+        };
+        let root = std::env::temp_dir().join(format!(
+            "playright-t22-prematch-escape-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let ws = root.join("workspace");
+        let outside = root.join("outside");
+        let rt_dir = root.join("rt");
+        let pkg_dir = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../packages/test"));
+        std::fs::create_dir_all(ws.join("tests")).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(&rt_dir).unwrap();
+        let ok_spec = ws.join("tests/ok.spec.ts");
+        let secret_spec = outside.join("secret.spec.ts");
+        std::fs::write(&ok_spec, "export const ok = 1;\n").unwrap();
+        std::fs::write(&secret_spec, "export const secret = 1;\n").unwrap();
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&outside, ws.join("escape-link")).unwrap();
+        }
+        let cfg_path = ws.join("playright.config.mjs");
+        std::fs::write(
+            &cfg_path,
+            "export default {\n\
+               testDir: './tests',\n\
+               testMatch: '**/*.spec.ts',\n\
+               projects: [\n\
+                 { name: 'ok', testDir: './tests' },\n\
+                 { name: 'rel-escape', testDir: '../outside' },\n\
+                 { name: 'sym-escape', testDir: './escape-link' },\n\
+               ],\n\
+             };\n",
+        )
+        .unwrap();
+
+        let paths = RuntimePaths::from_root(rt_dir);
+        paths.ensure_dirs().unwrap();
+        let nm_root = ensure_runtime_symlink(&paths, &pkg_dir).unwrap();
+
+        let (_meta, pre_opt) = load_config_and_match_metadata(
+            &paths,
+            &runtime_bin,
+            is_bun,
+            &cfg_path,
+            &nm_root,
+            &pkg_dir,
+            &ws,
+            None,
+        )
+        .await
+        .unwrap();
+        let pre = pre_opt.expect("prematched");
+        let ok_canon = ok_spec.canonicalize().unwrap().to_string_lossy().to_string();
+        let secret_canon = secret_spec
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .to_string();
+        assert!(pre.candidates.contains(&ok_canon));
+        assert!(
+            !pre.candidates.contains(&secret_canon),
+            "pre-walk must NEVER traverse escaped project.testDir: {:?}",
+            pre.candidates
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

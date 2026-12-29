@@ -213,7 +213,8 @@ mod macos {
                 .clone()
                 .unwrap_or_else(|| default_ios_user_agent(&self.device));
 
-            // Desktop WebKit rejects user_agent/is_mobile/has_touch; IosSafariContext emulates them.
+            // IosSafariContext injects its own iOS-specific UA/touch/screen/safe-area init script,
+            // so keep desktop WebKit's generic mobile/touch/UA overrides disabled here.
             let webkit_opts = ContextOptions {
                 viewport: effective_viewport.clone(),
                 extra_headers: opts.extra_headers,
@@ -223,6 +224,9 @@ mod macos {
                 user_agent: None,
                 http_credentials: opts.http_credentials,
                 javascript_enabled: opts.javascript_enabled,
+                accept_downloads: opts.accept_downloads,
+                offline: opts.offline,
+                proxy: opts.proxy,
             };
 
             let inner = self.webkit.claim_context(webkit_opts).await?;
@@ -342,6 +346,7 @@ mod macos {
                 fn clear_permissions(&self) -> Result<(), EngineError>;
                 fn set_offline(&self, offline: bool) -> Result<(), EngineError>;
                 fn set_geolocation(&self, geolocation: Option<GeolocationSpec>) -> Result<(), EngineError>;
+                fn set_http_credentials(&self, http_credentials: Option<playright_protocol::HttpCredentialsSpec>) -> Result<(), EngineError>;
                 fn dispose(&self) -> Result<(), EngineError>;
             }
         }
@@ -358,7 +363,16 @@ mod macos {
         impl EnginePage for IosSafariPage via inner {
             custom {
                 async fn navigate(&self, url: &str, timeout_ms: u64) -> Result<NavigationOutcome, EngineError> {
-                    let outcome = self.inner.navigate(url, timeout_ms).await?;
+                    self.navigate_with_referer(url, None, timeout_ms).await
+                }
+
+                async fn navigate_with_referer(
+                    &self,
+                    url: &str,
+                    referer: Option<&str>,
+                    timeout_ms: u64,
+                ) -> Result<NavigationOutcome, EngineError> {
+                    let outcome = self.inner.navigate_with_referer(url, referer, timeout_ms).await?;
                     if validate_simulator_url(url).is_ok()
                         && std::env::var("PLAYRIGHT_IOS_SKIP_OPENURL").as_deref() != Ok("1")
                     {
@@ -416,8 +430,8 @@ mod macos {
             }
             async {
                 fn set_content(&self, html: &str, wait_until: &str, timeout_ms: u64) -> Result<(), EngineError>;
-                fn go_back(&self, timeout_ms: u64) -> Result<(), EngineError>;
-                fn go_forward(&self, timeout_ms: u64) -> Result<(), EngineError>;
+                fn go_back(&self, timeout_ms: u64) -> Result<bool, EngineError>;
+                fn go_forward(&self, timeout_ms: u64) -> Result<bool, EngineError>;
                 fn reload(&self, timeout_ms: u64) -> Result<(), EngineError>;
                 fn set_lifecycle_state(&self, state: LifecycleState) -> Result<(), EngineError>;
                 fn current_url(&self) -> Result<String, EngineError>;
@@ -426,6 +440,7 @@ mod macos {
                 fn eval_internal_json(&self, script: &str, await_promise: bool) -> Result<serde_json::Value, EngineError>;
                 fn set_allow_popups(&self, enabled: bool) -> Result<(), EngineError>;
                 fn add_page_init_script(&self, script: &str) -> Result<(), EngineError>;
+                fn set_extra_headers(&self, headers: BTreeMap<String, String>) -> Result<(), EngineError>;
                 fn extract_interactive(&self, full_page: bool, max_badges: usize) -> Result<Vec<InteractiveElementRaw>, EngineError>;
                 fn check_actionability(&self, backend_node_id: Option<i64>, fallback_css: Option<&str>, role_name: Option<(&str, &str)>, text_query: Option<&str>, force: bool, timeout_ms: u64) -> Result<ActionPointResult, EngineError>;
                 fn mouse_move(&self, x: f64, y: f64) -> Result<(), EngineError>;
@@ -437,7 +452,10 @@ mod macos {
                 fn mouse_up(&self, button: MouseButton, click_count: u8) -> Result<(), EngineError>;
                 fn mouse_wheel(&self, delta_x: f64, delta_y: f64) -> Result<(), EngineError>;
                 fn mouse_click(&self, x: f64, y: f64, button: MouseButton, click_count: u8) -> Result<(), EngineError>;
+                fn mouse_click_with_delay(&self, x: f64, y: f64, button: MouseButton, click_count: u8, delay_ms: u64) -> Result<(), EngineError>;
+                fn mouse_click_with_delay_deadline(&self, x: f64, y: f64, button: MouseButton, click_count: u8, delay_ms: u64, deadline: tokio::time::Instant) -> Result<(), EngineError>;
                 fn fill_target(&self, x: f64, y: f64, backend_node_id: Option<i64>, fallback_css: Option<&str>, value: &str, clear: bool) -> Result<(), EngineError>;
+                fn fill_target_with_force(&self, x: f64, y: f64, backend_node_id: Option<i64>, fallback_css: Option<&str>, value: &str, clear: bool, force: bool) -> Result<(), EngineError>;
                 fn type_text(&self, text: &str, delay_ms: u64) -> Result<(), EngineError>;
                 fn key_press(&self, key_chord: &str) -> Result<(), EngineError>;
                 fn key_down(&self, key: &str) -> Result<(), EngineError>;
@@ -490,6 +508,7 @@ mod macos {
                 fn list_frames(&self) -> Result<Vec<FrameInfo>, EngineError>;
                 fn eval_in_frame(&self, frame_id: &str, expression: &str, await_promise: bool, timeout_ms: Option<u64>) -> Result<serde_json::Value, EngineError>;
                 fn navigate_frame(&self, frame_id: &str, url: &str, wait_until: Option<&str>, timeout_ms: Option<u64>) -> Result<String, EngineError>;
+                fn navigate_frame_with_referer(&self, frame_id: &str, url: &str, referer: Option<&str>, wait_until: Option<&str>, timeout_ms: Option<u64>) -> Result<String, EngineError>;
                 fn wait_for_frame_load_state(&self, frame_id: &str, state: &str, timeout_ms: Option<u64>) -> Result<(), EngineError>;
                 fn eval_handle(&self, expression: &str, args: &[HandleArg], return_by_value: bool, await_promise: bool, frame_id: Option<&str>, timeout_ms: Option<u64>) -> Result<serde_json::Value, EngineError>;
                 fn call_on_handle(&self, handle_id: &str, function_declaration: &str, args: &[HandleArg], return_by_value: bool, await_promise: bool, timeout_ms: Option<u64>) -> Result<serde_json::Value, EngineError>;

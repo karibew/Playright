@@ -68,6 +68,35 @@ export function headerRecord(raw: unknown): Record<string, string> {
   );
 }
 
+/**
+ * Validates and copies a user-supplied extra HTTP headers map, rejecting non-plain objects,
+ * empty header names, and any CR/LF/NUL control characters in header names or values.
+ */
+export function normalizeExtraHTTPHeaders(
+  caller: string,
+  headers: Record<string, string>
+): Record<string, string> {
+  if (!headers || typeof headers !== 'object' || Array.isArray(headers)) {
+    throw new TypeError(`${caller}: headers must be a plain object`);
+  }
+  const copy: Record<string, string> = {};
+  for (const [k, v] of Object.entries(headers)) {
+    if (k.length === 0 || /[\r\n\0]/.test(k)) {
+      throw new Error(
+        `${caller}: invalid header name ${JSON.stringify(k)}: must be non-empty and must not contain CR, LF, or NUL characters`
+      );
+    }
+    const val = String(v);
+    if (/[\r\n\0]/.test(val)) {
+      throw new Error(
+        `${caller}: invalid header value for ${JSON.stringify(k)}: must not contain CR, LF, or NUL characters`
+      );
+    }
+    copy[k] = val;
+  }
+  return copy;
+}
+
 const DEFAULT_TIMING: RequestTiming = {
   startTime: -1,
   domainLookupStart: -1,
@@ -175,6 +204,7 @@ export function makeRequest(parts: {
   let timingVal: RequestTiming = parts.timing ? { ...parts.timing } : { ...DEFAULT_TIMING };
   let sizesVal: RequestSizes | null = parts.sizes ? { ...parts.sizes } : null;
   let latestHeaders: Record<string, string> | null = null;
+  let wireHeaders: Record<string, string> | null = null;
   let headersSettled = false;
   let pausedInRoute = false;
   let inflightRefresh: Promise<Record<string, string> | null> | null = null;
@@ -193,7 +223,10 @@ export function makeRequest(parts: {
 
   const getUrl = () => overrideUrl ?? parts.url();
   const getMethod = () => overrideMethod ?? parts.method();
-  const getHeaders = () => overrideHeaders ?? latestHeaders ?? parts.headers();
+  const getHeaders = () =>
+    overrideHeaders
+      ? { ...(wireHeaders ?? overrideHeaders) }
+      : (latestHeaders ?? parts.headers());
   const getPostData = () =>
     overridePostData !== undefined
       ? overridePostData
@@ -201,7 +234,7 @@ export function makeRequest(parts: {
         ? latestPostData
         : parts.postData();
   const loadAllHeaders = async (): Promise<Record<string, string>> => {
-    if (!overrideHeaders && !headersSettled && !pausedInRoute && refreshHeadersFn) {
+    if (!headersSettled && !pausedInRoute && refreshHeadersFn) {
       inflightRefresh ??= refreshHeadersFn()
         .catch(() => null)
         .finally(() => {
@@ -210,8 +243,15 @@ export function makeRequest(parts: {
       const refreshed = await inflightRefresh;
       if (refreshed) {
         headersSettled = true;
-        if (Object.keys(refreshed).length > 0) {
-          latestHeaders = { ...(latestHeaders ?? parts.headers()), ...refreshed };
+        const normalized = headerRecord(refreshed);
+        if (Object.keys(normalized).length > 0) {
+          wireHeaders = normalized;
+          // When route.continue({ headers }) set overrideHeaders, authoritative wire headers
+          // MUST replace (not union with) pre-route parts.headers() so deleted headers stay
+          // deleted while browser-attached headers (such as Cookie) are preserved.
+          latestHeaders = overrideHeaders
+            ? normalized
+            : { ...(latestHeaders ?? parts.headers()), ...normalized };
         }
       } else if (!pausedInRoute) {
         // Request reached a terminal/aborted/evicted state without extra telemetry;
@@ -288,6 +328,9 @@ export function makeRequest(parts: {
         Object.keys(hdrs).length > 0 &&
         !(headersSettled && evType === 'request_started' && !isComplete)
       ) {
+        if (isComplete) {
+          wireHeaders = hdrs;
+        }
         latestHeaders = hdrs;
       }
       if (isComplete) {
@@ -305,7 +348,11 @@ export function makeRequest(parts: {
     }) {
       if (o.url !== undefined) overrideUrl = o.url;
       if (o.method !== undefined) overrideMethod = o.method;
-      if (o.headers !== undefined) overrideHeaders = { ...o.headers };
+      if (o.headers !== undefined) {
+        overrideHeaders = headerRecord(o.headers);
+        wireHeaders = null;
+        headersSettled = false;
+      }
       if (o.postData !== undefined) {
         overridePostData =
           typeof o.postData === 'string'
@@ -623,7 +670,7 @@ export function dispatchRouteIntercept(
     makeRequest({
       url: () => overrides.url ?? payload.url,
       method: () => overrides.method ?? payload.method,
-      headers: () => overrides.headers ?? payload.headers ?? {},
+      headers: () => headerRecord(overrides.headers ?? payload.headers ?? {}),
       postData: postDataText,
       resourceType: () => (payload.resource_type || 'other').toLowerCase(),
       resolveFrame: ctx.resolveFrame

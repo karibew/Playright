@@ -1,7 +1,278 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+
+/// Maximum file size read by the static compatibility scanner (2 MiB).
+pub const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
+/// Maximum directory recursion depth relative to the scan root.
+pub const MAX_WALK_DEPTH: usize = 32;
+/// Maximum number of files discovered/scanned in a single compatibility run.
+pub const MAX_SCANNED_FILES: usize = 10_000;
+
+/// Supported Playwright method options mirrored from `packages/test/src/optionGuard.ts`
+/// (`SUPPORTED_OPTIONS`), including `defaultBrowserType` on `browser.newContext`.
+const SUPPORTED_METHOD_OPTIONS: &[(&str, &[&str])] = &[
+    (
+        "browser.newContext",
+        &[
+            "engine",
+            "defaultBrowserType",
+            "viewport",
+            "deviceScaleFactor",
+            "colorScheme",
+            "reducedMotion",
+            "forcedColors",
+            "contrast",
+            "locale",
+            "timezoneId",
+            "offline",
+            "geolocation",
+            "userAgent",
+            "isMobile",
+            "hasTouch",
+            "httpCredentials",
+            "javaScriptEnabled",
+            "permissions",
+            "acceptDownloads",
+            "proxy",
+            "extraHTTPHeaders",
+            "ignoreHTTPSErrors",
+            "storageState",
+            "baseURL",
+            "recordVideo",
+            "recordHar",
+            "actionTimeout",
+            "navigationTimeout",
+            "as",
+        ],
+    ),
+    ("context.clearCookies", &["name", "domain", "path"]),
+    ("context.grantPermissions", &["origin"]),
+    ("context.route", &["times"]),
+    (
+        "context.routeFromHAR",
+        &["url", "notFound", "update", "updateMode", "updateContent"],
+    ),
+    ("context.storageState", &["path", "indexedDB"]),
+    ("page.route", &["times"]),
+    (
+        "page.routeFromHAR",
+        &["url", "notFound", "update", "updateMode", "updateContent"],
+    ),
+    ("page.goto", &["waitUntil", "timeout", "referer"]),
+    ("page.reload", &["waitUntil", "timeout"]),
+    ("page.goBack", &["waitUntil", "timeout"]),
+    ("page.goForward", &["waitUntil", "timeout"]),
+    ("page.setContent", &["waitUntil", "timeout"]),
+    (
+        "page.emulateMedia",
+        &["media", "colorScheme", "reducedMotion", "forcedColors", "contrast"],
+    ),
+    ("page.waitForURL", &["timeout"]),
+    ("page.waitForSelector", &["state", "timeout"]),
+    ("page.waitForRequest", &["timeout"]),
+    ("page.waitForResponse", &["timeout"]),
+    (
+        "page.screenshot",
+        &[
+            "path",
+            "fullPage",
+            "type",
+            "quality",
+            "clip",
+            "omitBackground",
+            "animations",
+            "mask",
+            "maskColor",
+            "caret",
+            "scale",
+            "style",
+            "timeout",
+        ],
+    ),
+    ("frame.goto", &["waitUntil", "timeout", "referer"]),
+    ("frame.waitForSelector", &["state", "timeout"]),
+    (
+        "route.fulfill",
+        &["status", "headers", "contentType", "body", "json", "response"],
+    ),
+    ("route.continue", &["url", "method", "headers", "postData"]),
+    ("route.fallback", &["url", "method", "headers", "postData"]),
+    (
+        "route.fetch",
+        &["url", "method", "headers", "postData", "maxRedirects", "timeout"],
+    ),
+    (
+        "locator.filter",
+        &["hasText", "hasNotText", "has", "hasNot", "visible"],
+    ),
+    (
+        "locator.getByRole",
+        &[
+            "checked",
+            "disabled",
+            "exact",
+            "expanded",
+            "includeHidden",
+            "level",
+            "name",
+            "pressed",
+            "selected",
+        ],
+    ),
+    ("locator.getByText", &["exact"]),
+    ("locator.getByLabel", &["exact"]),
+    ("locator.getByPlaceholder", &["exact"]),
+    ("locator.getByAltText", &["exact"]),
+    ("locator.getByTitle", &["exact"]),
+    (
+        "locator.click",
+        &[
+            "button",
+            "clickCount",
+            "delay",
+            "force",
+            "modifiers",
+            "noWaitAfter",
+            "position",
+            "timeout",
+            "trial",
+        ],
+    ),
+    (
+        "locator.dblclick",
+        &[
+            "button",
+            "delay",
+            "force",
+            "modifiers",
+            "noWaitAfter",
+            "position",
+            "timeout",
+            "trial",
+        ],
+    ),
+    (
+        "locator.hover",
+        &["force", "modifiers", "noWaitAfter", "position", "timeout", "trial"],
+    ),
+    (
+        "locator.tap",
+        &["force", "modifiers", "noWaitAfter", "position", "timeout", "trial"],
+    ),
+    (
+        "locator.check",
+        &["force", "noWaitAfter", "position", "timeout", "trial"],
+    ),
+    (
+        "locator.uncheck",
+        &["force", "noWaitAfter", "position", "timeout", "trial"],
+    ),
+    (
+        "locator.setChecked",
+        &["force", "noWaitAfter", "position", "timeout", "trial"],
+    ),
+    ("locator.fill", &["force", "noWaitAfter", "timeout"]),
+    ("locator.clear", &["timeout"]),
+    ("locator.press", &["noWaitAfter", "timeout"]),
+    ("locator.pressSequentially", &["delay", "timeout"]),
+    ("locator.type", &["delay", "noWaitAfter", "timeout"]),
+    ("locator.selectOption", &["force", "noWaitAfter", "timeout"]),
+    ("locator.setInputFiles", &["noWaitAfter", "timeout"]),
+    ("locator.focus", &["timeout"]),
+    ("locator.blur", &["timeout"]),
+    ("locator.selectText", &["force", "timeout"]),
+    ("locator.scrollIntoViewIfNeeded", &["timeout"]),
+    ("locator.dispatchEvent", &["timeout"]),
+    ("locator.waitFor", &["state", "timeout"]),
+    (
+        "locator.screenshot",
+        &[
+            "path",
+            "type",
+            "quality",
+            "omitBackground",
+            "animations",
+            "mask",
+            "maskColor",
+            "caret",
+            "scale",
+            "style",
+            "timeout",
+        ],
+    ),
+    (
+        "locator.dragTo",
+        &[
+            "force",
+            "noWaitAfter",
+            "sourcePosition",
+            "targetPosition",
+            "timeout",
+            "trial",
+        ],
+    ),
+    ("expect.toBeVisible", &["visible", "timeout"]),
+    ("expect.toBeHidden", &["timeout"]),
+    ("expect.toBeEnabled", &["enabled", "timeout"]),
+    ("expect.toBeDisabled", &["timeout"]),
+    ("expect.toBeChecked", &["checked", "timeout"]),
+    ("expect.toBeFocused", &["timeout"]),
+    ("expect.toBeAttached", &["attached", "timeout"]),
+    ("expect.toBeEditable", &["editable", "timeout"]),
+    ("expect.toBeEmpty", &["timeout"]),
+    ("expect.toBeInViewport", &["ratio", "timeout"]),
+    ("expect.toHaveText", &["ignoreCase", "useInnerText", "timeout"]),
+    (
+        "expect.toContainText",
+        &["ignoreCase", "useInnerText", "timeout"],
+    ),
+    ("expect.toHaveAttribute", &["ignoreCase", "timeout"]),
+    ("expect.toHaveClass", &["timeout"]),
+    ("expect.toContainClass", &["timeout"]),
+    ("expect.toHaveCount", &["timeout"]),
+    ("expect.toHaveValue", &["timeout"]),
+    ("expect.toHaveValues", &["timeout"]),
+    ("expect.toHaveId", &["timeout"]),
+    ("expect.toHaveCSS", &["timeout"]),
+    ("expect.toHaveAccessibleName", &["ignoreCase", "timeout"]),
+    (
+        "expect.toHaveAccessibleDescription",
+        &["ignoreCase", "timeout"],
+    ),
+    (
+        "expect.toHaveAccessibleErrorMessage",
+        &["ignoreCase", "timeout"],
+    ),
+    ("expect.toHaveRole", &["timeout"]),
+    ("expect.toHaveJSProperty", &["timeout"]),
+    (
+        "expect.toHaveScreenshot",
+        &[
+            "threshold",
+            "maxDiffPixels",
+            "maxDiffPixelRatio",
+            "animations",
+            "mask",
+            "fullPage",
+            "clip",
+            "stylePath",
+            "omitBackground",
+            "maskColor",
+            "caret",
+            "scale",
+            "timeout",
+        ],
+    ),
+    ("expect.toMatchAriaSnapshot", &["name", "timeout"]),
+    ("expect.toHaveURL", &["ignoreCase", "timeout"]),
+    ("expect.toHaveTitle", &["timeout"]),
+    ("expect.toPass", &["intervals", "timeout"]),
+    ("expect.configure", &["timeout", "soft", "message"]),
+    ("expect.poll", &["intervals", "message", "timeout"]),
+];
 
 const SKIPPED_DIRS: &[&str] = &[
     "node_modules",
@@ -271,6 +542,10 @@ pub fn analyze_directory(root: &Path) -> anyhow::Result<MigrationReport> {
     let mut https_route_locations: Vec<Location> = Vec::new();
 
     for file in &files {
+        let Some(content) = read_bounded_utf8(&file.path) else {
+            continue;
+        };
+
         match file.kind {
             FileKind::Config => config_files.push(file.rel_path.clone()),
             FileKind::Spec => spec_files_count += 1,
@@ -278,10 +553,6 @@ pub fn analyze_directory(root: &Path) -> anyhow::Result<MigrationReport> {
             FileKind::Workflow => workflow_files_count += 1,
             FileKind::PackageJson => {}
         }
-
-        let Ok(content) = std::fs::read_to_string(&file.path) else {
-            continue;
-        };
 
         match file.kind {
             FileKind::Workflow => {
@@ -388,7 +659,46 @@ fn is_playwright_config_filename(name: &str) -> bool {
         || prefix.starts_with("playright_")
 }
 
-fn collect_config_files(dir: &Path, out: &mut Vec<PathBuf>) {
+/// Reads a regular non-symlink UTF-8 file up to `MAX_FILE_BYTES`.
+/// Symlinks, non-regular files, files exceeding `MAX_FILE_BYTES`, and non-UTF-8 files return `None`.
+fn read_bounded_utf8(path: &Path) -> Option<String> {
+    let lmeta = std::fs::symlink_metadata(path).ok()?;
+    if lmeta.file_type().is_symlink() || !lmeta.file_type().is_file() {
+        return None;
+    }
+    if lmeta.len() > MAX_FILE_BYTES {
+        return None;
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = opts.open(path).ok()?;
+    let fmeta = file.metadata().ok()?;
+    if !fmeta.is_file() || fmeta.len() > MAX_FILE_BYTES {
+        return None;
+    }
+    let mut buf = Vec::with_capacity((fmeta.len() as usize).min(64 * 1024));
+    file.take(MAX_FILE_BYTES + 1).read_to_end(&mut buf).ok()?;
+    if buf.len() as u64 > MAX_FILE_BYTES {
+        return None;
+    }
+    String::from_utf8(buf).ok()
+}
+
+fn collect_config_files(
+    dir: &Path,
+    depth: usize,
+    max_files: usize,
+    visited_files: &mut usize,
+    out: &mut Vec<PathBuf>,
+) {
+    if depth > MAX_WALK_DEPTH || *visited_files >= max_files {
+        return;
+    }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -404,23 +714,34 @@ fn collect_config_files(dir: &Path, out: &mut Vec<PathBuf>) {
         .collect();
     items.sort_by(|a, b| a.0.cmp(&b.0));
     for (path, is_dir) in items {
+        if *visited_files >= max_files {
+            break;
+        }
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
         if is_dir {
-            if SKIPPED_DIRS.contains(&name) {
+            if SKIPPED_DIRS.contains(&name) || depth >= MAX_WALK_DEPTH {
                 continue;
             }
-            collect_config_files(&path, out);
-        } else if is_playwright_config_filename(name) {
-            out.push(path);
+            collect_config_files(&path, depth + 1, max_files, visited_files, out);
+        } else {
+            *visited_files += 1;
+            if is_playwright_config_filename(name) {
+                out.push(path);
+            }
         }
     }
 }
 
 fn discover_files(root: &Path) -> Vec<ScannedFile> {
+    discover_files_with_cap(root, MAX_SCANNED_FILES)
+}
+
+fn discover_files_with_cap(root: &Path, max_files: usize) -> Vec<ScannedFile> {
     let mut config_paths = Vec::new();
-    collect_config_files(root, &mut config_paths);
+    let mut config_visited = 0usize;
+    collect_config_files(root, 0, max_files, &mut config_visited, &mut config_paths);
     let (mut spec_dirs, mut helper_dirs) = extract_configured_test_dirs(root, &config_paths);
     spec_dirs.sort();
     spec_dirs.dedup();
@@ -429,9 +750,13 @@ fn discover_files(root: &Path) -> Vec<ScannedFile> {
     let restrict_to_test_dirs = !spec_dirs.is_empty();
 
     let mut out = Vec::new();
+    let mut visited_files = 0usize;
     walk_dir(
         root,
         root,
+        0,
+        max_files,
+        &mut visited_files,
         &spec_dirs,
         &helper_dirs,
         restrict_to_test_dirs,
@@ -473,7 +798,7 @@ fn extract_configured_test_dirs(
     };
 
     for cfg_path in config_paths {
-        let Ok(content) = std::fs::read_to_string(cfg_path) else {
+        let Some(content) = read_bounded_utf8(cfg_path) else {
             continue;
         };
         let cfg_dir = cfg_path.parent().unwrap_or(root);
@@ -529,6 +854,9 @@ fn extract_quoted_value_after_key(line: &str, key: &str) -> Option<String> {
 fn walk_dir(
     root: &Path,
     dir: &Path,
+    depth: usize,
+    max_files: usize,
+    visited_files: &mut usize,
     spec_dirs: &[PathBuf],
     helper_dirs: &[PathBuf],
     restrict_to_test_dirs: bool,
@@ -536,6 +864,9 @@ fn walk_dir(
     in_helper_dir: bool,
     out: &mut Vec<ScannedFile>,
 ) {
+    if depth > MAX_WALK_DEPTH || *visited_files >= max_files {
+        return;
+    }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -562,11 +893,14 @@ fn walk_dir(
     items.sort_by(|a, b| a.0.cmp(&b.0));
 
     for (path, is_dir) in items {
+        if *visited_files >= max_files {
+            break;
+        }
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
             continue;
         };
         if is_dir {
-            if SKIPPED_DIRS.contains(&name) {
+            if SKIPPED_DIRS.contains(&name) || depth >= MAX_WALK_DEPTH {
                 continue;
             }
             let child_is_spec_dir = dir_allows_specs
@@ -576,6 +910,9 @@ fn walk_dir(
             walk_dir(
                 root,
                 &path,
+                depth + 1,
+                max_files,
+                visited_files,
                 spec_dirs,
                 helper_dirs,
                 restrict_to_test_dirs,
@@ -585,6 +922,9 @@ fn walk_dir(
             );
             continue;
         }
+
+        // Count every visited non-directory file (matching or not) against `max_files`.
+        *visited_files += 1;
 
         let rel_path = relative_slash_path(root, &path);
 
@@ -899,13 +1239,16 @@ fn scan_source_file(
                 line_no,
             );
         }
-        if contains_quoted(line, "@playwright/test") {
+        if contains_quoted(line, "@playwright/test")
+            || contains_quoted(line, "@playwright/test/reporter")
+            || contains_quoted(line, "playwright/test")
+        {
             builder.record(
                 "import_playwright_test",
                 "@playwright/test imports",
                 FindingCategory::Import,
                 SupportStatus::Supported,
-                "Drop-in supported — `playright test` executes `@playwright/test` imports directly without rewriting.",
+                "Drop-in supported — `playright test` executes `@playwright/test`, `playwright/test`, and `@playwright/test/reporter` imports directly without rewriting.",
                 None,
                 rel_path,
                 line_no,
@@ -926,10 +1269,10 @@ fn scan_source_file(
         if contains_quoted(line, "playwright-core") || contains_quoted(line, "playwright") {
             builder.record(
                 "import_playwright_core",
-                "Direct `playwright` / `playwright-core` import",
+                "`playwright` / `playwright-core` imports",
                 FindingCategory::Import,
-                SupportStatus::Partial,
-                "Direct programmatic `playwright` / `playwright-core` imports require the Playwright package; prefer `@playwright/test` or `@crewkit/playright` fixtures for `playright test`.",
+                SupportStatus::Supported,
+                "Drop-in intercepted by `playright test` in both Bun and Node (programmatic `chromium.launch()` calls remain unsupported).",
                 None,
                 rel_path,
                 line_no,
@@ -940,6 +1283,8 @@ fn scan_source_file(
         if contains_quoted(line, "Desktop Firefox")
             || line.contains("browserName: 'firefox'")
             || line.contains("browserName: \"firefox\"")
+            || line.contains("defaultBrowserType: 'firefox'")
+            || line.contains("defaultBrowserType: \"firefox\"")
             || line.contains("firefox.launch")
             || (line.contains("import") && find_identifier(line, "firefox").is_some())
         {
@@ -948,7 +1293,7 @@ fn scan_source_file(
                 "Firefox browser engine",
                 FindingCategory::Engine,
                 SupportStatus::Unsupported,
-                "Firefox engine is not yet supported (`Desktop Firefox` preset falls back to Chromium).",
+                "Firefox engine is not yet supported (`defaultBrowserType: 'firefox'` and `Desktop Firefox` reject with `UnsupportedByEngine`).",
                 Some("#86"),
                 rel_path,
                 line_no,
@@ -958,7 +1303,8 @@ fn scan_source_file(
             || contains_quoted(line, "Desktop Edge")
             || line.contains("browserName: 'chromium'")
             || line.contains("browserName: \"chromium\"")
-            || line.contains("chromium.launch(")
+            || line.contains("defaultBrowserType: 'chromium'")
+            || line.contains("defaultBrowserType: \"chromium\"")
         {
             builder.record(
                 "engine_chromium",
@@ -974,7 +1320,8 @@ fn scan_source_file(
         if contains_quoted(line, "Desktop Safari")
             || line.contains("browserName: 'webkit'")
             || line.contains("browserName: \"webkit\"")
-            || line.contains("webkit.launch(")
+            || line.contains("defaultBrowserType: 'webkit'")
+            || line.contains("defaultBrowserType: \"webkit\"")
             || (is_config && (line.contains("devices['iPhone") || line.contains("devices[\"iPhone") || line.contains("devices['iPad") || line.contains("devices[\"iPad")))
         {
             *uses_webkit = true;
@@ -991,6 +1338,21 @@ fn scan_source_file(
         }
 
         // --- Unsupported / Backlog APIs ---
+        if line.contains("chromium.launch(")
+            || line.contains("webkit.launch(")
+            || line.contains("browserType.launch(")
+        {
+            builder.record(
+                "api_browser_launch",
+                "Programmatic browserType.launch()",
+                FindingCategory::Api,
+                SupportStatus::Unsupported,
+                "Direct `chromium.launch()` / `browserType.launch()` is not supported; use `{ browser, context, page }` fixtures backed by PlayRight's shared daemon.",
+                None,
+                rel_path,
+                line_no,
+            );
+        }
         if line.contains(".launchServer(") {
             builder.record(
                 "api_launch_server",
@@ -1113,8 +1475,8 @@ fn scan_source_file(
                 "fixture_worker_scope",
                 "Worker-scoped fixtures (`scope: 'worker'`)",
                 FindingCategory::Fixture,
-                SupportStatus::Partial,
-                "`scope: 'worker'` fixtures are currently set up per test rather than shared across tests in a worker.",
+                SupportStatus::Supported,
+                "Worker-scoped fixtures (`scope: 'worker'`) are supported and shared across tests within each worker.",
                 None,
                 rel_path,
                 line_no,
@@ -1454,6 +1816,35 @@ fn scan_source_file(
                     line_no,
                 );
             }
+            if find_identifier(line, "teardown").is_some() && line.contains(':') {
+                builder.record(
+                    "config_project_teardown",
+                    "projects[].teardown",
+                    FindingCategory::Config,
+                    SupportStatus::Supported,
+                    "Project `teardown` dependencies are supported (including setup failure, `--project`, `--shard`, and `--max-failures`).",
+                    None,
+                    rel_path,
+                    line_no,
+                );
+            }
+            if (find_identifier(line, "retries").is_some()
+                || find_identifier(line, "timeout").is_some()
+                || find_identifier(line, "testDir").is_some()
+                || find_identifier(line, "outputDir").is_some())
+                && line.contains(':')
+            {
+                builder.record(
+                    "config_project_overrides",
+                    "Per-project overrides (`retries`, `timeout`, `testDir`, `outputDir`)",
+                    FindingCategory::Config,
+                    SupportStatus::Supported,
+                    "Top-level and per-project `retries`, `timeout`, `testDir`, and `outputDir` overrides are supported.",
+                    None,
+                    rel_path,
+                    line_no,
+                );
+            }
             if find_identifier(line, "webServer").is_some() && line.contains(':') {
                 builder.record(
                     "config_web_server",
@@ -1475,7 +1866,7 @@ fn scan_source_file(
                     "globalSetup / globalTeardown",
                     FindingCategory::Config,
                     SupportStatus::Supported,
-                    "`globalSetup` and `globalTeardown` lifecycle hooks are supported.",
+                    "Single and array `globalSetup` / `globalTeardown` lifecycle hooks are supported.",
                     None,
                     rel_path,
                     line_no,
@@ -1485,6 +1876,691 @@ fn scan_source_file(
                 scan_reporters_line(rel_path, line_no, line, builder);
             }
         }
+    }
+
+    let joined = lines.join("\n");
+    if is_config {
+        scan_webserver_wait_regex(rel_path, &joined, builder);
+    } else {
+        scan_unsupported_options(rel_path, &joined, builder);
+    }
+}
+
+/// Flags `webServer.wait` with `stdout`/`stderr` regex matching in Playwright configs.
+fn scan_webserver_wait_regex(rel_path: &str, src: &str, builder: &mut ReportBuilder) {
+    if find_identifier(src, "webServer").is_none() {
+        return;
+    }
+    let bytes = src.as_bytes();
+    let mut offset = 0usize;
+    while let Some(rel_pos) = find_identifier(&src[offset..], "wait") {
+        let abs = offset + rel_pos;
+        let after_key = abs + "wait".len();
+        offset = after_key;
+        let mut i = skip_ws(bytes, after_key);
+        if i >= bytes.len() || bytes[i] != b':' {
+            continue;
+        }
+        i = skip_ws(bytes, i + 1);
+        if i >= bytes.len() || bytes[i] != b'{' {
+            continue;
+        }
+        if let Some(close_brace) = find_matching_brace(src, i) {
+            let block = &src[i + 1..close_brace];
+            if find_identifier(block, "stdout").is_some()
+                || find_identifier(block, "stderr").is_some()
+            {
+                let line_no = line_number_at(src, abs);
+                builder.record(
+                    "config_webserver_wait_regex",
+                    "webServer.wait stdout/stderr regex matching",
+                    FindingCategory::Config,
+                    SupportStatus::Unsupported,
+                    "`webServer.wait` (`stdout`/`stderr` regex readiness & named capture groups) is not yet supported; use `webServer.url` or `webServer.port`.",
+                    None,
+                    rel_path,
+                    line_no,
+                );
+            }
+        }
+    }
+}
+
+fn line_number_at(src: &str, byte_offset: usize) -> usize {
+    let clamped = byte_offset.min(src.len());
+    src[..clamped].bytes().filter(|&b| b == b'\n').count() + 1
+}
+
+fn skip_ws(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    i
+}
+
+/// Skips a single/double/template string literal starting at `idx`, returning the index after closing quote.
+fn skip_js_string(src: &str, idx: usize) -> usize {
+    let bytes = src.as_bytes();
+    if idx >= bytes.len() {
+        return idx;
+    }
+    let q = bytes[idx];
+    if q != b'\'' && q != b'"' && q != b'`' {
+        return idx;
+    }
+    let mut i = idx + 1;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+        if bytes[i] == q {
+            return i + 1;
+        }
+        i += 1;
+    }
+    bytes.len()
+}
+
+fn find_matching_delim(src: &str, open_idx: usize, open: u8, close: u8) -> Option<usize> {
+    let bytes = src.as_bytes();
+    if open_idx >= bytes.len() || bytes[open_idx] != open {
+        return None;
+    }
+    let mut depth = 0usize;
+    let mut i = open_idx;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\'' || b == b'"' || b == b'`' {
+            i = skip_js_string(src, i);
+            continue;
+        }
+        if b == open {
+            depth += 1;
+        } else if b == close {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_matching_brace(src: &str, open_idx: usize) -> Option<usize> {
+    find_matching_delim(src, open_idx, b'{', b'}')
+}
+
+/// Returns the byte index immediately past a JS regex literal `/pattern/flags` starting at `start`
+/// if `/` is in a regex-start position (after an operator, delimiter, or statement keyword) and
+/// closes on the same line. Returns `None` for division operators or unterminated slashes.
+fn skip_js_regex(src: &str, start: usize) -> Option<usize> {
+    let bytes = src.as_bytes();
+    if start >= bytes.len() || bytes[start] != b'/' {
+        return None;
+    }
+    if bytes.get(start + 1).is_some_and(|&n| n == b'/' || n == b'*') {
+        return None;
+    }
+    // Check previous non-whitespace token to distinguish regex literal from division `/`.
+    let mut prev = start;
+    while prev > 0 && bytes[prev - 1].is_ascii_whitespace() {
+        prev -= 1;
+    }
+    let can_start_regex = if prev == 0 {
+        true
+    } else {
+        let pb = bytes[prev - 1];
+        if matches!(
+            pb,
+            b'(' | b'[' | b'{' | b',' | b';' | b':' | b'=' | b'!' | b'&' | b'|' | b'?'
+                | b'+' | b'-' | b'*' | b'%' | b'^' | b'~' | b'<' | b'>'
+        ) {
+            true
+        } else if is_ident_char(pb as char) {
+            let mut kw_start = prev - 1;
+            while kw_start > 0 && is_ident_char(bytes[kw_start - 1] as char) {
+                kw_start -= 1;
+            }
+            matches!(
+                &src[kw_start..prev],
+                "return"
+                    | "case"
+                    | "throw"
+                    | "in"
+                    | "of"
+                    | "typeof"
+                    | "void"
+                    | "delete"
+                    | "await"
+                    | "yield"
+                    | "new"
+                    | "else"
+                    | "do"
+            )
+        } else {
+            false
+        }
+    };
+    if !can_start_regex {
+        return None;
+    }
+
+    let mut i = start + 1;
+    let mut in_class = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\n' || b == b'\r' {
+            return None;
+        }
+        if b == b'\\' {
+            i += 2;
+            continue;
+        }
+        if b == b'[' {
+            in_class = true;
+        } else if b == b']' && in_class {
+            in_class = false;
+        } else if b == b'/' && !in_class {
+            i += 1;
+            while i < bytes.len() && (bytes[i] as char).is_ascii_alphabetic() {
+                i += 1;
+            }
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Splits top-level call arguments inside `(...)` (exclusive of outer parens), returning `(start, end)` byte slices.
+fn split_call_args(src: &str, open_paren: usize, close_paren: usize) -> Vec<(usize, usize)> {
+    let bytes = src.as_bytes();
+    let mut args = Vec::new();
+    let mut start = open_paren + 1;
+    let mut paren = 0usize;
+    let mut brace = 0usize;
+    let mut bracket = 0usize;
+    let mut i = open_paren + 1;
+    while i < close_paren {
+        let b = bytes[i];
+        if b == b'\'' || b == b'"' || b == b'`' {
+            i = skip_js_string(src, i).min(close_paren);
+            continue;
+        }
+        if b == b'/' {
+            if let Some(end_re) = skip_js_regex(src, i) {
+                i = end_re.min(close_paren);
+                continue;
+            }
+        }
+        match b {
+            b'(' => paren += 1,
+            b')' => paren = paren.saturating_sub(1),
+            b'{' => brace += 1,
+            b'}' => brace = brace.saturating_sub(1),
+            b'[' => bracket += 1,
+            b']' => bracket = bracket.saturating_sub(1),
+            b',' if paren == 0 && brace == 0 && bracket == 0 => {
+                args.push((start, i));
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    if start < close_paren && !src[start..close_paren].trim().is_empty() {
+        args.push((start, close_paren));
+    }
+    args
+}
+
+/// Extracts top-level property keys `(key_name, byte_offset)` from an object literal `{ ... }`.
+/// Ignores spread expressions (`...expr`) and nested object/array/call literals.
+fn extract_object_literal_keys(src: &str, open_brace: usize, close_brace: usize) -> Vec<(String, usize)> {
+    let bytes = src.as_bytes();
+    let mut keys = Vec::new();
+    let mut i = open_brace + 1;
+    while i < close_brace {
+        i = skip_ws(bytes, i);
+        if i >= close_brace {
+            break;
+        }
+        if bytes[i] == b',' {
+            i += 1;
+            continue;
+        }
+        // Skip spread entries (`...devices['Pixel 5']`) up to the next top-level comma.
+        if bytes[i..close_brace].starts_with(b"...") {
+            i = advance_to_next_top_level_comma(src, i + 3, close_brace);
+            continue;
+        }
+        let key_start = i;
+        let key_name = if bytes[i] == b'\'' || bytes[i] == b'"' {
+            let q = bytes[i];
+            let end_q = skip_js_string(src, i);
+            if end_q <= i + 1 || bytes.get(end_q - 1) != Some(&q) {
+                break;
+            }
+            let raw = &src[i + 1..end_q - 1];
+            i = end_q;
+            raw.to_string()
+        } else if (bytes[i] as char).is_ascii_alphabetic() || bytes[i] == b'_' || bytes[i] == b'$' {
+            let mut j = i + 1;
+            while j < close_brace && is_ident_char(bytes[j] as char) {
+                j += 1;
+            }
+            let raw = &src[i..j];
+            i = j;
+            raw.to_string()
+        } else {
+            // Computed key `[expr]: ...` or unexpected syntax — skip entry safely.
+            i = advance_to_next_top_level_comma(src, i + 1, close_brace);
+            continue;
+        };
+
+        i = skip_ws(bytes, i);
+        if i < close_brace && bytes[i] == b':' {
+            keys.push((key_name, key_start));
+            i = advance_to_next_top_level_comma(src, i + 1, close_brace);
+        } else if i >= close_brace || bytes[i] == b',' {
+            // Shorthand property `{ force }`
+            keys.push((key_name, key_start));
+            if i < close_brace {
+                i += 1;
+            }
+        } else {
+            // Method shorthand or unknown syntax — skip entry.
+            i = advance_to_next_top_level_comma(src, i, close_brace);
+        }
+    }
+    keys
+}
+
+fn advance_to_next_top_level_comma(src: &str, mut i: usize, limit: usize) -> usize {
+    let bytes = src.as_bytes();
+    let mut paren = 0usize;
+    let mut brace = 0usize;
+    let mut bracket = 0usize;
+    while i < limit {
+        let b = bytes[i];
+        if b == b'\'' || b == b'"' || b == b'`' {
+            i = skip_js_string(src, i).min(limit);
+            continue;
+        }
+        if b == b'/' {
+            if let Some(end_re) = skip_js_regex(src, i) {
+                i = end_re.min(limit);
+                continue;
+            }
+        }
+        match b {
+            b'(' => paren += 1,
+            b')' => paren = paren.saturating_sub(1),
+            b'{' => brace += 1,
+            b'}' => brace = brace.saturating_sub(1),
+            b'[' => bracket += 1,
+            b']' => bracket = bracket.saturating_sub(1),
+            b',' if paren == 0 && brace == 0 && bracket == 0 => {
+                return i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    limit
+}
+
+fn supported_options_for(method: &str) -> Option<&'static [&'static str]> {
+    SUPPORTED_METHOD_OPTIONS
+        .iter()
+        .find(|(m, _)| *m == method)
+        .map(|(_, opts)| *opts)
+}
+
+fn is_page_like_receiver(receiver: &str) -> bool {
+    if receiver == "page" || receiver == "popup" {
+        return true;
+    }
+    let lower = receiver.to_ascii_lowercase();
+    receiver.ends_with("Page")
+        || lower.ends_with("_page")
+        || (lower.starts_with("page")
+            && receiver.len() > 4
+            && receiver.as_bytes()[4].is_ascii_digit())
+        || (lower.starts_with("popup")
+            && (receiver.len() == 5
+                || receiver.as_bytes()[5].is_ascii_digit()
+                || receiver[5..].starts_with("Page")))
+}
+
+fn is_frame_like_receiver(receiver: &str) -> bool {
+    if receiver == "frame" {
+        return true;
+    }
+    let lower = receiver.to_ascii_lowercase();
+    receiver.ends_with("Frame")
+        || lower.ends_with("_frame")
+        || (lower.starts_with("frame")
+            && receiver.len() > 5
+            && receiver.as_bytes()[5].is_ascii_digit())
+}
+
+fn is_locator_like_receiver(receiver: &str) -> bool {
+    if receiver.is_empty() || receiver == "loc" || receiver == "locator" {
+        return true;
+    }
+    let lower = receiver.to_ascii_lowercase();
+    lower.contains("locator") || receiver.ends_with("Loc") || lower.ends_with("_loc")
+}
+
+/// Resolves `(canonical_method_name, min_options_arg_index)` for a `.method(` call site.
+fn classify_method_call(receiver: &str, method: &str) -> Option<(&'static str, usize)> {
+    let norm_receiver = if is_page_like_receiver(receiver) {
+        "page"
+    } else if is_frame_like_receiver(receiver) {
+        "frame"
+    } else {
+        receiver
+    };
+    match (norm_receiver, method) {
+        ("browser", "newContext") => Some(("browser.newContext", 0)),
+        ("context", "clearCookies") => Some(("context.clearCookies", 0)),
+        ("context", "grantPermissions") => Some(("context.grantPermissions", 1)),
+        ("context", "route") => Some(("context.route", 2)),
+        ("context", "routeFromHAR") => Some(("context.routeFromHAR", 1)),
+        ("context", "storageState") => Some(("context.storageState", 0)),
+        ("page", "route") => Some(("page.route", 2)),
+        ("page", "routeFromHAR") => Some(("page.routeFromHAR", 1)),
+        ("page", "goto") => Some(("page.goto", 1)),
+        ("page", "reload") => Some(("page.reload", 0)),
+        ("page", "goBack") => Some(("page.goBack", 0)),
+        ("page", "goForward") => Some(("page.goForward", 0)),
+        ("page", "setContent") => Some(("page.setContent", 1)),
+        ("page", "emulateMedia") => Some(("page.emulateMedia", 0)),
+        ("page", "waitForURL") => Some(("page.waitForURL", 1)),
+        ("page", "waitForSelector") => Some(("page.waitForSelector", 1)),
+        ("page", "waitForRequest") => Some(("page.waitForRequest", 1)),
+        ("page", "waitForResponse") => Some(("page.waitForResponse", 1)),
+        ("page", "screenshot") => Some(("page.screenshot", 0)),
+        ("frame", "goto") => Some(("frame.goto", 1)),
+        ("frame", "waitForSelector") => Some(("frame.waitForSelector", 1)),
+        ("route", "fulfill") => Some(("route.fulfill", 0)),
+        ("route", "continue") => Some(("route.continue", 0)),
+        ("route", "fallback") => Some(("route.fallback", 0)),
+        ("route", "fetch") => Some(("route.fetch", 0)),
+        ("expect", "configure") => Some(("expect.configure", 0)),
+        ("expect", "poll") => Some(("expect.poll", 1)),
+        // `page.*` / `frame.*` selector-first shorthands shift the options arg index by +1
+        // so data arguments (`values`, `files`, `eventInit`) are never misclassified as options.
+        ("page" | "frame", "click") => Some(("locator.click", 1)),
+        ("page" | "frame", "dblclick") => Some(("locator.dblclick", 1)),
+        ("page" | "frame", "hover") => Some(("locator.hover", 1)),
+        ("page" | "frame", "tap") => Some(("locator.tap", 1)),
+        ("page" | "frame", "check") => Some(("locator.check", 1)),
+        ("page" | "frame", "uncheck") => Some(("locator.uncheck", 1)),
+        ("page" | "frame", "setChecked") => Some(("locator.setChecked", 2)),
+        ("page" | "frame", "fill") => Some(("locator.fill", 2)),
+        ("page" | "frame", "press") => Some(("locator.press", 2)),
+        ("page" | "frame", "type") => Some(("locator.type", 2)),
+        ("page" | "frame", "selectOption") => Some(("locator.selectOption", 2)),
+        ("page" | "frame", "setInputFiles") => Some(("locator.setInputFiles", 2)),
+        ("page" | "frame", "focus") => Some(("locator.focus", 1)),
+        ("page" | "frame", "dispatchEvent") => Some(("locator.dispatchEvent", 3)),
+        (_, "filter") => Some(("locator.filter", 0)),
+        (_, "getByRole") => Some(("locator.getByRole", 1)),
+        (_, "getByText") => Some(("locator.getByText", 1)),
+        (_, "getByLabel") => Some(("locator.getByLabel", 1)),
+        (_, "getByPlaceholder") => Some(("locator.getByPlaceholder", 1)),
+        (_, "getByAltText") => Some(("locator.getByAltText", 1)),
+        (_, "getByTitle") => Some(("locator.getByTitle", 1)),
+        (_, "click") => Some(("locator.click", 0)),
+        (_, "dblclick") => Some(("locator.dblclick", 0)),
+        (_, "hover") => Some(("locator.hover", 0)),
+        (_, "tap") => Some(("locator.tap", 0)),
+        (_, "check") => Some(("locator.check", 0)),
+        (_, "uncheck") => Some(("locator.uncheck", 0)),
+        (_, "setChecked") => Some(("locator.setChecked", 1)),
+        (_, "fill") => Some(("locator.fill", 1)),
+        (_, "clear") => Some(("locator.clear", 0)),
+        (_, "press") => Some(("locator.press", 1)),
+        (_, "pressSequentially") => Some(("locator.pressSequentially", 1)),
+        (_, "type") => Some(("locator.type", 1)),
+        (_, "selectOption") => Some(("locator.selectOption", 1)),
+        (_, "setInputFiles") => Some(("locator.setInputFiles", 1)),
+        (_, "focus") => Some(("locator.focus", 0)),
+        (_, "blur") => Some(("locator.blur", 0)),
+        (_, "selectText") => Some(("locator.selectText", 0)),
+        (_, "scrollIntoViewIfNeeded") => Some(("locator.scrollIntoViewIfNeeded", 0)),
+        (_, "dispatchEvent") => Some(("locator.dispatchEvent", 2)),
+        (_, "waitFor") => Some(("locator.waitFor", 0)),
+        (_, "screenshot") => Some(("locator.screenshot", 0)),
+        (_, "dragTo") => Some(("locator.dragTo", 1)),
+        (_, "toBeVisible") => Some(("expect.toBeVisible", 0)),
+        (_, "toBeHidden") => Some(("expect.toBeHidden", 0)),
+        (_, "toBeEnabled") => Some(("expect.toBeEnabled", 0)),
+        (_, "toBeDisabled") => Some(("expect.toBeDisabled", 0)),
+        (_, "toBeChecked") => Some(("expect.toBeChecked", 0)),
+        (_, "toBeFocused") => Some(("expect.toBeFocused", 0)),
+        (_, "toBeAttached") => Some(("expect.toBeAttached", 0)),
+        (_, "toBeEditable") => Some(("expect.toBeEditable", 0)),
+        (_, "toBeEmpty") => Some(("expect.toBeEmpty", 0)),
+        (_, "toBeInViewport") => Some(("expect.toBeInViewport", 0)),
+        (_, "toHaveText") => Some(("expect.toHaveText", 1)),
+        (_, "toContainText") => Some(("expect.toContainText", 1)),
+        (_, "toHaveAttribute") => Some(("expect.toHaveAttribute", 2)),
+        (_, "toHaveClass") => Some(("expect.toHaveClass", 1)),
+        (_, "toContainClass") => Some(("expect.toContainClass", 1)),
+        (_, "toHaveCount") => Some(("expect.toHaveCount", 1)),
+        (_, "toHaveValue") => Some(("expect.toHaveValue", 1)),
+        (_, "toHaveValues") => Some(("expect.toHaveValues", 1)),
+        (_, "toHaveId") => Some(("expect.toHaveId", 1)),
+        (_, "toHaveCSS") => Some(("expect.toHaveCSS", 2)),
+        (_, "toHaveAccessibleName") => Some(("expect.toHaveAccessibleName", 1)),
+        (_, "toHaveAccessibleDescription") => Some(("expect.toHaveAccessibleDescription", 1)),
+        (_, "toHaveAccessibleErrorMessage") => Some(("expect.toHaveAccessibleErrorMessage", 1)),
+        (_, "toHaveRole") => Some(("expect.toHaveRole", 1)),
+        (_, "toHaveJSProperty") => Some(("expect.toHaveJSProperty", 2)),
+        (_, "toHaveScreenshot") => Some(("expect.toHaveScreenshot", 0)),
+        (_, "toMatchAriaSnapshot") => Some(("expect.toMatchAriaSnapshot", 0)),
+        (_, "toHaveURL") => Some(("expect.toHaveURL", 1)),
+        (_, "toHaveTitle") => Some(("expect.toHaveTitle", 1)),
+        (_, "toPass") => Some(("expect.toPass", 0)),
+        _ => None,
+    }
+}
+
+/// Precomputes matching delimiter offsets `(open_to_close, close_to_open)` for `(`, `{`, `[`
+/// in a single O(N) pass, preventing quadratic rescans on deeply nested calls in large files.
+fn build_delimiter_match_table(src: &str) -> (BTreeMap<usize, usize>, BTreeMap<usize, usize>) {
+    let bytes = src.as_bytes();
+    let mut open_to_close = BTreeMap::new();
+    let mut close_to_open = BTreeMap::new();
+    let mut stack: Vec<(u8, usize)> = Vec::new();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\'' || b == b'"' || b == b'`' {
+            i = skip_js_string(src, i);
+            continue;
+        }
+        if b == b'/' {
+            if let Some(end_re) = skip_js_regex(src, i) {
+                i = end_re;
+                continue;
+            }
+        }
+        match b {
+            b'(' | b'{' | b'[' => stack.push((b, i)),
+            b')' | b'}' | b']' => {
+                let expected = match b {
+                    b')' => b'(',
+                    b'}' => b'{',
+                    _ => b'[',
+                };
+                if let Some(&(open, open_idx)) = stack.last() {
+                    if open == expected {
+                        stack.pop();
+                        open_to_close.insert(open_idx, i);
+                        close_to_open.insert(i, open_idx);
+                    }
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    (open_to_close, close_to_open)
+}
+
+/// Scans comment-stripped spec/helper source for Playwright method calls passing option keys
+/// that are not in `SUPPORTED_METHOD_OPTIONS` (mirrored from `packages/test/src/optionGuard.ts`).
+fn scan_unsupported_options(rel_path: &str, src: &str, builder: &mut ReportBuilder) {
+    let bytes = src.as_bytes();
+    let (delim_matches, close_to_open) = build_delimiter_match_table(src);
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\'' || b == b'"' || b == b'`' {
+            i = skip_js_string(src, i);
+            continue;
+        }
+        if b == b'/' {
+            if let Some(end_re) = skip_js_regex(src, i) {
+                i = end_re;
+                continue;
+            }
+        }
+        if b != b'.' {
+            i += 1;
+            continue;
+        }
+        // Extract receiver identifier immediately preceding `.` (if any)
+        let mut recv_end = i;
+        while recv_end > 0 && bytes[recv_end - 1].is_ascii_whitespace() {
+            recv_end -= 1;
+        }
+        let mut recv_start = recv_end;
+        while recv_start > 0 && is_ident_char(bytes[recv_start - 1] as char) {
+            recv_start -= 1;
+        }
+        let mut receiver = &src[recv_start..recv_end];
+        // Recognize chained frame calls like `page.mainFrame().dispatchEvent(...)` or
+        // `el.contentFrame().selectOption(...)` as `frame` receivers.
+        if receiver.is_empty() && recv_end > 0 && bytes[recv_end - 1] == b')' {
+            if let Some(&open_idx) = close_to_open.get(&(recv_end - 1)) {
+                let mut fn_end = open_idx;
+                while fn_end > 0 && bytes[fn_end - 1].is_ascii_whitespace() {
+                    fn_end -= 1;
+                }
+                let mut fn_start = fn_end;
+                while fn_start > 0 && is_ident_char(bytes[fn_start - 1] as char) {
+                    fn_start -= 1;
+                }
+                if matches!(
+                    &src[fn_start..fn_end],
+                    "mainFrame" | "contentFrame" | "frame" | "parentFrame"
+                ) {
+                    receiver = "frame";
+                }
+            }
+        }
+
+        // Extract method name following `.`
+        let method_start = skip_ws(bytes, i + 1);
+        let mut method_end = method_start;
+        while method_end < bytes.len() && is_ident_char(bytes[method_end] as char) {
+            method_end += 1;
+        }
+        if method_end == method_start {
+            i += 1;
+            continue;
+        }
+        let method_name = &src[method_start..method_end];
+        let after_method = skip_ws(bytes, method_end);
+        if after_method >= bytes.len() || bytes[after_method] != b'(' {
+            i = method_end;
+            continue;
+        }
+        let Some((canonical_method, min_arg_idx)) = classify_method_call(receiver, method_name)
+        else {
+            i = method_end;
+            continue;
+        };
+        let Some(allowed) = supported_options_for(canonical_method) else {
+            i = method_end;
+            continue;
+        };
+        let Some(&close_paren) = delim_matches.get(&after_method) else {
+            i = after_method + 1;
+            continue;
+        };
+
+        let args = split_call_args(src, after_method, close_paren);
+        if args.len() > min_arg_idx {
+            let (last_start, last_end) = *args.last().unwrap();
+            let trimmed_start = skip_ws(bytes, last_start);
+            let mut trimmed_end = last_end;
+            while trimmed_end > trimmed_start && bytes[trimmed_end - 1].is_ascii_whitespace() {
+                trimmed_end -= 1;
+            }
+            if trimmed_start < trimmed_end
+                && bytes[trimmed_start] == b'{'
+                && bytes[trimmed_end - 1] == b'}'
+                && delim_matches.get(&trimmed_start).copied() == Some(trimmed_end - 1)
+            {
+                let keys = extract_object_literal_keys(src, trimmed_start, trimmed_end - 1);
+                // Avoid false positives on non-Playwright `.filter({...})` calls (e.g., `store.filter({ status: 'active' })`)
+                // unless the receiver is chained/locator-like OR at least one Playwright filter option key is present.
+                let skip_non_playwright_filter = canonical_method == "locator.filter"
+                    && !is_locator_like_receiver(receiver)
+                    && !keys.iter().any(|(k, _)| allowed.contains(&k.as_str()));
+                // On unknown receivers (e.g., `tab.selectOption('#s', { label: 'US' })` or
+                // `tab.setInputFiles('#u', { name, mimeType, buffer })`), do not misclassify
+                // Playwright data-object arguments as unsupported options.
+                let is_known_data_arg_on_unknown_receiver = !is_page_like_receiver(receiver)
+                    && !is_frame_like_receiver(receiver)
+                    && args.len() == 2
+                    && !keys.is_empty()
+                    && match canonical_method {
+                        "locator.selectOption" => keys
+                            .iter()
+                            .all(|(k, _)| matches!(k.as_str(), "value" | "label" | "index")),
+                        "locator.setInputFiles" => keys
+                            .iter()
+                            .all(|(k, _)| matches!(k.as_str(), "name" | "mimeType" | "buffer")),
+                        _ => false,
+                    };
+                if !skip_non_playwright_filter && !is_known_data_arg_on_unknown_receiver {
+                    for (key, key_offset) in keys {
+                        if !allowed.contains(&key.as_str()) {
+                            let line_no = line_number_at(src, key_offset);
+                            let method_slug = canonical_method.replace('.', "_");
+                            let id = format!("unsupported_option_{method_slug}_{key}");
+                            let feature =
+                                format!("Unsupported option `{key}` in `{canonical_method}()`");
+                            let msg = format!(
+                                "Option `{key}` is not supported by `{canonical_method}()` (supported: {}).",
+                                allowed.join(", ")
+                            );
+                            builder.record(
+                                &id,
+                                &feature,
+                                FindingCategory::Api,
+                                SupportStatus::Unsupported,
+                                &msg,
+                                None,
+                                rel_path,
+                                line_no,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        i = after_method + 1;
     }
 }
 
@@ -1840,7 +2916,7 @@ test('loads dashboard', async ({ page }) => {
 
         assert!(report.findings.iter().any(|f| f.id == "api_page_pdf" && f.status == SupportStatus::Partial));
         assert!(report.findings.iter().any(|f| f.id == "api_browser_cdp" && f.status == SupportStatus::Partial));
-        assert!(report.findings.iter().any(|f| f.id == "fixture_worker_scope" && f.status == SupportStatus::Partial));
+        assert!(report.findings.iter().any(|f| f.id == "fixture_worker_scope" && f.status == SupportStatus::Supported));
         assert!(report.findings.iter().any(|f| f.id == "assertion_rejects" && f.status == SupportStatus::Partial));
         // Ignored dirs must not contribute findings:
         assert!(!report.findings.iter().any(|f| f.id == "api_android"));
@@ -1885,6 +2961,143 @@ test('loads dashboard', async ({ page }) => {
         assert_eq!(
             compute_verdict(unsup_score, 0, 1),
             ReadinessVerdict::NeedsAdjustments
+        );
+    }
+
+    #[test]
+    fn supported_method_options_stays_in_sync_with_option_guard_ts() {
+        let guard_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../packages/test/src/optionGuard.ts");
+        let src = std::fs::read_to_string(&guard_path).expect("read optionGuard.ts");
+        let start = src
+            .find("export const SUPPORTED_OPTIONS")
+            .expect("SUPPORTED_OPTIONS");
+        let block = &src[start..];
+        let end = block.find("} as const").expect("end of SUPPORTED_OPTIONS");
+        let body = &block[..end];
+
+        let mut guard_map: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut cur_method: Option<String> = None;
+        for line in body.lines() {
+            let trimmed = line.trim();
+            if let Some((left, right)) = trimmed.split_once(':') {
+                let key = left.trim().trim_matches('\'').trim_matches('"');
+                if key.contains('.') && right.contains('[') {
+                    let entry = guard_map.entry(key.to_string()).or_default();
+                    for part in right.split('\'').skip(1).step_by(2) {
+                        if !part.is_empty() {
+                            entry.insert(part.to_string());
+                        }
+                    }
+                    cur_method = if right.contains(']') {
+                        None
+                    } else {
+                        Some(key.to_string())
+                    };
+                    continue;
+                }
+            }
+            if let Some(ref m) = cur_method {
+                let entry = guard_map.entry(m.clone()).or_default();
+                for part in trimmed.split('\'').skip(1).step_by(2) {
+                    if !part.is_empty() {
+                        entry.insert(part.to_string());
+                    }
+                }
+                if trimmed.contains(']') {
+                    cur_method = None;
+                }
+            }
+        }
+
+        // Every method and option key in optionGuard.ts MUST be present in SUPPORTED_METHOD_OPTIONS.
+        for (method, keys) in &guard_map {
+            let allowed = supported_options_for(method)
+                .unwrap_or_else(|| panic!("missing method {method} in SUPPORTED_METHOD_OPTIONS"));
+            for k in keys {
+                assert!(
+                    allowed.contains(&k.as_str()),
+                    "missing option `{k}` for `{method}` in migrate_report::SUPPORTED_METHOD_OPTIONS"
+                );
+            }
+        }
+        // Reverse check: no stale extra keys in SUPPORTED_METHOD_OPTIONS (except `defaultBrowserType`
+        // added in parallel Track 2 SDK commit before branch merge).
+        for (method, allowed) in SUPPORTED_METHOD_OPTIONS {
+            let guard_keys = guard_map
+                .get(*method)
+                .unwrap_or_else(|| panic!("extra method {method} not in optionGuard.ts"));
+            for k in *allowed {
+                if *method == "browser.newContext" && *k == "defaultBrowserType" {
+                    continue;
+                }
+                assert!(
+                    guard_keys.contains(*k),
+                    "stale option `{k}` for `{method}` in migrate_report::SUPPORTED_METHOD_OPTIONS not present in optionGuard.ts"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn walk_dir_caps_total_visited_files_including_non_matching_assets() {
+        let dir = TempDir::new("visited-cap");
+        // Write 12 non-matching asset files sorted before `tests/z.spec.ts`.
+        for i in 0..12 {
+            dir.write(&format!("assets/img_{i:02}.png"), "fake-png");
+        }
+        dir.write(
+            "tests/z.spec.ts",
+            "import { test } from '@playwright/test';\ntest('x', async () => {});\n",
+        );
+
+        let capped = discover_files_with_cap(&dir.0, 5);
+        assert!(
+            capped.is_empty(),
+            "visited-file cap must stop traversal after 5 non-matching files, got {} scanned",
+            capped.len()
+        );
+
+        let uncapped = discover_files_with_cap(&dir.0, 100);
+        assert_eq!(uncapped.len(), 1);
+        assert_eq!(uncapped[0].rel_path, "tests/z.spec.ts");
+    }
+
+    #[test]
+    fn unsupported_options_handles_page_frame_aliases_unknown_data_args_and_regex_literals() {
+        let src = r#"
+import { test, expect } from '@playwright/test';
+test('aliases and regexes', async ({ page }) => {
+  const popup = await page.waitForEvent('popup');
+  const adminPage = page;
+  const childFrame = page.mainFrame();
+  await popup.selectOption('#country', { label: 'US' });
+  await popup.setInputFiles('#up', { name: 'a.txt', mimeType: 'text/plain', buffer: Buffer.from('hi') });
+  await adminPage.selectOption('#s', { value: '1' });
+  await childFrame.setInputFiles('#f', { name: 'b.txt', mimeType: 'text/plain', buffer: Buffer.from('x') });
+  await customTab.selectOption('#s', { label: 'FR' });
+  await customTab.setInputFiles('#u', { name: 'c.txt', mimeType: 'text/plain', buffer: Buffer.from('y') });
+  const active = store.filter({ status: 'active' });
+  await expect(page).toHaveURL(/\/api\(/, { timeout: 5000 });
+  await expect(page).toHaveURL(/\/api\(/, { bogusUrlOpt: true });
+  await page.locator('div').filter({ bogusFilterOpt: true }).click();
+});
+"#;
+        let mut builder = ReportBuilder::new();
+        scan_unsupported_options("tests/m2.spec.ts", src, &mut builder);
+        let ids: Vec<String> = builder.findings.keys().cloned().collect();
+        assert!(
+            ids.contains(&"unsupported_option_expect_toHaveURL_bogusUrlOpt".to_string()),
+            "expected bogusUrlOpt after regex with unbalanced paren, got {ids:?}"
+        );
+        assert!(
+            ids.contains(&"unsupported_option_locator_filter_bogusFilterOpt".to_string()),
+            "expected bogusFilterOpt on chained locator.filter, got {ids:?}"
+        );
+        assert_eq!(
+            ids.len(),
+            2,
+            "unexpected false-positive unsupported options: {ids:?}"
         );
     }
 }

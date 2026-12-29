@@ -29,7 +29,9 @@ pub struct ChromiumContext {
     pub(super) is_mobile: bool,
     pub(super) has_touch: bool,
     pub(super) user_agent: Option<String>,
-    pub(super) http_credentials: Option<HttpCredentialsSpec>,
+    pub(super) http_credentials: Arc<Mutex<Option<HttpCredentialsSpec>>>,
+    pub(super) proxy_credentials: Option<Arc<(String, String)>>,
+    pub(super) proxy_spec: Option<Arc<ProxySpec>>,
     pub(super) javascript_enabled: bool,
 }
 
@@ -120,15 +122,20 @@ impl ChromiumContext {
             .ok_or_else(|| EngineError::Internal("missing child sessionId".into()))?
             .to_string();
 
+        let cur_http_credentials = self.http_credentials.lock().await.clone();
+        let initial_fetch_params = compute_fetch_enable_params(
+            &[],
+            cur_http_credentials.as_ref(),
+            self.proxy_credentials.is_some(),
+        );
         let mut telemetry_state = PageTelemetryState::new();
         telemetry_state.origin_seeds = Some(Arc::clone(&self.origin_seeds));
         telemetry_state.init_main_frame(target_id.clone(), cdp_session_id.clone());
         telemetry_state.browser_context_id = self.browser_context_id.clone();
-        telemetry_state.http_credentials = self.http_credentials.clone();
-        telemetry_state.active_fetch_params = self
-            .http_credentials
-            .as_ref()
-            .map(fetch_enable_params_for_auth);
+        telemetry_state.http_credentials = cur_http_credentials.clone();
+        telemetry_state.proxy_credentials = self.proxy_credentials.clone();
+        telemetry_state.proxy_spec = self.proxy_spec.clone();
+        telemetry_state.active_fetch_params = initial_fetch_params.clone();
         telemetry_state.context_init_scripts = Some(Arc::clone(&self.init_scripts));
         telemetry_state.context_extra_headers = Some(Arc::clone(&self.extra_headers));
         telemetry_state.context_offline = Some(Arc::clone(&self.offline));
@@ -233,7 +240,7 @@ impl ChromiumContext {
 
         let headers = merge_always_auth_headers(
             &*self.extra_headers.lock().await,
-            self.http_credentials.as_ref(),
+            cur_http_credentials.as_ref(),
         );
         if !headers.is_empty() {
             let _ = self
@@ -294,13 +301,13 @@ impl ChromiumContext {
                 )
                 .await;
         }
-        if let Some(ref creds) = self.http_credentials {
+        if let Some(ref fetch_params) = initial_fetch_params {
             let _ = self
                 .conn
                 .call(
                     Some(&cdp_session_id),
                     "Fetch.enable",
-                    Some(fetch_enable_params_for_auth(creds)),
+                    Some(fetch_params.clone()),
                 )
                 .await;
         }
@@ -353,7 +360,9 @@ impl ChromiumContext {
             is_mobile: self.is_mobile,
             has_touch: self.has_touch,
             user_agent: self.user_agent.clone(),
-            http_credentials: self.http_credentials.clone(),
+            http_credentials: Arc::clone(&self.http_credentials),
+            proxy_credentials: self.proxy_credentials.clone(),
+            proxy_spec: self.proxy_spec.clone(),
             javascript_enabled: self.javascript_enabled,
         };
         let _ = child.apply_viewport(&vp).await;
@@ -536,7 +545,9 @@ impl EngineContext for ChromiumContext {
             raw_sessions: Mutex::new(HashMap::new()),
             is_mobile: self.is_mobile,
             user_agent: self.user_agent.clone(),
-            http_credentials: self.http_credentials.clone(),
+            context_extra_headers: Arc::clone(&self.extra_headers),
+            http_credentials: Arc::clone(&self.http_credentials),
+            proxy_credentials: self.proxy_credentials.clone(),
             javascript_enabled: self.javascript_enabled,
             screencast_task: Mutex::new(None),
             handles: Mutex::new(CdpHandleRegistry::default()),
@@ -687,19 +698,154 @@ impl EngineContext for ChromiumContext {
 
     async fn set_extra_headers(&self, headers: BTreeMap<String, String>) -> Result<(), EngineError> {
         *self.extra_headers.lock().await = headers.clone();
-        let effective = merge_always_auth_headers(&headers, self.http_credentials.as_ref());
-        let sids = self.all_context_and_oopif_sessions().await;
-        for sid in sids {
-            let res = self
-                .conn
-                .call(
-                    Some(&sid),
-                    "Network.setExtraHTTPHeaders",
-                    Some(json!({ "headers": &effective })),
-                )
-                .await;
-            if sid == self.cdp_session_id {
-                res?;
+        let cur_creds = self.http_credentials.lock().await.clone();
+
+        let mut page_sids: Vec<String> = self.context_sessions.lock().await.iter().cloned().collect();
+        if !page_sids.contains(&self.cdp_session_id) {
+            page_sids.push(self.cdp_session_id.clone());
+        }
+        let mut seen_ptrs: HashSet<usize> = HashSet::new();
+        let mut page_states: Vec<(String, Arc<Mutex<PageTelemetryState>>)> = Vec::new();
+        {
+            let disp = self.page_dispatchers.read().await;
+            for sid in page_sids {
+                if let Some(st) = disp.get(&sid) {
+                    let ptr = Arc::as_ptr(st) as usize;
+                    if seen_ptrs.insert(ptr) {
+                        page_states.push((sid, Arc::clone(st)));
+                    }
+                }
+            }
+        }
+        let self_ptr = Arc::as_ptr(&self.telemetry) as usize;
+        if seen_ptrs.insert(self_ptr) {
+            page_states.push((self.cdp_session_id.clone(), Arc::clone(&self.telemetry)));
+        }
+
+        for (fallback_sid, st_arc) in page_states {
+            let (main_sid, oopif_sids, page_headers) = {
+                let tel = st_arc.lock().await;
+                let main_sid = if tel.main_cdp_session_id.is_empty() {
+                    fallback_sid
+                } else {
+                    tel.main_cdp_session_id.clone()
+                };
+                let oopifs: Vec<String> = tel.oopif_sessions.keys().cloned().collect();
+                (main_sid, oopifs, tel.page_extra_headers.clone())
+            };
+            let effective = merge_extra_headers(&headers, &page_headers, cur_creds.as_ref());
+            for sid in std::iter::once(main_sid).chain(oopif_sids) {
+                let res = self
+                    .conn
+                    .call(
+                        Some(&sid),
+                        "Network.setExtraHTTPHeaders",
+                        Some(json!({ "headers": &effective })),
+                    )
+                    .await;
+                if sid == self.cdp_session_id {
+                    res?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn set_http_credentials(
+        &self,
+        http_credentials: Option<HttpCredentialsSpec>,
+    ) -> Result<(), EngineError> {
+        *self.http_credentials.lock().await = http_credentials.clone();
+        let base_headers = self.extra_headers.lock().await.clone();
+
+        // Update every live page's `Network.setExtraHTTPHeaders` (preserving per-page headers!),
+        // `PageTelemetryState`, and `Fetch.enable`/`Fetch.disable` (keeping
+        // `Fetch.enable { handleAuthRequests: true }` active iff proxy auth is still configured).
+        let mut page_sids: Vec<String> = self.context_sessions.lock().await.iter().cloned().collect();
+        if !page_sids.contains(&self.cdp_session_id) {
+            page_sids.push(self.cdp_session_id.clone());
+        }
+        let mut seen_ptrs: HashSet<usize> = HashSet::new();
+        let mut page_states: Vec<(String, Arc<Mutex<PageTelemetryState>>)> = Vec::new();
+        {
+            let disp = self.page_dispatchers.read().await;
+            for sid in page_sids {
+                if let Some(st) = disp.get(&sid) {
+                    let ptr = Arc::as_ptr(st) as usize;
+                    if seen_ptrs.insert(ptr) {
+                        page_states.push((sid, Arc::clone(st)));
+                    }
+                }
+            }
+        }
+        let self_ptr = Arc::as_ptr(&self.telemetry) as usize;
+        if seen_ptrs.insert(self_ptr) {
+            page_states.push((self.cdp_session_id.clone(), Arc::clone(&self.telemetry)));
+        }
+
+        for (fallback_sid, st_arc) in page_states {
+            let (main_sid, oopif_sids, page_headers, next_fetch) = {
+                let mut tel = st_arc.lock().await;
+                tel.http_credentials = http_credentials.clone();
+                tel.attempted_auth_requests
+                    .retain(|k| k.starts_with("proxy:"));
+                tel.attempted_auth_order
+                    .retain(|k| k.starts_with("proxy:"));
+                tel.pending_basic_auth_response_retry.clear();
+                tel.pending_basic_auth_response_retry_order.clear();
+                tel.auth_request_meta.clear();
+                tel.auth_request_meta_order.clear();
+                if http_credentials.is_none() {
+                    tel.pending_auth_intercept_headers.clear();
+                }
+                let next_fetch = compute_fetch_enable_params(
+                    &tel.user_route_patterns,
+                    http_credentials.as_ref(),
+                    tel.proxy_credentials.is_some(),
+                );
+                tel.active_fetch_params = next_fetch.clone();
+                let main_sid = if tel.main_cdp_session_id.is_empty() {
+                    fallback_sid
+                } else {
+                    tel.main_cdp_session_id.clone()
+                };
+                let oopifs: Vec<String> = tel.oopif_sessions.keys().cloned().collect();
+                (main_sid, oopifs, tel.page_extra_headers.clone(), next_fetch)
+            };
+
+            let effective_headers =
+                merge_extra_headers(&base_headers, &page_headers, http_credentials.as_ref());
+            let target_sids: Vec<String> = std::iter::once(main_sid).chain(oopif_sids).collect();
+            for sid in &target_sids {
+                let res = self
+                    .conn
+                    .call(
+                        Some(sid),
+                        "Network.setExtraHTTPHeaders",
+                        Some(json!({ "headers": &effective_headers })),
+                    )
+                    .await;
+                if sid == &self.cdp_session_id {
+                    res?;
+                }
+            }
+            for sid in target_sids {
+                let res = match &next_fetch {
+                    Some(params) => {
+                        self.conn
+                            .call(Some(&sid), "Fetch.enable", Some(params.clone()))
+                            .await
+                            .map(|_| ())
+                    }
+                    None => self
+                        .conn
+                        .call(Some(&sid), "Fetch.disable", None)
+                        .await
+                        .map(|_| ()),
+                };
+                if sid == self.cdp_session_id {
+                    res?;
+                }
             }
         }
         Ok(())

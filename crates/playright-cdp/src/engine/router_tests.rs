@@ -34,6 +34,7 @@ fn track(st: &mut PageTelemetryState, id: &str, frame: &str, loader: &str) {
             response_extra_headers: BTreeMap::new(),
             pending_skipped_request_extra: 0,
             pending_skipped_response_extra: 0,
+            headers_overridden_by_route: false,
         },
     );
 }
@@ -108,6 +109,7 @@ fn main_frame_navigation_forgets_the_old_document_and_its_iframes() {
             has_extra_info: false,
             got_request_extra: true,
             got_response_extra: true,
+            headers_overridden_by_route: false,
         },
     );
     let mut rx = st.events_tx.subscribe();
@@ -639,7 +641,9 @@ fn make_test_page(
         raw_sessions: Mutex::new(HashMap::new()),
         is_mobile: false,
         user_agent: None,
-        http_credentials: None,
+        context_extra_headers: Arc::new(Mutex::new(BTreeMap::new())),
+        http_credentials: Arc::new(Mutex::new(None)),
+        proxy_credentials: None,
         javascript_enabled: true,
         screencast_task: Mutex::new(None),
         handles: Mutex::new(CdpHandleRegistry::default()),
@@ -1172,7 +1176,9 @@ async fn event_driven_load_wait_and_about_blank_popup_settle_promptly_without_bu
         is_mobile: false,
         has_touch: false,
         user_agent: None,
-        http_credentials: None,
+        http_credentials: Arc::new(Mutex::new(None)),
+        proxy_credentials: None,
+        proxy_spec: None,
         javascript_enabled: true,
     };
 
@@ -2439,4 +2445,686 @@ async fn extra_info_timeout_restores_redirect_skip_counters_and_304_revalidation
     assert_eq!(detail_304.request_headers.get("cookie").map(String::as_str), Some("reval=1"));
     assert_eq!(detail_304.response_headers.get("set-cookie").map(String::as_str), Some("refreshed=1"));
     assert_eq!(detail_304.response_headers.get("etag").map(String::as_str), Some("\"v2\""));
+}
+
+#[tokio::test]
+async fn fetch_auth_required_strictly_isolates_proxy_and_server_credentials() {
+    let (conn, mut cmd_rx, msg_tx) = CdpConnection::spawn_mock_for_test();
+    let auth_replies: Arc<std::sync::Mutex<Vec<(String, Value)>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let replies_clone = Arc::clone(&auth_replies);
+    let msg_tx_resp = msg_tx.clone();
+
+    tokio::spawn(async move {
+        while let Some(cmd) = cmd_rx.recv().await {
+            let id = cmd["id"].as_u64().unwrap();
+            let sid = cmd["sessionId"].as_str().map(ToString::to_string);
+            if cmd["method"].as_str() == Some("Fetch.continueWithAuth") {
+                let rid = cmd["params"]["requestId"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string();
+                let resp = cmd["params"]["authChallengeResponse"].clone();
+                replies_clone.lock().unwrap().push((rid, resp));
+            }
+            let _ = msg_tx_resp.send(json!({ "id": id, "sessionId": sid, "result": {} }));
+        }
+    });
+
+    let mut st = PageTelemetryState::new();
+    st.init_main_frame("main-t".into(), "main-s".into());
+    st.proxy_credentials = Some(Arc::new(("proxy-u".to_string(), "proxy-p".to_string())));
+    st.http_credentials = Some(HttpCredentialsSpec {
+        username: "origin-u".to_string(),
+        password: "origin-p".to_string(),
+        origin: Some("http://origin.test:9000".to_string()),
+        send: None,
+    });
+    let st_arc = Arc::new(Mutex::new(st));
+    let dispatchers: TelemetryMap = Arc::new(RwLock::new(HashMap::new()));
+    dispatchers
+        .write()
+        .await
+        .insert("main-s".to_string(), Arc::clone(&st_arc));
+    let session_rx = conn.subscribe_session("main-s");
+    spawn_cdp_session_event_router(
+        "main-s".to_string(),
+        session_rx,
+        Arc::clone(&conn),
+        Arc::clone(&st_arc),
+        dispatchers,
+        Arc::new(Notify::new()),
+        Arc::new(AtomicBool::new(false)),
+    );
+
+    // 1. Same requestId gets BOTH a "Proxy" 407 challenge AND a "Server" 401 Digest challenge
+    //    (Digest uses native ProvideCredentials; Basic unauthorized uses zero-HttpAuthCache 307 replay).
+    msg_tx
+        .send(json!({
+            "sessionId": "main-s",
+            "method": "Fetch.authRequired",
+            "params": {
+                "requestId": "req-both",
+                "authChallenge": {
+                    "source": "Proxy",
+                    "origin": "http://127.0.0.1:8888",
+                    "scheme": "basic",
+                    "realm": "proxy"
+                }
+            }
+        }))
+        .unwrap();
+    msg_tx
+        .send(json!({
+            "sessionId": "main-s",
+            "method": "Fetch.authRequired",
+            "params": {
+                "requestId": "req-both",
+                "authChallenge": {
+                    "source": "Server",
+                    "origin": "http://origin.test:9000",
+                    "scheme": "digest",
+                    "realm": "origin"
+                }
+            }
+        }))
+        .unwrap();
+    // 2. Mismatched origin "Server" challenge MUST NOT receive proxy OR origin credentials.
+    msg_tx
+        .send(json!({
+            "sessionId": "main-s",
+            "method": "Fetch.authRequired",
+            "params": {
+                "requestId": "req-other-origin",
+                "authChallenge": {
+                    "source": "Server",
+                    "origin": "http://other.test:9000",
+                    "scheme": "basic",
+                    "realm": "other"
+                }
+            }
+        }))
+        .unwrap();
+    // 3. Missing/unknown source MUST fail closed with CancelAuth.
+    msg_tx
+        .send(json!({
+            "sessionId": "main-s",
+            "method": "Fetch.authRequired",
+            "params": {
+                "requestId": "req-unknown-source",
+                "authChallenge": {
+                    "origin": "http://origin.test:9000",
+                    "scheme": "basic"
+                }
+            }
+        }))
+        .unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline {
+        if auth_replies.lock().unwrap().len() >= 4 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let replies = auth_replies.lock().unwrap().clone();
+    assert_eq!(replies.len(), 4, "expected 4 Fetch.continueWithAuth replies: {replies:?}");
+    let both: Vec<&Value> = replies
+        .iter()
+        .filter(|(rid, _)| rid == "req-both")
+        .map(|(_, v)| v)
+        .collect();
+    assert!(both.iter().any(|v| v["response"] == "ProvideCredentials"
+        && v["username"] == "proxy-u"
+        && v["password"] == "proxy-p"));
+    assert!(both.iter().any(|v| v["response"] == "ProvideCredentials"
+        && v["username"] == "origin-u"
+        && v["password"] == "origin-p"));
+
+    let other = replies
+        .iter()
+        .find(|(rid, _)| rid == "req-other-origin")
+        .map(|(_, v)| v)
+        .unwrap();
+    assert_eq!(other["response"], "CancelAuth");
+
+    let unknown = replies
+        .iter()
+        .find(|(rid, _)| rid == "req-unknown-source")
+        .map(|(_, v)| v)
+        .unwrap();
+    assert_eq!(unknown["response"], "CancelAuth");
+
+    // 4. With http_credentials = None and proxy_credentials still set:
+    //    "Server" MUST get CancelAuth (NEVER proxy creds!), while "Proxy" still gets proxy creds!
+    st_arc.lock().await.http_credentials = None;
+    msg_tx
+        .send(json!({
+            "sessionId": "main-s",
+            "method": "Fetch.authRequired",
+            "params": {
+                "requestId": "req-server-only-after-clear",
+                "authChallenge": {
+                    "source": "Server",
+                    "origin": "http://origin.test:9000",
+                    "scheme": "basic"
+                }
+            }
+        }))
+        .unwrap();
+    // 5. With proxy_credentials = None and http_credentials set:
+    //    "Proxy" MUST get CancelAuth (NEVER http_credentials!).
+    let deadline2 = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline2 {
+        if auth_replies.lock().unwrap().len() >= 5 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let after_clear = auth_replies
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(rid, _)| rid == "req-server-only-after-clear")
+        .map(|(_, v)| v.clone())
+        .unwrap();
+    assert_eq!(after_clear["response"], "CancelAuth");
+
+    {
+        let mut g = st_arc.lock().await;
+        g.proxy_credentials = None;
+        g.http_credentials = Some(HttpCredentialsSpec {
+            username: "origin-u".to_string(),
+            password: "origin-p".to_string(),
+            origin: None,
+            send: None,
+        });
+    }
+    msg_tx
+        .send(json!({
+            "sessionId": "main-s",
+            "method": "Fetch.authRequired",
+            "params": {
+                "requestId": "req-proxy-without-proxy-creds",
+                "authChallenge": {
+                    "source": "Proxy",
+                    "origin": "http://127.0.0.1:8888",
+                    "scheme": "basic"
+                }
+            }
+        }))
+        .unwrap();
+    let deadline3 = tokio::time::Instant::now() + Duration::from_secs(2);
+    while tokio::time::Instant::now() < deadline3 {
+        if auth_replies.lock().unwrap().len() >= 6 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let proxy_cancel = auth_replies
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(rid, _)| rid == "req-proxy-without-proxy-creds")
+        .map(|(_, v)| v.clone())
+        .unwrap();
+    assert_eq!(proxy_cancel["response"], "CancelAuth");
+}
+
+#[tokio::test]
+async fn set_http_credentials_revokes_always_auth_headers_and_preserves_proxy_fetch() {
+    let (conn, mut cmd_rx, msg_tx) = CdpConnection::spawn_mock_for_test();
+    let wire_log: Arc<std::sync::Mutex<Vec<Value>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let wire_clone = Arc::clone(&wire_log);
+    let msg_tx_resp = msg_tx.clone();
+
+    tokio::spawn(async move {
+        while let Some(cmd) = cmd_rx.recv().await {
+            let id = cmd["id"].as_u64().unwrap();
+            let sid = cmd["sessionId"].as_str().map(ToString::to_string);
+            wire_clone.lock().unwrap().push(cmd);
+            let _ = msg_tx_resp.send(json!({ "id": id, "sessionId": sid, "result": {} }));
+        }
+    });
+
+    let mut st = PageTelemetryState::new();
+    st.init_main_frame("t1".into(), "s1".into());
+    st.proxy_credentials = Some(Arc::new(("pu".into(), "pp".into())));
+    let st_arc = Arc::new(Mutex::new(st));
+    let events_tx = st_arc.lock().await.events_tx.clone();
+    let dispatchers: TelemetryMap = Arc::new(RwLock::new(HashMap::new()));
+    dispatchers
+        .write()
+        .await
+        .insert("s1".to_string(), Arc::clone(&st_arc));
+
+    let mut extra = BTreeMap::new();
+    extra.insert("X-Keep".to_string(), "1".to_string());
+    let mut ctx_sessions = HashSet::new();
+    ctx_sessions.insert("s1".to_string());
+
+    let ctx = ChromiumContext {
+        conn: Arc::clone(&conn),
+        browser_context_id: "bctx-auth".to_string(),
+        target_id: "t1".to_string(),
+        cdp_session_id: "s1".to_string(),
+        telemetry: Arc::clone(&st_arc),
+        events_tx,
+        page_dispatchers: dispatchers,
+        download_retry_notify: Arc::new(Notify::new()),
+        shutting_down: Arc::new(AtomicBool::new(false)),
+        viewport: Arc::new(Mutex::new(ViewportConfig::default())),
+        owns_browser_context: true,
+        init_scripts: Arc::new(Mutex::new(Vec::new())),
+        extra_headers: Arc::new(Mutex::new(extra)),
+        known_targets: Arc::new(Mutex::new(HashSet::new())),
+        context_sessions: Arc::new(Mutex::new(ctx_sessions)),
+        origin_seeds: Arc::new(Mutex::new(HashMap::new())),
+        target_create_lock: Arc::new(Mutex::new(())),
+        headless: true,
+        binary_path: Arc::from(Path::new("/usr/bin/chromium")),
+        permissions: Arc::new(Mutex::new(BTreeMap::new())),
+        ignore_https_errors: false,
+        offline: Arc::new(AtomicBool::new(false)),
+        geolocation: Arc::new(Mutex::new(None)),
+        is_mobile: false,
+        has_touch: false,
+        user_agent: None,
+        http_credentials: Arc::new(Mutex::new(Some(HttpCredentialsSpec {
+            username: "u".into(),
+            password: "p".into(),
+            origin: None,
+            send: Some("always".into()),
+        }))),
+        proxy_credentials: Some(Arc::new(("pu".into(), "pp".into()))),
+        proxy_spec: None,
+        javascript_enabled: true,
+    };
+
+    // Clearing http_credentials while proxy_credentials is present MUST:
+    // 1) Strip Authorization from Network.setExtraHTTPHeaders (keeping X-Keep).
+    // 2) Keep Fetch.enable { handleAuthRequests: true } active (NOT Fetch.disable).
+    ctx.set_http_credentials(None).await.unwrap();
+    {
+        let log = wire_log.lock().unwrap();
+        let hdr_call = log
+            .iter()
+            .find(|c| c["method"] == "Network.setExtraHTTPHeaders")
+            .expect("Network.setExtraHTTPHeaders sent");
+        assert_eq!(hdr_call["params"]["headers"]["X-Keep"], "1");
+        assert!(hdr_call["params"]["headers"].get("Authorization").is_none());
+        let fetch_en = log
+            .iter()
+            .find(|c| c["method"] == "Fetch.enable")
+            .expect("Fetch.enable kept for proxy auth");
+        assert_eq!(fetch_en["params"]["handleAuthRequests"], true);
+        assert!(
+            !log.iter().any(|c| c["method"] == "Fetch.disable"),
+            "must NOT disable Fetch while proxy auth is configured"
+        );
+    }
+
+    // Without proxy_credentials and without user routes, clearing http_credentials calls Fetch.disable.
+    st_arc.lock().await.proxy_credentials = None;
+    wire_log.lock().unwrap().clear();
+    ctx.set_http_credentials(None).await.unwrap();
+    {
+        let log = wire_log.lock().unwrap();
+        assert!(
+            log.iter().any(|c| c["method"] == "Fetch.disable"),
+            "Fetch.disable must be sent when neither proxy auth, httpCredentials, nor user routes remain"
+        );
+    }
+}
+
+#[test]
+fn compute_fetch_enable_params_captures_request_stage_for_default_auth_with_user_routes_and_matches_patterns() {
+    let creds = HttpCredentialsSpec {
+        username: "u".into(),
+        password: "p".into(),
+        origin: Some("http://127.0.0.1:8080".into()),
+        send: None,
+    };
+    let params = compute_fetch_enable_params(&["*://*/other*".to_string()], Some(&creds), false)
+        .expect("fetch params");
+    let patterns = params["patterns"].as_array().expect("patterns array");
+    assert!(
+        patterns.iter().any(|p| {
+            p["urlPattern"] == "http://127.0.0.1:8080*" && p["requestStage"] == "Request"
+        }),
+        "must capture Request stage for auth origin alongside scoped user routes: {params}"
+    );
+    assert!(
+        patterns.iter().any(|p| {
+            p["urlPattern"] == "http://127.0.0.1:8080*" && p["requestStage"] == "Response"
+        }),
+        "must capture Response stage for auth origin: {params}"
+    );
+
+    assert!(cdp_url_pattern_matches("*://*/other*", "http://127.0.0.1:8080/other/x"));
+    assert!(!cdp_url_pattern_matches("*://*/other*", "http://127.0.0.1:8080/protected"));
+    assert!(cdp_url_pattern_matches("http://127.0.0.1:8080/a?c", "http://127.0.0.1:8080/abc"));
+    assert!(cdp_url_pattern_matches(r"http://example.com/\*", "http://example.com/*"));
+    assert!(!cdp_url_pattern_matches(r"http://example.com/\*", "http://example.com/abc"));
+    assert_eq!(
+        format_cdp_proxy_bypass_list(".internal.test; [::1], skip.example"),
+        "*.internal.test,[::1],skip.example"
+    );
+}
+
+fn mock_cdp_connection_recording() -> (Arc<CdpConnection>, Arc<std::sync::Mutex<Vec<Value>>>) {
+    let (conn, mut cmd_rx, msg_tx) = CdpConnection::spawn_mock_for_test();
+    let wire_log: Arc<std::sync::Mutex<Vec<Value>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let wire_clone = Arc::clone(&wire_log);
+    tokio::spawn(async move {
+        while let Some(cmd) = cmd_rx.recv().await {
+            let id = cmd["id"].as_u64().unwrap();
+            let sid = cmd["sessionId"].as_str().map(ToString::to_string);
+            wire_clone.lock().unwrap().push(cmd);
+            let _ = msg_tx.send(json!({ "id": id, "sessionId": sid, "result": {} }));
+        }
+    });
+    (conn, wire_log)
+}
+
+#[tokio::test]
+async fn page_set_extra_headers_is_isolated_from_sibling_tabs_and_preserves_on_context_update() {
+    let (conn, wire_log) = mock_cdp_connection_recording();
+
+    let mut st1 = PageTelemetryState::new();
+    st1.init_main_frame("t1".into(), "s1".into());
+    st1.oopif_sessions.insert("oopif-1".into(), "f-oopif-1".into());
+    let st1_arc = Arc::new(Mutex::new(st1));
+
+    let mut st2 = PageTelemetryState::new();
+    st2.init_main_frame("t2".into(), "s2".into());
+    let st2_arc = Arc::new(Mutex::new(st2));
+
+    let dispatchers: TelemetryMap = Arc::new(RwLock::new(HashMap::new()));
+    {
+        let mut w = dispatchers.write().await;
+        w.insert("s1".to_string(), Arc::clone(&st1_arc));
+        w.insert("s2".to_string(), Arc::clone(&st2_arc));
+    }
+
+    let mut initial_ctx_hdrs = BTreeMap::new();
+    initial_ctx_hdrs.insert("X-Ctx".to_string(), "base".to_string());
+    initial_ctx_hdrs.insert("X-Shared".to_string(), "from-ctx".to_string());
+    let ctx_hdrs_arc = Arc::new(Mutex::new(initial_ctx_hdrs));
+
+    let mut ctx_sessions = HashSet::new();
+    ctx_sessions.insert("s1".to_string());
+    ctx_sessions.insert("s2".to_string());
+
+    let ctx = ChromiumContext {
+        conn: Arc::clone(&conn),
+        browser_context_id: "bctx-hdr".to_string(),
+        target_id: "t1".to_string(),
+        cdp_session_id: "s1".to_string(),
+        telemetry: Arc::clone(&st1_arc),
+        events_tx: st1_arc.lock().await.events_tx.clone(),
+        page_dispatchers: dispatchers,
+        download_retry_notify: Arc::new(Notify::new()),
+        shutting_down: Arc::new(AtomicBool::new(false)),
+        viewport: Arc::new(Mutex::new(ViewportConfig::default())),
+        owns_browser_context: true,
+        init_scripts: Arc::new(Mutex::new(Vec::new())),
+        extra_headers: Arc::clone(&ctx_hdrs_arc),
+        known_targets: Arc::new(Mutex::new(HashSet::new())),
+        context_sessions: Arc::new(Mutex::new(ctx_sessions)),
+        origin_seeds: Arc::new(Mutex::new(HashMap::new())),
+        target_create_lock: Arc::new(Mutex::new(())),
+        headless: true,
+        binary_path: Arc::from(Path::new("/usr/bin/chromium")),
+        permissions: Arc::new(Mutex::new(BTreeMap::new())),
+        ignore_https_errors: false,
+        offline: Arc::new(AtomicBool::new(false)),
+        geolocation: Arc::new(Mutex::new(None)),
+        is_mobile: false,
+        has_touch: false,
+        user_agent: None,
+        http_credentials: Arc::new(Mutex::new(None)),
+        proxy_credentials: None,
+        proxy_spec: None,
+        javascript_enabled: true,
+    };
+
+    let page1 = ctx.primary_page().await.unwrap();
+    let mut p1_hdrs = BTreeMap::new();
+    p1_hdrs.insert("X-Page".to_string(), "only-p1".to_string());
+    p1_hdrs.insert("x-shared".to_string(), "from-p1".to_string());
+    page1.set_extra_headers(p1_hdrs).await.unwrap();
+
+    // 1. Page 1 + its OOPIF received merged headers; sibling s2 was NOT touched; context map untouched.
+    {
+        let log = wire_log.lock().unwrap();
+        let hdr_calls: Vec<_> = log
+            .iter()
+            .filter(|c| c["method"] == "Network.setExtraHTTPHeaders")
+            .collect();
+        assert_eq!(hdr_calls.len(), 2, "expected s1 + oopif-1 only: {hdr_calls:?}");
+        for call in &hdr_calls {
+            let sid = call["sessionId"].as_str().unwrap();
+            assert!(sid == "s1" || sid == "oopif-1", "unexpected session {sid}");
+            assert_eq!(call["params"]["headers"]["X-Ctx"], "base");
+            assert_eq!(call["params"]["headers"]["X-Page"], "only-p1");
+            assert_eq!(call["params"]["headers"]["x-shared"], "from-p1");
+            assert!(
+                call["params"]["headers"].get("X-Shared").is_none(),
+                "case-insensitive override must replace X-Shared"
+            );
+        }
+        assert!(
+            !hdr_calls.iter().any(|c| c["sessionId"] == "s2"),
+            "sibling page s2 must NOT receive page1 headers"
+        );
+    }
+    assert_eq!(
+        ctx_hdrs_arc.lock().await.get("X-Shared").map(String::as_str),
+        Some("from-ctx")
+    );
+
+    // 2. Updating context headers re-merges page1's headers on s1+oopif-1 while keeping s2 clean.
+    wire_log.lock().unwrap().clear();
+    let mut updated_ctx = BTreeMap::new();
+    updated_ctx.insert("X-Ctx".to_string(), "v2".to_string());
+    ctx.set_extra_headers(updated_ctx).await.unwrap();
+    {
+        let log = wire_log.lock().unwrap();
+        let s1_call = log
+            .iter()
+            .find(|c| c["method"] == "Network.setExtraHTTPHeaders" && c["sessionId"] == "s1")
+            .expect("s1 updated");
+        assert_eq!(s1_call["params"]["headers"]["X-Ctx"], "v2");
+        assert_eq!(s1_call["params"]["headers"]["X-Page"], "only-p1");
+
+        let s2_call = log
+            .iter()
+            .find(|c| c["method"] == "Network.setExtraHTTPHeaders" && c["sessionId"] == "s2")
+            .expect("s2 updated");
+        assert_eq!(s2_call["params"]["headers"]["X-Ctx"], "v2");
+        assert!(s2_call["params"]["headers"].get("X-Page").is_none());
+    }
+}
+
+#[tokio::test]
+async fn basic_auth_replay_updates_route_continue_overrides_and_blocks_cross_origin_leak() {
+    let (conn, wire_log) = mock_cdp_connection_recording();
+    let mut st = PageTelemetryState::new();
+    st.init_main_frame("t1".into(), "s1".into());
+    st.http_credentials = Some(HttpCredentialsSpec {
+        username: "u".into(),
+        password: "SECRET".into(),
+        origin: Some("http://trusted.test".into()),
+        send: None,
+    });
+    st.has_user_routes = true;
+    st.user_route_patterns = vec!["*://untrusted.test/*".to_string()];
+    let st_arc = Arc::new(Mutex::new(st));
+    let dispatchers: TelemetryMap = Arc::new(RwLock::new(HashMap::new()));
+    dispatchers.write().await.insert("s1".into(), Arc::clone(&st_arc));
+
+    let page = make_test_page(&conn, "t1", "s1", Arc::clone(&st_arc));
+    *page.http_credentials.lock().await = st_arc.lock().await.http_credentials.clone();
+
+    let (tx, rx) = mpsc::unbounded_channel();
+    spawn_cdp_session_event_router(
+        "s1".into(),
+        rx,
+        Arc::clone(&conn),
+        Arc::clone(&st_arc),
+        dispatchers,
+        Arc::new(Notify::new()),
+        Arc::new(AtomicBool::new(false)),
+    );
+
+    // 1. Scoped non-user-matching URL pauses for auth capture and auto-continues without queuing to JS!
+    tx.send(CdpEvent {
+        method: "Fetch.requestPaused".into(),
+        session_id: Some("s1".into()),
+        params: json!({
+            "requestId": "req-auto",
+            "resourceType": "Fetch",
+            "request": {
+                "url": "http://trusted.test/api",
+                "method": "POST",
+                "headers": { "X-CSRF": "tok123" },
+                "hasPostData": true,
+                "postData": "{\"hello\":1}"
+            }
+        }),
+    })
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    {
+        let g = st_arc.lock().await;
+        assert!(g.intercept_queue.is_empty(), "non-user-route request must not wake JS");
+        let meta = g.auth_request_meta.get("req-auto").expect("auth_request_meta captured");
+        assert_eq!(meta.post_data.as_deref(), Some(b"{\"hello\":1}".as_slice()));
+        assert_eq!(meta.headers.get("X-CSRF").map(String::as_str), Some("tok123"));
+    }
+
+    // 2. User-matching request rewritten via route.continue({ url, method, headers, postData }):
+    //    auth_request_meta MUST reflect the rewritten URL/method/headers/body, never stale pre-route URL.
+    tx.send(CdpEvent {
+        method: "Fetch.requestPaused".into(),
+        session_id: Some("s1".into()),
+        params: json!({
+            "requestId": "req-rewrite",
+            "resourceType": "Fetch",
+            "request": {
+                "url": "http://untrusted.test/api",
+                "method": "GET",
+                "headers": { "X-Old": "1" }
+            }
+        }),
+    })
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let popped = page.poll_route_intercept(200).await.unwrap().expect("queued for JS route");
+    assert_eq!(popped.intercept_id, "req-rewrite");
+
+    let mut new_hdrs = BTreeMap::new();
+    new_hdrs.insert("X-New".to_string(), "2".to_string());
+    use base64::Engine as _;
+    page.resolve_route_intercept(
+        "req-rewrite",
+        RouteResolution::Continue {
+            url: Some("http://trusted.test/rewritten".to_string()),
+            method: Some("POST".to_string()),
+            headers: Some(new_hdrs),
+            post_data_base64: Some(base64::engine::general_purpose::STANDARD.encode(b"raw-body")),
+        },
+    )
+    .await
+    .unwrap();
+
+    // Now simulate 401 Basic from trusted.test
+    tx.send(CdpEvent {
+        method: "Fetch.authRequired".into(),
+        session_id: Some("s1".into()),
+        params: json!({
+            "requestId": "req-rewrite",
+            "request": {
+                "url": "http://trusted.test/rewritten",
+                "method": "POST"
+            },
+            "authChallenge": {
+                "source": "Server",
+                "origin": "http://trusted.test",
+                "scheme": "Basic"
+            }
+        }),
+    })
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    {
+        let g = st_arc.lock().await;
+        let queued = g
+            .pending_basic_auth_response_retry
+            .get("req-rewrite")
+            .expect("queued replay for rewritten trusted.test request");
+        assert_eq!(queued.url, "http://trusted.test/rewritten");
+        assert_eq!(queued.method, "POST");
+        assert_eq!(queued.headers.get("X-New").map(String::as_str), Some("2"));
+        assert!(!queued.headers.contains_key("X-Old"));
+        assert_eq!(queued.post_data.as_deref(), Some(b"raw-body".as_slice()));
+    }
+
+    // 3. Cross-origin mismatch between authChallenge.origin and request.url MUST fail closed!
+    tx.send(CdpEvent {
+        method: "Fetch.authRequired".into(),
+        session_id: Some("s1".into()),
+        params: json!({
+            "requestId": "req-mismatch",
+            "request": {
+                "url": "http://untrusted.test/leak",
+                "method": "GET"
+            },
+            "authChallenge": {
+                "source": "Server",
+                "origin": "http://trusted.test",
+                "scheme": "Basic"
+            }
+        }),
+    })
+    .unwrap();
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    {
+        let g = st_arc.lock().await;
+        assert!(
+            !g.pending_basic_auth_response_retry.contains_key("req-mismatch"),
+            "mismatched request.url vs authChallenge.origin must NEVER queue replay"
+        );
+    }
+    let _ = wire_log;
+}
+
+#[tokio::test]
+async fn mouse_click_with_delay_deadline_releases_button_on_timeout() {
+    let (conn, wire_log) = mock_cdp_connection_recording();
+    let mut st = PageTelemetryState::new();
+    st.init_main_frame("t1".into(), "s1".into());
+    let page = make_test_page(&conn, "t1", "s1", Arc::new(Mutex::new(st)));
+
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(25);
+    let err = page
+        .mouse_click_with_delay_deadline(10.0, 20.0, MouseButton::Left, 1, 500, deadline)
+        .await
+        .expect_err("must time out during 500ms hold against 25ms deadline");
+    assert_eq!(err.code(), ErrorCode::SettleTimeout);
+
+    let log = wire_log.lock().unwrap();
+    let types: Vec<&str> = log
+        .iter()
+        .filter(|c| c["method"] == "Input.dispatchMouseEvent")
+        .filter_map(|c| c["params"]["type"].as_str())
+        .collect();
+    assert!(
+        types.contains(&"mousePressed") && types.last() == Some(&"mouseReleased"),
+        "mouseReleased MUST run even when deadline expires mid-hold: {types:?}"
+    );
 }

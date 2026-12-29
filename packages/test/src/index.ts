@@ -119,8 +119,12 @@ export type {
   CDPSession,
   CheckOptions,
   ClickOptions,
+  DragToOptions,
+  FillOptions,
   HoverOptions,
   PressOptions,
+  SelectOptionOptions,
+  SetInputFilesOptions,
   TapOptions,
   KeyModifier,
   Clock,
@@ -203,30 +207,151 @@ export type {
 } from './types.ts';
 
 const DEVICE_PRESETS: Record<string, PlayRightUseOptions> = {
-  'Desktop Chrome': { engine: 'chromium', viewport: { width: 1280, height: 720 } },
-  'Desktop Edge': { engine: 'chromium', viewport: { width: 1280, height: 720 } },
-  'Desktop Firefox': { engine: 'chromium', viewport: { width: 1280, height: 720 } },
-  'Desktop Safari': { engine: 'webkit', viewport: { width: 1280, height: 720 } },
-  'Mobile Chrome': { engine: 'chromium', viewport: { width: 412, height: 915 }, deviceScaleFactor: 2 },
-  'Mobile Safari': { engine: 'webkit', viewport: { width: 390, height: 844 }, deviceScaleFactor: 2 },
-  'Pixel 5': { engine: 'chromium', viewport: { width: 393, height: 851 }, deviceScaleFactor: 2 },
-  'Pixel 7': { engine: 'chromium', viewport: { width: 412, height: 915 }, deviceScaleFactor: 2 },
-  'iPhone 13': { engine: 'webkit', viewport: { width: 390, height: 844 }, deviceScaleFactor: 2 },
-  'iPhone 14': { engine: 'webkit', viewport: { width: 390, height: 844 }, deviceScaleFactor: 2 },
-  'iPhone 15': { engine: 'webkit', viewport: { width: 393, height: 852 }, deviceScaleFactor: 2 },
-  'iPad Pro 11': { engine: 'webkit', viewport: { width: 834, height: 1194 }, deviceScaleFactor: 2 },
+  'Desktop Chrome': {
+    userAgent:
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.7103.25 Safari/537.36',
+    viewport: { width: 1280, height: 720 },
+    deviceScaleFactor: 1,
+    isMobile: false,
+    hasTouch: false,
+    defaultBrowserType: 'chromium',
+  },
+  'Desktop Edge': {
+    userAgent:
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.7103.25 Safari/537.36 Edg/136.0.7103.25',
+    viewport: { width: 1280, height: 720 },
+    deviceScaleFactor: 1,
+    isMobile: false,
+    hasTouch: false,
+    defaultBrowserType: 'chromium',
+  },
+  'Desktop Firefox': {
+    userAgent:
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:138.0) Gecko/20100101 Firefox/138.0',
+    viewport: { width: 1280, height: 720 },
+    deviceScaleFactor: 1,
+    isMobile: false,
+    hasTouch: false,
+    defaultBrowserType: 'firefox',
+  },
+  'Desktop Safari': {
+    userAgent:
+      'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.4 Safari/605.1.15',
+    viewport: { width: 1280, height: 720 },
+    deviceScaleFactor: 1,
+    isMobile: false,
+    hasTouch: false,
+    defaultBrowserType: 'webkit',
+  },
+  'Mobile Chrome': {
+    userAgent:
+      'Mozilla/5.0 (Linux; Android 11; Pixel 5) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.7103.25 Mobile Safari/537.36',
+    viewport: { width: 412, height: 915 },
+    deviceScaleFactor: 2.625,
+    isMobile: true,
+    hasTouch: true,
+    defaultBrowserType: 'chromium',
+  },
+  'Mobile Safari': {
+    userAgent:
+      'Mozilla/5.0 (iPhone; CPU iPhone OS 15_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.4 Mobile/15E148 Safari/604.1',
+    viewport: { width: 390, height: 664 },
+    deviceScaleFactor: 3,
+    isMobile: true,
+    hasTouch: true,
+    defaultBrowserType: 'webkit',
+  },
+  'Pixel 5': {
+    userAgent:
+      'Mozilla/5.0 (Linux; Android 11; Pixel 5) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.7103.25 Mobile Safari/537.36',
+    viewport: { width: 393, height: 727 },
+    deviceScaleFactor: 2.75,
+    isMobile: true,
+    hasTouch: true,
+    defaultBrowserType: 'chromium',
+  },
+  'Pixel 7': {
+    userAgent:
+      'Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.7103.25 Mobile Safari/537.36',
+    viewport: { width: 412, height: 839 },
+    deviceScaleFactor: 2.625,
+    isMobile: true,
+    hasTouch: true,
+    defaultBrowserType: 'chromium',
+  },
+  'iPhone 13': {
+    userAgent:
+      'Mozilla/5.0 (iPhone; CPU iPhone OS 15_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.4 Mobile/15E148 Safari/604.1',
+    viewport: { width: 390, height: 664 },
+    deviceScaleFactor: 3,
+    isMobile: true,
+    hasTouch: true,
+    defaultBrowserType: 'webkit',
+  },
+  'iPhone 14': {
+    userAgent:
+      'Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.4 Mobile/15E148 Safari/604.1',
+    viewport: { width: 390, height: 664 },
+    deviceScaleFactor: 3,
+    isMobile: true,
+    hasTouch: true,
+    defaultBrowserType: 'webkit',
+  },
+  'iPhone 15': {
+    userAgent:
+      'Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.4 Mobile/15E148 Safari/604.1',
+    viewport: { width: 393, height: 659 },
+    deviceScaleFactor: 3,
+    isMobile: true,
+    hasTouch: true,
+    defaultBrowserType: 'webkit',
+  },
+  'iPad (gen 7)': {
+    userAgent:
+      'Mozilla/5.0 (iPad; CPU OS 12_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.4 Mobile/15E148 Safari/604.1',
+    viewport: { width: 810, height: 1080 },
+    deviceScaleFactor: 2,
+    isMobile: true,
+    hasTouch: true,
+    defaultBrowserType: 'webkit',
+  },
+  'iPad Pro 11': {
+    userAgent:
+      'Mozilla/5.0 (iPad; CPU OS 12_2 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.4 Mobile/15E148 Safari/604.1',
+    viewport: { width: 834, height: 1194 },
+    deviceScaleFactor: 2,
+    isMobile: true,
+    hasTouch: true,
+    defaultBrowserType: 'webkit',
+  },
 };
 
 export const devices: Record<string, PlayRightUseOptions> = new Proxy(DEVICE_PRESETS, {
   get(target, prop) {
     if (typeof prop !== 'string') return undefined;
+    if (prop === 'then' || prop === '__esModule') return undefined;
+    if (Object.prototype.hasOwnProperty.call(target, prop)) {
+      const preset = target[prop];
+      return {
+        ...preset,
+        ...(preset.viewport ? { viewport: { ...preset.viewport } } : {}),
+      };
+    }
     if (prop in target) return target[prop];
     const isApple = /safari|iphone|ipad/i.test(prop);
+    const isFirefox = /firefox/i.test(prop);
+    const isMobile = /mobile|iphone|pixel|galaxy/i.test(prop);
+    const isTablet = /ipad|tablet/i.test(prop);
     return {
-      engine: isApple ? 'webkit' : 'chromium',
-      viewport: /mobile|iphone|pixel|galaxy/i.test(prop)
+      defaultBrowserType: isFirefox ? 'firefox' : isApple ? 'webkit' : 'chromium',
+      viewport: isMobile
         ? { width: 390, height: 844 }
-        : { width: 1280, height: 720 },
+        : isTablet
+          ? { width: 810, height: 1080 }
+          : { width: 1280, height: 720 },
+      deviceScaleFactor: isMobile || isTablet ? 2 : 1,
+      isMobile: isMobile || isTablet,
+      hasTouch: isMobile || isTablet,
     } satisfies PlayRightUseOptions;
   },
 });

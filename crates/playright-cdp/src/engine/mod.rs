@@ -19,8 +19,8 @@ use playright_protocol::{
     FileChooserPayloadFile, FrameInfo, GeolocationSpec, HandleArg, HandlePropertyEntry,
     HttpCredentialsSpec, InterceptedDialogPayload, InterceptedFileChooserPayload,
     InterceptedRequestPayload, LocatorAssertionKind, LocatorChain, LocatorQueryKind, LocatorStep,
-    MouseButton, NetworkDetail, PageAssertionKind, RemoteHandleDescriptor, RouteResolution,
-    SelectOptionSpec, TelemetryEventKind, ViewportConfig, WorkerTargetInfo,
+    MouseButton, NetworkDetail, PageAssertionKind, ProxySpec, RemoteHandleDescriptor,
+    RouteResolution, SelectOptionSpec, TelemetryEventKind, ViewportConfig, WorkerTargetInfo,
 };
 use serde_json::{json, Value};
 use tokio::sync::{broadcast, mpsc, oneshot, Mutex, Notify, RwLock};
@@ -43,6 +43,7 @@ use crate::scripts::{
 use crate::transport::{CdpConnection, CdpEvent};
 
 
+mod basic_auth_replay;
 mod context;
 mod handles;
 mod page;
@@ -230,6 +231,8 @@ impl ChromiumEngine {
             &self.page_dispatchers,
             &self.download_retry_notify,
             &self.shutting_down,
+            None,
+            true,
         )
         .await
     }
@@ -287,17 +290,32 @@ impl BrowserEngine for ChromiumEngine {
         &self,
         opts: ContextOptions,
     ) -> Result<Box<dyn EngineContext>, EngineError> {
-        let slot = {
-            let mut guard = self.prewarmed.lock().await;
-            guard.pop_front()
-        };
-        let slot = match slot {
-            Some(s) => s,
-            None => self.create_raw_slot().await?,
+        // Per-context `proxy` (`Target.createBrowserContext` params) and `accept_downloads: false`
+        // MUST bypass `self.prewarmed` so the browser context is created with exact isolation settings.
+        let use_prewarmed = opts.proxy.is_none() && opts.accept_downloads;
+        let slot = if use_prewarmed {
+            let cached = {
+                let mut guard = self.prewarmed.lock().await;
+                guard.pop_front()
+            };
+            match cached {
+                Some(s) => s,
+                None => self.create_raw_slot().await?,
+            }
+        } else {
+            create_slot_standalone(
+                &self.conn,
+                &self.page_dispatchers,
+                &self.download_retry_notify,
+                &self.shutting_down,
+                opts.proxy.as_ref(),
+                opts.accept_downloads,
+            )
+            .await?
         };
 
         // Trigger bounded async replenishment without over-provisioning on burst claims.
-        {
+        if use_prewarmed {
             let target = self.prewarmed_target;
             let current_len = self.prewarmed.lock().await.len();
             let mut inflight_cur = self.inflight_replenishing.load(Ordering::Acquire);
@@ -325,6 +343,8 @@ impl BrowserEngine for ChromiumEngine {
                                     &dispatchers,
                                     &download_retry_notify,
                                     &shutting_down,
+                                    None,
+                                    true,
                                 )
                                 .await
                                 {
@@ -349,14 +369,20 @@ impl BrowserEngine for ChromiumEngine {
         let extra_headers = Arc::new(Mutex::new(opts.extra_headers.clone()));
         let offline = Arc::new(AtomicBool::new(false));
         let geolocation = Arc::new(Mutex::new(None));
+        let proxy_spec = opts.proxy.clone().map(Arc::new);
+        let proxy_credentials = extract_proxy_credentials(opts.proxy.as_ref());
+        let initial_fetch_params = compute_fetch_enable_params(
+            &[],
+            opts.http_credentials.as_ref(),
+            proxy_credentials.is_some(),
+        );
         {
             let mut tel = slot.telemetry.lock().await;
             tel.origin_seeds = Some(Arc::clone(&origin_seeds));
             tel.http_credentials = opts.http_credentials.clone();
-            tel.active_fetch_params = opts
-                .http_credentials
-                .as_ref()
-                .map(fetch_enable_params_for_auth);
+            tel.proxy_credentials = proxy_credentials.clone();
+            tel.proxy_spec = proxy_spec.clone();
+            tel.active_fetch_params = initial_fetch_params.clone();
             tel.context_init_scripts = Some(Arc::clone(&init_scripts));
             tel.context_extra_headers = Some(Arc::clone(&extra_headers));
             tel.context_offline = Some(Arc::clone(&offline));
@@ -393,7 +419,9 @@ impl BrowserEngine for ChromiumEngine {
             is_mobile: opts.is_mobile,
             has_touch: opts.has_touch,
             user_agent: opts.user_agent.clone(),
-            http_credentials: opts.http_credentials.clone(),
+            http_credentials: Arc::new(Mutex::new(opts.http_credentials.clone())),
+            proxy_credentials,
+            proxy_spec,
             javascript_enabled: opts.javascript_enabled,
         };
 
@@ -449,9 +477,9 @@ impl BrowserEngine for ChromiumEngine {
                 }
             },
             async {
-                if let Some(ref creds) = ctx.http_credentials {
+                if let Some(ref fetch_params) = initial_fetch_params {
                     ctx.conn
-                        .call(sid, "Fetch.enable", Some(fetch_enable_params_for_auth(creds)))
+                        .call(sid, "Fetch.enable", Some(fetch_params.clone()))
                         .await
                         .map(|_| ())
                 } else {
@@ -738,24 +766,47 @@ async fn create_slot_standalone(
     dispatchers: &TelemetryMap,
     download_retry_notify: &Arc<Notify>,
     shutting_down: &Arc<AtomicBool>,
+    proxy: Option<&ProxySpec>,
+    accept_downloads: bool,
 ) -> Result<PrewarmedSlot, EngineError> {
+    let mut create_params = json!({ "disposeOnDetach": true });
+    if let Some(p) = proxy {
+        create_params["proxyServer"] = json!(p.server);
+        if let Some(ref bypass) = p.bypass {
+            let formatted = format_cdp_proxy_bypass_list(bypass);
+            if !formatted.is_empty() {
+                create_params["proxyBypassList"] = json!(formatted);
+            }
+        }
+    }
     let ctx_res = conn
-        .call(
-            None,
-            "Target.createBrowserContext",
-            Some(json!({ "disposeOnDetach": true })),
-        )
+        .call(None, "Target.createBrowserContext", Some(create_params))
         .await?;
     let browser_context_id = ctx_res["browserContextId"]
         .as_str()
         .ok_or_else(|| EngineError::Internal("missing browserContextId".into()))?
         .to_string();
 
-    // Downloads are stored (named by guid) in a directory private to this context. The
-    // browser handles its commands one at a time, and under parallel test workers each waits
-    // its turn: commands that do not depend on each other are sent together, as Playwright does.
-    let dir = download_dir(&browser_context_id);
-    let _ = std::fs::create_dir_all(&dir);
+    // Downloads are stored (named by guid) in a directory private to this context unless
+    // `acceptDownloads: false` explicitly denies them. The browser handles its commands one at
+    // a time, and under parallel test workers each waits its turn: commands that do not depend
+    // on each other are sent together, as Playwright does.
+    let download_params = if accept_downloads {
+        let dir = download_dir(&browser_context_id);
+        let _ = std::fs::create_dir_all(&dir);
+        json!({
+            "behavior": "allowAndName",
+            "browserContextId": browser_context_id,
+            "downloadPath": dir.to_string_lossy(),
+            "eventsEnabled": true,
+        })
+    } else {
+        json!({
+            "behavior": "deny",
+            "browserContextId": browser_context_id,
+            "eventsEnabled": false,
+        })
+    };
     let (target_res, download_res) = tokio::join!(
         conn.call(
             None,
@@ -765,16 +816,7 @@ async fn create_slot_standalone(
                 "browserContextId": browser_context_id,
             })),
         ),
-        conn.call(
-            None,
-            "Browser.setDownloadBehavior",
-            Some(json!({
-                "behavior": "allowAndName",
-                "browserContextId": browser_context_id,
-                "downloadPath": dir.to_string_lossy(),
-                "eventsEnabled": true,
-            })),
-        ),
+        conn.call(None, "Browser.setDownloadBehavior", Some(download_params)),
     );
     let target_res = target_res?;
     download_res?;

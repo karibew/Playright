@@ -226,6 +226,24 @@ final class OffscreenHostWindow: NSWindow {
     override var isMainWindow: Bool { true }
 }
 
+/// Headless-safe `WKWebView` subclass that suppresses AppKit's native right-click context menu
+/// so `button: 'right'` delivers DOM `mousedown`/`contextmenu`/`mouseup` without entering a
+/// native menu session that swallows subsequent clicks.
+final class PlayRightWebView: WKWebView {
+    override func willOpenMenu(_ menu: NSMenu, with event: NSEvent) {
+        menu.removeAllItems()
+        menu.cancelTrackingWithoutAnimation()
+        RunLoop.main.perform(inModes: [.eventTracking, .common]) {
+            menu.cancelTrackingWithoutAnimation()
+        }
+        CFRunLoopWakeUp(CFRunLoopGetMain())
+    }
+
+    override func menu(for event: NSEvent) -> NSMenu? {
+        nil
+    }
+}
+
 struct PendingRouteReply {
     let interceptId: String
     let replyHandler: @MainActor (Any?, String?) -> Void
@@ -298,10 +316,40 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
     var emulatedLocale: String?
     /// Media feature emulation script (`prefers-reduced-motion`, `forced-colors`, `prefers-contrast`).
     var mediaEmulationScript: String?
+    /// Custom User-Agent string applied to `WKWebView.customUserAgent` (propagated to children/popups).
+    let customUserAgent: String?
+    /// Desktop WebKit touch & mobile emulation flags (propagated to children/popups).
+    let hasTouch: Bool
+    let isMobile: Bool
+    /// Context offline emulation flag (`navigator.onLine` + loopback request blocking).
+    var isOffline: Bool = false
+    /// Monotonic main-frame document request ID counter for loopback/non-proxied telemetry identity.
+    var nextDocReqSeq: UInt64 = 1
+    var pendingDocRequestId: String? = nil
+    var pendingDocRedirectFromId: String? = nil
+    var pendingDocRequestUrl: String? = nil
+    var pendingDocRequestMethod: String = "GET"
+    /// Main-frame navigation action staged during an in-flight provisional navigation while
+    /// awaiting `didReceiveServerRedirectForProvisionalNavigation` (or a new provisional load).
+    var stagedDocAction: (url: String, method: String, headers: [String: String])? = nil
+    /// Monotonic counter incremented on explicit main-frame navigations to discard stale async
+    /// `decidePolicyFor navigationAction` cookie-snapshot callbacks.
+    var mainNavGeneration: UInt64 = 0
+    /// URLs whose most recent main-frame HTTP response carried `Cache-Control: no-store`,
+    /// used to decide whether a BFCache history restore should reload from origin.
+    var noStoreHistoryUrls: Set<String> = []
+    /// Pre-request cookie snapshots for in-flight bridge `fetch`/`XHR` requests keyed by `request_id`.
+    enum BridgeCookieSnap {
+        case pending([(String?) -> Void])
+        case ready(String?)
+    }
+    var bridgeCookieSnaps: [String: BridgeCookieSnap] = [:]
+    var bridgeCookieSnapOrder: [String] = []
     /// Per-origin granted permissions (`"*"` = all origins, or normalized `"scheme://host[:port]"`).
     var grantedPermissions: [String: Set<String>] = [:]
     var pendingStorageOrigins: [String: [[String: String]]] = [:]
     var extraHeaders: [String: String]
+    var pageExtraHeaders: [String: String] = [:]
     var routePatterns: [String] = []
     var inFlight: [String: String] = [:]
     var pendingUploadURLs: [URL]?
@@ -313,6 +361,15 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
     var sawNavigationActivity: Bool = false
     /// HTTP status of the last main-frame document response (0 when it was not HTTP).
     var lastDocumentStatus: Int = 0
+    /// True when the in-flight navigation received a main-frame HTTPURLResponse (false for
+    /// history boundary, same-document `#hash`/`pushState`, BFCache restore, or non-HTTP).
+    var navReceivedHttpResponse: Bool = false
+    /// True once `didCommit` fired for the in-flight navigation (false for same-document moves).
+    var navDidCommit: Bool = false
+    /// Last main-frame navigation request headers (for loopback/HTTPS telemetry enrichment).
+    var lastMainFrameRequestHeaders: [String: String] = [:]
+    /// True while a `goBack()` / `goForward()` call is awaiting completion.
+    var pendingHistoryNav: Bool = false
     var isDisposed: Bool = false
     /// Name of the bridge's non-enumerable `window` property (random per page).
     /// Secret that every call into the bridge, and every message out of it, carries.
@@ -320,6 +377,8 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
     /// what the next document is injected with); a token from a document that is gone is refused.
     /// Follows `webView.url` for same-document changes (History API, fragments).
     var urlObservation: NSKeyValueObservation?
+    /// Follows `webView.isLoading` to detect same-document history moves that finish without `didFinish`.
+    var loadingObservation: NSKeyValueObservation?
     var bridgeToken: String = WebKitPageHost.newToken()
     var nextToken: String = ""
     var issuedTokens: [String] = []
@@ -334,6 +393,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
     let isPopup: Bool
     let ignoreHttpsErrors: Bool
     let javascriptEnabled: Bool
+    let acceptDownloads: Bool
     /// True when `WKWebsiteDataStore.proxyConfigurations` is configured (macOS 14+), so the
     /// Rust loopback proxy handles headers, routing, and network telemetry natively.
     let nativeProxyActive: Bool
@@ -420,6 +480,11 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
         injectedConfiguration: WKWebViewConfiguration? = nil,
         ignoreHttpsErrors: Bool = false,
         javascriptEnabled: Bool = true,
+        acceptDownloads: Bool = true,
+        customUserAgent: String? = nil,
+        hasTouch: Bool = false,
+        isMobile: Bool = false,
+        offline: Bool = false,
         proxyPort: Int? = nil,
         proxyUsername: String? = nil,
         proxyPassword: String? = nil,
@@ -435,6 +500,11 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
         self.isPopup = injectedConfiguration != nil
         self.ignoreHttpsErrors = ignoreHttpsErrors
         self.javascriptEnabled = javascriptEnabled
+        self.acceptDownloads = acceptDownloads
+        self.customUserAgent = customUserAgent
+        self.hasTouch = hasTouch
+        self.isMobile = isMobile
+        self.isOffline = offline
         self.server = server
 
         if let injected = injectedConfiguration {
@@ -508,10 +578,13 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
             self.window.orderBack(nil)
         }
 
-        self.webView = WKWebView(
+        self.webView = PlayRightWebView(
             frame: NSRect(x: 0, y: 0, width: self.viewportWidth, height: self.viewportHeight),
             configuration: self.config
         )
+        if let ua = customUserAgent {
+            self.webView.customUserAgent = ua
+        }
         self.window.contentView = self.webView
         self.window.makeFirstResponder(self.webView)
         NotificationCenter.default.post(name: NSWindow.didBecomeKeyNotification, object: self.window)
@@ -542,6 +615,31 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
             MainActor.assumeIsolated {
                 guard let self = self, !self.provisionalNavigationInFlight else { return }
                 self.reportCurrentUrl()
+                if self.pendingHistoryNav {
+                    DispatchQueue.main.async { [weak self] in
+                        MainActor.assumeIsolated {
+                            guard let self = self, self.pendingHistoryNav, !self.provisionalNavigationInFlight, !self.webView.isLoading else { return }
+                            let u = self.webView.url?.absoluteString ?? "about:blank"
+                            let t = self.webView.title ?? ""
+                            self.trackedFrames["main"]?.url = u
+                            self.completePendingNavigation(.success((u, t)))
+                        }
+                    }
+                }
+            }
+        }
+        loadingObservation = webView.observe(\.isLoading, options: [.new]) { [weak self] _, _ in
+            MainActor.assumeIsolated {
+                guard let self = self, self.pendingHistoryNav, !self.provisionalNavigationInFlight, !self.webView.isLoading else { return }
+                DispatchQueue.main.async { [weak self] in
+                    MainActor.assumeIsolated {
+                        guard let self = self, self.pendingHistoryNav, !self.provisionalNavigationInFlight, !self.webView.isLoading else { return }
+                        let u = self.webView.url?.absoluteString ?? "about:blank"
+                        let t = self.webView.title ?? ""
+                        self.trackedFrames["main"]?.url = u
+                        self.completePendingNavigation(.success((u, t)))
+                    }
+                }
             }
         }
         nextToken = bridgeToken
@@ -568,9 +666,23 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
         return normalized
     }
 
-    /// Context extra headers merged with an emulated `Accept-Language` (unless overridden explicitly).
+    /// Case-insensitively merges `overlay` headers on top of `base` headers.
+    static func mergeHeaderDicts(_ base: [String: String], overlay: [String: String]) -> [String: String] {
+        guard !overlay.isEmpty else { return base }
+        var merged = base
+        for (k, v) in overlay {
+            let lower = k.lowercased()
+            for existingKey in merged.keys where existingKey.lowercased() == lower {
+                merged.removeValue(forKey: existingKey)
+            }
+            merged[k] = v
+        }
+        return merged
+    }
+
+    /// Context + page extra headers merged with an emulated `Accept-Language` (unless overridden explicitly).
     var effectiveExtraHeaders: [String: String] {
-        var merged = extraHeaders
+        var merged = Self.mergeHeaderDicts(extraHeaders, overlay: pageExtraHeaders)
         if let loc = emulatedLocale, !loc.isEmpty {
             let hasAcceptLang = merged.keys.contains { $0.lowercased() == "accept-language" }
             if !hasAcceptLang {
@@ -583,17 +695,21 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
         return merged
     }
 
-    /// Extra headers as the bridge sees them (popups omit user `extraHeaders`, keeping only emulated `Accept-Language`).
+    /// Extra headers as the bridge sees them (popups omit context `extraHeaders`, keeping page headers + emulated `Accept-Language`).
     /// When `nativeProxyActive` is true, plain `http://` requests bypass the JS wrapper so only `https://` uses this.
     var bridgeHeaders: [String: String] {
         if isPopup {
+            var merged = pageExtraHeaders
             if let loc = emulatedLocale, !loc.isEmpty {
-                let headerVal = Self.acceptLanguageHeader(for: loc)
-                if !headerVal.isEmpty {
-                    return ["Accept-Language": headerVal]
+                let hasAcceptLang = merged.keys.contains { $0.lowercased() == "accept-language" }
+                if !hasAcceptLang {
+                    let headerVal = Self.acceptLanguageHeader(for: loc)
+                    if !headerVal.isEmpty {
+                        merged["Accept-Language"] = headerVal
+                    }
                 }
             }
-            return [:]
+            return merged
         }
         return effectiveExtraHeaders
     }
@@ -606,6 +722,179 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
             return true
         }
         return false
+    }
+
+    func buildTouchMobileScript() -> String {
+        let touchFlag = hasTouch ? "true" : "false"
+        let mobileFlag = isMobile ? "true" : "false"
+        return """
+        (() => {
+          'use strict';
+          const G = globalThis;
+          const REG = Symbol.for('playright.touchMobileEmulation');
+          if (G[REG]) return;
+          const hasTouch = \(touchFlag);
+          const isMobile = \(mobileFlag);
+          Object.defineProperty(G, REG, {
+            value: { hasTouch, isMobile },
+            configurable: true,
+            writable: false,
+            enumerable: false,
+          });
+          if (hasTouch) {
+            try {
+              const navProto = G.Navigator && G.Navigator.prototype;
+              Object.defineProperty(navProto || G.navigator, 'maxTouchPoints', {
+                get() { return 5; },
+                configurable: true,
+                enumerable: true,
+              });
+            } catch (_) {
+              try {
+                Object.defineProperty(G.navigator, 'maxTouchPoints', {
+                  get() { return 5; },
+                  configurable: true,
+                  enumerable: true,
+                });
+              } catch (_) {}
+            }
+            if (!('ontouchstart' in G)) {
+              try {
+                Object.defineProperty(G, 'ontouchstart', {
+                  value: null,
+                  writable: true,
+                  configurable: true,
+                  enumerable: true,
+                });
+              } catch (_) {}
+            }
+          }
+          const coarse = hasTouch || isMobile;
+          const noHover = isMobile;
+          if (typeof G.matchMedia === 'function') {
+            const prevMatchMedia = G.matchMedia.bind(G);
+            const TRUE_EXPR = '(min-width: 0px)';
+            const FALSE_EXPR = '(max-width: 0px)';
+            const HAS_RE = /\\(\\s*(?:any-)?(?:pointer|hover)\\s*:\\s*[a-z-]+\\s*\\)/i;
+            const FEATURE_RE = /\\(\\s*(any-pointer|pointer|any-hover|hover)\\s*:\\s*([a-z-]+)\\s*\\)/gi;
+            const evalFeat = (name, val) => {
+              const k = name.toLowerCase();
+              const v = val.toLowerCase();
+              if (k === 'pointer' || k === 'any-pointer') {
+                if (v === 'coarse') return coarse;
+                if (v === 'fine') return !coarse;
+                if (v === 'none') return false;
+              }
+              if (k === 'hover' || k === 'any-hover') {
+                if (v === 'none') return noHover;
+                if (v === 'hover') return !noHover;
+              }
+              return null;
+            };
+            const rewrite = (q) => String(q).replace(FEATURE_RE, (full, name, val) => {
+              const res = evalFeat(name, val);
+              if (res === null) return full;
+              return res ? TRUE_EXPR : FALSE_EXPR;
+            });
+            const wrapped = function matchMedia(query) {
+              const qStr = String(query);
+              if (!HAS_RE.test(qStr)) return prevMatchMedia(qStr);
+              const origMedia = prevMatchMedia(qStr).media;
+              const inner = prevMatchMedia(rewrite(qStr));
+              const listeners = new Set();
+              let onchangeFn = null;
+              return {
+                get media() { return origMedia; },
+                get matches() { return inner.matches; },
+                get onchange() { return onchangeFn; },
+                set onchange(fn) { onchangeFn = typeof fn === 'function' ? fn : null; },
+                addEventListener(type, fn) { if (type === 'change' && typeof fn === 'function') listeners.add(fn); },
+                removeEventListener(type, fn) { if (type === 'change') listeners.delete(fn); },
+                addListener(fn) { if (typeof fn === 'function') listeners.add(fn); },
+                removeListener(fn) { listeners.delete(fn); },
+                dispatchEvent(ev) {
+                  if (ev && ev.type === 'change') {
+                    if (typeof onchangeFn === 'function') { try { onchangeFn.call(this, ev); } catch (_) {} }
+                    for (const fn of Array.from(listeners)) { try { fn.call(this, ev); } catch (_) {} }
+                  }
+                  return true;
+                },
+              };
+            };
+            try {
+              Object.defineProperty(G, 'matchMedia', {
+                value: wrapped,
+                writable: true,
+                configurable: true,
+                enumerable: false,
+              });
+            } catch (_) {}
+          }
+        })();
+        """
+    }
+
+    func buildOfflineScript(dispatchEvent: Bool) -> String {
+        let nextOffline = isOffline ? "true" : "false"
+        let shouldDispatch = dispatchEvent ? "true" : "false"
+        return """
+        (() => {
+          'use strict';
+          const G = globalThis;
+          const REG = Symbol.for('playright.offline');
+          const nextOffline = \(nextOffline);
+          const shouldDispatch = \(shouldDispatch);
+          let state = G[REG];
+          if (!state) {
+            state = { offline: false };
+            try {
+              const navProto = G.Navigator && G.Navigator.prototype;
+              const origDesc = navProto ? Object.getOwnPropertyDescriptor(navProto, 'onLine') : null;
+              const origGet = origDesc && origDesc.get;
+              Object.defineProperty(navProto || G.navigator, 'onLine', {
+                configurable: true,
+                enumerable: true,
+                get() {
+                  if (state.offline) return false;
+                  return origGet ? origGet.call(this) : true;
+                },
+              });
+            } catch (_) {
+              try {
+                Object.defineProperty(G.navigator, 'onLine', {
+                  configurable: true,
+                  enumerable: true,
+                  get() { return !state.offline; },
+                });
+              } catch (_) {}
+            }
+            Object.defineProperty(G, REG, {
+              value: state,
+              configurable: true,
+              writable: false,
+              enumerable: false,
+            });
+          }
+          const prev = state.offline;
+          state.offline = nextOffline;
+          if (shouldDispatch && prev !== nextOffline) {
+            try {
+              G.dispatchEvent(new Event(nextOffline ? 'offline' : 'online'));
+            } catch (_) {}
+          }
+        })();
+        """
+    }
+
+    func initialEmulationScript() -> String? {
+        var parts: [String] = []
+        if hasTouch || isMobile {
+            parts.append(buildTouchMobileScript())
+        }
+        if isOffline {
+            parts.append(buildOfflineScript(dispatchEvent: false))
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: "\n")
     }
 
     func buildPermissionsScript() -> String {
@@ -763,13 +1052,25 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
         bridgeToken = token
         let hdrJson = encodeJsonString(bridgeHeaders) ?? "{}"
         let patJson = encodeJsonString(routePatterns) ?? "[]"
-        webView.evaluateJavaScript("window['\(bridgeKey)'] && (window['\(bridgeKey)'].setHeaders('\(token)', \(hdrJson)), window['\(bridgeKey)'].setRoutes('\(token)', \(patJson)));", in: nil, in: .page, completionHandler: nil)
+        let offVal = isOffline ? "true" : "false"
+        webView.evaluateJavaScript("window['\(bridgeKey)'] && (window['\(bridgeKey)'].setHeaders('\(token)', \(hdrJson)), window['\(bridgeKey)'].setRoutes('\(token)', \(patJson)), window['\(bridgeKey)'].setOffline('\(token)', \(offVal)));", in: nil, in: .page, completionHandler: nil)
     }
 
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
         provisionalNavigationInFlight = true
         navStartingAt = nil
         rotateToken()
+        if pendingDocRequestId == nil, let staged = stagedDocAction {
+            stagedDocAction = nil
+            if let curUrl = webView.url?.absoluteString, staged.url == curUrl {
+                _ = emitMainFrameDocRequestStarted(
+                    urlStr: staged.url,
+                    method: staged.method,
+                    reqHdrs: staged.headers,
+                    redirFrom: nil
+                )
+            }
+        }
     }
 
     /// `request` with the context's extra headers added, or nil when it has them all (or is not a
@@ -838,6 +1139,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
               !isNativeProxiedHttp(url),
               (request.httpMethod ?? "GET") == "GET" else { return nil }
         let userSetAcceptLang = extraHeaders.keys.contains { $0.lowercased() == "accept-language" }
+            || pageExtraHeaders.keys.contains { $0.lowercased() == "accept-language" }
         var out = request
         var changed = false
         for (k, v) in headers {
@@ -895,13 +1197,20 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
         registerDownload(download, fallbackURL: navigationResponse.response.url)
         if navigationResponse.isForMainFrame {
             provisionalNavigationInFlight = false
+            clearPendingDocTracking()
             reportCurrentUrl()
             server?.emitEvent(event: "navigation_ended", pageId: pageId, payload: [:])
         }
     }
 
     func download(_ download: WKDownload, decideDestinationUsing response: URLResponse, suggestedFilename: String, completionHandler: @escaping @MainActor (URL?) -> Void) {
-        guard let entry = activeDownloads[ObjectIdentifier(download)] else { completionHandler(nil); return }
+        guard acceptDownloads, let entry = activeDownloads[ObjectIdentifier(download)] else {
+            if let entry = activeDownloads.removeValue(forKey: ObjectIdentifier(download)) {
+                downloadsById.removeValue(forKey: entry.id)
+            }
+            completionHandler(nil)
+            return
+        }
         try? FileManager.default.createDirectory(at: downloadDir, withIntermediateDirectories: true)
         let name = Self.safeDownloadName(downloadNameHints[entry.url].flatMap { $0.isEmpty ? nil : $0 } ?? suggestedFilename)
         activeDownloads[ObjectIdentifier(download)] = (entry.id, entry.url, name, entry.dest)
@@ -948,7 +1257,13 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
     func dispose() {
         urlObservation?.invalidate()
         urlObservation = nil
+        loadingObservation?.invalidate()
+        loadingObservation = nil
         isDisposed = true
+        clearPendingDocTracking()
+        bridgeCookieSnaps.removeAll()
+        bridgeCookieSnapOrder.removeAll()
+        noStoreHistoryUrls.removeAll()
         // Downloads still running are cancelled before their directory goes.
         for (_, d) in downloadsById { d.cancel { _ in } }
         downloadsById.removeAll()
@@ -1137,6 +1452,13 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
         webView.evaluateJavaScript("window['\(bridgeKey)'] && window['\(bridgeKey)'].setHeaders('\(bridgeToken)', \(hdrJson));", in: nil, in: .page, completionHandler: nil)
     }
 
+    func updatePageExtraHeaders(_ headers: [String: String]) {
+        pageExtraHeaders = headers
+        rebuildUserScripts()
+        let hdrJson = encodeJsonString(bridgeHeaders) ?? "{}"
+        webView.evaluateJavaScript("window['\(bridgeKey)'] && window['\(bridgeKey)'].setHeaders('\(bridgeToken)', \(hdrJson));", in: nil, in: .page, completionHandler: nil)
+    }
+
     func updateRoutePatterns(_ patterns: [String]) {
         routePatterns = patterns
         if patterns.isEmpty {
@@ -1167,6 +1489,12 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
         }
         if let mediaEmu = mediaEmulationScript {
             controller.addUserScript(WKUserScript(source: mediaEmu, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: .page))
+        }
+        if hasTouch || isMobile {
+            controller.addUserScript(WKUserScript(source: buildTouchMobileScript(), injectionTime: .atDocumentStart, forMainFrameOnly: false, in: .page))
+        }
+        if isOffline {
+            controller.addUserScript(WKUserScript(source: buildOfflineScript(dispatchEvent: false), injectionTime: .atDocumentStart, forMainFrameOnly: false, in: .page))
         }
         if abs(self.deviceScaleFactor - 1.0) > 0.001 {
             let dprJs = "try { Object.defineProperty(window, 'devicePixelRatio', { configurable: true, get: function() { return \(self.deviceScaleFactor); } }); } catch (_) {}"
@@ -1629,38 +1957,45 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
             }
             return out;
           };
-          const reportRequestStart = (id, method, url, resourceType, reqHeaders, postData) => {
-            postTel({
-              type: 'request_started',
-              request_id: id,
-              method,
-              url,
-              resource_type: resourceType,
-              request_headers: capObj(reqHeaders),
-              post_data: postData == null ? null : sSlice(Str(postData), 0, MAX_POST),
-            });
+          const reportRequestStart = (id, method, url, resourceType, reqHeaders, postData, redirectedFrom, credentials) => {
+            const payload = NP();
+            payload.type = 'request_started';
+            payload.request_id = id;
+            payload.method = method;
+            payload.url = url;
+            payload.resource_type = resourceType;
+            payload.request_headers = capObj(reqHeaders);
+            payload.post_data = postData == null ? null : sSlice(Str(postData), 0, MAX_POST);
+            if (redirectedFrom) payload.redirected_from_request_id = redirectedFrom;
+            if (credentials) payload.credentials = credentials;
+            postTel(payload);
           };
-          const reportHttp = (id, method, url, status, statusText, reqHeaders, postData, respHdrs, preview) => {
-            const base = {
-              method, url, status,
-              status_text: Str(statusText || ''),
-              request_headers: capObj(reqHeaders),
-              response_headers: capObj(respHdrs),
-              post_data: postData == null ? null : sSlice(Str(postData), 0, MAX_POST),
-              request_id: id || null,
-            };
-            if (status >= 400) postTel({ type: 'http_failure', ...base, body_preview: preview == null ? null : preview });
-            else postTel({ type: 'http_request', ...base });
+          const reportHttp = (id, method, url, status, statusText, reqHeaders, postData, respHdrs, preview, redirectedFrom, credentials, fulfilled) => {
+            const base = NP();
+            base.type = status >= 400 ? 'http_failure' : 'http_request';
+            base.method = method;
+            base.url = url;
+            base.status = status;
+            base.status_text = Str(statusText || '');
+            base.request_headers = capObj(reqHeaders);
+            base.response_headers = capObj(respHdrs);
+            base.post_data = postData == null ? null : sSlice(Str(postData), 0, MAX_POST);
+            base.request_id = id || null;
+            base.credentials = credentials || 'same-origin';
+            base.fulfilled = fulfilled === true;
+            if (redirectedFrom) base.redirected_from_request_id = redirectedFrom;
+            if (status >= 400) base.body_preview = preview == null ? null : preview;
+            postTel(base);
           };
           // Not awaited by fetch(): the telemetry of a >= 400 response waits (bounded) for the
           // body preview, the others go out at once.
-          const reportFetchResponse = (id, method, url, resp, reqHeaders, postData, knownBytes) => {
+          const reportFetchResponse = (id, method, url, resp, reqHeaders, postData, knownBytes, redirectedFrom, credentials, fulfilled) => {
             try {
               const bodyId = knownBytes !== undefined
                 ? keepLazyBody(id, u8ByteLength(knownBytes), () => decodeBody(knownBytes))
                 : keepResponseBody(id, resp);
               const status = respStatus(resp), statusText = respStatusText(resp);
-              const send = (preview) => reportHttp(id, method, url, status, statusText, reqHeaders, postData, headersToObj(respHeaders(resp)), preview);
+              const send = (preview) => reportHttp(id, method, url, status, statusText, reqHeaders, postData, headersToObj(respHeaders(resp)), preview, redirectedFrom, credentials, fulfilled);
               if (status < 400 || !bodyId) { send(null); return; }
               const e = mapGet(bodies, bodyId);
               if (e && !e.p && e.thunk) {
@@ -1689,6 +2024,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
           };
 
           extraHeadersState = copyInto(newMap(), extraHeadersState);
+          let isOfflineState = \(isOffline ? "true" : "false");
 
           // Route patterns live in this closure (a page could otherwise empty or edit them).
           let routeRegexes = [];
@@ -1719,6 +2055,10 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
           handleObj.setRoutes = (t, list) => {
             if (t !== TOKEN) return;
             setRoutes(list);
+          };
+          handleObj.setOffline = (t, off) => {
+            if (t !== TOKEN) return;
+            isOfflineState = !!off;
           };
           handleObj.getBody = (t, no, id) => {
             \(trusted ? "/* trusted-source-marker-7f3a */" : "/* low-trust */")
@@ -2010,21 +2350,45 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
             }
             let postData = init ? postDataOf(init.body) : null;
 
+            const fetchCred = credOf(init, input);
             const isDataUrl = (u) => sSlice(sLower(Str(u || '')), 0, 5) === 'data:';
+            const isLocalScheme = (u) => isDataUrl(u) || sSlice(sLower(Str(u || '')), 0, 5) === 'blob:';
             // The request itself, with `url` and a null-prototype init whose headers are `hdrs`.
             const send = (url, initObj, m, reportUrl, reportHeaders, post) => {
               const emit = !isDataUrl(reportUrl);
+              if (isOfflineState && !isLocalScheme(reportUrl)) {
+                if (emit) {
+                  reportRequestStart(id, m, reportUrl, 'fetch', reportHeaders, post, undefined, fetchCred);
+                  postTel({ type: 'request_failed', request_id: id, method: m, url: reportUrl, error_text: 'net::ERR_INTERNET_DISCONNECTED', request_headers: capObj(reportHeaders), post_data: post });
+                }
+                reject(new TypeError('net::ERR_INTERNET_DISCONNECTED'));
+                return;
+              }
               if (emit) {
                 postTel({ type: 'fetch_start', id, method: m, url: reportUrl });
-                reportRequestStart(id, m, reportUrl, 'fetch', reportHeaders, post);
+                reportRequestStart(id, m, reportUrl, 'fetch', reportHeaders, post, undefined, fetchCred);
               }
               let p;
               try { p = origFetch(url, initObj); } catch (e) { p = promiseReject(e); }
               promiseThen(p, (resp) => {
                 if (emit) {
                   let finalUrl = reportUrl;
-                  try { if (resp && typeof resp.url === 'string' && resp.url) finalUrl = resp.url; } catch (_) {}
-                  reportFetchResponse(id, m, finalUrl, resp, reportHeaders, post);
+                  let wasRedirected = false;
+                  try {
+                    if (resp && typeof resp.url === 'string' && resp.url) finalUrl = resp.url;
+                    if (resp && resp.redirected) wasRedirected = true;
+                  } catch (_) {}
+                  const strippedReportUrl = sSplit(Str(reportUrl), '#')[0];
+                  if (wasRedirected && finalUrl !== strippedReportUrl) {
+                    const redirHdrs = newMap();
+                    redirHdrs['location'] = finalUrl;
+                    reportHttp(id, m, strippedReportUrl, 302, 'Found', reportHeaders, post, redirHdrs, null, undefined, fetchCred, false);
+                    const finalId = 'f-' + docNonce + '-' + (reqSeq++);
+                    reportRequestStart(finalId, m, finalUrl, 'fetch', reportHeaders, null, id, fetchCred);
+                    reportFetchResponse(finalId, m, finalUrl, resp, reportHeaders, null, undefined, id, fetchCred, false);
+                  } else {
+                    reportFetchResponse(id, m, finalUrl, resp, reportHeaders, post, undefined, undefined, fetchCred, false);
+                  }
                 }
                 resolve(resp);
                 // Settle after the page's microtasks (`await fetch(...)`) have had one macrotask
@@ -2043,17 +2407,17 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
             };
 
             if (!matchesRoute(resolvedUrl)) { plain(); return; }
-            const payload = { url: resolvedUrl, method, headers: hdrs, post_data: postData, resource_type: 'fetch', credentials: credOf(init, input) };
+            const payload = { url: resolvedUrl, method, headers: hdrs, post_data: postData, resource_type: 'fetch', credentials: fetchCred };
             askRoute(payload, (rr) => {
               if (rr.resolution === 'fulfill') {
                 const bytes = rr.body_base64 ? b64ToBytes(rr.body_base64) : new U8(0);
                 const resp = new ResponseC(bytes, respInit(Num(rr.status || 200), new HeadersC(rr.headers || newMap())));
-                reportRequestStart(id, method, resolvedUrl, 'fetch', hdrs, postData);
-                reportFetchResponse(id, method, resolvedUrl, resp, hdrs, postData, bytes);
+                reportRequestStart(id, method, resolvedUrl, 'fetch', hdrs, postData, undefined, fetchCred);
+                reportFetchResponse(id, method, resolvedUrl, resp, hdrs, postData, bytes, undefined, fetchCred, true);
                 resolve(resp);
               } else if (rr.resolution === 'abort') {
                 const mappedErr = mapAbortReason(rr.error_reason);
-                reportRequestStart(id, method, resolvedUrl, 'fetch', hdrs, postData);
+                reportRequestStart(id, method, resolvedUrl, 'fetch', hdrs, postData, undefined, fetchCred);
                 postTel({ type: 'request_failed', request_id: id, method, url: resolvedUrl, error_text: mappedErr, request_headers: capObj(hdrs), post_data: postData });
                 reject(new TypeError(mappedErr));
               } else if (rr.resolution === 'continue') {
@@ -2075,8 +2439,10 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
 
           const attachXhrTelemetry = (xhr, id, method, url, reqHeaders, postData) => {
             if (sSlice(sLower(Str(url || '')), 0, 5) === 'data:') return;
+            let xcred = 'same-origin';
+            try { if (xhrWithCredentials(xhr)) xcred = 'include'; } catch (_) {}
             postTel({ type: 'fetch_start', id, method, url });
-            reportRequestStart(id, method, url, 'xhr', reqHeaders, postData);
+            reportRequestStart(id, method, url, 'xhr', reqHeaders, postData, undefined, xcred);
             // The body is copied as soon as the response is complete (readyState 4, before the
             // page's `load` handler runs): what the page holds afterwards (`xhr.response`, which it
             // can edit) does not decide what body() returns.
@@ -2107,20 +2473,31 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
               const status = xhrStatus(xhr);
               if (status > 0) {
                 const text = snap && typeof snap.text === 'string' ? snap.text : null;
-                if (text !== null) {
-                  keepLazyBody(id, text.length, () => mkRes(text, false));
-                } else if (snap && typeof snap.json === 'string') {
-                  const jtxt = snap.json;
-                  keepLazyBody(id, jtxt.length, () => mkRes(jtxt, false));
-                } else if (snap && snap.size !== undefined) {
-                  const copy = snap.copy;
-                  if (copy) keepLazyBody(id, snap.size, () => mkRes(toB64(copy), true));
-                  else keepLazyBody(id, snap.size, null);
-                }
                 const preview = status >= 400 && text !== null ? sSlice(text, 0, 512) : null;
                 let finalUrl = url;
                 try { if (typeof xhr.responseURL === 'string' && xhr.responseURL) finalUrl = xhr.responseURL; } catch (_) {}
-                reportHttp(id, method, finalUrl, status, xhrStatusText(xhr), reqHeaders, postData, parseRawHeaders(xhrAllHeaders(xhr)), preview);
+                const strippedUrl = sSplit(Str(url), '#')[0];
+                const redirected = finalUrl !== strippedUrl;
+                const targetId = redirected ? ('x-' + docNonce + '-' + (reqSeq++)) : id;
+                if (text !== null) {
+                  keepLazyBody(targetId, text.length, () => mkRes(text, false));
+                } else if (snap && typeof snap.json === 'string') {
+                  const jtxt = snap.json;
+                  keepLazyBody(targetId, jtxt.length, () => mkRes(jtxt, false));
+                } else if (snap && snap.size !== undefined) {
+                  const copy = snap.copy;
+                  if (copy) keepLazyBody(targetId, snap.size, () => mkRes(toB64(copy), true));
+                  else keepLazyBody(targetId, snap.size, null);
+                }
+                if (redirected) {
+                  const redirHdrs = newMap();
+                  redirHdrs['location'] = finalUrl;
+                  reportHttp(id, method, strippedUrl, 302, 'Found', reqHeaders, postData, redirHdrs, null, undefined, xcred, false);
+                  reportRequestStart(targetId, method, finalUrl, 'xhr', reqHeaders, null, id, xcred);
+                  reportHttp(targetId, method, finalUrl, status, xhrStatusText(xhr), reqHeaders, null, parseRawHeaders(xhrAllHeaders(xhr)), preview, id, xcred, false);
+                } else {
+                  reportHttp(id, method, finalUrl, status, xhrStatusText(xhr), reqHeaders, postData, parseRawHeaders(xhrAllHeaders(xhr)), preview, undefined, xcred, false);
+                }
               } else {
                 postTel({ type: 'request_failed', request_id: id, method, url, error_text: 'XHR failed', request_headers: capObj(reqHeaders), post_data: postData });
               }
@@ -2211,9 +2588,9 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
                     }
                     return null;
                   };
-                  reportRequestStart(id, method, url, 'xhr', reqHeaders, postData);
+                  reportRequestStart(id, method, url, 'xhr', reqHeaders, postData, undefined, xcred);
                   keepLazyBody(id, u8ByteLength(bytes), () => mkRes(b64, true));
-                  reportHttp(id, method, url, status, '', reqHeaders, postData, hdrObj, sSlice(txt, 0, 512));
+                  reportHttp(id, method, url, status, '', reqHeaders, postData, hdrObj, sSlice(txt, 0, 512), undefined, xcred, true);
                   emitEvt('readystatechange');
                   emitEvt('load');
                   emitEvt('loadend');
@@ -2250,6 +2627,16 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
                 try { xhrSetHeaderRaw(xhr, xEntries[i][0], Str(xEntries[i][1])); } catch (_) {}
               }
             }
+            if (isOfflineState && sSlice(sLower(Str(url || '')), 0, 5) !== 'data:' && sSlice(sLower(Str(url || '')), 0, 5) !== 'blob:') {
+              reportRequestStart(id, method, url, 'xhr', reqHeaders, postData);
+              postTel({ type: 'request_failed', request_id: id, method, url, error_text: 'net::ERR_INTERNET_DISCONNECTED', request_headers: capObj(reqHeaders), post_data: postData });
+              defProp(xhr, 'readyState', { configurable: true, value: 4 });
+              defProp(xhr, 'status', { configurable: true, value: 0 });
+              try { etDispatch(xhr, new EventC('readystatechange')); } catch (_) {}
+              try { etDispatch(xhr, new EventC('error')); } catch (_) {}
+              try { etDispatch(xhr, new EventC('loadend')); } catch (_) {}
+              return;
+            }
             attachXhrTelemetry(xhr, id, method, url, withAutoType(reqHeaders, body), postData);
             return xhrSendFn(xhr, body);
           };
@@ -2259,10 +2646,19 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
 
     // MARK: - Navigation
 
-    func navigate(urlStr: String, timeoutMs: Int, completion: @escaping (Result<(String, String), Error>) -> Void) {
+    func navigate(urlStr: String, referer: String? = nil, timeoutMs: Int, completion: @escaping (Result<(String, String), Error>) -> Void) {
         clearPendingDialogs()
+        if let ref = referer, ref.unicodeScalars.contains(where: { $0.value == 0x0d || $0.value == 0x0a || $0.value == 0x00 }) {
+            completion(.failure(NSError(domain: "WebKitPage", code: 4, userInfo: [NSLocalizedDescriptionKey: "invalid referer header: must not contain CR, LF, or NUL characters"])))
+            return
+        }
         if urlStr == "about:blank" {
             completePendingNavigation(.failure(NSError(domain: "WebKitPage", code: 3, userInfo: [NSLocalizedDescriptionKey: "superseded navigation"])))
+            mainNavGeneration &+= 1
+            clearPendingDocTracking()
+            navReceivedHttpResponse = false
+            navDidCommit = false
+            pendingHistoryNav = false
             navCompletion = completion
             scheduleNavTimeout(timeoutMs)
             webView.loadHTMLString("", baseURL: nil)
@@ -2278,45 +2674,110 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
                 req.setValue(v, forHTTPHeaderField: k)
             }
         }
+        if let ref = referer, !ref.isEmpty {
+            req.setValue(ref, forHTTPHeaderField: "Referer")
+        }
         completePendingNavigation(.failure(NSError(domain: "WebKitPage", code: 3, userInfo: [NSLocalizedDescriptionKey: "superseded navigation"])))
+        mainNavGeneration &+= 1
         resetInFlight()
+        navReceivedHttpResponse = false
+        navDidCommit = false
+        pendingHistoryNav = false
         navCompletion = completion
         scheduleNavTimeout(timeoutMs)
         webView.load(req)
     }
 
-    func goBack(timeoutMs: Int, completion: @escaping (Result<(String, String), Error>) -> Void) {
+    private func runHistoryMove(
+        canMove: Bool,
+        timeoutMs: Int,
+        invoke: () -> WKNavigation?,
+        completion: @escaping (Result<(String, String, Bool), Error>) -> Void
+    ) {
         clearPendingDialogs()
-        if webView.canGoBack {
-            completePendingNavigation(.failure(NSError(domain: "WebKitPage", code: 3, userInfo: [NSLocalizedDescriptionKey: "superseded"])))
-            navCompletion = completion
-            scheduleNavTimeout(timeoutMs)
-            webView.goBack()
-        } else {
-            webView.evaluateJavaScript("history.back()", in: nil, in: .page) { _ in
-                completion(.success((self.webView.url?.absoluteString ?? "about:blank", self.webView.title ?? "")))
+        guard canMove else {
+            completion(.success((webView.url?.absoluteString ?? "about:blank", webView.title ?? "", false)))
+            return
+        }
+        completePendingNavigation(.failure(NSError(domain: "WebKitPage", code: 3, userInfo: [NSLocalizedDescriptionKey: "superseded"])))
+        mainNavGeneration &+= 1
+        let deadline = Date().addingTimeInterval(Double(max(100, timeoutMs)) / 1000.0)
+        navReceivedHttpResponse = false
+        navDidCommit = false
+        pendingHistoryNav = true
+        navCompletion = { [weak self] res in
+            guard let self = self else {
+                completion(.failure(NSError(domain: "WebKitPage", code: 7, userInfo: [NSLocalizedDescriptionKey: "page disposed"])))
+                return
+            }
+            switch res {
+            case .success(let (u, t)):
+                if self.navReceivedHttpResponse {
+                    completion(.success((u, t, true)))
+                    return
+                }
+                let isHttp = u.hasPrefix("http://") || u.hasPrefix("https://")
+                // macOS WKWebView keeps BackForwardCache enabled unconditionally for `http://`
+                // pages (even with `Cache-Control: no-store`). Only force a reload from origin when
+                // online and the landed entry originally carried `Cache-Control: no-store`, so
+                // cacheable pages preserve BFCache (`pageshow.persisted === true` / `null` response).
+                if self.navDidCommit && isHttp && !self.isOffline && self.noStoreHistoryUrls.contains(u) {
+                    let remMs = max(200, Int(deadline.timeIntervalSinceNow * 1000.0))
+                    self.mainNavGeneration &+= 1
+                    self.resetInFlight()
+                    self.clearPendingDocTracking()
+                    self.navReceivedHttpResponse = false
+                    self.navDidCommit = false
+                    self.pendingHistoryNav = false
+                    self.navCompletion = { [weak self] reloadRes in
+                        switch reloadRes {
+                        case .success(let (ru, rt)):
+                            completion(.success((ru, rt, self?.navReceivedHttpResponse ?? false)))
+                        case .failure(let err):
+                            completion(.failure(err))
+                        }
+                    }
+                    self.scheduleNavTimeout(remMs)
+                    self.webView.reloadFromOrigin()
+                    return
+                }
+                completion(.success((u, t, false)))
+            case .failure(let err):
+                completion(.failure(err))
+            }
+        }
+        scheduleNavTimeout(timeoutMs)
+        let nav = invoke()
+        if nav == nil {
+            DispatchQueue.main.async { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self = self else { return }
+                    let u = self.webView.url?.absoluteString ?? "about:blank"
+                    let t = self.webView.title ?? ""
+                    self.trackedFrames["main"]?.url = u
+                    self.completePendingNavigation(.success((u, t)))
+                }
             }
         }
     }
 
-    func goForward(timeoutMs: Int, completion: @escaping (Result<(String, String), Error>) -> Void) {
-        clearPendingDialogs()
-        if webView.canGoForward {
-            completePendingNavigation(.failure(NSError(domain: "WebKitPage", code: 3, userInfo: [NSLocalizedDescriptionKey: "superseded"])))
-            navCompletion = completion
-            scheduleNavTimeout(timeoutMs)
-            webView.goForward()
-        } else {
-            webView.evaluateJavaScript("history.forward()", in: nil, in: .page) { _ in
-                completion(.success((self.webView.url?.absoluteString ?? "about:blank", self.webView.title ?? "")))
-            }
-        }
+    func goBack(timeoutMs: Int, completion: @escaping (Result<(String, String, Bool), Error>) -> Void) {
+        runHistoryMove(canMove: webView.canGoBack, timeoutMs: timeoutMs, invoke: { webView.goBack() }, completion: completion)
+    }
+
+    func goForward(timeoutMs: Int, completion: @escaping (Result<(String, String, Bool), Error>) -> Void) {
+        runHistoryMove(canMove: webView.canGoForward, timeoutMs: timeoutMs, invoke: { webView.goForward() }, completion: completion)
     }
 
     func reload(timeoutMs: Int, completion: @escaping (Result<(String, String), Error>) -> Void) {
         clearPendingDialogs()
         completePendingNavigation(.failure(NSError(domain: "WebKitPage", code: 3, userInfo: [NSLocalizedDescriptionKey: "superseded"])))
+        mainNavGeneration &+= 1
+        clearPendingDocTracking()
         resetInFlight()
+        navReceivedHttpResponse = false
+        navDidCommit = false
+        pendingHistoryNav = false
         navCompletion = completion
         scheduleNavTimeout(timeoutMs)
         webView.reload()
@@ -2334,6 +2795,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
     private func completePendingNavigation(_ result: Result<(String, String), Error>) {
         navTimeoutWorkItem?.cancel()
         navTimeoutWorkItem = nil
+        pendingHistoryNav = false
         guard let cb = navCompletion else { return }
         navCompletion = nil
         cb(result)
@@ -2341,8 +2803,49 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
 
     // MARK: - WKNavigationDelegate
 
+    private func clearPendingDocTracking(keepStaged: Bool = false) {
+        pendingDocRequestId = nil
+        pendingDocRedirectFromId = nil
+        pendingDocRequestUrl = nil
+        pendingDocRequestMethod = "GET"
+        if !keepStaged {
+            stagedDocAction = nil
+        }
+    }
+
+    @discardableResult
+    private func emitMainFrameDocRequestStarted(
+        urlStr: String,
+        method: String,
+        reqHdrs: [String: String],
+        redirFrom: String?
+    ) -> String {
+        lastMainFrameRequestHeaders = reqHdrs
+        let minted = "wk-doc-\(nextDocReqSeq)"
+        nextDocReqSeq += 1
+        pendingDocRequestId = minted
+        pendingDocRedirectFromId = redirFrom
+        pendingDocRequestUrl = urlStr
+        pendingDocRequestMethod = method
+        var kind: [String: Any] = [
+            "type": "request_started",
+            "method": Self.clip(method, 16),
+            "url": Self.clip(urlStr, 4096),
+            "resource_type": "document",
+            "request_headers": reqHdrs,
+            "request_id": minted,
+        ]
+        if let rfrom = redirFrom {
+            kind["redirected_from_request_id"] = rfrom
+        }
+        server?.emitEvent(event: "telemetry", pageId: pageId, payload: ["kind": kind])
+        return minted
+    }
+
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
         provisionalNavigationInFlight = false
+        clearPendingDocTracking()
+        navDidCommit = true
         downloadNameHints.removeAll()
         if Self.isNonBlankUrl(webView.url?.absoluteString) {
             sawNavigationActivity = true
@@ -2351,6 +2854,8 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
             }
         }
         resetInFlight()
+        bridgeCookieSnaps.removeAll()
+        bridgeCookieSnapOrder.removeAll()
         abortPendingRoutes(reason: "navigation committed")
         abortPendingBindings(reason: "navigation committed")
         // Clear subframes belonging to the outgoing main document.
@@ -2365,6 +2870,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         provisionalNavigationInFlight = false
+        clearPendingDocTracking()
         resetInFlight()
         abortPendingRoutes(reason: "WebContent process terminated")
         abortPendingBindings(reason: "WebContent process terminated")
@@ -2394,8 +2900,60 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
         }
     }
 
+    func webView(_ webView: WKWebView, didReceiveServerRedirectForProvisionalNavigation navigation: WKNavigation!) {
+        let staged = stagedDocAction
+        stagedDocAction = nil
+        let nextUrl = staged?.url ?? webView.url?.absoluteString ?? ""
+        let prevId = pendingDocRequestId
+        let prevUrl = pendingDocRequestUrl ?? ""
+        let prevRedirFrom = pendingDocRedirectFromId
+        let prevMethod = pendingDocRequestMethod
+        let prevHeaders = lastMainFrameRequestHeaders
+
+        if let prevId = prevId {
+            if !prevUrl.isEmpty && !isNativeProxiedHttpString(prevUrl) {
+                var respHeaders: [String: String] = [:]
+                if !nextUrl.isEmpty {
+                    respHeaders["location"] = Self.clip(nextUrl, 4096)
+                }
+                var redirKind: [String: Any] = [
+                    "type": "http_request",
+                    "method": Self.clip(prevMethod, 16),
+                    "url": Self.clip(prevUrl, 4096),
+                    "status": 302,
+                    "status_text": "Found",
+                    "request_id": prevId,
+                    "request_headers": prevHeaders,
+                    "response_headers": respHeaders,
+                ]
+                if let prevFrom = prevRedirFrom {
+                    redirKind["redirected_from_request_id"] = prevFrom
+                }
+                server?.emitEvent(event: "telemetry", pageId: pageId, payload: [
+                    "kind": redirKind
+                ])
+            }
+        }
+
+        if !nextUrl.isEmpty,
+           (nextUrl.hasPrefix("http://") || nextUrl.hasPrefix("https://")),
+           !isNativeProxiedHttpString(nextUrl) {
+            let nextMethod = staged?.method ?? "GET"
+            let nextHeaders = staged?.headers ?? prevHeaders
+            _ = emitMainFrameDocRequestStarted(
+                urlStr: nextUrl,
+                method: nextMethod,
+                reqHdrs: nextHeaders,
+                redirFrom: prevId
+            )
+        } else {
+            clearPendingDocTracking()
+        }
+    }
+
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         provisionalNavigationInFlight = false
+        clearPendingDocTracking()
         let finalUrl = webView.url?.absoluteString ?? "about:blank"
         if Self.isNonBlankUrl(finalUrl) {
             sawNavigationActivity = true
@@ -2416,12 +2974,16 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
         provisionalNavigationInFlight = false
+        clearPendingDocTracking()
         sawNavigationActivity = true
         completePendingNavigation(.failure(error))
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
         provisionalNavigationInFlight = false
+        let nsErr = error as NSError
+        let isCancelled = nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled
+        clearPendingDocTracking(keepStaged: isCancelled)
         sawNavigationActivity = true
         // The page stays on its document: report its URL again before `navigation_ended` releases
         // the action, and once more on the next turn in case WebKit had not put it back yet.
@@ -2436,19 +2998,28 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
     func webView(_ webView: WKWebView, decidePolicyFor navigationAction: WKNavigationAction, preferences: WKWebpagePreferences, decisionHandler: @escaping @MainActor (WKNavigationActionPolicy, WKWebpagePreferences) -> Void) {
         preferences.allowsContentJavaScript = javascriptEnabled
         // Extra HTTP headers also apply to a link the user clicks (the page bridge only covers
-        // fetch/XHR): reissue the request with them, as a download if it was one.
+        // fetch/XHR) and non-proxied reloads when forward history won't be truncated: reissue the
+        // request with them, as a download if it was one.
         // Left to WebKit: fragment-only links (re-issuing would reload the page and lose the
         // scroll/`hashchange`), modifier or non-primary clicks (WebKit numbers the buttons 1 left, 2 right, 4 middle) (new tab, download, context menu).
-        if navigationAction.navigationType == .linkActivated,
+        let isLinkExtraHeaderRewrite = navigationAction.navigationType == .linkActivated
+            && navigationAction.buttonNumber <= 1
+            && navigationAction.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty
+        let isReloadExtraHeaderRewrite = navigationAction.navigationType == .reload && !webView.canGoForward
+        if !isOffline,
+           (isLinkExtraHeaderRewrite || isReloadExtraHeaderRewrite),
            navigationAction.targetFrame?.isMainFrame ?? false,
-           navigationAction.buttonNumber <= 1,
-           navigationAction.modifierFlags.intersection([.command, .control, .option, .shift]).isEmpty,
            !Self.isFragmentOnlyChange(from: webView.url, to: navigationAction.request.url),
-           let mutated = requestWithExtraHeaders(navigationAction.request) {
+           var mutated = requestWithExtraHeaders(navigationAction.request) {
+            if isReloadExtraHeaderRewrite {
+                mutated.cachePolicy = .reloadIgnoringLocalCacheData
+            }
             decisionHandler(.cancel, preferences)
             if navigationAction.shouldPerformDownload {
-                webView.startDownload(using: mutated) { [weak self] download in
-                    self?.registerDownload(download, fallbackURL: mutated.url)
+                if acceptDownloads {
+                    webView.startDownload(using: mutated) { [weak self] download in
+                        self?.registerDownload(download, fallbackURL: mutated.url)
+                    }
                 }
             } else {
                 server?.emitEvent(event: "navigation_requested", pageId: pageId, payload: [:])
@@ -2458,7 +3029,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
         }
         // `<a download>` (also blob: URLs).
         if navigationAction.shouldPerformDownload {
-            decisionHandler(.download, preferences)
+            decisionHandler(acceptDownloads ? .download : .cancel, preferences)
             return
         }
         if Self.isNonBlankUrl(navigationAction.request.url?.absoluteString) {
@@ -2476,7 +3047,8 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
         // Playwright's signal barrier waits for a main-frame navigation an input action started.
         // A fragment-only change stays in the document: WebKit never reports it as a commit.
         let isFragment = Self.isFragmentOnlyChange(from: webView.url, to: navigationAction.request.url)
-        if navigationAction.targetFrame?.isMainFrame ?? false, !isFragment {
+        let isMainFrameAction = navigationAction.targetFrame?.isMainFrame ?? false
+        if isMainFrameAction, !isFragment {
             server?.emitEvent(event: "navigation_requested", pageId: pageId, payload: [:])
         }
         if !isFragment,
@@ -2484,24 +3056,162 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
            let urlStr = navigationAction.request.url?.absoluteString,
            (urlStr.hasPrefix("http://") || urlStr.hasPrefix("https://")),
            !isNativeProxiedHttp(url) {
-            var kind: [String: Any] = [
-                "type": "request_started",
-                "method": Self.clip(navigationAction.request.httpMethod ?? "GET", 16),
-                "url": Self.clip(urlStr, 4096),
-                "resource_type": "document",
-                "request_headers": Self.clampHeaders(navigationAction.request.allHTTPHeaderFields),
-            ]
-            if let frameOrigin = navigationAction.targetFrame.flatMap({ $0.isMainFrame ? nil : Self.originString($0.securityOrigin) }) {
-                kind["frame_origin"] = frameOrigin
+            let reqHdrs = Self.clampHeaders(navigationAction.request.allHTTPHeaderFields)
+            let method = navigationAction.request.httpMethod ?? "GET"
+            if isMainFrameAction {
+                if isOffline {
+                    let redirFrom: String?
+                    if provisionalNavigationInFlight {
+                        redirFrom = pendingDocRequestId
+                    } else {
+                        clearPendingDocTracking()
+                        redirFrom = nil
+                    }
+                    let rid = emitMainFrameDocRequestStarted(
+                        urlStr: urlStr,
+                        method: method,
+                        reqHdrs: reqHdrs,
+                        redirFrom: redirFrom
+                    )
+                    let failKind: [String: Any] = [
+                        "type": "request_failed",
+                        "method": Self.clip(method, 16),
+                        "url": Self.clip(urlStr, 4096),
+                        "error_text": "net::ERR_INTERNET_DISCONNECTED",
+                        "request_headers": reqHdrs,
+                        "request_id": rid,
+                    ]
+                    server?.emitEvent(event: "telemetry", pageId: pageId, payload: ["kind": failKind])
+                    clearPendingDocTracking()
+                    server?.emitEvent(event: "navigation_ended", pageId: pageId, payload: [:])
+                    completePendingNavigation(.failure(NSError(
+                        domain: "WebKitPage",
+                        code: NSURLErrorNotConnectedToInternet,
+                        userInfo: [NSLocalizedDescriptionKey: "net::ERR_INTERNET_DISCONNECTED"]
+                    )))
+                    decisionHandler(.cancel, preferences)
+                    return
+                }
+                let gen = mainNavGeneration
+                let siteUrl = webView.url
+                let isSafeMethod = method.uppercased() == "GET" || method.uppercased() == "HEAD"
+                let hasCookieHdr = reqHdrs.keys.contains { $0.lowercased() == "cookie" }
+                let finalizeMainAction: ([String: String]) -> Void = { [weak self] finalHdrs in
+                    guard let self = self, !self.isDisposed, gen == self.mainNavGeneration else {
+                        decisionHandler(.cancel, preferences)
+                        return
+                    }
+                    if self.provisionalNavigationInFlight && !self.isOffline {
+                        // During an in-flight provisional navigation, WKWebView invokes
+                        // `decidePolicyFor navigationAction` for a server redirect target *before*
+                        // `didReceiveServerRedirectForProvisionalNavigation`. Stage the incoming
+                        // action without overwriting the active hop (`pendingDocRequestId`), so
+                        // `didReceiveServerRedirectForProvisionalNavigation` closes the previous
+                        // hop with a 302 `http_request` and opens the redirected hop linked via
+                        // `redirected_from_request_id`.
+                        self.stagedDocAction = (url: urlStr, method: method, headers: finalHdrs)
+                    } else {
+                        let redirFrom: String?
+                        if self.provisionalNavigationInFlight {
+                            redirFrom = self.pendingDocRequestId
+                        } else {
+                            self.clearPendingDocTracking()
+                            redirFrom = nil
+                        }
+                        _ = self.emitMainFrameDocRequestStarted(
+                            urlStr: urlStr,
+                            method: method,
+                            reqHdrs: finalHdrs,
+                            redirFrom: redirFrom
+                        )
+                    }
+                    decisionHandler(.allow, preferences)
+                }
+                if !hasCookieHdr {
+                    var decisionSettled = false
+                    let settleDecision: ([String: String]) -> Void = { finalHdrs in
+                        guard !decisionSettled else { return }
+                        decisionSettled = true
+                        finalizeMainAction(finalHdrs)
+                    }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(300)) {
+                        MainActor.assumeIsolated {
+                            settleDecision(reqHdrs)
+                        }
+                    }
+                    dataStore.httpCookieStore.getAllCookies { [weak self] cookies in
+                        MainActor.assumeIsolated {
+                            guard let self = self, !self.isDisposed, gen == self.mainNavGeneration else {
+                                settleDecision(reqHdrs)
+                                return
+                            }
+                            var enrichedHdrs = reqHdrs
+                            if let cookieHdr = Self.matchingCookieHeader(
+                                cookies: cookies,
+                                for: url,
+                                siteUrl: siteUrl,
+                                isTopLevelNavigation: true,
+                                isSafeMethod: isSafeMethod
+                            ) {
+                                enrichedHdrs["cookie"] = Self.clip(cookieHdr, 4096)
+                            }
+                            settleDecision(enrichedHdrs)
+                        }
+                    }
+                    return
+                }
+                finalizeMainAction(reqHdrs)
+                return
+            } else {
+                var kind: [String: Any] = [
+                    "type": "request_started",
+                    "method": Self.clip(method, 16),
+                    "url": Self.clip(urlStr, 4096),
+                    "resource_type": "document",
+                    "request_headers": reqHdrs,
+                ]
+                if let frameOrigin = navigationAction.targetFrame.flatMap({ $0.isMainFrame ? nil : Self.originString($0.securityOrigin) }) {
+                    kind["frame_origin"] = frameOrigin
+                }
+                server?.emitEvent(event: "telemetry", pageId: pageId, payload: ["kind": kind])
+                if isOffline {
+                    let failKind: [String: Any] = [
+                        "type": "request_failed",
+                        "method": Self.clip(method, 16),
+                        "url": Self.clip(urlStr, 4096),
+                        "error_text": "net::ERR_INTERNET_DISCONNECTED",
+                        "request_headers": reqHdrs,
+                    ]
+                    server?.emitEvent(event: "telemetry", pageId: pageId, payload: ["kind": failKind])
+                    decisionHandler(.cancel, preferences)
+                    return
+                }
             }
-            server?.emitEvent(event: "telemetry", pageId: pageId, payload: ["kind": kind])
+        } else if isMainFrameAction, !isFragment {
+            stagedDocAction = nil
         }
         decisionHandler(.allow, preferences)
     }
 
     func webView(_ webView: WKWebView, decidePolicyFor navigationResponse: WKNavigationResponse, decisionHandler: @escaping @MainActor (WKNavigationResponsePolicy) -> Void) {
         if navigationResponse.isForMainFrame {
-            lastDocumentStatus = (navigationResponse.response as? HTTPURLResponse)?.statusCode ?? 0
+            if let http = navigationResponse.response as? HTTPURLResponse {
+                lastDocumentStatus = http.statusCode
+                navReceivedHttpResponse = true
+                if let urlStr = http.url?.absoluteString, !urlStr.isEmpty {
+                    let cc = (http.value(forHTTPHeaderField: "Cache-Control") ?? "").lowercased()
+                    if cc.contains("no-store") {
+                        if noStoreHistoryUrls.count >= 64, let first = noStoreHistoryUrls.first {
+                            noStoreHistoryUrls.remove(first)
+                        }
+                        noStoreHistoryUrls.insert(urlStr)
+                    } else {
+                        noStoreHistoryUrls.remove(urlStr)
+                    }
+                }
+            } else {
+                lastDocumentStatus = 0
+            }
         }
         if let http = navigationResponse.response as? HTTPURLResponse {
             let url = http.url?.absoluteString ?? ""
@@ -2510,30 +3220,54 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
                 for (k, v) in http.allHeaderFields {
                     respHeaders[String(describing: k).lowercased()] = String(describing: v)
                 }
+                // `lastMainFrameRequestHeaders` already contains the pre-request cookie snapshot
+                // captured in `decidePolicyFor navigationAction` before the request was sent, so
+                // telemetry emits synchronously before `decisionHandler` with zero race against
+                // `didFinish` and zero leakage of this response's own `Set-Cookie`.
+                let baseReqHeaders = navigationResponse.isForMainFrame ? lastMainFrameRequestHeaders : [:]
+                let docReqId = navigationResponse.isForMainFrame ? pendingDocRequestId : nil
+                let docRedirFrom = navigationResponse.isForMainFrame ? pendingDocRedirectFromId : nil
+                let docMethod = navigationResponse.isForMainFrame ? pendingDocRequestMethod : "GET"
+                if navigationResponse.isForMainFrame {
+                    clearPendingDocTracking()
+                }
+                let statusCode = http.statusCode
+                let statusText = HTTPURLResponse.localizedString(forStatusCode: statusCode)
+                let clippedUrl = Self.clip(url, 4096)
+                let clippedMethod = Self.clip(docMethod, 16)
+                let clampedRespHeaders = Self.clampHeaders(respHeaders)
+                var reqKind: [String: Any] = [
+                    "type": "http_request",
+                    "method": clippedMethod,
+                    "url": clippedUrl,
+                    "status": statusCode,
+                    "status_text": statusText,
+                    "request_headers": baseReqHeaders,
+                    "response_headers": clampedRespHeaders,
+                ]
+                if let rid = docReqId { reqKind["request_id"] = rid }
+                if let rfrom = docRedirFrom { reqKind["redirected_from_request_id"] = rfrom }
                 server?.emitEvent(event: "telemetry", pageId: pageId, payload: [
-                    "kind": [
-                        "type": "http_request",
-                        "method": "GET",
-                        "url": Self.clip(url, 4096),
-                        "status": http.statusCode,
-                        "status_text": HTTPURLResponse.localizedString(forStatusCode: http.statusCode),
-                        "response_headers": Self.clampHeaders(respHeaders),
-                    ]
+                    "kind": reqKind
                 ])
-                if http.statusCode >= 400 {
+                if statusCode >= 400 {
+                    var failKind: [String: Any] = [
+                        "type": "http_failure",
+                        "method": clippedMethod,
+                        "url": url,
+                        "status": statusCode,
+                        "request_headers": baseReqHeaders,
+                        "body_preview": NSNull()
+                    ]
+                    if let rid = docReqId { failKind["request_id"] = rid }
+                    if let rfrom = docRedirFrom { failKind["redirected_from_request_id"] = rfrom }
                     server?.emitEvent(event: "telemetry", pageId: pageId, payload: [
-                        "kind": [
-                            "type": "http_failure",
-                            "method": "GET",
-                            "url": url,
-                            "status": http.statusCode,
-                            "body_preview": NSNull()
-                        ]
+                        "kind": failKind
                     ])
                     server?.emitEvent(event: "telemetry", pageId: pageId, payload: [
                         "kind": [
                             "type": "console_error",
-                            "message": "Failed to load resource: the server responded with a status of \(http.statusCode)"
+                            "message": "Failed to load resource: the server responded with a status of \(statusCode)"
                         ]
                     ])
                 }
@@ -2551,11 +3285,11 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
         if let http = navigationResponse.response as? HTTPURLResponse,
            let disp = http.value(forHTTPHeaderField: "Content-Disposition"),
            disp.lowercased().hasPrefix("attachment") {
-            decisionHandler(.download)
+            decisionHandler(acceptDownloads ? .download : .cancel)
             return
         }
         if !navigationResponse.canShowMIMEType {
-            decisionHandler(.download)
+            decisionHandler(acceptDownloads ? .download : .cancel)
             return
         }
         decisionHandler(.allow)
@@ -3123,18 +3857,251 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
                 kind["error_text"] = Self.clip(dict["error_text"] as? String ?? "failed", 1024)
             }
             // Request/response details gathered by the page bridge, re-bounded here.
-            kind["request_headers"] = Self.clampHeaders(dict["request_headers"])
+            let clampedReqHeaders = Self.clampHeaders(dict["request_headers"])
+            kind["request_headers"] = clampedReqHeaders
             if kindType != "request_started" {
                 kind["response_headers"] = Self.clampHeaders(dict["response_headers"])
                 if let v = dict["status_text"] as? String { kind["status_text"] = Self.clip(v, 256) }
             }
             if let v = dict["post_data"] as? String { kind["post_data"] = Self.clip(v, 65536) }
             if let v = dict["request_id"] as? String { kind["request_id"] = Self.clip(v, 128) }
+            if let v = dict["redirected_from_request_id"] as? String, !v.isEmpty {
+                kind["redirected_from_request_id"] = Self.clip(v, 128)
+            }
             if let o = origin { kind["frame_origin"] = o }
-            server?.emitEvent(event: "telemetry", pageId: pageId, payload: ["kind": kind])
+            let emitFailureConsoleError: () -> Void = { [weak self] in
+                guard let self = self, kindType == "http_failure" else { return }
+                let stCode = (dict["status"] as? NSNumber)?.intValue ?? 500
+                let clippedUrl = Self.clip(dict["url"] as? String ?? "", 4096)
+                var errKind: [String: Any] = [
+                    "type": "console_error",
+                    "message": "Failed to load resource: the server responded with a status of \(stCode)",
+                    "location": [
+                        "url": clippedUrl,
+                        "line_number": 0,
+                        "column_number": 0,
+                    ],
+                ]
+                if let o = origin { errKind["frame_origin"] = o }
+                self.server?.emitEvent(event: "telemetry", pageId: self.pageId, payload: ["kind": errKind])
+            }
+            let hasCookieHeader = clampedReqHeaders.keys.contains { $0.lowercased() == "cookie" }
+            let credentialsMode = (dict["credentials"] as? String) ?? "same-origin"
+            let isFulfilled = (dict["fulfilled"] as? Bool) ?? false
+            let bridgeReqId = (dict["request_id"] as? String).map { Self.clip($0, 128) }
+            let reqMethod = (dict["method"] as? String) ?? "GET"
+            let isSafeMethod = reqMethod.uppercased() == "GET" || reqMethod.uppercased() == "HEAD"
+
+            let canEnrichCookie: Bool = {
+                guard !hasCookieHeader,
+                      !isFulfilled,
+                      origin == nil,
+                      credentialsMode != "omit",
+                      let reqUrlStr = dict["url"] as? String,
+                      let reqUrl = URL(string: reqUrlStr),
+                      let scheme = reqUrl.scheme?.lowercased(),
+                      (scheme == "http" || scheme == "https") else {
+                    return false
+                }
+                if credentialsMode == "include" {
+                    return true
+                }
+                return Self.normalizedOrigin(reqUrlStr) == Self.normalizedOrigin(webView.url?.absoluteString)
+            }()
+
+            if kindType == "request_started" {
+                if canEnrichCookie,
+                   let reqId = bridgeReqId,
+                   let reqUrlStr = dict["url"] as? String,
+                   let reqUrl = URL(string: reqUrlStr) {
+                    while bridgeCookieSnapOrder.count >= 128 {
+                        let oldest = bridgeCookieSnapOrder.removeFirst()
+                        bridgeCookieSnaps.removeValue(forKey: oldest)
+                    }
+                    bridgeCookieSnapOrder.append(reqId)
+                    bridgeCookieSnaps[reqId] = .pending([])
+                    let siteUrl = webView.url
+                    let finishSnap: (String?) -> Void = { [weak self] cookieHdr in
+                        guard let self = self, !self.isDisposed else { return }
+                        if case .pending(let waiters) = self.bridgeCookieSnaps[reqId] {
+                            if waiters.isEmpty {
+                                self.bridgeCookieSnaps[reqId] = .ready(cookieHdr)
+                            } else {
+                                self.bridgeCookieSnaps.removeValue(forKey: reqId)
+                                for cb in waiters { cb(cookieHdr) }
+                            }
+                        }
+                    }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(300)) {
+                        MainActor.assumeIsolated {
+                            finishSnap(nil)
+                        }
+                    }
+                    dataStore.httpCookieStore.getAllCookies { cookies in
+                        MainActor.assumeIsolated {
+                            let cookieHdr = Self.matchingCookieHeader(
+                                cookies: cookies,
+                                for: reqUrl,
+                                siteUrl: siteUrl,
+                                isTopLevelNavigation: false,
+                                isSafeMethod: isSafeMethod
+                            )
+                            finishSnap(cookieHdr)
+                        }
+                    }
+                }
+                server?.emitEvent(event: "telemetry", pageId: pageId, payload: ["kind": kind])
+            } else if kindType == "request_failed" {
+                if let reqId = bridgeReqId {
+                    bridgeCookieSnaps.removeValue(forKey: reqId)
+                }
+                server?.emitEvent(event: "telemetry", pageId: pageId, payload: ["kind": kind])
+            } else if (kindType == "http_request" || kindType == "http_failure"),
+                      canEnrichCookie,
+                      let reqUrlStr = dict["url"] as? String,
+                      let reqUrl = URL(string: reqUrlStr) {
+                let capturedKind = kind
+                let emitWithCookie: (String?) -> Void = { [weak self] cookieHdr in
+                    guard let self = self, !self.isDisposed else { return }
+                    var enriched = capturedKind
+                    if let cookieHdr = cookieHdr {
+                        var hdrs = clampedReqHeaders
+                        hdrs["cookie"] = Self.clip(cookieHdr, 4096)
+                        enriched["request_headers"] = hdrs
+                    }
+                    self.server?.emitEvent(event: "telemetry", pageId: self.pageId, payload: ["kind": enriched])
+                    emitFailureConsoleError()
+                }
+                if let reqId = bridgeReqId, let snap = bridgeCookieSnaps[reqId] {
+                    switch snap {
+                    case .ready(let cookieHdr):
+                        bridgeCookieSnaps.removeValue(forKey: reqId)
+                        emitWithCookie(cookieHdr)
+                    case .pending(var waiters):
+                        waiters.append(emitWithCookie)
+                        bridgeCookieSnaps[reqId] = .pending(waiters)
+                    }
+                } else {
+                    let siteUrl = webView.url
+                    var emitted = false
+                    let emitOnce: (String?) -> Void = { cookieHdr in
+                        guard !emitted else { return }
+                        emitted = true
+                        emitWithCookie(cookieHdr)
+                    }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(300)) {
+                        MainActor.assumeIsolated {
+                            emitOnce(nil)
+                        }
+                    }
+                    dataStore.httpCookieStore.getAllCookies { cookies in
+                        MainActor.assumeIsolated {
+                            let cookieHdr = Self.matchingCookieHeader(
+                                cookies: cookies,
+                                for: reqUrl,
+                                siteUrl: siteUrl,
+                                isTopLevelNavigation: false,
+                                isSafeMethod: isSafeMethod
+                            )
+                            emitOnce(cookieHdr)
+                        }
+                    }
+                }
+            } else {
+                if let reqId = bridgeReqId {
+                    bridgeCookieSnaps.removeValue(forKey: reqId)
+                }
+                server?.emitEvent(event: "telemetry", pageId: pageId, payload: ["kind": kind])
+                emitFailureConsoleError()
+            }
         default:
             break
         }
+    }
+
+    private static func siteKey(for rawHost: String) -> String {
+        var h = rawHost.lowercased()
+        if h.hasPrefix("[") && h.hasSuffix("]") {
+            h = String(h.dropFirst().dropLast())
+        }
+        while h.hasSuffix(".") {
+            h.removeLast()
+        }
+        if h.contains(":") {
+            return h
+        }
+        let parts = h.split(separator: ".", omittingEmptySubsequences: false)
+        if parts.count == 4 && parts.allSatisfy({ UInt8($0) != nil }) {
+            return h
+        }
+        if parts.count >= 2 {
+            return parts.suffix(2).joined(separator: ".")
+        }
+        return h
+    }
+
+    private static func isSameSite(requestUrl: URL, siteUrl: URL?) -> Bool {
+        guard let site = siteUrl,
+              let siteHost = site.host, !siteHost.isEmpty,
+              let reqHost = requestUrl.host, !reqHost.isEmpty else {
+            return true
+        }
+        let siteScheme = site.scheme?.lowercased() ?? ""
+        let reqScheme = requestUrl.scheme?.lowercased() ?? ""
+        if !siteScheme.isEmpty && !reqScheme.isEmpty && siteScheme != reqScheme {
+            return false
+        }
+        return siteKey(for: reqHost) == siteKey(for: siteHost)
+    }
+
+    /// Formats the `Cookie` header value that WKWebView's cookie store sends for `url`
+    /// (filtering by domain, path, secure flag, expiration, and SameSite policy per RFC 6265bis).
+    static func matchingCookieHeader(
+        cookies: [HTTPCookie],
+        for url: URL,
+        siteUrl: URL? = nil,
+        isTopLevelNavigation: Bool = true,
+        isSafeMethod: Bool = true
+    ) -> String? {
+        guard let host = url.host?.lowercased(), !host.isEmpty else { return nil }
+        let isSecure = (url.scheme?.lowercased() == "https")
+        let reqPath = url.path.isEmpty ? "/" : url.path
+        let sameSite = isSameSite(requestUrl: url, siteUrl: siteUrl)
+        let now = Date()
+        var pairs: [String] = []
+        for c in cookies {
+            if c.isSecure && !isSecure { continue }
+            if let exp = c.expiresDate, exp <= now { continue }
+            if !sameSite {
+                let pol = c.sameSitePolicy?.rawValue.lowercased() ?? "lax"
+                switch pol {
+                case "strict":
+                    continue
+                case "none":
+                    if !c.isSecure { continue }
+                default: // "lax" (and RFC 6265bis default when unspecified)
+                    if !(isTopLevelNavigation && isSafeMethod) { continue }
+                }
+            }
+            let rawDom = c.domain.lowercased()
+            let dom = rawDom.hasPrefix(".") ? String(rawDom.dropFirst()) : rawDom
+            let hostMatches = (host == dom) || (rawDom.hasPrefix(".") && host.hasSuffix("." + dom))
+            if !hostMatches { continue }
+            let cPath = c.path.isEmpty ? "/" : c.path
+            let pathMatches: Bool
+            if cPath == "/" {
+                pathMatches = true
+            } else if reqPath == cPath {
+                pathMatches = true
+            } else if reqPath.hasPrefix(cPath) {
+                pathMatches = cPath.hasSuffix("/") || reqPath.dropFirst(cPath.count).first == "/"
+            } else {
+                pathMatches = false
+            }
+            if !pathMatches { continue }
+            pairs.append("\(c.name)=\(c.value)")
+        }
+        return pairs.isEmpty ? nil : pairs.joined(separator: "; ")
     }
 
     private func clipType(_ v: Any?) -> String { Self.clip((v as? String) ?? "", 32) }
@@ -4644,6 +5611,11 @@ final class WebKitServer {
             injectedConfiguration: configuration,
             ignoreHttpsErrors: parent.ignoreHttpsErrors,
             javascriptEnabled: parent.javascriptEnabled,
+            acceptDownloads: parent.acceptDownloads,
+            customUserAgent: parent.customUserAgent,
+            hasTouch: parent.hasTouch,
+            isMobile: parent.isMobile,
+            offline: parent.isOffline,
             inheritedNativeProxyActive: parent.nativeProxyActive
         )
         host.emulatedLocale = parent.emulatedLocale
@@ -4665,6 +5637,9 @@ final class WebKitServer {
         contexts[ctxId] = host
         pages[pageId] = host
         parent.popupQueue.append((ctxId, pageId))
+        if let initJs = host.initialEmulationScript() {
+            host.webView.evaluateJavaScript(initJs, in: nil, in: .page, completionHandler: nil)
+        }
         return host
     }
 
@@ -4736,6 +5711,11 @@ final class WebKitServer {
             let hdrs = params["extra_headers"] as? [String: String] ?? [:]
             let ignoreHttps = (params["ignore_https_errors"] as? Bool) ?? false
             let jsEnabled = (params["javascript_enabled"] as? Bool) ?? true
+            let acceptDownloads = (params["accept_downloads"] as? Bool) ?? true
+            let customUserAgent = params["user_agent"] as? String
+            let hasTouch = (params["has_touch"] as? Bool) ?? false
+            let isMobile = (params["is_mobile"] as? Bool) ?? false
+            let offline = (params["offline"] as? Bool) ?? false
             let proxyPort = (params["proxy_port"] as? NSNumber)?.intValue
             let proxyUsername = params["proxy_username"] as? String
             let proxyPassword = params["proxy_password"] as? String
@@ -4749,17 +5729,29 @@ final class WebKitServer {
                 server: self,
                 ignoreHttpsErrors: ignoreHttps,
                 javascriptEnabled: jsEnabled,
+                acceptDownloads: acceptDownloads,
+                customUserAgent: customUserAgent,
+                hasTouch: hasTouch,
+                isMobile: isMobile,
+                offline: offline,
                 proxyPort: proxyPort,
                 proxyUsername: proxyUsername,
                 proxyPassword: proxyPassword
             )
             contexts[ctxId] = host
             pages[pageId] = host
-            sendOk(id: reqId, result: [
+            let replyResult: [String: Any] = [
                 "context_id": ctxId,
                 "page_id": pageId,
                 "native_proxy_active": host.nativeProxyActive,
-            ], to: clientFd)
+            ]
+            if let initJs = host.initialEmulationScript() {
+                host.webView.evaluateJavaScript(initJs, in: nil, in: .page) { _ in
+                    self.sendOk(id: reqId, result: replyResult, to: clientFd)
+                }
+            } else {
+                sendOk(id: reqId, result: replyResult, to: clientFd)
+            }
 
         case "dispose_context":
             guard let ctxId = params["context_id"] as? String else {
@@ -4920,6 +5912,11 @@ final class WebKitServer {
                 sharedDataStore: parent.dataStore,
                 ignoreHttpsErrors: parent.ignoreHttpsErrors,
                 javascriptEnabled: parent.javascriptEnabled,
+                acceptDownloads: parent.acceptDownloads,
+                customUserAgent: parent.customUserAgent,
+                hasTouch: parent.hasTouch,
+                isMobile: parent.isMobile,
+                offline: parent.isOffline,
                 inheritedNativeProxyActive: parent.nativeProxyActive
             )
             childHost.emulatedLocale = parent.emulatedLocale
@@ -4936,7 +5933,14 @@ final class WebKitServer {
             childHost.allowPopups = parent.allowPopups
             contexts[childCtxId] = childHost
             pages[childPageId] = childHost
-            sendOk(id: reqId, result: ["context_id": childCtxId, "page_id": childPageId], to: clientFd)
+            let childReply: [String: Any] = ["context_id": childCtxId, "page_id": childPageId]
+            if let initJs = childHost.initialEmulationScript() {
+                childHost.webView.evaluateJavaScript(initJs, in: nil, in: .page) { _ in
+                    self.sendOk(id: reqId, result: childReply, to: clientFd)
+                }
+            } else {
+                sendOk(id: reqId, result: childReply, to: clientFd)
+            }
 
         case "claim_popup":
             guard let page = pageFor(params) else { sendErr(id: reqId, message: "page not found", to: clientFd); return }
@@ -5042,11 +6046,21 @@ final class WebKitServer {
             }
             sendOk(id: reqId, result: ["ok": true], to: clientFd)
 
+        case "set_page_extra_headers":
+            guard let page = pageFor(params) else {
+                sendErr(id: reqId, message: "page not found", to: clientFd)
+                return
+            }
+            let hdrs = params["headers"] as? [String: String] ?? [:]
+            page.updatePageExtraHeaders(hdrs)
+            sendOk(id: reqId, result: ["ok": true], to: clientFd)
+
         case "navigate":
             guard let page = pageFor(params) else { sendErr(id: reqId, message: "page not found", to: clientFd); return }
             let url = params["url"] as? String ?? "about:blank"
+            let referer = params["referer"] as? String
             let timeout = (params["timeout_ms"] as? NSNumber)?.intValue ?? 10000
-            page.navigate(urlStr: url, timeoutMs: timeout) { res in
+            page.navigate(urlStr: url, referer: referer, timeoutMs: timeout) { res in
                 switch res {
                 case .success(let (finalUrl, title)):
                     self.sendOk(id: reqId, result: ["final_url": finalUrl, "title": title], to: clientFd)
@@ -5064,7 +6078,7 @@ final class WebKitServer {
             let timeout = (params["timeout_ms"] as? NSNumber)?.intValue ?? 5000
             page.goBack(timeoutMs: timeout) { res in
                 switch res {
-                case .success(let (u, t)): self.sendOk(id: reqId, result: ["url": u, "title": t], to: clientFd)
+                case .success(let (u, t, navigated)): self.sendOk(id: reqId, result: ["url": u, "title": t, "navigated": navigated], to: clientFd)
                 case .failure(let err): self.sendErr(id: reqId, message: err.localizedDescription, to: clientFd)
                 }
             }
@@ -5074,7 +6088,7 @@ final class WebKitServer {
             let timeout = (params["timeout_ms"] as? NSNumber)?.intValue ?? 5000
             page.goForward(timeoutMs: timeout) { res in
                 switch res {
-                case .success(let (u, t)): self.sendOk(id: reqId, result: ["url": u, "title": t], to: clientFd)
+                case .success(let (u, t, navigated)): self.sendOk(id: reqId, result: ["url": u, "title": t, "navigated": navigated], to: clientFd)
                 case .failure(let err): self.sendErr(id: reqId, message: err.localizedDescription, to: clientFd)
                 }
             }
@@ -5174,12 +6188,20 @@ final class WebKitServer {
                 sendErr(id: reqId, message: "invalid navigate_frame args", to: clientFd)
                 return
             }
+            let referer = params["referer"] as? String
+            if let ref = referer, ref.unicodeScalars.contains(where: { $0.value == 0x0d || $0.value == 0x0a || $0.value == 0x00 }) {
+                sendErr(id: reqId, message: "invalid referer header: must not contain CR, LF, or NUL characters", to: clientFd)
+                return
+            }
             if frameId == "main" {
                 guard let url = URL(string: urlStr) else {
                     sendErr(id: reqId, message: "invalid URL '\(urlStr)'", to: clientFd)
                     return
                 }
-                let req = page.requestWithExtraHeaders(URLRequest(url: url)) ?? URLRequest(url: url)
+                var req = page.requestWithExtraHeaders(URLRequest(url: url)) ?? URLRequest(url: url)
+                if let ref = referer, !ref.isEmpty {
+                    req.setValue(ref, forHTTPHeaderField: "Referer")
+                }
                 page.webView.load(req)
                 sendOk(id: reqId, result: ["url": urlStr], to: clientFd)
                 return
@@ -5577,6 +6599,41 @@ final class WebKitServer {
                 group.enter()
                 h.webView.evaluateJavaScript(script, in: nil, in: .page) { _ in
                     group.leave()
+                }
+            }
+            group.notify(queue: .main) {
+                self.sendOk(id: reqId, result: ["ok": true], to: clientFd)
+            }
+
+        case "set_offline":
+            guard let ctxId = params["context_id"] as? String, let host = contexts[ctxId] else {
+                sendErr(id: reqId, message: "context not found", to: clientFd)
+                return
+            }
+            let offline = (params["offline"] as? Bool) ?? false
+            let offVal = offline ? "true" : "false"
+            let group = DispatchGroup()
+            for h in contexts.values where !h.isDisposed && h.rootContextId == host.rootContextId {
+                let changed = (h.isOffline != offline)
+                h.isOffline = offline
+                h.rebuildUserScripts()
+                let offlineScript = h.buildOfflineScript(dispatchEvent: changed)
+                let bridgeJs = "window['\(h.bridgeKey)'] && window['\(h.bridgeKey)'].setOffline('\(h.bridgeToken)', \(offVal));"
+                let script = bridgeJs + "\n" + offlineScript
+                group.enter()
+                h.webView.evaluateJavaScript(script, in: nil, in: .page) { _ in
+                    group.leave()
+                }
+                let frameScript = "window['\(h.bridgeKey)'] && window['\(h.bridgeKey)'].setOffline('', \(offVal));\n" + offlineScript + "\ntrue;"
+                for entry in h.lowTrustFrames {
+                    let frame = entry.frame
+                    group.enter()
+                    h.webView.evaluateJavaScript(frameScript, in: frame, in: .page) { [weak h] res in
+                        if case .failure(let err) = res, !WebKitPageHost.isUnsupportedResultType(err) {
+                            h?.lowTrustFrames.removeAll { $0.frame === frame }
+                        }
+                        group.leave()
+                    }
                 }
             }
             group.notify(queue: .main) {

@@ -183,6 +183,8 @@ export interface BrowserTracingOptions {
 export interface PlayRightUseOptions {
   baseURL?: string;
   engine?: EngineName;
+  /** Default browser type from Playwright `devices[...]` presets (`'chromium'`, `'webkit'`, or `'firefox'`). */
+  defaultBrowserType?: 'chromium' | 'webkit' | 'firefox';
   /** Browser distribution channel (e.g. `'chrome'`, `'chrome-beta'`, `'msedge'`). */
   channel?: BrowserChannel | (string & {});
   /** Whether to run browser in headless mode. */
@@ -211,8 +213,14 @@ export interface PlayRightUseOptions {
   isMobile?: boolean;
   /** Whether the viewport supports touch events (Chromium only). */
   hasTouch?: boolean;
-  /** Credentials for HTTP Basic/Digest authentication (Chromium only). */
+  /** Credentials for HTTP Basic/Digest authentication. */
   httpCredentials?: HttpCredentials;
+  /** Permissions to grant to all pages in this context. */
+  permissions?: string[];
+  /** Whether to automatically download all attachments (defaults to `true`). */
+  acceptDownloads?: boolean;
+  /** Network proxy settings for this context (Chromium only). */
+  proxy?: ProxySettings;
   /** Custom attribute name used by `getByTestId()` (defaults to `'data-testid'`). */
   testIdAttribute?: string;
   /** Whether to ignore HTTPS errors when sending network requests (defaults to `false`). */
@@ -519,12 +527,22 @@ export interface HttpCredentials {
 
 export interface PlayRightProject {
   name?: string;
+  /** Directory with test files for this project, resolved relative to the config directory (overrides `config.testDir`). */
+  testDir?: string;
+  /** Directory for failure artifacts and `testInfo.outputDir` for this project (overrides `config.outputDir`). */
+  outputDir?: string;
   /** Files this project runs (glob or RegExp against the absolute path). */
   testMatch?: string | RegExp | Array<string | RegExp>;
   /** Files this project skips; wins over `testMatch`. */
   testIgnore?: string | RegExp | Array<string | RegExp>;
   /** Projects that must run, and pass, before this one. */
   dependencies?: string[];
+  /** Teardown project that runs after this setup project and all of its dependents finish. */
+  teardown?: string;
+  /** Maximum retry attempts for failed tests in this project (overrides `config.retries`). */
+  retries?: number;
+  /** Timeout for each test in milliseconds for this project (overrides `config.timeout`). */
+  timeout?: number;
   /** Runs each test this many times (overrides the config's `repeatEach`). */
   repeatEach?: number;
   /** Filter tests to run by title (overrides the config's `grep`). */
@@ -600,10 +618,10 @@ export interface PlayRightConfig {
   grep?: RegExp | RegExp[];
   /** Filter out tests matching this pattern; `--grep-invert` overrides it. */
   grepInvert?: RegExp | RegExp[];
-  /** Module whose default export runs once before all tests (may return a teardown function). */
-  globalSetup?: string;
-  /** Module whose default export runs once after all tests. */
-  globalTeardown?: string;
+  /** Module(s) whose default export runs once before all tests (may return a teardown function). */
+  globalSetup?: string | string[];
+  /** Module(s) whose default export runs once after all tests. */
+  globalTeardown?: string | string[];
   /** Directory for failure artifacts (default: `test-results`). */
   outputDir?: string;
   /** Base directory for snapshot files (used by `{snapshotDir}` in `snapshotPathTemplate`). */
@@ -796,12 +814,40 @@ export interface ActionPosition {
 export interface ClickOptions extends ForceTimeoutOptions {
   button?: 'left' | 'right' | 'middle';
   clickCount?: number;
+  /** Time to wait between `mousedown` and `mouseup` in milliseconds. Defaults to 0. */
+  delay?: number;
   modifiers?: KeyModifier[];
   /** Return right after the click, without waiting for a navigation it starts. */
   noWaitAfter?: boolean;
   /** Offset relative to the top-left corner of the element's padding box. */
   position?: ActionPosition;
   /** Perform actionability checks without actually clicking. */
+  trial?: boolean;
+}
+
+export interface FillOptions extends ForceTimeoutOptions {
+  /** @deprecated No-op matching Playwright's deprecated `noWaitAfter` option. */
+  noWaitAfter?: boolean;
+}
+
+export interface SelectOptionOptions extends ForceTimeoutOptions {
+  /** @deprecated No-op matching Playwright's deprecated `noWaitAfter` option. */
+  noWaitAfter?: boolean;
+}
+
+export interface SetInputFilesOptions extends TimeoutOption {
+  /** @deprecated No-op matching Playwright's deprecated `noWaitAfter` option. */
+  noWaitAfter?: boolean;
+}
+
+export interface DragToOptions extends ForceTimeoutOptions {
+  /** @deprecated No-op matching Playwright's deprecated `noWaitAfter` option. */
+  noWaitAfter?: boolean;
+  /** Clicks on the source element at this point relative to its top-left padding box corner. */
+  sourcePosition?: ActionPosition;
+  /** Drops on the target element at this point relative to its top-left padding box corner. */
+  targetPosition?: ActionPosition;
+  /** When set, performs actionability checks without actually dragging. */
   trial?: boolean;
 }
 
@@ -866,6 +912,8 @@ export interface ScreenshotOptions {
   caret?: 'hide' | 'initial';
   /** When set to `'css'`, screenshot has a single pixel per CSS pixel. Defaults to `'device'`. */
   scale?: 'css' | 'device';
+  /** Stylesheet text to apply while making the screenshot (<= 1 MiB). */
+  style?: string;
   /** Maximum time in milliseconds. */
   timeout?: number;
 }
@@ -917,6 +965,20 @@ export interface VisualDiffOptions {
   animations?: 'disabled' | 'allow';
   mask?: Locator[];
   fullPage?: boolean;
+  /** An object which specifies clipping of the resulting image. */
+  clip?: ScreenshotClip;
+  /** Path(s) to stylesheet file(s) applied while making the screenshot (resolved relative to cwd, <= 1 MiB total). */
+  stylePath?: string | string[];
+  /** Hides default white background and captures an alpha-preserving PNG. */
+  omitBackground?: boolean;
+  /** Color of the overlay box for masked elements in CSS color format. Defaults to `'#FF00FF'`. */
+  maskColor?: string;
+  /** When set to `'hide'`, screenshot hides text caret. Defaults to `'hide'`. */
+  caret?: 'hide' | 'initial';
+  /** When set to `'css'`, screenshot has a single pixel per CSS pixel. Defaults to `'device'`. */
+  scale?: 'css' | 'device';
+  /** Time to retry the assertion for in milliseconds. */
+  timeout?: number;
 }
 
 export interface LocatorFilterOptions {
@@ -960,7 +1022,7 @@ export interface Locator {
 
   click(options?: ClickOptions): Promise<void>;
   dblclick(options?: ClickOptions): Promise<void>;
-  fill(value: string, options?: TimeoutOption): Promise<void>;
+  fill(value: string, options?: FillOptions): Promise<void>;
   clear(options?: TimeoutOption): Promise<void>;
   press(key: string, options?: PressOptions): Promise<void>;
   pressSequentially(text: string, options?: { delay?: number; timeout?: number }): Promise<void>;
@@ -977,7 +1039,7 @@ export interface Locator {
   ): Promise<void>;
   selectOption(
     values: string | string[] | SelectOptionInput | SelectOptionInput[],
-    options?: TimeoutOption
+    options?: SelectOptionOptions
   ): Promise<string[]>;
   check(options?: CheckOptions): Promise<void>;
   uncheck(options?: CheckOptions): Promise<void>;
@@ -1000,7 +1062,7 @@ export interface Locator {
    */
   setInputFiles(
     files: string | FilePayload | Array<string | FilePayload>,
-    options?: TimeoutOption
+    options?: SetInputFilesOptions
   ): Promise<void>;
 
   textContent(options?: TimeoutOption): Promise<string | null>;
@@ -1028,9 +1090,13 @@ export interface Locator {
     options?: TimeoutOption
   ): Promise<{ x: number; y: number; width: number; height: number } | null>;
   screenshot(options?: ScreenshotOptions): Promise<Uint8Array>;
-  dragTo(target: Locator, options?: ForceTimeoutOptions): Promise<void>;
+  dragTo(target: Locator, options?: DragToOptions): Promise<void>;
   /** Returns Playwright-style locator description (e.g. `locator('li').first()`). */
   toString(): string;
+  /** Returns a cloned locator with a custom description surfaced in errors and traces. */
+  describe(description: string): Locator;
+  /** Locates an iframe matching `selector` within this locator's subtree. */
+  frameLocator(selector: string): FrameLocator;
   contentFrame(): FrameLocator;
   /** Runs `fn(element, arg)` in the page on the single matching element. */
   evaluate<R, Arg = unknown>(
@@ -1107,6 +1173,7 @@ export interface Frame {
     options?: {
       timeout?: number;
       waitUntil?: 'load' | 'domcontentloaded' | 'networkidle' | 'commit';
+      referer?: string;
     }
   ): Promise<Response | null>;
   waitForLoadState(
@@ -1125,18 +1192,32 @@ export interface Frame {
   getByTestId(testId: string | RegExp): Locator;
   click(selector: string, options?: ClickOptions & { strict?: boolean }): Promise<void>;
   dblclick(selector: string, options?: ClickOptions & { strict?: boolean }): Promise<void>;
-  fill(selector: string, value: string, options?: ForceTimeoutOptions & { strict?: boolean }): Promise<void>;
+  fill(selector: string, value: string, options?: FillOptions & { strict?: boolean }): Promise<void>;
   focus(selector: string, options?: TimeoutOption & { strict?: boolean }): Promise<void>;
   hover(selector: string, options?: HoverOptions & { strict?: boolean }): Promise<void>;
   press(selector: string, key: string, options?: PressOptions & { strict?: boolean }): Promise<void>;
   check(selector: string, options?: ForceTimeoutOptions & { strict?: boolean }): Promise<void>;
   uncheck(selector: string, options?: ForceTimeoutOptions & { strict?: boolean }): Promise<void>;
+  setChecked(selector: string, checked: boolean, options?: CheckOptions & { strict?: boolean }): Promise<void>;
+  tap(selector: string, options?: TapOptions & { strict?: boolean }): Promise<void>;
+  /** @deprecated Use `locator.pressSequentially` or `fill` instead. */
+  type(
+    selector: string,
+    text: string,
+    options?: { delay?: number; noWaitAfter?: boolean; timeout?: number; strict?: boolean }
+  ): Promise<void>;
+  dispatchEvent(
+    selector: string,
+    type: string,
+    eventInit?: unknown,
+    options?: TimeoutOption & { strict?: boolean }
+  ): Promise<void>;
   selectOption(
     selector: string,
     values: string | string[] | SelectOptionInput | SelectOptionInput[] | null,
-    options?: TimeoutOption & { strict?: boolean }
+    options?: SelectOptionOptions & { strict?: boolean }
   ): Promise<string[]>;
-  setInputFiles(selector: string, files: string | string[] | FilePayload | FilePayload[], options?: TimeoutOption & { strict?: boolean }): Promise<void>;
+  setInputFiles(selector: string, files: string | string[] | FilePayload | FilePayload[], options?: SetInputFilesOptions & { strict?: boolean }): Promise<void>;
   textContent(selector: string, options?: TimeoutOption & { strict?: boolean }): Promise<string | null>;
   innerText(selector: string, options?: TimeoutOption & { strict?: boolean }): Promise<string>;
   innerHTML(selector: string, options?: TimeoutOption & { strict?: boolean }): Promise<string>;
@@ -1492,7 +1573,7 @@ export interface Mouse {
    * the pointer unless the page cancels it; the scroll may land after this resolves, so poll for it.
    */
   wheel(deltaX: number, deltaY: number): Promise<void>;
-  click(x: number, y: number, options?: { button?: 'left' | 'right' | 'middle'; clickCount?: number }): Promise<void>;
+  click(x: number, y: number, options?: { button?: 'left' | 'right' | 'middle'; clickCount?: number; delay?: number }): Promise<void>;
   dblclick(x: number, y: number, options?: { button?: 'left' | 'right' | 'middle'; delay?: number }): Promise<void>;
 }
 
@@ -1549,6 +1630,8 @@ export interface Page {
        */
       waitUntil?: 'smart' | 'load' | 'domcontentloaded' | 'commit' | 'networkidle';
       timeout?: number;
+      /** Referer header value. */
+      referer?: string;
     }
   ): Promise<Response | null>;
   /** `waitUntil` as in `goto`. */
@@ -1557,7 +1640,7 @@ export interface Page {
     timeout?: number;
   }): Promise<Response | null>;
   /** Shorthand for `page.locator(selector).fill(value)` (non-strict by default). */
-  fill(selector: string, value: string, options?: ForceTimeoutOptions & { strict?: boolean }): Promise<void>;
+  fill(selector: string, value: string, options?: FillOptions & { strict?: boolean }): Promise<void>;
   click(selector: string, options?: ClickOptions & { strict?: boolean }): Promise<void>;
   dblclick(selector: string, options?: ClickOptions & { strict?: boolean }): Promise<void>;
   focus(selector: string, options?: TimeoutOption & { strict?: boolean }): Promise<void>;
@@ -1565,12 +1648,26 @@ export interface Page {
   press(selector: string, key: string, options?: PressOptions & { strict?: boolean }): Promise<void>;
   check(selector: string, options?: ForceTimeoutOptions & { strict?: boolean }): Promise<void>;
   uncheck(selector: string, options?: ForceTimeoutOptions & { strict?: boolean }): Promise<void>;
+  setChecked(selector: string, checked: boolean, options?: CheckOptions & { strict?: boolean }): Promise<void>;
+  tap(selector: string, options?: TapOptions & { strict?: boolean }): Promise<void>;
+  /** @deprecated Use `locator.pressSequentially` or `fill` instead. */
+  type(
+    selector: string,
+    text: string,
+    options?: { delay?: number; noWaitAfter?: boolean; timeout?: number; strict?: boolean }
+  ): Promise<void>;
+  dispatchEvent(
+    selector: string,
+    type: string,
+    eventInit?: unknown,
+    options?: TimeoutOption & { strict?: boolean }
+  ): Promise<void>;
   selectOption(
     selector: string,
     values: string | string[] | SelectOptionInput | SelectOptionInput[] | null,
-    options?: TimeoutOption & { strict?: boolean }
+    options?: SelectOptionOptions & { strict?: boolean }
   ): Promise<string[]>;
-  setInputFiles(selector: string, files: string | string[] | FilePayload | FilePayload[], options?: TimeoutOption & { strict?: boolean }): Promise<void>;
+  setInputFiles(selector: string, files: string | string[] | FilePayload | FilePayload[], options?: SetInputFilesOptions & { strict?: boolean }): Promise<void>;
   textContent(selector: string, options?: TimeoutOption & { strict?: boolean }): Promise<string | null>;
   innerText(selector: string, options?: TimeoutOption & { strict?: boolean }): Promise<string>;
   innerHTML(selector: string, options?: TimeoutOption & { strict?: boolean }): Promise<string>;
@@ -1582,6 +1679,8 @@ export interface Page {
   isDisabled(selector: string, options?: TimeoutOption & { strict?: boolean }): Promise<boolean>;
   isChecked(selector: string, options?: TimeoutOption & { strict?: boolean }): Promise<boolean>;
   isEditable(selector: string, options?: TimeoutOption & { strict?: boolean }): Promise<boolean>;
+  /** Replaces the extra HTTP headers sent with every request on this page. */
+  setExtraHTTPHeaders(headers: Record<string, string>): Promise<void>;
   waitForNavigation(options?: {
     url?: string | RegExp | ((url: URL) => boolean);
     waitUntil?: 'load' | 'domcontentloaded' | 'networkidle' | 'commit';
@@ -1859,7 +1958,7 @@ export interface Page {
   frame(selector: string | { name?: string; url?: string | RegExp | ((url: URL) => boolean) }): Frame | null;
 
   frameLocator(selector: string): FrameLocator;
-  dragAndDrop(source: string, target: string, options?: ForceTimeoutOptions): Promise<void>;
+  dragAndDrop(source: string, target: string, options?: DragToOptions): Promise<void>;
 
   locator(selector: string, options?: LocatorFilterOptions): Locator;
   getByRole(role: AriaRole, options?: ByRoleOptions): Locator;
@@ -1967,6 +2066,17 @@ export interface BrowserContext {
   removeListener(event: 'requestfinished', listener: (request: Request) => void | Promise<void>): this;
   removeListener(event: 'requestfailed', listener: (request: Request) => void | Promise<void>): this;
   removeListener(event: string, listener: (...args: unknown[]) => void): this;
+  prependListener(event: 'page', listener: (page: Page) => void | Promise<void>): this;
+  prependListener(event: 'serviceworker', listener: (worker: Worker) => void | Promise<void>): this;
+  prependListener(event: 'close', listener: (context: BrowserContext) => void | Promise<void>): this;
+  prependListener(event: 'console', listener: (message: ConsoleMessage) => void | Promise<void>): this;
+  prependListener(event: 'pageerror', listener: (error: Error) => void | Promise<void>): this;
+  prependListener(event: 'dialog', listener: (dialog: Dialog) => void | Promise<void>): this;
+  prependListener(event: 'request', listener: (request: Request) => void | Promise<void>): this;
+  prependListener(event: 'response', listener: (response: Response) => void | Promise<void>): this;
+  prependListener(event: 'requestfinished', listener: (request: Request) => void | Promise<void>): this;
+  prependListener(event: 'requestfailed', listener: (request: Request) => void | Promise<void>): this;
+  prependListener(event: string, listener: (...args: unknown[]) => void): this;
   removeAllListeners(event?: string): this;
   listenerCount(event: string): number;
   backgroundPages(): Page[];
@@ -2003,6 +2113,8 @@ export interface BrowserContext {
   setOffline(offline: boolean): Promise<void>;
   /** Overrides geolocation for all pages in this context (`null` clears). Chromium only. */
   setGeolocation(geolocation: Geolocation | null): Promise<void>;
+  /** Sets or clears HTTP Basic/Digest authentication credentials for all pages in this context. */
+  setHTTPCredentials(httpCredentials: HttpCredentials | null): Promise<void>;
   /** Replaces the extra HTTP headers sent with every request in this context. */
   setExtraHTTPHeaders(headers: Record<string, string>): Promise<void>;
   addInitScript<Arg = unknown>(
@@ -2216,6 +2328,9 @@ export interface TestInfo {
 
 /** Options of `browser.newContext()`; unset keys come from the test's `use`, as in Playwright. */
 export interface NewContextOptions {
+  engine?: EngineName;
+  /** Default browser type from Playwright `devices[...]` presets (`'chromium'`, `'webkit'`, or `'firefox'`). */
+  defaultBrowserType?: 'chromium' | 'webkit' | 'firefox';
   baseURL?: string;
   storageState?: string | StorageState;
   extraHTTPHeaders?: Record<string, string>;
@@ -2235,6 +2350,9 @@ export interface NewContextOptions {
   hasTouch?: boolean;
   httpCredentials?: HttpCredentials;
   javaScriptEnabled?: boolean;
+  permissions?: string[];
+  acceptDownloads?: boolean;
+  proxy?: ProxySettings;
   /** Enables video recording for all pages in this context into the specified directory. */
   recordVideo?: RecordVideoOptions;
   /** Record a HAR archive of network traffic for this context. */
@@ -2259,6 +2377,8 @@ export interface Browser {
   addListener(event: string, listener: (...args: unknown[]) => void): this;
   removeListener(event: 'disconnected', listener: (browser: Browser) => void | Promise<void>): this;
   removeListener(event: string, listener: (...args: unknown[]) => void): this;
+  prependListener(event: 'disconnected', listener: (browser: Browser) => void | Promise<void>): this;
+  prependListener(event: string, listener: (...args: unknown[]) => void): this;
   removeAllListeners(event?: string): this;
   listenerCount(event: string): number;
   /**
@@ -2310,6 +2430,9 @@ export interface BuiltinFixtures {
   hasTouch: boolean | undefined;
   httpCredentials: HttpCredentials | undefined;
   javaScriptEnabled: boolean | undefined;
+  permissions: string[] | undefined;
+  acceptDownloads: boolean | undefined;
+  proxy: ProxySettings | undefined;
   recordHar: RecordHarOptions | undefined;
 }
 

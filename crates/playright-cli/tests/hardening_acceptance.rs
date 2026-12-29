@@ -483,10 +483,10 @@ async fn h3_lease_reaping_and_engine_crash_recovery() {
             &mut stream,
             1,
             "default",
-            Command::LeaseTestContext(LeaseContextOpts {
+            Command::LeaseTestContext(Box::new(LeaseContextOpts {
                 engine: Some(EngineKind::Chromium),
                 ..Default::default()
-            }),
+            })),
         )
         .await;
         assert_eq!(resp.status, ResponseStatus::Ok, "{resp:?}");
@@ -610,10 +610,10 @@ async fn h4_shadow_dom_scoped_combinators_and_autowait() {
             &mut stream,
             next_id,
             "default",
-            Command::LeaseTestContext(LeaseContextOpts {
+            Command::LeaseTestContext(Box::new(LeaseContextOpts {
                 engine: Some(engine),
                 ..Default::default()
-            }),
+            })),
         )
         .await;
         next_id += 1;
@@ -629,6 +629,7 @@ async fn h4_shadow_dom_scoped_combinators_and_autowait() {
             &sid,
             Command::Open(OpenOpts {
                 wait_until: None,
+                referer: None,
                 url: format!("{base_url}/shadow"),
                 engine: Some(engine),
                 as_profile: None,
@@ -659,6 +660,7 @@ async fn h4_shadow_dom_scoped_combinators_and_autowait() {
                 locator: shadow_label_chain.clone(),
                 action: LocatorActionKind::Fill {
                     value: "shadow@playright.dev".to_string(),
+                    force: false,
                 },
                 timeout_ms: Some(3000),
                 settle_mode: Some("off".to_string()),
@@ -677,6 +679,7 @@ async fn h4_shadow_dom_scoped_combinators_and_autowait() {
                 action: LocatorActionKind::Click {
                     button: MouseButton::Left,
                     click_count: 1,
+                    delay_ms: 0,
                     force: false,
                     modifiers: Vec::new(),
                     trial: false,
@@ -780,6 +783,7 @@ async fn h4_shadow_dom_scoped_combinators_and_autowait() {
                 action: LocatorActionKind::Click {
                     button: MouseButton::Left,
                     click_count: 1,
+                    delay_ms: 0,
                     force: false,
                     modifiers: Vec::new(),
                     trial: false,
@@ -831,6 +835,7 @@ async fn h4_shadow_dom_scoped_combinators_and_autowait() {
                 action: LocatorActionKind::Click {
                     button: MouseButton::Left,
                     click_count: 1,
+                    delay_ms: 0,
                     force: false,
                     modifiers: Vec::new(),
                     trial: false,
@@ -1235,10 +1240,10 @@ async fn h7_leased_test_sessions_are_unguessable_and_isolated() {
         &mut owner_stream,
         1,
         "default",
-        Command::LeaseTestContext(LeaseContextOpts {
+        Command::LeaseTestContext(Box::new(LeaseContextOpts {
             engine: Some(EngineKind::Chromium),
             ..Default::default()
-        }),
+        })),
     )
     .await;
     assert_eq!(lease_resp.status, ResponseStatus::Ok, "{lease_resp:?}");
@@ -1266,6 +1271,7 @@ async fn h7_leased_test_sessions_are_unguessable_and_isolated() {
         &leased_id,
         Command::Open(OpenOpts {
             wait_until: None,
+            referer: None,
             url: format!("{base_url}/simple"),
             engine: Some(EngineKind::Chromium),
             as_profile: None,

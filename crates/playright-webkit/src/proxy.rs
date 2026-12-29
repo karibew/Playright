@@ -115,6 +115,7 @@ struct PageRegistration {
     events_tx: broadcast::Sender<EngineRawEvent>,
     route_sink: Arc<Mutex<PageRouteSink>>,
     patterns: Vec<String>,
+    page_extra_headers: BTreeMap<String, String>,
 }
 
 struct InFlightEntry {
@@ -215,8 +216,184 @@ impl BodyCache {
     }
 }
 
+const MAX_PENDING_NAV_REFERERS: usize = 32;
+const PENDING_NAV_REFERER_TTL: Duration = Duration::from_secs(15);
+const MAX_PENDING_REDIRECTS: usize = 128;
+const PENDING_REDIRECT_TTL: Duration = Duration::from_secs(10);
+
+struct PendingNavReferer {
+    id: u64,
+    page_id: Option<String>,
+    url: String,
+    referer: String,
+    created_at: Instant,
+}
+
+struct PendingNavPage {
+    id: u64,
+    page_id: String,
+    url: String,
+    created_at: Instant,
+}
+
+struct PendingRedirectEntry {
+    page_id: String,
+    target_url: String,
+    from_request_id: String,
+    created_at: Instant,
+}
+
+fn merge_extra_header_maps(
+    context_headers: &BTreeMap<String, String>,
+    page_headers: &BTreeMap<String, String>,
+) -> BTreeMap<String, String> {
+    if page_headers.is_empty() {
+        return context_headers.clone();
+    }
+    let mut merged = context_headers.clone();
+    for (k, v) in page_headers {
+        let existing_keys: Vec<String> = merged
+            .keys()
+            .filter(|ek| ek.eq_ignore_ascii_case(k))
+            .cloned()
+            .collect();
+        for ek in existing_keys {
+            merged.remove(&ek);
+        }
+        merged.insert(k.clone(), v.clone());
+    }
+    merged
+}
+
+fn normalize_nav_referer_url(raw: &str) -> String {
+    let without_frag = strip_url_fragment(raw);
+    if let Some(parsed) = parse_http_url(without_frag) {
+        parsed.full_url
+    } else {
+        without_frag.to_string()
+    }
+}
+
+/// RFC 3986 §5.2.4 `remove_dot_segments`.
+fn remove_dot_segments(input: &str) -> String {
+    let mut buf = input;
+    let mut output: Vec<&str> = Vec::new();
+    while !buf.is_empty() {
+        if let Some(rest) = buf.strip_prefix("../") {
+            buf = rest;
+        } else if let Some(rest) = buf.strip_prefix("./") {
+            buf = rest;
+        } else if buf.starts_with("/./") {
+            buf = &buf[2..];
+        } else if buf == "/." {
+            buf = "/";
+        } else if buf.starts_with("/../") {
+            buf = &buf[3..];
+            output.pop();
+        } else if buf == "/.." {
+            buf = "/";
+            output.pop();
+        } else if buf == "." || buf == ".." {
+            buf = "";
+        } else {
+            let search_from = usize::from(buf.starts_with('/'));
+            match buf[search_from..].find('/').map(|i| i + search_from) {
+                Some(idx) => {
+                    output.push(&buf[..idx]);
+                    buf = &buf[idx..];
+                }
+                None => {
+                    output.push(buf);
+                    buf = "";
+                }
+            }
+        }
+    }
+    let joined: String = output.concat();
+    if joined.is_empty() {
+        "/".to_string()
+    } else {
+        joined
+    }
+}
+
+fn normalize_path_and_query(path_and_query: &str) -> String {
+    match path_and_query.split_once('?') {
+        Some((path, query)) => format!("{}?{query}", remove_dot_segments(path)),
+        None => remove_dot_segments(path_and_query),
+    }
+}
+
+fn resolve_redirect_target_url(base: &ParsedUrl, location: &str) -> Option<String> {
+    let raw = strip_url_fragment(location).trim();
+    if raw.is_empty() || raw.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+        return None;
+    }
+    let is_abs_http = (raw.len() >= 7 && raw[..7].eq_ignore_ascii_case("http://"))
+        || (raw.len() >= 8 && raw[..8].eq_ignore_ascii_case("https://"));
+    let resolved = if is_abs_http {
+        raw.to_string()
+    } else if raw.starts_with("//") {
+        format!("{}:{}", base.scheme, raw)
+    } else if raw.starts_with('/') {
+        format!("{}{}", base.origin, raw)
+    } else if raw.starts_with('?') {
+        let base_path = base.path_and_query.split('?').next().unwrap_or("/");
+        format!("{}{base_path}{raw}", base.origin)
+    } else if raw
+        .split_once(':')
+        .is_some_and(|(s, _)| !s.contains('/') && !s.contains('?') && !s.is_empty())
+    {
+        // Reject non-http(s) schemes such as `javascript:` or `data:`.
+        return None;
+    } else {
+        let base_path = base.path_and_query.split('?').next().unwrap_or("/");
+        let dir = match base_path.rfind('/') {
+            Some(idx) => &base_path[..=idx],
+            None => "/",
+        };
+        format!("{}{dir}{raw}", base.origin)
+    };
+    let parsed = parse_http_url(&resolved)?;
+    let norm_pq = normalize_path_and_query(&parsed.path_and_query);
+    Some(format!("{}{norm_pq}", parsed.origin))
+}
+
+fn record_pending_redirect(
+    queue: &mut VecDeque<PendingRedirectEntry>,
+    page_id: String,
+    target_url: String,
+    from_request_id: String,
+    now: Instant,
+) {
+    queue.retain(|e| now.duration_since(e.created_at) <= PENDING_REDIRECT_TTL);
+    while queue.len() >= MAX_PENDING_REDIRECTS {
+        queue.pop_front();
+    }
+    queue.push_back(PendingRedirectEntry {
+        page_id,
+        target_url,
+        from_request_id,
+        created_at: now,
+    });
+}
+
+fn take_pending_redirect(
+    queue: &mut VecDeque<PendingRedirectEntry>,
+    page_id: &str,
+    target_url: &str,
+    now: Instant,
+) -> Option<String> {
+    queue.retain(|e| now.duration_since(e.created_at) <= PENDING_REDIRECT_TTL);
+    let pos = queue
+        .iter()
+        .position(|e| e.page_id == page_id && e.target_url == target_url)?;
+    queue.remove(pos).map(|e| e.from_request_id)
+}
+
 struct ProxyState {
     extra_headers: Arc<BTreeMap<String, String>>,
+    user_agent: Option<Arc<str>>,
     accept_language: Option<Arc<str>>,
     http_credentials: Option<Arc<HttpCredentialsSpec>>,
     offline: bool,
@@ -224,6 +401,11 @@ struct ProxyState {
     pending_routes: HashMap<String, oneshot::Sender<RouteResolution>>,
     in_flight: HashMap<u64, InFlightEntry>,
     body_cache: BodyCache,
+    pending_nav_referers: VecDeque<PendingNavReferer>,
+    next_nav_referer_id: u64,
+    pending_nav_pages: VecDeque<PendingNavPage>,
+    next_nav_page_id: u64,
+    pending_redirects: VecDeque<PendingRedirectEntry>,
 }
 
 pub struct ContextProxy {
@@ -241,6 +423,7 @@ impl ContextProxy {
     pub async fn start(
         extra_headers: BTreeMap<String, String>,
         http_credentials: Option<HttpCredentialsSpec>,
+        user_agent: Option<String>,
     ) -> Result<Arc<Self>, EngineError> {
         let listener = TcpListener::bind("127.0.0.1:0").await.map_err(|e| {
             EngineError::coded(
@@ -263,6 +446,7 @@ impl ContextProxy {
 
         let state = Arc::new(Mutex::new(ProxyState {
             extra_headers: Arc::new(extra_headers),
+            user_agent: user_agent.map(|ua| Arc::<str>::from(sanitize_header_value(&ua))),
             accept_language: None,
             http_credentials: http_credentials.map(Arc::new),
             offline: false,
@@ -270,6 +454,11 @@ impl ContextProxy {
             pending_routes: HashMap::new(),
             in_flight: HashMap::new(),
             body_cache: BodyCache::new(),
+            pending_nav_referers: VecDeque::new(),
+            next_nav_referer_id: 1,
+            pending_nav_pages: VecDeque::new(),
+            next_nav_page_id: 1,
+            pending_redirects: VecDeque::new(),
         }));
         let upstream_pool = Arc::new(Mutex::new(UpstreamPool::default()));
 
@@ -362,17 +551,97 @@ impl ContextProxy {
             events_tx,
             route_sink,
             patterns: Vec::new(),
+            page_extra_headers: BTreeMap::new(),
         });
     }
 
     pub async fn unregister_page(&self, page_id: &str) {
         let mut st = self.state.lock().await;
         st.pages.retain(|p| p.page_id != page_id);
+        st.pending_redirects.retain(|e| e.page_id != page_id);
+        st.pending_nav_referers
+            .retain(|e| e.page_id.as_deref() != Some(page_id));
+        st.pending_nav_pages.retain(|e| e.page_id != page_id);
     }
 
     pub async fn set_extra_headers(&self, headers: BTreeMap<String, String>) {
         let mut st = self.state.lock().await;
         st.extra_headers = Arc::new(headers);
+    }
+
+    pub async fn set_page_extra_headers(&self, page_id: &str, headers: BTreeMap<String, String>) {
+        let mut st = self.state.lock().await;
+        if let Some(page) = st.pages.iter_mut().find(|p| p.page_id == page_id) {
+            page.page_extra_headers = headers;
+        }
+    }
+
+    pub async fn set_http_credentials(&self, creds: Option<HttpCredentialsSpec>) {
+        {
+            let mut st = self.state.lock().await;
+            st.http_credentials = creds.map(Arc::new);
+        }
+        self.upstream_pool.lock().await.clear();
+    }
+
+    /// Registers a one-shot navigation `Referer` override for `url` so `http://` navigations
+    /// through `ContextProxy` carry the requested `Referer` even when `WKWebView` strips or
+    /// omits it (e.g. `https://` -> `http://` downgrade or child-frame `window.location.href`).
+    pub async fn register_nav_referer(
+        &self,
+        page_id: Option<&str>,
+        url: &str,
+        referer: &str,
+    ) -> u64 {
+        let mut st = self.state.lock().await;
+        let now = Instant::now();
+        st.pending_nav_referers
+            .retain(|entry| now.duration_since(entry.created_at) <= PENDING_NAV_REFERER_TTL);
+        while st.pending_nav_referers.len() >= MAX_PENDING_NAV_REFERERS {
+            st.pending_nav_referers.pop_front();
+        }
+        let id = st.next_nav_referer_id;
+        st.next_nav_referer_id = st.next_nav_referer_id.wrapping_add(1).max(1);
+        st.pending_nav_referers.push_back(PendingNavReferer {
+            id,
+            page_id: page_id.map(ToString::to_string),
+            url: normalize_nav_referer_url(url),
+            referer: sanitize_header_value(referer),
+            created_at: now,
+        });
+        id
+    }
+
+    pub async fn clear_nav_referer(&self, id: u64) {
+        let mut st = self.state.lock().await;
+        st.pending_nav_referers.retain(|entry| entry.id != id);
+    }
+
+    /// Registers a one-shot pending document navigation page hint so multi-page contexts attribute
+    /// `page.goto()` / `reload()` requests (and per-page `extraHTTPHeaders`) to the initiating tab
+    /// even when multiple tabs load the same URL.
+    pub async fn register_pending_nav_page(&self, page_id: &str, url: &str) -> u64 {
+        let mut st = self.state.lock().await;
+        let now = Instant::now();
+        st.pending_nav_pages
+            .retain(|entry| now.duration_since(entry.created_at) <= PENDING_NAV_REFERER_TTL);
+        while st.pending_nav_pages.len() >= MAX_PENDING_NAV_REFERERS {
+            st.pending_nav_pages.pop_front();
+        }
+        let id = st.next_nav_page_id;
+        st.next_nav_page_id = st.next_nav_page_id.wrapping_add(1).max(1);
+        st.pending_nav_pages.push_back(PendingNavPage {
+            id,
+            page_id: page_id.to_string(),
+            url: normalize_nav_referer_url(url),
+            created_at: now,
+        });
+        id
+    }
+
+    pub async fn clear_pending_nav_page(&self, id: u64) {
+        let mut st = self.state.lock().await;
+        st.pending_nav_pages.retain(|entry| entry.id != id);
     }
 
     pub async fn set_emulated_locale(&self, locale: Option<&str>) {
@@ -438,6 +707,9 @@ impl ContextProxy {
             }
             st.in_flight.clear();
             st.pages.clear();
+            st.pending_redirects.clear();
+            st.pending_nav_referers.clear();
+            st.pending_nav_pages.clear();
         }
         self.upstream_pool.lock().await.clear();
         let handle = self.accept_task.lock().await.take();
@@ -581,10 +853,12 @@ fn parse_http_url(raw: &str) -> Option<ParsedUrl> {
     if raw.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
         return None;
     }
-    let (scheme, rest) = if let Some(r) = raw.strip_prefix("http://") {
-        ("http", r)
+    let (scheme, rest) = if raw.len() >= 7 && raw[..7].eq_ignore_ascii_case("http://") {
+        ("http", &raw[7..])
+    } else if raw.len() >= 8 && raw[..8].eq_ignore_ascii_case("https://") {
+        ("https", &raw[8..])
     } else {
-        ("https", raw.strip_prefix("https://")?)
+        return None;
     };
     let slash_idx = rest.find('/');
     let query_idx = rest.find('?');
@@ -595,7 +869,8 @@ fn parse_http_url(raw: &str) -> Option<ParsedUrl> {
         (None, None) => (rest, "/".to_string()),
     };
     let default_port = if scheme == "https" { 443 } else { 80 };
-    let (host, port) = split_host_port(authority, default_port)?;
+    let (raw_host, port) = split_host_port(authority, default_port)?;
+    let host = raw_host.to_ascii_lowercase();
     let host_header = if port == default_port {
         host.clone()
     } else {
@@ -661,6 +936,61 @@ fn get_header<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a str
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case(name))
         .map(|(_, v)| v.as_str())
+}
+
+/// Builds the outgoing request header list for `RouteResolution::Continue { headers: Some(h) }`:
+/// - filters invalid header tokens and hop-by-hop proxy auth/connection headers,
+/// - preserves incoming `Cookie` headers on same-origin continuations when `next_headers` omits
+///   `cookie` (matching Chromium CDP/Playwright) without resurrecting deleted headers,
+/// - ensures `Host` is present for the target host.
+fn build_continued_headers(
+    incoming_headers: &[(String, String)],
+    next_headers: std::collections::BTreeMap<String, String>,
+    original_host: &str,
+    target_host: &str,
+) -> Vec<(String, String)> {
+    let incoming_cookies: Vec<(String, String)> =
+        if target_host.eq_ignore_ascii_case(original_host) {
+            incoming_headers
+                .iter()
+                .filter(|(k, _)| k.eq_ignore_ascii_case("cookie"))
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
+    let mut next_vec: Vec<(String, String)> = next_headers
+        .into_iter()
+        .filter(|(k, _)| {
+            is_valid_token(k)
+                && !k.eq_ignore_ascii_case("proxy-authorization")
+                && !k.eq_ignore_ascii_case("proxy-connection")
+        })
+        .map(|(k, v)| (k, sanitize_header_value(&v)))
+        .collect();
+    if !has_header(&next_vec, "cookie") {
+        next_vec.extend(incoming_cookies);
+    }
+    if !has_header(&next_vec, "host") {
+        next_vec.push(("Host".to_string(), target_host.to_string()));
+    }
+    next_vec
+}
+
+fn apply_route_continue_headers(
+    headers: &mut Vec<(String, String)>,
+    next_headers: Option<std::collections::BTreeMap<String, String>>,
+    original_origin: &str,
+    target_origin: &str,
+    original_host: &str,
+    target_host: &str,
+) {
+    if let Some(h) = next_headers {
+        *headers = build_continued_headers(headers, h, original_host, target_host);
+    } else if !target_origin.eq_ignore_ascii_case(original_origin) {
+        remove_header(headers, "cookie");
+        remove_header(headers, "authorization");
+    }
 }
 
 fn has_header(headers: &[(String, String)], name: &str) -> bool {
@@ -1202,22 +1532,25 @@ fn score_page_attribution(
     0
 }
 
-async fn select_attributed_page(
+async fn select_attributed_page_scored(
     state: &Arc<Mutex<ProxyState>>,
     route_url_filter: Option<&str>,
     hint: TelemetryAttribution<'_>,
-) -> Option<(String, broadcast::Sender<EngineRawEvent>, Arc<Mutex<PageRouteSink>>)> {
+) -> Option<(String, broadcast::Sender<EngineRawEvent>, Arc<Mutex<PageRouteSink>>, u8)> {
     let candidates: Vec<(String, broadcast::Sender<EngineRawEvent>, Arc<Mutex<PageRouteSink>>)> = {
         let st = state.lock().await;
         if let Some(preferred) = hint.preferred_page_id {
-            if route_url_filter.is_none() {
-                if let Some(p) = st.pages.iter().find(|p| p.page_id == preferred) {
-                    return Some((
-                        p.page_id.clone(),
-                        p.events_tx.clone(),
-                        Arc::clone(&p.route_sink),
-                    ));
-                }
+            if let Some(p) = st.pages.iter().find(|p| {
+                p.page_id == preferred
+                    && route_url_filter
+                        .is_none_or(|url| p.patterns.iter().any(|pat| wildcard_match(pat, url)))
+            }) {
+                return Some((
+                    p.page_id.clone(),
+                    p.events_tx.clone(),
+                    Arc::clone(&p.route_sink),
+                    5,
+                ));
             }
         }
         st.pages
@@ -1230,7 +1563,10 @@ async fn select_attributed_page(
     };
 
     if candidates.len() <= 1 {
-        return candidates.into_iter().next();
+        return candidates
+            .into_iter()
+            .next()
+            .map(|(id, tx, sink)| (id, tx, sink, 1));
     }
 
     let mut best_idx = 0usize;
@@ -1249,7 +1585,57 @@ async fn select_attributed_page(
             best_idx = idx;
         }
     }
-    candidates.into_iter().nth(best_idx)
+
+    // M-6: when no Referer/Origin/committed_url matched (e.g. cross-origin document redirect on a
+    // second tab), check `pending_redirects` for a unique unexpired entry matching `hint.url`.
+    if best_score == 0 {
+        if let Some(target_url) = hint.url {
+            let unique_redirect_page: Option<String> = {
+                let mut st = state.lock().await;
+                let now = Instant::now();
+                st.pending_redirects
+                    .retain(|e| now.duration_since(e.created_at) <= PENDING_REDIRECT_TTL);
+                let mut found: Option<String> = None;
+                let mut ambiguous = false;
+                for e in &st.pending_redirects {
+                    if e.target_url == target_url
+                        && candidates.iter().any(|(cid, _, _)| cid == &e.page_id)
+                    {
+                        match &found {
+                            None => found = Some(e.page_id.clone()),
+                            Some(prev) if prev == &e.page_id => {}
+                            Some(_) => {
+                                ambiguous = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                if ambiguous { None } else { found }
+            };
+            if let Some(pid) = unique_redirect_page {
+                if let Some(idx) = candidates.iter().position(|(cid, _, _)| cid == &pid) {
+                    best_idx = idx;
+                    best_score = 1;
+                }
+            }
+        }
+    }
+
+    candidates
+        .into_iter()
+        .nth(best_idx)
+        .map(|(id, tx, sink)| (id, tx, sink, best_score))
+}
+
+async fn select_attributed_page(
+    state: &Arc<Mutex<ProxyState>>,
+    route_url_filter: Option<&str>,
+    hint: TelemetryAttribution<'_>,
+) -> Option<(String, broadcast::Sender<EngineRawEvent>, Arc<Mutex<PageRouteSink>>)> {
+    select_attributed_page_scored(state, route_url_filter, hint)
+        .await
+        .map(|(id, tx, sink, _)| (id, tx, sink))
 }
 
 async fn emit_telemetry_attributed(
@@ -1583,20 +1969,113 @@ async fn handle_http_request(
         return ExchangeOutcome::Close;
     };
 
-    // Snapshot context-level network settings via cheap Arc clones under lock (zero map cloning).
-    let (extra_headers, accept_lang, http_creds, offline) = {
-        let st = ctx.state.lock().await;
+    let resource_type = infer_resource_type(&headers, &parsed.full_url);
+    let is_websocket = resource_type == "websocket";
+    let is_doc_get = method.eq_ignore_ascii_case("GET") && resource_type == "document";
+    let incoming_referer = get_header(&headers, "referer").map(ToString::to_string);
+    let req_origin_hdr = get_header(&headers, "origin").map(ToString::to_string);
+    let target_norm = normalize_nav_referer_url(&parsed.full_url);
+
+    // Pop any pending document navigation page hint for this exact URL so multi-page contexts
+    // attribute top-level `goto`/`reload` (and page-scoped extraHTTPHeaders) to the initiating tab.
+    let pending_nav_page_id: Option<String> = if is_doc_get {
+        let mut st = ctx.state.lock().await;
+        if st.pending_nav_pages.is_empty() {
+            None
+        } else {
+            let now = Instant::now();
+            st.pending_nav_pages
+                .retain(|entry| now.duration_since(entry.created_at) <= PENDING_NAV_REFERER_TTL);
+            if let Some(pos) = st
+                .pending_nav_pages
+                .iter()
+                .position(|entry| entry.url == target_norm)
+            {
+                st.pending_nav_pages.remove(pos).map(|e| e.page_id)
+            } else {
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    // Resolve attributed page up front (before injecting page-scoped headers or popping nav referer).
+    let initial_attr = select_attributed_page_scored(
+        ctx.state,
+        None,
+        TelemetryAttribution {
+            preferred_page_id: pending_nav_page_id.as_deref(),
+            referer: incoming_referer.as_deref(),
+            origin: req_origin_hdr.as_deref(),
+            url: Some(&parsed.full_url),
+        },
+    )
+    .await;
+    let mut resolved_page_id = initial_attr.as_ref().map(|(id, _, _, _)| id.clone());
+    let attr_score = initial_attr.as_ref().map_or(0, |(_, _, _, s)| *s);
+
+    // Snapshot context-level + page-level network settings under one lock.
+    let (effective_headers, user_agent, accept_lang, http_creds, offline, pending_nav_referer) = {
+        let mut st = ctx.state.lock().await;
+        let nav_referer = if is_doc_get && !st.pending_nav_referers.is_empty() {
+            let now = Instant::now();
+            st.pending_nav_referers
+                .retain(|entry| now.duration_since(entry.created_at) <= PENDING_NAV_REFERER_TTL);
+            let pos = st.pending_nav_referers.iter().position(|entry| {
+                entry.url == target_norm
+                    && (attr_score == 0
+                        || entry.page_id.is_none()
+                        || entry.page_id.as_deref() == resolved_page_id.as_deref())
+            });
+            if let Some(idx) = pos {
+                let entry = st.pending_nav_referers.remove(idx).unwrap();
+                if attr_score == 0 {
+                    if let Some(pid) = entry.page_id {
+                        resolved_page_id = Some(pid);
+                    }
+                }
+                Some(entry.referer)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let page_extra = resolved_page_id.as_deref().and_then(|pid| {
+            st.pages
+                .iter()
+                .find(|p| p.page_id == pid)
+                .filter(|p| !p.page_extra_headers.is_empty())
+                .map(|p| &p.page_extra_headers)
+        });
+        let merged_headers = match page_extra {
+            Some(page_hdrs) => Arc::new(merge_extra_header_maps(&st.extra_headers, page_hdrs)),
+            None => Arc::clone(&st.extra_headers),
+        };
         (
-            Arc::clone(&st.extra_headers),
+            merged_headers,
+            st.user_agent.clone(),
             st.accept_language.clone(),
             st.http_credentials.clone(),
             st.offline,
+            nav_referer,
         )
     };
 
+    // Inject context custom User-Agent (unless user explicitly set User-Agent in extra_headers).
+    if let Some(ref ua) = user_agent {
+        let user_set_ua = effective_headers
+            .keys()
+            .any(|k| k.eq_ignore_ascii_case("user-agent"));
+        if !user_set_ua {
+            set_header(&mut headers, "User-Agent", ua.to_string());
+        }
+    }
+
     // Inject emulated Accept-Language (unless user explicitly set Accept-Language in extra_headers).
     if let Some(ref lang) = accept_lang {
-        let user_set_accept_lang = extra_headers
+        let user_set_accept_lang = effective_headers
             .keys()
             .any(|k| k.eq_ignore_ascii_case("accept-language"));
         if !user_set_accept_lang {
@@ -1604,8 +2083,8 @@ async fn handle_http_request(
         }
     }
 
-    // Inject context extraHTTPHeaders (never leaked to JS!).
-    for (k, v) in extra_headers.iter() {
+    // Inject effective extraHTTPHeaders (context + page overlay; never leaked to JS!).
+    for (k, v) in effective_headers.iter() {
         if !is_valid_token(k)
             || k.eq_ignore_ascii_case("host")
             || k.eq_ignore_ascii_case("content-length")
@@ -1616,6 +2095,13 @@ async fn handle_http_request(
             continue;
         }
         set_header(&mut headers, k, sanitize_header_value(v));
+    }
+
+    // Apply one-shot `page.goto({ referer })` / `frame.goto({ referer })` override.
+    if let Some(ref nav_ref) = pending_nav_referer {
+        if !nav_ref.is_empty() {
+            set_header(&mut headers, "Referer", sanitize_header_value(nav_ref));
+        }
     }
 
     // Preemptive httpCredentials when `send == "always"`.
@@ -1632,29 +2118,41 @@ async fn handle_http_request(
         }
     }
 
-    let resource_type = infer_resource_type(&headers, &parsed.full_url);
-    let is_websocket = resource_type == "websocket";
     let cross_site = get_header(&headers, "sec-fetch-site")
         .is_some_and(|v| v.eq_ignore_ascii_case("cross-site"));
     let req_seq = ctx.req_counter.fetch_add(1, Ordering::Relaxed);
     let request_id = format!("wk-p-{req_seq}");
     let req_referer = get_header(&headers, "referer").map(ToString::to_string);
-    let req_origin_hdr = get_header(&headers, "origin").map(ToString::to_string);
 
     // Check route interception patterns across registered pages with Referer/Origin attribution.
     let matched_page = select_attributed_page(
         ctx.state,
         Some(&parsed.full_url),
         TelemetryAttribution {
-            preferred_page_id: None,
+            preferred_page_id: resolved_page_id.as_deref(),
             referer: req_referer.as_deref(),
             origin: req_origin_hdr.as_deref(),
             url: Some(&parsed.full_url),
         },
     )
     .await;
-    let attributed_page_id = matched_page.as_ref().map(|(id, _, _)| id.clone());
+    if let Some((ref id, _, _)) = matched_page {
+        if resolved_page_id.is_none() {
+            resolved_page_id = Some(id.clone());
+        }
+    }
     let matched_sink = matched_page.map(|(_, _, sink)| sink);
+
+    let redirect_page_key = resolved_page_id.as_deref().unwrap_or("").to_string();
+    let redirected_from_request_id = {
+        let mut st = ctx.state.lock().await;
+        take_pending_redirect(
+            &mut st.pending_redirects,
+            &redirect_page_key,
+            &parsed.full_url,
+            Instant::now(),
+        )
+    };
 
     if let Some(route_sink) = matched_sink {
         let route_seq = ctx.route_counter.fetch_add(1, Ordering::Relaxed);
@@ -1769,11 +2267,26 @@ async fn handle_http_request(
                     let post_preview = post_data_preview(&body);
                     let reason = status_reason(status).to_string();
                     let attr = TelemetryAttribution {
-                        preferred_page_id: attributed_page_id.as_deref(),
+                        preferred_page_id: resolved_page_id.as_deref(),
                         referer: req_referer.as_deref(),
                         origin: req_origin_hdr.as_deref(),
                         url: Some(&parsed.full_url),
                     };
+
+                    if (300..400).contains(&status) {
+                        if let Some(loc) = get_header(&resp_headers, "location") {
+                            if let Some(target_url) = resolve_redirect_target_url(&parsed, loc) {
+                                let mut st = ctx.state.lock().await;
+                                record_pending_redirect(
+                                    &mut st.pending_redirects,
+                                    redirect_page_key.clone(),
+                                    target_url,
+                                    request_id.clone(),
+                                    Instant::now(),
+                                );
+                            }
+                        }
+                    }
 
                     emit_telemetry_attributed(
                         ctx.state,
@@ -1787,6 +2300,7 @@ async fn handle_http_request(
                                 request_headers: req_hdr_map.clone(),
                                 post_data: post_preview.clone(),
                                 extra: Some(Box::new(playright_protocol::NetworkDetailExtra {
+                                    redirected_from_request_id: redirected_from_request_id.clone(),
                                     request_headers_complete: Some(true),
                                     ..playright_protocol::NetworkDetailExtra::default()
                                 })),
@@ -1801,6 +2315,12 @@ async fn handle_http_request(
                         response_headers: resp_hdr_map,
                         status_text: Some(reason.clone()),
                         post_data: post_preview,
+                        extra: redirected_from_request_id.clone().map(|rid| {
+                            Box::new(playright_protocol::NetworkDetailExtra {
+                                redirected_from_request_id: Some(rid),
+                                ..playright_protocol::NetworkDetailExtra::default()
+                            })
+                        }),
                         ..NetworkDetail::default()
                     };
                     if status >= 400 {
@@ -1876,7 +2396,7 @@ async fn handle_http_request(
                     let req_hdr_map = headers_to_telemetry_map(&headers);
                     let post_preview = post_data_preview(&body);
                     let attr = TelemetryAttribution {
-                        preferred_page_id: attributed_page_id.as_deref(),
+                        preferred_page_id: resolved_page_id.as_deref(),
                         referer: req_referer.as_deref(),
                         origin: req_origin_hdr.as_deref(),
                         url: Some(&parsed.full_url),
@@ -1893,6 +2413,7 @@ async fn handle_http_request(
                                 request_headers: req_hdr_map.clone(),
                                 post_data: post_preview.clone(),
                                 extra: Some(Box::new(playright_protocol::NetworkDetailExtra {
+                                    redirected_from_request_id: redirected_from_request_id.clone(),
                                     request_headers_complete: Some(true),
                                     ..playright_protocol::NetworkDetailExtra::default()
                                 })),
@@ -1929,6 +2450,12 @@ async fn handle_http_request(
                             detail: NetworkDetail {
                                 request_headers: req_hdr_map,
                                 post_data: post_preview,
+                                extra: redirected_from_request_id.clone().map(|rid| {
+                                    Box::new(playright_protocol::NetworkDetailExtra {
+                                        redirected_from_request_id: Some(rid),
+                                        ..playright_protocol::NetworkDetailExtra::default()
+                                    })
+                                }),
                                 ..NetworkDetail::default()
                             },
                         },
@@ -1942,6 +2469,8 @@ async fn handle_http_request(
                     headers: next_headers,
                     post_data_base64,
                 } => {
+                    let original_origin = parsed.origin.clone();
+                    let original_host = parsed.host_header.clone();
                     if let Some(re_parsed) = next_url
                         .as_deref()
                         .and_then(parse_http_url)
@@ -1953,21 +2482,14 @@ async fn handle_http_request(
                     if let Some(m) = next_method.filter(|m| is_valid_token(m)) {
                         method = m;
                     }
-                    if let Some(h) = next_headers {
-                        let mut next_vec: Vec<(String, String)> = h
-                            .into_iter()
-                            .filter(|(k, _)| {
-                                is_valid_token(k)
-                                    && !k.eq_ignore_ascii_case("proxy-authorization")
-                                    && !k.eq_ignore_ascii_case("proxy-connection")
-                            })
-                            .map(|(k, v)| (k, sanitize_header_value(&v)))
-                            .collect();
-                        if !has_header(&next_vec, "host") {
-                            next_vec.push(("Host".to_string(), parsed.host_header.clone()));
-                        }
-                        headers = next_vec;
-                    }
+                    apply_route_continue_headers(
+                        &mut headers,
+                        next_headers,
+                        &original_origin,
+                        &parsed.origin,
+                        &original_host,
+                        &parsed.host_header,
+                    );
                     if let Some(b64) = post_data_base64 {
                         if let Ok(decoded) = base64::engine::general_purpose::STANDARD.decode(&b64) {
                             body = decoded;
@@ -1981,7 +2503,7 @@ async fn handle_http_request(
     let req_hdr_map = headers_to_telemetry_map(&headers);
     let post_preview = post_data_preview(&body);
     let attr = TelemetryAttribution {
-        preferred_page_id: attributed_page_id.as_deref(),
+        preferred_page_id: resolved_page_id.as_deref(),
         referer: req_referer.as_deref(),
         origin: req_origin_hdr.as_deref(),
         url: Some(&parsed.full_url),
@@ -2001,6 +2523,7 @@ async fn handle_http_request(
                     request_headers: req_hdr_map.clone(),
                     post_data: post_preview.clone(),
                     extra: Some(Box::new(playright_protocol::NetworkDetailExtra {
+                        redirected_from_request_id: redirected_from_request_id.clone(),
                         request_headers_complete: Some(true),
                         ..playright_protocol::NetworkDetailExtra::default()
                     })),
@@ -2020,6 +2543,12 @@ async fn handle_http_request(
                 detail: NetworkDetail {
                     request_headers: req_hdr_map,
                     post_data: post_preview,
+                    extra: redirected_from_request_id.clone().map(|rid| {
+                        Box::new(playright_protocol::NetworkDetailExtra {
+                            redirected_from_request_id: Some(rid),
+                            ..playright_protocol::NetworkDetailExtra::default()
+                        })
+                    }),
                     ..NetworkDetail::default()
                 },
             },
@@ -2057,6 +2586,7 @@ async fn handle_http_request(
                 request_headers: req_hdr_map.clone(),
                 post_data: post_preview.clone(),
                 extra: Some(Box::new(playright_protocol::NetworkDetailExtra {
+                    redirected_from_request_id: redirected_from_request_id.clone(),
                     request_headers_complete: Some(true),
                     ..playright_protocol::NetworkDetailExtra::default()
                 })),
@@ -2215,12 +2745,33 @@ async fn handle_http_request(
                 );
             }
 
+            if (300..400).contains(&resp_head.status) {
+                if let Some(loc) = get_header(&resp_head.headers, "location") {
+                    if let Some(target_url) = resolve_redirect_target_url(&parsed, loc) {
+                        let mut st = ctx.state.lock().await;
+                        record_pending_redirect(
+                            &mut st.pending_redirects,
+                            redirect_page_key.clone(),
+                            target_url,
+                            request_id.clone(),
+                            Instant::now(),
+                        );
+                    }
+                }
+            }
+
             let resp_hdr_map = headers_to_telemetry_map(&resp_head.headers);
             let done_detail = NetworkDetail {
                 request_headers: req_hdr_map,
                 response_headers: resp_hdr_map,
                 status_text: Some(resp_head.reason.clone()),
                 post_data: post_preview,
+                extra: redirected_from_request_id.clone().map(|rid| {
+                    Box::new(playright_protocol::NetworkDetailExtra {
+                        redirected_from_request_id: Some(rid),
+                        ..playright_protocol::NetworkDetailExtra::default()
+                    })
+                }),
                 ..NetworkDetail::default()
             };
             if resp_head.status >= 400 {
@@ -2323,6 +2874,12 @@ async fn handle_http_request(
                     detail: NetworkDetail {
                         request_headers: req_hdr_map,
                         post_data: post_preview,
+                        extra: redirected_from_request_id.clone().map(|rid| {
+                            Box::new(playright_protocol::NetworkDetailExtra {
+                                redirected_from_request_id: Some(rid),
+                                ..playright_protocol::NetworkDetailExtra::default()
+                            })
+                        }),
                         ..NetworkDetail::default()
                     },
                 },
@@ -2736,7 +3293,7 @@ mod tests {
 
     #[tokio::test]
     async fn multi_page_attribution_picks_matching_page_over_first() {
-        let proxy = ContextProxy::start(BTreeMap::new(), None)
+        let proxy = ContextProxy::start(BTreeMap::new(), None, None)
             .await
             .expect("start proxy");
 
@@ -3030,5 +3587,525 @@ mod tests {
             );
             let _ = srv.await;
         }
+    }
+
+    #[test]
+    fn route_continue_preserves_same_origin_cookie_without_resurrecting_deleted_headers() {
+        let incoming = vec![
+            ("Host".to_string(), "127.0.0.1:8080".to_string()),
+            ("Cookie".to_string(), "sess=secret123".to_string()),
+            ("X-Removed".to_string(), "gone".to_string()),
+            ("X-Keep".to_string(), "stay".to_string()),
+        ];
+
+        // 1. Same-origin continue omitting `cookie` and `x-removed`, adding `X-Added`:
+        // preserves Cookie, keeps X-Added & X-Keep, does NOT resurrect X-Removed.
+        let mut override_hdrs = BTreeMap::new();
+        override_hdrs.insert("X-Keep".to_string(), "stay".to_string());
+        override_hdrs.insert("X-Added".to_string(), "1".to_string());
+        let out = build_continued_headers(&incoming, override_hdrs, "127.0.0.1:8080", "127.0.0.1:8080");
+        assert_eq!(get_header(&out, "cookie"), Some("sess=secret123"));
+        assert_eq!(get_header(&out, "x-added"), Some("1"));
+        assert_eq!(get_header(&out, "x-keep"), Some("stay"));
+        assert_eq!(get_header(&out, "x-removed"), None);
+        assert_eq!(get_header(&out, "host"), Some("127.0.0.1:8080"));
+
+        // 2. Explicit `cookie` override replaces incoming Cookie cleanly.
+        let mut explicit_cookie = BTreeMap::new();
+        explicit_cookie.insert("Cookie".to_string(), "custom=override".to_string());
+        let out2 = build_continued_headers(&incoming, explicit_cookie, "127.0.0.1:8080", "127.0.0.1:8080");
+        assert_eq!(get_header(&out2, "cookie"), Some("custom=override"));
+        assert_eq!(
+            out2.iter().filter(|(k, _)| k.eq_ignore_ascii_case("cookie")).count(),
+            1
+        );
+
+        // 3. Cross-origin URL rewrite must NOT leak original host's Cookie header.
+        let mut cross_hdrs = BTreeMap::new();
+        cross_hdrs.insert("X-Added".to_string(), "1".to_string());
+        let out3 = build_continued_headers(&incoming, cross_hdrs, "127.0.0.1:8080", "127.0.0.1:9090");
+        assert_eq!(get_header(&out3, "cookie"), None);
+        assert_eq!(get_header(&out3, "host"), Some("127.0.0.1:9090"));
+    }
+
+    #[tokio::test]
+    async fn pending_nav_referer_is_one_shot_and_clearable() {
+        let proxy = ContextProxy::start(BTreeMap::new(), None, None).await.unwrap();
+        let id = proxy
+            .register_nav_referer(
+                Some("page-1"),
+                "HTTP://App.Localhost:8080/page#frag",
+                "https://ref.example/origin",
+            )
+            .await;
+        {
+            let st = proxy.state.lock().await;
+            assert_eq!(st.pending_nav_referers.len(), 1);
+            assert_eq!(st.pending_nav_referers[0].url, "http://app.localhost:8080/page");
+            assert_eq!(st.pending_nav_referers[0].page_id.as_deref(), Some("page-1"));
+            assert_eq!(
+                st.pending_nav_referers[0].referer,
+                "https://ref.example/origin"
+            );
+        }
+        proxy.clear_nav_referer(id).await;
+        {
+            let st = proxy.state.lock().await;
+            assert!(st.pending_nav_referers.is_empty());
+        }
+        proxy.shutdown().await;
+    }
+
+    #[test]
+    fn resolve_redirect_target_url_handles_relative_dot_segments_query_mixed_case_and_rejects_bad() {
+        let base = parse_http_url("HTTP://PlayRight.Localhost:8080/dir/sub/page?a=1").unwrap();
+        assert_eq!(base.scheme, "http");
+        assert_eq!(base.host, "playright.localhost");
+        assert_eq!(base.origin, "http://playright.localhost:8080");
+
+        assert_eq!(
+            resolve_redirect_target_url(&base, "/api?ok=1#sec").as_deref(),
+            Some("http://playright.localhost:8080/api?ok=1")
+        );
+        assert_eq!(
+            resolve_redirect_target_url(&base, "next.html").as_deref(),
+            Some("http://playright.localhost:8080/dir/sub/next.html")
+        );
+        assert_eq!(
+            resolve_redirect_target_url(&base, "./next.html").as_deref(),
+            Some("http://playright.localhost:8080/dir/sub/next.html")
+        );
+        assert_eq!(
+            resolve_redirect_target_url(&base, "../other.html?k=v").as_deref(),
+            Some("http://playright.localhost:8080/dir/other.html?k=v")
+        );
+        assert_eq!(
+            resolve_redirect_target_url(&base, "/a/b/c/./../../g").as_deref(),
+            Some("http://playright.localhost:8080/a/g")
+        );
+        assert_eq!(
+            resolve_redirect_target_url(&base, "?step=2").as_deref(),
+            Some("http://playright.localhost:8080/dir/sub/page?step=2")
+        );
+        assert_eq!(
+            resolve_redirect_target_url(&base, "//Other.Localhost:9000/x/../y").as_deref(),
+            Some("http://other.localhost:9000/y")
+        );
+        assert_eq!(
+            resolve_redirect_target_url(&base, "HTTPS://Example.COM/abs/../ok#frag").as_deref(),
+            Some("https://example.com/ok")
+        );
+        assert_eq!(resolve_redirect_target_url(&base, "javascript:alert(1)"), None);
+        assert_eq!(resolve_redirect_target_url(&base, "/bad\r\nHeader: 1"), None);
+    }
+
+    #[test]
+    fn route_continue_without_headers_strips_cookie_and_authorization_on_cross_origin_rewrite() {
+        let mut headers = vec![
+            ("Host".to_string(), "127.0.0.1:9090".to_string()),
+            ("Cookie".to_string(), "sess=secret123".to_string()),
+            ("Authorization".to_string(), "Bearer tok".to_string()),
+            ("X-Custom".to_string(), "keep".to_string()),
+        ];
+        // Cross-origin rewrite without explicit `headers`: strip Cookie and Authorization.
+        apply_route_continue_headers(
+            &mut headers,
+            None,
+            "http://127.0.0.1:8080",
+            "http://127.0.0.1:9090",
+            "127.0.0.1:8080",
+            "127.0.0.1:9090",
+        );
+        assert_eq!(get_header(&headers, "cookie"), None);
+        assert_eq!(get_header(&headers, "authorization"), None);
+        assert_eq!(get_header(&headers, "x-custom"), Some("keep"));
+
+        // Same-origin rewrite without explicit `headers`: keep Cookie and Authorization.
+        let mut same_origin = vec![
+            ("Host".to_string(), "127.0.0.1:8080".to_string()),
+            ("Cookie".to_string(), "sess=secret123".to_string()),
+            ("Authorization".to_string(), "Bearer tok".to_string()),
+        ];
+        apply_route_continue_headers(
+            &mut same_origin,
+            None,
+            "http://127.0.0.1:8080",
+            "http://127.0.0.1:8080",
+            "127.0.0.1:8080",
+            "127.0.0.1:8080",
+        );
+        assert_eq!(get_header(&same_origin, "cookie"), Some("sess=secret123"));
+        assert_eq!(get_header(&same_origin, "authorization"), Some("Bearer tok"));
+    }
+
+    #[tokio::test]
+    async fn set_http_credentials_clears_upstream_keep_alive_pool() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let (_s, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        });
+
+        let proxy = ContextProxy::start(BTreeMap::new(), None, None).await.unwrap();
+        let client = TcpStream::connect(addr).await.unwrap();
+        proxy
+            .upstream_pool
+            .lock()
+            .await
+            .put("127.0.0.1".to_string(), addr.port(), BufReader::new(client));
+        assert_eq!(proxy.upstream_pool.lock().await.total, 1);
+
+        proxy.set_http_credentials(None).await;
+        assert_eq!(
+            proxy.upstream_pool.lock().await.total,
+            0,
+            "set_http_credentials must clear keep-alive upstream pool"
+        );
+        proxy.shutdown().await;
+        let _ = srv.await;
+    }
+
+    #[tokio::test]
+    async fn per_page_extra_headers_merge_and_isolate_across_sibling_pages() {
+        let mut ctx_hdrs = BTreeMap::new();
+        ctx_hdrs.insert("X-Ctx".to_string(), "ctx-1".to_string());
+        ctx_hdrs.insert("X-Shared".to_string(), "from-ctx".to_string());
+
+        let mut page_hdrs = BTreeMap::new();
+        page_hdrs.insert("x-shared".to_string(), "from-page1".to_string());
+        page_hdrs.insert("X-Page".to_string(), "p1".to_string());
+
+        let merged = merge_extra_header_maps(&ctx_hdrs, &page_hdrs);
+        assert_eq!(merged.get("X-Ctx").map(String::as_str), Some("ctx-1"));
+        assert_eq!(merged.get("x-shared").map(String::as_str), Some("from-page1"));
+        assert!(!merged.contains_key("X-Shared"));
+        assert_eq!(merged.get("X-Page").map(String::as_str), Some("p1"));
+
+        // Verify live proxy isolates page-1 headers from page-2 and re-merges on context updates.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            for _ in 0..3 {
+                let (mut s, _) = listener.accept().await.unwrap();
+                let mut r = BufReader::new(&mut s);
+                let head = read_request_head(&mut r).await.unwrap().unwrap();
+                let hdrs = headers_to_telemetry_map(&head.headers);
+                let body = serde_json::to_string(&hdrs).unwrap();
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                r.get_mut().write_all(resp.as_bytes()).await.unwrap();
+                r.get_mut().flush().await.unwrap();
+            }
+        });
+
+        let proxy = ContextProxy::start(ctx_hdrs, None, None).await.unwrap();
+        let (tx1, _rx1) = broadcast::channel(16);
+        let sink1 = Arc::new(Mutex::new(PageRouteSink::new()));
+        sink1.lock().await.committed_url = Some((format!("http://127.0.0.1:{port}/p1"), 1));
+        proxy.register_page("page-1", tx1, sink1).await;
+
+        let (tx2, _rx2) = broadcast::channel(16);
+        let sink2 = Arc::new(Mutex::new(PageRouteSink::new()));
+        sink2.lock().await.committed_url = Some((format!("http://127.0.0.1:{port}/p2"), 2));
+        proxy.register_page("page-2", tx2, sink2).await;
+
+        proxy.set_page_extra_headers("page-1", page_hdrs).await;
+
+        let auth_hdr = format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD
+                .encode(format!("{}:{}", proxy.username(), proxy.password()))
+        );
+        let send_from = |referer_path: &str| {
+            let auth = auth_hdr.clone();
+            let proxy_port = proxy.port();
+            let target = format!("http://127.0.0.1:{port}/echo");
+            let referer = format!("http://127.0.0.1:{port}{referer_path}");
+            async move {
+                let mut stream = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
+                let req = format!(
+                    "GET {target} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nProxy-Authorization: {auth}\r\nReferer: {referer}\r\nConnection: close\r\n\r\n"
+                );
+                stream.write_all(req.as_bytes()).await.unwrap();
+                let mut resp = Vec::new();
+                stream.read_to_end(&mut resp).await.unwrap();
+                let text = String::from_utf8_lossy(&resp);
+                let body = text.split("\r\n\r\n").nth(1).unwrap_or("{}");
+                serde_json::from_str::<BTreeMap<String, String>>(body).unwrap()
+            }
+        };
+
+        // 1. page-1 receives merged context + page-1 headers.
+        let p1 = send_from("/p1").await;
+        assert_eq!(p1.get("x-ctx").map(String::as_str), Some("ctx-1"));
+        assert_eq!(p1.get("x-shared").map(String::as_str), Some("from-page1"));
+        assert_eq!(p1.get("x-page").map(String::as_str), Some("p1"));
+
+        // 2. page-2 receives only context headers (zero leak from page-1).
+        let p2 = send_from("/p2").await;
+        assert_eq!(p2.get("x-ctx").map(String::as_str), Some("ctx-1"));
+        assert_eq!(p2.get("x-shared").map(String::as_str), Some("from-ctx"));
+        assert_eq!(p2.get("x-page"), None);
+
+        // 3. Updating context headers re-merges page-1's own overrides on top.
+        let mut next_ctx = BTreeMap::new();
+        next_ctx.insert("X-Ctx".to_string(), "ctx-2".to_string());
+        next_ctx.insert("X-Shared".to_string(), "from-ctx-2".to_string());
+        proxy.set_extra_headers(next_ctx).await;
+
+        let p1_after = send_from("/p1").await;
+        assert_eq!(p1_after.get("x-ctx").map(String::as_str), Some("ctx-2"));
+        assert_eq!(p1_after.get("x-shared").map(String::as_str), Some("from-page1"));
+        assert_eq!(p1_after.get("x-page").map(String::as_str), Some("p1"));
+
+        let _ = srv.await;
+        proxy.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn pending_nav_referer_not_stolen_by_subresource_and_cross_origin_redirect_attributed() {
+        let proxy = ContextProxy::start(BTreeMap::new(), None, None).await.unwrap();
+        let (tx1, _rx1) = broadcast::channel(16);
+        let sink1 = Arc::new(Mutex::new(PageRouteSink::new()));
+        sink1.lock().await.committed_url = Some(("http://site-a.localhost/home".to_string(), 1));
+        proxy.register_page("page-1", tx1, sink1).await;
+
+        let (tx2, _rx2) = broadcast::channel(16);
+        let sink2 = Arc::new(Mutex::new(PageRouteSink::new()));
+        sink2.lock().await.committed_url = Some(("http://site-b.localhost/start".to_string(), 2));
+        proxy.register_page("page-2", tx2, sink2).await;
+
+        // M-6: cross-origin redirect from page-2 to http://site-c.localhost/land must attribute to page-2.
+        {
+            let mut st = proxy.state.lock().await;
+            record_pending_redirect(
+                &mut st.pending_redirects,
+                "page-2".to_string(),
+                "http://site-c.localhost/land".to_string(),
+                "wk-p-99".to_string(),
+                Instant::now(),
+            );
+        }
+        let picked = select_attributed_page(
+            &proxy.state,
+            None,
+            TelemetryAttribution {
+                preferred_page_id: None,
+                referer: None,
+                origin: None,
+                url: Some("http://site-c.localhost/land"),
+            },
+        )
+        .await
+        .expect("attributed page");
+        assert_eq!(picked.0, "page-2");
+
+        // M-4: unregister_page prunes pending_redirects for that page.
+        proxy.unregister_page("page-2").await;
+        assert!(proxy.state.lock().await.pending_redirects.is_empty());
+
+        proxy.shutdown().await;
+    }
+
+    #[test]
+    fn pending_redirects_are_per_page_single_use_capped_and_ttl_bounded() {
+        let mut q = VecDeque::new();
+        let t0 = Instant::now();
+        record_pending_redirect(
+            &mut q,
+            "page-1".to_string(),
+            "http://example.localhost/api".to_string(),
+            "wk-p-1".to_string(),
+            t0,
+        );
+        // Different page must not pop page-1's redirect.
+        assert_eq!(
+            take_pending_redirect(&mut q, "page-2", "http://example.localhost/api", t0),
+            None
+        );
+        // Single-use pop on matching page + URL.
+        assert_eq!(
+            take_pending_redirect(&mut q, "page-1", "http://example.localhost/api", t0).as_deref(),
+            Some("wk-p-1")
+        );
+        assert_eq!(
+            take_pending_redirect(&mut q, "page-1", "http://example.localhost/api", t0),
+            None
+        );
+
+        // TTL expiry (> 10s).
+        record_pending_redirect(
+            &mut q,
+            "page-1".to_string(),
+            "http://example.localhost/old".to_string(),
+            "wk-p-old".to_string(),
+            t0,
+        );
+        assert_eq!(
+            take_pending_redirect(
+                &mut q,
+                "page-1",
+                "http://example.localhost/old",
+                t0 + PENDING_REDIRECT_TTL + Duration::from_millis(1)
+            ),
+            None
+        );
+
+        // Cap at 128 entries evicts oldest.
+        for i in 0..(MAX_PENDING_REDIRECTS + 10) {
+            record_pending_redirect(
+                &mut q,
+                "page-1".to_string(),
+                format!("http://example.localhost/item/{i}"),
+                format!("wk-p-{i}"),
+                t0,
+            );
+        }
+        assert_eq!(q.len(), MAX_PENDING_REDIRECTS);
+        assert_eq!(
+            take_pending_redirect(&mut q, "page-1", "http://example.localhost/item/0", t0),
+            None
+        );
+        assert_eq!(
+            take_pending_redirect(
+                &mut q,
+                "page-1",
+                &format!("http://example.localhost/item/{}", MAX_PENDING_REDIRECTS + 9),
+                t0
+            )
+            .as_deref(),
+            Some(format!("wk-p-{}", MAX_PENDING_REDIRECTS + 9).as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn proxy_tracks_302_redirect_chain_and_forwards_custom_user_agent() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let srv = tokio::spawn(async move {
+            for _ in 0..4 {
+                let (mut s, _) = listener.accept().await.unwrap();
+                let mut r = BufReader::new(&mut s);
+                let head = read_request_head(&mut r).await.unwrap().unwrap();
+                let ua = get_header(&head.headers, "user-agent").unwrap_or("").to_string();
+                let resp = if head.target == "/redir-ok" {
+                    "HTTP/1.1 302 Found\r\nLocation: /api\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string()
+                } else if head.target == "/redir-fail" {
+                    "HTTP/1.1 302 Found\r\nLocation: /boom\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string()
+                } else if head.target == "/boom" {
+                    "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 4\r\nConnection: close\r\n\r\nfail"
+                        .to_string()
+                } else {
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ua}",
+                        ua.len()
+                    )
+                };
+                r.get_mut().write_all(resp.as_bytes()).await.unwrap();
+                r.get_mut().flush().await.unwrap();
+            }
+        });
+
+        let proxy = ContextProxy::start(BTreeMap::new(), None, Some("CustomKitUA/1.0".to_string()))
+            .await
+            .unwrap();
+        let (tx, mut rx) = broadcast::channel(64);
+        let sink = Arc::new(Mutex::new(PageRouteSink::new()));
+        proxy.register_page("page-1", tx, sink).await;
+
+        let auth_hdr = format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD
+                .encode(format!("{}:{}", proxy.username(), proxy.password()))
+        );
+
+        let send_via_proxy = |path: &str| {
+            let auth = auth_hdr.clone();
+            let proxy_port = proxy.port();
+            let target = format!("http://127.0.0.1:{port}{path}");
+            async move {
+                let mut stream = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
+                let req = format!(
+                    "GET {target} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nProxy-Authorization: {auth}\r\nUser-Agent: DefaultUA\r\nConnection: close\r\n\r\n"
+                );
+                stream.write_all(req.as_bytes()).await.unwrap();
+                let mut resp = Vec::new();
+                stream.read_to_end(&mut resp).await.unwrap();
+                String::from_utf8_lossy(&resp).into_owned()
+            }
+        };
+
+        let r1 = send_via_proxy("/redir-ok").await;
+        assert!(r1.starts_with("HTTP/1.1 302"));
+        let r2 = send_via_proxy("/api").await;
+        assert!(r2.ends_with("CustomKitUA/1.0"), "expected custom UA echoed, got: {r2}");
+        let r3 = send_via_proxy("/redir-fail").await;
+        assert!(r3.starts_with("HTTP/1.1 302"));
+        let r4 = send_via_proxy("/boom").await;
+        assert!(r4.starts_with("HTTP/1.1 500"));
+        let _ = srv.await;
+
+        let mut events = Vec::new();
+        while let Ok(EngineRawEvent::Telemetry(k)) = rx.try_recv() {
+            events.push(k);
+        }
+        let redir_ok_id = events
+            .iter()
+            .find_map(|k| match k {
+                TelemetryEventKind::HttpRequest { url, request_id, .. } if url.ends_with("/redir-ok") => {
+                    request_id.clone()
+                }
+                _ => None,
+            })
+            .expect("missing /redir-ok HttpRequest");
+        let api_started_from = events
+            .iter()
+            .find_map(|k| match k {
+                TelemetryEventKind::RequestStarted { url, detail, .. } if url.ends_with("/api") => {
+                    detail
+                        .extra
+                        .as_ref()
+                        .and_then(|e| e.redirected_from_request_id.clone())
+                }
+                _ => None,
+            });
+        let api_done_from = events
+            .iter()
+            .find_map(|k| match k {
+                TelemetryEventKind::HttpRequest { url, detail, .. } if url.ends_with("/api") => {
+                    detail
+                        .extra
+                        .as_ref()
+                        .and_then(|e| e.redirected_from_request_id.clone())
+                }
+                _ => None,
+            });
+        assert_eq!(api_started_from.as_deref(), Some(redir_ok_id.as_str()));
+        assert_eq!(api_done_from.as_deref(), Some(redir_ok_id.as_str()));
+
+        let redir_fail_id = events
+            .iter()
+            .find_map(|k| match k {
+                TelemetryEventKind::HttpRequest { url, request_id, .. } if url.ends_with("/redir-fail") => {
+                    request_id.clone()
+                }
+                _ => None,
+            })
+            .expect("missing /redir-fail HttpRequest");
+        let boom_fail_from = events.iter().find_map(|k| match k {
+            TelemetryEventKind::HttpFailure { url, detail, .. } if url.ends_with("/boom") => detail
+                .extra
+                .as_ref()
+                .and_then(|e| e.redirected_from_request_id.clone()),
+            _ => None,
+        });
+        assert_eq!(boom_fail_from.as_deref(), Some(redir_fail_id.as_str()));
+
+        proxy.shutdown().await;
     }
 }

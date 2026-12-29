@@ -4,6 +4,8 @@ mod common;
 
 #[path = "lifecycle_suite/browser_launch_apis.rs"]
 mod browser_launch_apis;
+#[path = "lifecycle_suite/daemon_version_and_diff_redaction.rs"]
+mod daemon_version_and_diff_redaction;
 #[path = "lifecycle_suite/hibernation_refs_81.rs"]
 mod hibernation_refs_81;
 #[path = "lifecycle_suite/managed_web_servers.rs"]

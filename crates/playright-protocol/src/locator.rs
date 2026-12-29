@@ -232,6 +232,8 @@ pub enum LocatorActionKind {
         #[serde(default = "default_one")]
         click_count: u8,
         #[serde(default)]
+        delay_ms: u64,
+        #[serde(default)]
         force: bool,
         /// Keys held during the click (`Alt`, `Control`, `ControlOrMeta`, `Meta`, `Shift`).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -243,6 +245,8 @@ pub enum LocatorActionKind {
     },
     Fill {
         value: String,
+        #[serde(default)]
+        force: bool,
     },
     Clear,
     Press {
@@ -258,6 +262,8 @@ pub enum LocatorActionKind {
         values: Vec<String>,
         #[serde(default)]
         specs: Vec<SelectOptionSpec>,
+        #[serde(default)]
+        force: bool,
     },
     Check {
         #[serde(default)]
@@ -310,6 +316,12 @@ pub enum LocatorActionKind {
         target: LocatorChain,
         #[serde(default)]
         force: bool,
+        #[serde(default)]
+        trial: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_position: Option<ActionPosition>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_position: Option<ActionPosition>,
     },
 }
 
@@ -396,6 +408,9 @@ pub enum LocatorQueryKind {
         caret: ScreenshotCaret,
         #[serde(default)]
         scale: ScreenshotScale,
+        /// Optional stylesheet text injected for the duration of the screenshot (capped <= 1 MiB).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        style: Option<String>,
         /// Internal tracing hint: only the JPEG bytes are needed for a viewport frame.
         #[serde(default)]
         trace_frame: bool,
@@ -538,7 +553,7 @@ pub struct GeolocationSpec {
     pub accuracy: Option<f64>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct HttpCredentialsSpec {
     pub username: String,
     pub password: String,
@@ -547,6 +562,173 @@ pub struct HttpCredentialsSpec {
     /// `"unauthorized"` (default) or `"always"`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub send: Option<String>,
+}
+
+impl std::fmt::Debug for HttpCredentialsSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HttpCredentialsSpec")
+            .field("username", &self.username)
+            .field("password", &"[REDACTED]")
+            .field("origin", &self.origin)
+            .field("send", &self.send)
+            .finish()
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ProxySpec {
+    pub server: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bypass: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password: Option<String>,
+}
+
+impl std::fmt::Debug for ProxySpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProxySpec")
+            .field("server", &self.server)
+            .field("bypass", &self.bypass)
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
+}
+
+fn validate_proxy_host(host: &str) -> bool {
+    if host.is_empty() {
+        return false;
+    }
+    if host.starts_with('[') && host.ends_with(']') {
+        let inner = &host[1..host.len() - 1];
+        return !inner.is_empty()
+            && inner
+                .bytes()
+                .all(|b| b.is_ascii_hexdigit() || b == b':' || b == b'.');
+    }
+    host.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+}
+
+fn validate_proxy_port(port: &str) -> bool {
+    !port.is_empty()
+        && port.bytes().all(|b| b.is_ascii_digit())
+        && port.parse::<u16>().is_ok_and(|p| p > 0)
+}
+
+fn split_host_and_optional_port(authority: &str) -> Option<(&str, Option<&str>)> {
+    if authority.is_empty() {
+        return None;
+    }
+    if authority.starts_with('[') {
+        let close = authority.find(']')?;
+        let host = &authority[..=close];
+        let rest = &authority[close + 1..];
+        if rest.is_empty() {
+            return Some((host, None));
+        }
+        let port = rest.strip_prefix(':')?;
+        return Some((host, Some(port)));
+    }
+    if let Some((host, port)) = authority.rsplit_once(':') {
+        if host.contains(':') {
+            return None;
+        }
+        return Some((host, Some(port)));
+    }
+    Some((authority, None))
+}
+
+/// Validates per-context `proxy` settings (`server`, `bypass`, `username`, `password`).
+pub fn validate_proxy_spec(proxy: &ProxySpec) -> Result<(), String> {
+    let server = &proxy.server;
+    if server.is_empty() || server.len() > 2048 {
+        return Err("proxy.server: must be a non-empty string up to 2048 bytes".to_string());
+    }
+    if server
+        .chars()
+        .any(|c| c.is_control() || c.is_ascii_whitespace())
+    {
+        return Err(
+            "proxy.server: must not contain whitespace, CR, LF, NUL, or control characters"
+                .to_string(),
+        );
+    }
+    if let Some((scheme, rest)) = server.split_once("://") {
+        let scheme_lower = scheme.to_ascii_lowercase();
+        if !matches!(scheme_lower.as_str(), "http" | "https" | "socks5") {
+            return Err(format!(
+                "proxy.server: unsupported scheme \"{scheme}\" (expected http://, https://, socks5://, or host:port)"
+            ));
+        }
+        if rest.contains('/')
+            || rest.contains('?')
+            || rest.contains('#')
+            || rest.contains('@')
+            || rest.contains(';')
+            || rest.contains(',')
+        {
+            return Err(
+                "proxy.server: must be scheme://host[:port] without path, query, userinfo, or rule delimiters"
+                    .to_string(),
+            );
+        }
+        let Some((host, port_opt)) = split_host_and_optional_port(rest) else {
+            return Err("proxy.server: invalid host/port syntax".to_string());
+        };
+        if !validate_proxy_host(host) {
+            return Err("proxy.server: invalid host".to_string());
+        }
+        if let Some(port) = port_opt {
+            if !validate_proxy_port(port) {
+                return Err("proxy.server: invalid port".to_string());
+            }
+        }
+    } else {
+        if server.contains('/')
+            || server.contains('?')
+            || server.contains('#')
+            || server.contains('@')
+            || server.contains(';')
+            || server.contains(',')
+        {
+            return Err(
+                "proxy.server: expected http://, https://, socks5://, or host:port".to_string(),
+            );
+        }
+        let Some((host, Some(port))) = split_host_and_optional_port(server) else {
+            return Err(
+                "proxy.server: expected http://, https://, socks5://, or host:port".to_string(),
+            );
+        };
+        if !validate_proxy_host(host) || !validate_proxy_port(port) {
+            return Err("proxy.server: invalid host:port".to_string());
+        }
+    }
+
+    if let Some(ref bypass) = proxy.bypass {
+        if bypass.len() > 4096 {
+            return Err("proxy.bypass: exceeds maximum length of 4096 bytes".to_string());
+        }
+        if bypass.chars().any(char::is_control) {
+            return Err(
+                "proxy.bypass: must not contain CR, LF, NUL, or control characters".to_string(),
+            );
+        }
+    }
+    if let Some(ref user) = proxy.username {
+        if user.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+            return Err("proxy.username: must not contain CR, LF, or NUL characters".to_string());
+        }
+    }
+    if let Some(ref pass) = proxy.password {
+        if pass.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+            return Err("proxy.password: must not contain CR, LF, or NUL characters".to_string());
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -602,6 +784,12 @@ pub struct LeaseContextOpts {
     pub http_credentials: Option<HttpCredentialsSpec>,
     #[serde(default = "default_true")]
     pub javascript_enabled: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub permissions: Vec<String>,
+    #[serde(default = "default_true")]
+    pub accept_downloads: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<ProxySpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub record_video: Option<RecordVideoSpec>,
 }
@@ -628,6 +816,9 @@ impl Default for LeaseContextOpts {
             has_touch: false,
             http_credentials: None,
             javascript_enabled: true,
+            permissions: Vec::new(),
+            accept_downloads: true,
+            proxy: None,
             record_video: None,
         }
     }

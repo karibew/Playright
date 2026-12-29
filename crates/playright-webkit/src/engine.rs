@@ -41,6 +41,50 @@ use crate::transport::{PageEventDispatch, PageRouteSink, WebKitTransport};
 
 static WK_SETTLE_GLOB_CACHE: CachedPatternMatcher<Arc<GlobSetMatcher>> = CachedPatternMatcher::new();
 
+fn parse_webkit_version_plist(raw: &str) -> Option<String> {
+    fn extract_key<'a>(raw: &'a str, key: &str) -> Option<&'a str> {
+        let needle = format!("<key>{key}</key>");
+        let pos = raw.find(&needle)?;
+        let rest = &raw[pos + needle.len()..];
+        let s = rest.find("<string>")?;
+        let after = &rest[s + 8..];
+        let e = after.find("</string>")?;
+        let candidate = after[..e].trim();
+        (!candidate.is_empty()).then_some(candidate)
+    }
+
+    if let Some(short) = extract_key(raw, "CFBundleShortVersionString") {
+        if short.contains('.') {
+            return Some(short.to_string());
+        }
+        if let Some(full) = extract_key(raw, "CFBundleVersion") {
+            if full.contains('.') {
+                return Some(full.to_string());
+            }
+        }
+        return Some(format!("{short}.0"));
+    }
+    if let Some(full) = extract_key(raw, "CFBundleVersion") {
+        return Some(if full.contains('.') {
+            full.to_string()
+        } else {
+            format!("{full}.0")
+        });
+    }
+    None
+}
+
+fn validate_user_agent(ua: &str) -> Result<(), EngineError> {
+    if ua.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+        return Err(EngineError::coded(
+            ErrorCode::InvalidRequest,
+            "invalid userAgent: must not contain CR, LF, or NUL characters".to_string(),
+            false,
+        ));
+    }
+    Ok(())
+}
+
 fn build_ignore_globset(patterns: &[String]) -> Arc<GlobSetMatcher> {
     Arc::new(GlobSetMatcher::from_patterns_lossy(patterns))
 }
@@ -121,6 +165,9 @@ impl WebKitEngine {
             && opts.http_credentials.is_none()
             && !opts.ignore_https_errors
             && opts.javascript_enabled
+            && opts.accept_downloads
+            && !opts.offline
+            && opts.proxy.is_none()
             && opts.user_agent.is_none()
             && !opts.is_mobile
             && !opts.has_touch
@@ -130,7 +177,7 @@ impl WebKitEngine {
         transport: &Arc<WebKitTransport>,
     ) -> Result<PrewarmedWebKitSlot, EngineError> {
         let viewport = ViewportConfig::default();
-        let proxy = ContextProxy::start(BTreeMap::new(), None).await?;
+        let proxy = ContextProxy::start(BTreeMap::new(), None, None).await?;
         let res = match transport
             .call(
                 "create_context",
@@ -141,6 +188,7 @@ impl WebKitEngine {
                     "extra_headers": {},
                     "ignore_https_errors": false,
                     "javascript_enabled": true,
+                    "accept_downloads": true,
                     "proxy_port": proxy.port(),
                     "proxy_username": proxy.username(),
                     "proxy_password": proxy.password(),
@@ -279,17 +327,8 @@ impl BrowserEngine for WebKitEngine {
             if let Ok(raw) = std::fs::read_to_string(
                 "/System/Library/Frameworks/WebKit.framework/Versions/A/Resources/version.plist",
             ) {
-                if let Some(pos) = raw.find("<key>CFBundleShortVersionString</key>") {
-                    let rest = &raw[pos..];
-                    if let Some(s) = rest.find("<string>") {
-                        let after = &rest[s + 8..];
-                        if let Some(e) = after.find("</string>") {
-                            let candidate = after[..e].trim();
-                            if !candidate.is_empty() {
-                                return candidate.to_string();
-                            }
-                        }
-                    }
+                if let Some(ver) = parse_webkit_version_plist(&raw) {
+                    return ver;
                 }
             }
             "18.0".to_string()
@@ -318,25 +357,16 @@ impl BrowserEngine for WebKitEngine {
         &self,
         opts: ContextOptions,
     ) -> Result<Box<dyn EngineContext>, EngineError> {
-        let mut unsupported: Vec<&'static str> = Vec::new();
-        if opts.user_agent.is_some() {
-            unsupported.push("userAgent");
-        }
-        if opts.is_mobile {
-            unsupported.push("isMobile");
-        }
-        if opts.has_touch {
-            unsupported.push("hasTouch");
-        }
-        if !unsupported.is_empty() {
+        if opts.proxy.is_some() {
             return Err(EngineError::coded(
                 ErrorCode::UnsupportedByEngine,
-                format!(
-                    "use.{{{}}} is not supported by the WebKit engine; run this test on Chromium",
-                    unsupported.join(", ")
-                ),
+                "use.{proxy} is not supported by the WebKit engine; run this test on Chromium"
+                    .to_string(),
                 false,
             ));
+        }
+        if let Some(ref ua) = opts.user_agent {
+            validate_user_agent(ua)?;
         }
 
         // Fast-path: claim the 1-slot prewarmed standby context for default options.
@@ -387,8 +417,12 @@ impl BrowserEngine for WebKitEngine {
         let proxy = ContextProxy::start(
             opts.extra_headers.clone(),
             opts.http_credentials.clone(),
+            opts.user_agent.clone(),
         )
         .await?;
+        if opts.offline {
+            proxy.set_offline(true).await;
+        }
 
         let res = match self
             .transport
@@ -401,6 +435,11 @@ impl BrowserEngine for WebKitEngine {
                     "extra_headers": opts.extra_headers,
                     "ignore_https_errors": opts.ignore_https_errors,
                     "javascript_enabled": opts.javascript_enabled,
+                    "accept_downloads": opts.accept_downloads,
+                    "user_agent": opts.user_agent,
+                    "has_touch": opts.has_touch,
+                    "is_mobile": opts.is_mobile,
+                    "offline": opts.offline,
                     "proxy_port": proxy.port(),
                     "proxy_username": proxy.username(),
                     "proxy_password": proxy.password(),
@@ -630,6 +669,8 @@ impl EngineContext for WebKitContext {
     }
 
     async fn set_extra_headers(&self, headers: BTreeMap<String, String>) -> Result<(), EngineError> {
+        playright_protocol::validate_extra_headers(&headers)
+            .map_err(|msg| EngineError::coded(ErrorCode::InvalidRequest, msg, false))?;
         if self.proxy.is_active() {
             self.proxy.set_extra_headers(headers.clone()).await;
         }
@@ -681,6 +722,15 @@ impl EngineContext for WebKitContext {
     async fn set_offline(&self, offline: bool) -> Result<(), EngineError> {
         if self.proxy.is_active() {
             self.proxy.set_offline(offline).await;
+            self.transport
+                .call(
+                    "set_offline",
+                    json!({
+                        "context_id": self.context_id,
+                        "offline": offline,
+                    }),
+                )
+                .await?;
             return Ok(());
         }
         Err(EngineError::coded(
@@ -698,6 +748,25 @@ impl EngineContext for WebKitContext {
         Err(EngineError::coded(
             ErrorCode::UnsupportedByEngine,
             "context.setGeolocation() is not supported by the WebKit engine; run this test on Chromium"
+                .to_string(),
+            false,
+        ))
+    }
+
+    async fn set_http_credentials(
+        &self,
+        http_credentials: Option<playright_protocol::HttpCredentialsSpec>,
+    ) -> Result<(), EngineError> {
+        if self.proxy.is_active() {
+            self.proxy.set_http_credentials(http_credentials).await;
+            return Ok(());
+        }
+        if http_credentials.is_none() {
+            return Ok(());
+        }
+        Err(EngineError::coded(
+            ErrorCode::UnsupportedByEngine,
+            "context.setHTTPCredentials() requires macOS 14+ on the WebKit engine; run this test on Chromium"
                 .to_string(),
             false,
         ))
@@ -1536,29 +1605,66 @@ impl EnginePage for WebKitPage {
     }
 
     async fn navigate(&self, url: &str, timeout_ms: u64) -> Result<NavigationOutcome, EngineError> {
+        self.navigate_with_referer(url, None, timeout_ms).await
+    }
+
+    async fn navigate_with_referer(
+        &self,
+        url: &str,
+        referer: Option<&str>,
+        timeout_ms: u64,
+    ) -> Result<NavigationOutcome, EngineError> {
+        if let Some(r) = referer {
+            playright_protocol::validate_referer_header(r)
+                .map_err(|msg| EngineError::coded(ErrorCode::InvalidRequest, msg, false))?;
+        }
         self.clear_tracked_handles().await;
+        let nav_ref_id = if self.proxy.is_active() {
+            if let Some(r) = referer.filter(|s| !s.is_empty()) {
+                Some(
+                    self.proxy
+                        .register_nav_referer(Some(&self.page_id), url, r)
+                        .await,
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let nav_page_id = if self.proxy.is_active() {
+            Some(self.proxy.register_pending_nav_page(&self.page_id, url).await)
+        } else {
+            None
+        };
         let rpc_timeout = Duration::from_millis(timeout_ms)
             .saturating_add(Duration::from_secs(5))
             .max(Duration::from_secs(30));
-        let res = self
+        let mut params = json!({
+            "page_id": self.page_id,
+            "url": url,
+            "timeout_ms": timeout_ms,
+        });
+        if let Some(r) = referer.filter(|s| !s.is_empty()) {
+            params["referer"] = json!(r);
+        }
+        let call_res = self
             .transport
-            .call_with_timeout(
-                "navigate",
-                json!({
-                    "page_id": self.page_id,
-                    "url": url,
-                    "timeout_ms": timeout_ms,
-                }),
-                rpc_timeout,
-            )
-            .await
-            .map_err(|e| {
-                if e.code() == ErrorCode::NavigationTimeout {
-                    e
-                } else {
-                    EngineError::coded(ErrorCode::NavigationFailed, e.to_string(), false)
-                }
-            })?;
+            .call_with_timeout("navigate", params, rpc_timeout)
+            .await;
+        if let Some(id) = nav_ref_id {
+            self.proxy.clear_nav_referer(id).await;
+        }
+        if let Some(id) = nav_page_id {
+            self.proxy.clear_pending_nav_page(id).await;
+        }
+        let res = call_res.map_err(|e| {
+            if e.code() == ErrorCode::NavigationTimeout {
+                e
+            } else {
+                EngineError::coded(ErrorCode::NavigationFailed, e.to_string(), false)
+            }
+        })?;
         Ok(NavigationOutcome {
             final_url: res["final_url"].as_str().unwrap_or(url).to_string(),
             title: res["title"].as_str().unwrap_or("").to_string(),
@@ -1604,48 +1710,68 @@ impl EnginePage for WebKitPage {
             .and_then(|s| u16::try_from(s).ok())
     }
 
-    async fn go_back(&self, timeout_ms: u64) -> Result<(), EngineError> {
+    async fn go_back(&self, timeout_ms: u64) -> Result<bool, EngineError> {
         self.clear_tracked_handles().await;
         let rpc_timeout = Duration::from_millis(timeout_ms)
             .saturating_add(Duration::from_secs(5))
             .max(Duration::from_secs(30));
-        self.transport
+        let res = self
+            .transport
             .call_with_timeout(
                 "go_back",
                 json!({ "page_id": self.page_id, "timeout_ms": timeout_ms }),
                 rpc_timeout,
             )
             .await?;
-        Ok(())
+        Ok(res["navigated"].as_bool().unwrap_or(false))
     }
 
-    async fn go_forward(&self, timeout_ms: u64) -> Result<(), EngineError> {
+    async fn go_forward(&self, timeout_ms: u64) -> Result<bool, EngineError> {
         self.clear_tracked_handles().await;
         let rpc_timeout = Duration::from_millis(timeout_ms)
             .saturating_add(Duration::from_secs(5))
             .max(Duration::from_secs(30));
-        self.transport
+        let res = self
+            .transport
             .call_with_timeout(
                 "go_forward",
                 json!({ "page_id": self.page_id, "timeout_ms": timeout_ms }),
                 rpc_timeout,
             )
             .await?;
-        Ok(())
+        Ok(res["navigated"].as_bool().unwrap_or(false))
     }
 
     async fn reload(&self, timeout_ms: u64) -> Result<(), EngineError> {
         self.clear_tracked_handles().await;
+        let nav_page_id = if self.proxy.is_active() {
+            if let Some((cur_url, _)) = self.committed_url().await {
+                Some(
+                    self.proxy
+                        .register_pending_nav_page(&self.page_id, &cur_url)
+                        .await,
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let rpc_timeout = Duration::from_millis(timeout_ms)
             .saturating_add(Duration::from_secs(5))
             .max(Duration::from_secs(30));
-        self.transport
+        let res = self
+            .transport
             .call_with_timeout(
                 "reload",
                 json!({ "page_id": self.page_id, "timeout_ms": timeout_ms }),
                 rpc_timeout,
             )
-            .await?;
+            .await;
+        if let Some(id) = nav_page_id {
+            self.proxy.clear_pending_nav_page(id).await;
+        }
+        res?;
         Ok(())
     }
 
@@ -1735,6 +1861,26 @@ impl EnginePage for WebKitPage {
                 Err(EngineError::coded(ErrorCode::InvalidRequest, why.to_string(), false))
             }
         }
+    }
+
+    async fn set_extra_headers(&self, headers: BTreeMap<String, String>) -> Result<(), EngineError> {
+        playright_protocol::validate_extra_headers(&headers)
+            .map_err(|msg| EngineError::coded(ErrorCode::InvalidRequest, msg, false))?;
+        if self.proxy.is_active() {
+            self.proxy
+                .set_page_extra_headers(&self.page_id, headers.clone())
+                .await;
+        }
+        self.transport
+            .call(
+                "set_page_extra_headers",
+                json!({
+                    "page_id": self.page_id,
+                    "headers": headers,
+                }),
+            )
+            .await?;
+        Ok(())
     }
 
     async fn eval_json(&self, script: &str, await_promise: bool) -> Result<Value, EngineError> {
@@ -1982,7 +2128,70 @@ impl EnginePage for WebKitPage {
         Ok(())
     }
 
+    async fn mouse_click_with_delay(
+        &self,
+        x: f64,
+        y: f64,
+        button: MouseButton,
+        click_count: u8,
+        delay_ms: u64,
+    ) -> Result<(), EngineError> {
+        if delay_ms == 0 {
+            return self.mouse_click(x, y, button, click_count).await;
+        }
+        self.mouse_move(x, y).await?;
+        for count in 1..=click_count.max(1) {
+            self.mouse_down(button, count).await?;
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            self.mouse_up(button, count).await?;
+        }
+        Ok(())
+    }
+
+    async fn touchscreen_tap(&self, x: f64, y: f64) -> Result<(), EngineError> {
+        // On macOS desktop WKWebView, synthesize touchstart/touchend on the hit element (when
+        // TouchEvent/Event is available) and follow with a trusted left click unless touchstart
+        // called preventDefault(), matching mobile touch-tap -> click semantics.
+        let touch_js = format!(
+            r#"(() => {{
+  const el = document.elementFromPoint({x}, {y});
+  if (!el) return false;
+  let canceled = false;
+  try {{
+    const ev1 = new Event('touchstart', {{ bubbles: true, cancelable: true, composed: true }});
+    canceled = !el.dispatchEvent(ev1);
+    const ev2 = new Event('touchend', {{ bubbles: true, cancelable: true, composed: true }});
+    el.dispatchEvent(ev2);
+  }} catch (_) {{}}
+  return canceled;
+}})()"#
+        );
+        let prevented = self
+            .eval_in_world("page", &touch_js, false)
+            .await
+            .ok()
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if !prevented {
+            self.mouse_click(x, y, MouseButton::Left, 1).await?;
+        }
+        Ok(())
+    }
+
     async fn fill_target(
+        &self,
+        x: f64,
+        y: f64,
+        backend_node_id: Option<i64>,
+        fallback_css: Option<&str>,
+        value: &str,
+        clear: bool,
+    ) -> Result<(), EngineError> {
+        self.fill_target_with_force(x, y, backend_node_id, fallback_css, value, clear, false)
+            .await
+    }
+
+    async fn fill_target_with_force(
         &self,
         x: f64,
         y: f64,
@@ -1990,11 +2199,30 @@ impl EnginePage for WebKitPage {
         fallback_css: Option<&str>,
         value: &str,
         clear: bool,
+        force: bool,
     ) -> Result<(), EngineError> {
-        self.mouse_click(x, y, MouseButton::Left, 1).await?;
+        if !force {
+            self.mouse_click(x, y, MouseButton::Left, 1).await?;
+        }
 
         let css_json = serde_json::to_string(&fallback_css).unwrap_or("null".into());
-        if clear {
+        if force || clear {
+            let select_js = if clear {
+                r#"if (typeof target.select === 'function') target.select();
+  else if (target.isContentEditable) {
+    const doc = target.ownerDocument || document;
+    const win = doc.defaultView || window;
+    const r = doc.createRange();
+    r.selectNodeContents(target);
+    const s = win.getSelection();
+    if (s) {
+      s.removeAllRanges();
+      s.addRange(r);
+    }
+  }"#
+            } else {
+                ""
+            };
             let prep_js = format!(
                 r#"(() => {{
   const css = {css_json};
@@ -2003,23 +2231,12 @@ impl EnginePage for WebKitPage {
   if (!target) return false;
   window.__pr_loc_target = target;
   target.focus();
-  if (typeof target.select === 'function') target.select();
-  else if (target.isContentEditable) {{
-    const doc = target.ownerDocument || document;
-    const win = doc.defaultView || window;
-    const r = doc.createRange();
-    r.selectNodeContents(target);
-    const s = win.getSelection();
-    if (s) {{
-      s.removeAllRanges();
-      s.addRange(r);
-    }}
-  }}
+  {select_js}
   return true;
 }})()"#
             );
             let _ = self.eval_in_world("playright", &prep_js, false).await;
-            if value.is_empty() {
+            if clear && value.is_empty() {
                 self.key_press("Backspace").await?;
             }
         }
@@ -3111,49 +3328,97 @@ impl EnginePage for WebKitPage {
         wait_until: Option<&str>,
         timeout_ms: Option<u64>,
     ) -> Result<String, EngineError> {
+        self.navigate_frame_with_referer(frame_id, url, None, wait_until, timeout_ms)
+            .await
+    }
+
+    async fn navigate_frame_with_referer(
+        &self,
+        frame_id: &str,
+        url: &str,
+        referer: Option<&str>,
+        wait_until: Option<&str>,
+        timeout_ms: Option<u64>,
+    ) -> Result<String, EngineError> {
+        if let Some(r) = referer {
+            playright_protocol::validate_referer_header(r)
+                .map_err(|msg| EngineError::coded(ErrorCode::InvalidRequest, msg, false))?;
+        }
         let total_ms = timeout_ms.unwrap_or(30_000);
         let deadline = tokio::time::Instant::now() + Duration::from_millis(total_ms);
         let mut events_rx = self.subscribe_events();
-        self.transport
+        let nav_ref_id = if self.proxy.is_active() {
+            if let Some(r) = referer.filter(|s| !s.is_empty()) {
+                Some(
+                    self.proxy
+                        .register_nav_referer(Some(&self.page_id), url, r)
+                        .await,
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let mut params = json!({
+            "page_id": self.page_id,
+            "frame_id": frame_id,
+            "url": url,
+            "timeout_ms": total_ms,
+        });
+        if let Some(r) = referer.filter(|s| !s.is_empty()) {
+            params["referer"] = json!(r);
+        }
+        let call_res = self
+            .transport
             .call_with_timeout(
                 "navigate_frame",
-                json!({
-                    "page_id": self.page_id,
-                    "frame_id": frame_id,
-                    "url": url,
-                    "timeout_ms": total_ms,
-                }),
+                params,
                 Duration::from_millis(total_ms.saturating_add(2_000)),
             )
-            .await?;
+            .await;
+        if let Err(err) = call_res {
+            if let Some(id) = nav_ref_id {
+                self.proxy.clear_nav_referer(id).await;
+            }
+            return Err(err);
+        }
 
         let target_state = wait_until.unwrap_or("load");
-        if target_state != "commit" {
-            // Wait for the incoming document to report `frame_navigated` before polling
-            // `document.readyState`, so we never read `"complete"` from the outgoing document.
-            loop {
-                match tokio::time::timeout_at(deadline, events_rx.recv()).await {
-                    Ok(Ok(EngineRawEvent::Telemetry(TelemetryEventKind::FrameNavigated {
-                        frame_id: fid,
-                        ..
-                    }))) if fid == frame_id => break,
-                    Ok(Ok(_)) | Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
-                    Ok(Err(broadcast::error::RecvError::Closed)) => break,
-                    Err(_) => {
-                        return Err(EngineError::coded(
-                            ErrorCode::NavigationTimeout,
-                            format!("frame.goto({url}) timed out after {total_ms}ms"),
-                            true,
-                        ));
+        let wait_res: Result<(), EngineError> = async {
+            if target_state != "commit" {
+                // Wait for the incoming document to report `frame_navigated` before polling
+                // `document.readyState`, so we never read `"complete"` from the outgoing document.
+                loop {
+                    match tokio::time::timeout_at(deadline, events_rx.recv()).await {
+                        Ok(Ok(EngineRawEvent::Telemetry(TelemetryEventKind::FrameNavigated {
+                            frame_id: fid,
+                            ..
+                        }))) if fid == frame_id => break,
+                        Ok(Ok(_)) | Ok(Err(broadcast::error::RecvError::Lagged(_))) => continue,
+                        Ok(Err(broadcast::error::RecvError::Closed)) => break,
+                        Err(_) => {
+                            return Err(EngineError::coded(
+                                ErrorCode::NavigationTimeout,
+                                format!("frame.goto({url}) timed out after {total_ms}ms"),
+                                true,
+                            ));
+                        }
                     }
                 }
+                let remaining = deadline
+                    .saturating_duration_since(tokio::time::Instant::now())
+                    .as_millis() as u64;
+                self.wait_for_frame_load_state(frame_id, target_state, Some(remaining.max(100)))
+                    .await?;
             }
-            let remaining = deadline
-                .saturating_duration_since(tokio::time::Instant::now())
-                .as_millis() as u64;
-            self.wait_for_frame_load_state(frame_id, target_state, Some(remaining.max(100)))
-                .await?;
+            Ok(())
         }
+        .await;
+        if let Some(id) = nav_ref_id {
+            self.proxy.clear_nav_referer(id).await;
+        }
+        wait_res?;
         let frames = self.list_frames().await.unwrap_or_default();
         let final_url = frames
             .into_iter()
@@ -4158,6 +4423,73 @@ mod settle_probe_tests {
         .unwrap();
         assert_eq!(third.as_ref().map(|d| d.dialog_id.as_str()), Some("d3"));
         assert!(started.elapsed() < Duration::from_millis(500));
+    }
+
+    #[test]
+    fn parse_webkit_version_plist_prefers_dotted_version() {
+        let macos_26 = r#"<plist><dict>
+            <key>CFBundleShortVersionString</key><string>22626</string>
+            <key>CFBundleVersion</key><string>22626.1.17.11.7</string>
+        </dict></plist>"#;
+        assert_eq!(
+            parse_webkit_version_plist(macos_26).as_deref(),
+            Some("22626.1.17.11.7")
+        );
+
+        let dotted_short = r#"<plist><dict>
+            <key>CFBundleShortVersionString</key><string>18.4</string>
+            <key>CFBundleVersion</key><string>20621.1.15</string>
+        </dict></plist>"#;
+        assert_eq!(
+            parse_webkit_version_plist(dotted_short).as_deref(),
+            Some("18.4")
+        );
+
+        let undotted_only = r#"<plist><dict>
+            <key>CFBundleShortVersionString</key><string>22626</string>
+        </dict></plist>"#;
+        assert_eq!(
+            parse_webkit_version_plist(undotted_only).as_deref(),
+            Some("22626.0")
+        );
+    }
+
+    #[test]
+    fn can_use_prewarmed_bypasses_emulated_context_options_and_validates_ua() {
+        let base = ContextOptions {
+            viewport: ViewportConfig::default(),
+            extra_headers: BTreeMap::new(),
+            ignore_https_errors: false,
+            is_mobile: false,
+            has_touch: false,
+            user_agent: None,
+            http_credentials: None,
+            javascript_enabled: true,
+            accept_downloads: true,
+            offline: false,
+            proxy: None,
+        };
+        assert!(WebKitEngine::can_use_prewarmed(&base));
+
+        let mut with_ua = base.clone();
+        with_ua.user_agent = Some("kit".to_string());
+        assert!(!WebKitEngine::can_use_prewarmed(&with_ua));
+
+        let mut with_touch = base.clone();
+        with_touch.has_touch = true;
+        assert!(!WebKitEngine::can_use_prewarmed(&with_touch));
+
+        let mut with_mobile = base.clone();
+        with_mobile.is_mobile = true;
+        assert!(!WebKitEngine::can_use_prewarmed(&with_mobile));
+
+        let mut with_offline = base.clone();
+        with_offline.offline = true;
+        assert!(!WebKitEngine::can_use_prewarmed(&with_offline));
+
+        assert!(validate_user_agent("PlayRightBot/2.0").is_ok());
+        assert!(validate_user_agent("bad\r\nX-Inject: 1").is_err());
+        assert!(validate_user_agent("bad\0nul").is_err());
     }
 }
 

@@ -17,7 +17,7 @@ env:
 jobs:
   linux:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -37,10 +37,10 @@ jobs:
         run: BUN_BIN=/nonexistent node packages/test/scripts/build.mjs
       - name: Build @crewkit/playright SDK dist
         run: node packages/test/scripts/build.mjs
-      - name: Typecheck @crewkit/playright dist/index.d.ts
-        run: bunx --package=typescript@5.8.2 tsc --noEmit --strict packages/test/dist/index.d.ts packages/test/test.d.ts
+      - name: Typecheck @crewkit/playright dist/*.d.ts
+        run: bunx --package=typescript@5.8.2 tsc --noEmit --strict packages/test/dist/index.d.ts packages/test/test.d.ts packages/test/dist/reporter.d.ts packages/test/reporter.d.ts
       - name: Run @crewkit/playright SDK unit tests
-        run: node --test packages/test/tests/*.test.ts packages/test/tests/sdk_audit_regressions.test.mjs
+        run: node --test packages/test/tests/*.test.ts packages/test/tests/sdk_audit_regressions.test.mjs packages/test/tests/api_parity_surface.test.mjs
       - name: Benchmark harness tests (fake agents, no browser)
         run: node --test bench/parallel-agents/test/unit.test.mjs bench/parallel-agents/test/integration.test.mjs
       - name: Clippy
@@ -107,12 +107,22 @@ jobs:
           npm ci --ignore-scripts --no-audit --no-fund
           node --test --test-concurrency=1 report.test.mjs
           nice -n 19 node run.mjs
+      - name: Check @crewkit/playright API parity against upstream Playwright types
+        run: node --test packages/test/tests/api_parity_surface.test.mjs
       - name: Publish runner compatibility results
         if: always() && hashFiles('bench/upstream/test-results/compatibility.json') != ''
         uses: actions/upload-artifact@v4
         with:
           name: runner-compatibility
           path: bench/upstream/test-results/compatibility.json
+      - name: Run upstream Playwright page conformance suite
+        run: nice -n 19 node bench/upstream/page/run-page.mjs
+      - name: Publish page conformance results
+        if: always() && hashFiles('bench/upstream/page/test-results/page-conformance.json') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: page-conformance
+          path: bench/upstream/page/test-results/page-conformance.json
 
   macos-apple-silicon:
     runs-on: macos-15
@@ -136,10 +146,10 @@ jobs:
         run: BUN_BIN=/nonexistent node packages/test/scripts/build.mjs
       - name: Build @crewkit/playright SDK dist
         run: node packages/test/scripts/build.mjs
-      - name: Typecheck @crewkit/playright dist/index.d.ts
-        run: bunx --package=typescript@5.8.2 tsc --noEmit --strict packages/test/dist/index.d.ts packages/test/test.d.ts
+      - name: Typecheck @crewkit/playright dist/*.d.ts
+        run: bunx --package=typescript@5.8.2 tsc --noEmit --strict packages/test/dist/index.d.ts packages/test/test.d.ts packages/test/dist/reporter.d.ts packages/test/reporter.d.ts
       - name: Run @crewkit/playright SDK unit tests
-        run: node --test packages/test/tests/*.test.ts packages/test/tests/sdk_audit_regressions.test.mjs
+        run: node --test packages/test/tests/*.test.ts packages/test/tests/sdk_audit_regressions.test.mjs packages/test/tests/api_parity_surface.test.mjs
       - name: Benchmark harness tests (fake agents, no browser)
         run: node --test bench/parallel-agents/test/unit.test.mjs bench/parallel-agents/test/integration.test.mjs
       - name: Clippy (including Swift playright-webkit)

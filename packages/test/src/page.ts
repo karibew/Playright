@@ -38,6 +38,7 @@ import {
   isNavInterruptedError,
   makeRequest,
   matchesUrlPattern,
+  normalizeExtraHTTPHeaders,
   pageErrorFrom,
   resolveInitScriptSource,
   sameUrlMatcher,
@@ -120,6 +121,7 @@ import type {
   Dialog,
   DialogType,
   Download,
+  DragToOptions,
   ElementHandle,
   EmulateMediaOptions,
   ExposeBindingOptions,
@@ -420,10 +422,14 @@ export class PageImpl implements Page {
       },
       up: async (opts?: { button?: 'left' | 'right' | 'middle'; clickCount?: number }) => {
         await this.waitDialogReady();
-        await this.client.send(this.sessionId, 'mouse_up', {
+        const resp = await this.client.send(this.sessionId, 'mouse_up', {
           button: opts?.button ?? 'left',
           click_count: opts?.clickCount ?? 1,
         });
+        const ack = resp.data?.payload as { message?: string } | undefined;
+        if (ack?.message && /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(ack.message)) {
+          this.currentUrl = ack.message;
+        }
       },
       wheel: async (deltaX: number, deltaY: number) => {
         await this.waitDialogReady();
@@ -432,14 +438,26 @@ export class PageImpl implements Page {
       click: async (
         x: number,
         y: number,
-        opts?: { button?: 'left' | 'right' | 'middle'; clickCount?: number }
+        opts?: { button?: 'left' | 'right' | 'middle'; clickCount?: number; delay?: number }
       ) => {
         await this.waitDialogReady();
+        const button = opts?.button ?? 'left';
+        const clickCount = opts?.clickCount ?? 1;
+        const delay = opts?.delay ?? 0;
+        if (delay > 0) {
+          await this.mouse.move(x, y);
+          for (let i = 1; i <= Math.max(1, clickCount); i++) {
+            await this.mouse.down({ button, clickCount: i });
+            await abortableDelay(delay);
+            await this.mouse.up({ button, clickCount: i });
+          }
+          return;
+        }
         const resp = await this.client.send(this.sessionId, 'mouse_click_at', {
           x,
           y,
-          click_count: opts?.clickCount ?? 1,
-          button: opts?.button ?? 'left',
+          click_count: clickCount,
+          button,
         });
         const ack = resp.data?.payload as { message?: string } | undefined;
         if (ack?.message && /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(ack.message)) {
@@ -529,12 +547,13 @@ export class PageImpl implements Page {
         });
         return resp.data?.payload;
       },
-      navigateFrame: async (frameId, url, waitUntil, timeoutMs) => {
+      navigateFrame: async (frameId, url, waitUntil, timeoutMs, referer) => {
         const resp = await this.client.send(this.sessionId, 'navigate_frame', {
           frame_id: frameId,
           url,
           ...(waitUntil !== undefined ? { wait_until: waitUntil } : {}),
           ...(timeoutMs !== undefined ? { timeout_ms: timeoutMs } : {}),
+          ...(referer !== undefined ? { referer } : {}),
         });
         const payload = resp.data?.payload as { url?: string } | undefined;
         return { url: typeof payload?.url === 'string' ? payload.url : url };
@@ -1446,9 +1465,13 @@ export class PageImpl implements Page {
     options?: {
       waitUntil?: 'smart' | 'load' | 'domcontentloaded' | 'commit' | 'networkidle';
       timeout?: number;
+      referer?: string;
     }
   ): Promise<Response | null> {
     assertSupportedOptions('page.goto', options);
+    if (options?.referer !== undefined && /[\r\n\0]/.test(options.referer)) {
+      throw new Error('Invalid referer header: must not contain CR, LF, or NUL characters');
+    }
     await this.waitDialogReady();
     const navSinceSeq = await this.syncTelemetryWatermark();
     const navEpoch = ++this.navEpoch;
@@ -1459,6 +1482,7 @@ export class PageImpl implements Page {
       strict_settle: false,
       timeout_ms: this.resolveNavTimeout(options?.timeout),
       ...this.navigationWaitUntil(options?.waitUntil),
+      ...(options?.referer !== undefined ? { referer: options.referer } : {}),
     });
     const cap = resp.data?.payload as { url?: string; http_status?: number } | undefined;
     if (cap?.url) {
@@ -1467,6 +1491,7 @@ export class PageImpl implements Page {
       this.currentUrl = resolved;
     }
     await this.refreshFramesAfterNavigation();
+    await this.hydrateNavigationNetwork(navSinceSeq, navEpoch);
     return this.makeDocumentResponse(cap?.http_status, navSinceSeq, navEpoch);
   }
 
@@ -1487,7 +1512,15 @@ export class PageImpl implements Page {
     const cap = resp.data?.payload as { url?: string; http_status?: number } | undefined;
     if (cap?.url) this.currentUrl = cap.url;
     await this.refreshFramesAfterNavigation();
+    await this.hydrateNavigationNetwork(navSinceSeq, navEpoch);
     return this.makeDocumentResponse(cap?.http_status, navSinceSeq, navEpoch);
+  }
+
+  async setExtraHTTPHeaders(headers: Record<string, string>): Promise<void> {
+    const copy = normalizeExtraHTTPHeaders('page.setExtraHTTPHeaders', headers);
+    await this.client.send(this.sessionId, 'page_set_extra_headers', {
+      headers: copy,
+    });
   }
 
   async goBack(options?: {
@@ -1495,6 +1528,8 @@ export class PageImpl implements Page {
     timeout?: number;
   }): Promise<Response | null> {
     assertSupportedOptions('page.goBack', options);
+    const navSinceSeq = await this.currentNetworkSeq();
+    const navEpoch = ++this.navEpoch;
     const resp = await this.client.send(this.sessionId, 'navigate_history', {
       direction: 'back',
       snap: false,
@@ -1502,10 +1537,12 @@ export class PageImpl implements Page {
       timeout_ms: this.resolveNavTimeout(options?.timeout),
       ...this.navigationWaitUntil(options?.waitUntil),
     });
-    const cap = resp.data?.payload as { url?: string } | undefined;
+    const cap = resp.data?.payload as { url?: string; http_status?: number } | undefined;
     if (cap?.url) this.currentUrl = cap.url;
     await this.refreshFramesAfterNavigation();
-    return null;
+    if (typeof cap?.http_status !== 'number') return null;
+    await this.hydrateNavigationNetwork(navSinceSeq, navEpoch);
+    return this.makeDocumentResponse(cap.http_status, navSinceSeq, navEpoch);
   }
 
   async goForward(options?: {
@@ -1513,6 +1550,8 @@ export class PageImpl implements Page {
     timeout?: number;
   }): Promise<Response | null> {
     assertSupportedOptions('page.goForward', options);
+    const navSinceSeq = await this.currentNetworkSeq();
+    const navEpoch = ++this.navEpoch;
     const resp = await this.client.send(this.sessionId, 'navigate_history', {
       direction: 'forward',
       snap: false,
@@ -1520,10 +1559,12 @@ export class PageImpl implements Page {
       timeout_ms: this.resolveNavTimeout(options?.timeout),
       ...this.navigationWaitUntil(options?.waitUntil),
     });
-    const cap = resp.data?.payload as { url?: string } | undefined;
+    const cap = resp.data?.payload as { url?: string; http_status?: number } | undefined;
     if (cap?.url) this.currentUrl = cap.url;
     await this.refreshFramesAfterNavigation();
-    return null;
+    if (typeof cap?.http_status !== 'number') return null;
+    await this.hydrateNavigationNetwork(navSinceSeq, navEpoch);
+    return this.makeDocumentResponse(cap.http_status, navSinceSeq, navEpoch);
   }
 
   url(): string {
@@ -2702,6 +2743,10 @@ ${rawExpr}
   /** Response whose body is fetched from the browser on demand. */
   private makeNetworkResponse(reqUrl: string, status: number, kind: Record<string, unknown>): Response {
     const req = this.getOrCreateNetworkRequest(reqUrl, kind);
+    const existingResp = req.existingResponse();
+    if (existingResp && existingResp.status() === status && existingResp.url() === reqUrl) {
+      return existingResp;
+    }
     const frameId = typeof kind.frame_id === 'string' ? kind.frame_id : undefined;
     const frameUrl = typeof kind.frame_url === 'string' ? kind.frame_url : undefined;
     return buildNetworkResponse(
@@ -2797,6 +2842,97 @@ ${rawExpr}
       await abortableDelay(Math.min(15, Math.max(1, deadline - Date.now())));
     }
     return null;
+  }
+
+  /**
+   * Hydrates `requestsById` (including redirect chains and response headers) from daemon
+   * network telemetry emitted since `sinceSeq`, so `goto()`/`reload()`/`goBack()`/`goForward()`
+   * return a `Response` with synchronous `.headers()` and `.request().redirectedFrom()` even
+   * when no `page.on('request'/'response')` listener was attached beforehand.
+   */
+  private async hydrateNavigationNetwork(
+    sinceSeq: number,
+    expectedNavEpoch: number
+  ): Promise<void> {
+    if (
+      this.closed ||
+      this.navEpoch !== expectedNavEpoch ||
+      !/^https?:/i.test(this.currentUrl)
+    ) {
+      return;
+    }
+    const docUrlNoHash = this.stripUrlHash(this.currentUrl);
+    const hasHydratedDoc = (): boolean => {
+      for (const [rid, req] of this.requestsById.entries()) {
+        if (this.requestNavEpochById.get(rid) !== expectedNavEpoch) continue;
+        if (
+          this.stripUrlHash(req.url()) === docUrlNoHash &&
+          req.resourceType().toLowerCase() === 'document'
+        ) {
+          return req.existingResponse() !== null;
+        }
+      }
+      return false;
+    };
+    if (hasHydratedDoc()) return;
+    let cursor = sinceSeq;
+    let seenDocTerminal = false;
+    const deadline = Date.now() + 150;
+    while (!this.closed && this.navEpoch === expectedNavEpoch) {
+      try {
+        const list = await this.readNetwork(this.client, cursor);
+        if (this.closed || this.navEpoch !== expectedNavEpoch) return;
+        for (const ev of list) {
+          if (typeof ev.seq === 'number') {
+            if (ev.seq <= cursor) continue;
+            cursor = ev.seq;
+          }
+          const k = ev.kind;
+          const reqUrl = String(k.url ?? '');
+          const rt = typeof k.resource_type === 'string' ? k.resource_type : undefined;
+          if (!reqUrl || this.isIgnoredNetworkUrl(reqUrl, rt)) continue;
+          const rid =
+            typeof k.request_id === 'string' && k.request_id ? k.request_id : undefined;
+          const isDoc =
+            (rt ?? '').toLowerCase() === 'document' ||
+            (rid !== undefined &&
+              this.requestsById.get(rid)?.resourceType().toLowerCase() === 'document');
+          if (k.type === 'request_started') {
+            this.makeStartedRequest(reqUrl, ev.seq, k);
+            if (rid && !this.requestNavEpochById.has(rid)) {
+              this.requestNavEpochById.set(rid, expectedNavEpoch);
+            }
+          } else if (k.type === 'http_request' || k.type === 'http_failure') {
+            const status = Number(k.status ?? 0);
+            const existing = rid ? this.requestsById.get(rid) : undefined;
+            if (!existing || existing.existingResponse() === null) {
+              this.makeNetworkResponse(reqUrl, status, k);
+            }
+            if (rid && !this.requestNavEpochById.has(rid)) {
+              this.requestNavEpochById.set(rid, expectedNavEpoch);
+            }
+            const isRedirectHop =
+              (status === 301 ||
+                status === 302 ||
+                status === 303 ||
+                status === 307 ||
+                status === 308) &&
+              this.stripUrlHash(reqUrl) !== docUrlNoHash;
+            if (isDoc && !isRedirectHop) {
+              seenDocTerminal = true;
+            }
+          } else if (k.type === 'request_failed') {
+            if (isDoc) {
+              seenDocTerminal = true;
+            }
+          }
+        }
+      } catch {
+        return;
+      }
+      if (seenDocTerminal || hasHydratedDoc() || Date.now() >= deadline) return;
+      await abortableDelay(Math.min(15, Math.max(1, deadline - Date.now())));
+    }
   }
 
   /** Response describing the main document after a navigation, or `null` for non-HTTP documents. */
@@ -4083,7 +4219,7 @@ ${rawExpr}
   async dragAndDrop(
     source: string,
     target: string,
-    options?: ForceTimeoutOptions
+    options?: DragToOptions
   ): Promise<void> {
     await this.locator(source).dragTo(this.locator(target), options);
   }
@@ -4147,6 +4283,7 @@ instrumentApi(PageImpl.prototype, 'page', undefined, [
   'deliverFrames',
   'syncTelemetryWatermark',
   'currentNetworkSeq',
+  'hydrateNavigationNetwork',
   'pollTerminalNetworkHeaders',
   'runRouteLoop',
   'syncFetchPatterns',

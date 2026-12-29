@@ -80,7 +80,7 @@ jobs:
           fi
           cp -R packages/test/bin "$STAGE/sdk/test/bin"
           chmod 0755 "$STAGE/sdk/test/bin/playright.mjs"
-          cp packages/test/package.json packages/test/test.js packages/test/test.d.ts "$STAGE/sdk/test/"
+          cp packages/test/package.json packages/test/test.js packages/test/test.d.ts packages/test/reporter.js packages/test/reporter.d.ts "$STAGE/sdk/test/"
           cp -R packages/test/dist "$STAGE/sdk/test/dist"
           cp -R packages/test/src "$STAGE/sdk/test/src"
           cp skills/playright/SKILL.md "$STAGE/skills/playright/SKILL.md"
