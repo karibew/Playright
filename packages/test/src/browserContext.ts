@@ -165,8 +165,15 @@ export class BrowserContextImpl implements BrowserContext {
   > = new Map();
   private clockImpl: ClockImpl | null = null;
   private tracingImpl: LazyTracing | null = null;
+  private readonly activeWaitForEventCancelers = new Set<{
+    event: string;
+    cancel: (err: Error) => void;
+    inFlight?: () => boolean;
+  }>();
   private defaultTimeoutOverride?: number;
   private defaultNavigationTimeoutOverride?: number;
+  private readonly initialActionTimeout?: number;
+  private readonly initialNavigationTimeout?: number;
   /** The engine this context runs on (`browserName`). */
   engineName: EngineName = 'chromium';
 
@@ -186,14 +193,24 @@ export class BrowserContextImpl implements BrowserContext {
     return this.defaultNavigationTimeoutOverride;
   }
 
+  getInitialActionTimeout(): number | undefined {
+    return this.initialActionTimeout;
+  }
+
+  getInitialNavigationTimeout(): number | undefined {
+    return this.initialNavigationTimeout;
+  }
+
   get clock(): Clock {
     if (!this.clockImpl) {
       this.clockImpl = new ClockImpl({
         addInitScript: (script) => this.addInitScript(script),
-        pages: () =>
-          this.openPages
-            .filter((p) => !p.isClosed())
-            .map((p) => ({ evaluate: (script: string) => p.evaluate(script) })),
+        evaluateInAllFrames: async (script: string, awaitPromise: boolean) => {
+          const pages = this.openPages.filter((p) => !p.isClosed());
+          await Promise.all(
+            pages.map((p) => p.evaluateInAllFramesMainWorld(script, awaitPromise))
+          );
+        },
         browserName: () => this.engineName,
       });
     }
@@ -391,10 +408,10 @@ export class BrowserContextImpl implements BrowserContext {
       this.recordedVideos.push(primaryVideo);
     }
     if (page.initOptions.actionTimeout !== undefined) {
-      this.defaultTimeoutOverride = page.initOptions.actionTimeout;
+      this.initialActionTimeout = page.initOptions.actionTimeout;
     }
     if (page.initOptions.navigationTimeout !== undefined) {
-      this.defaultNavigationTimeoutOverride = page.initOptions.navigationTimeout;
+      this.initialNavigationTimeout = page.initOptions.navigationTimeout;
     }
     this.serviceWorkerFeed = new PollingFeed({
       socketPath: page.socketPath,
@@ -617,7 +634,7 @@ export class BrowserContextImpl implements BrowserContext {
           this.primaryPage.sessionId,
           item.worker_id,
           typeof item.url === 'string' ? item.url : '',
-          () => this.defaultTimeoutOverride ?? DEFAULT_ACTION_TIMEOUT_MS
+          () => this.defaultTimeoutOverride ?? this.initialActionTimeout ?? DEFAULT_ACTION_TIMEOUT_MS
         );
         this.knownServiceWorkers.set(item.worker_id, w);
         newlyAdded.push(w);
@@ -871,14 +888,22 @@ export class BrowserContextImpl implements BrowserContext {
         : optionsOrPredicate?.predicate;
     const rawTimeout =
       typeof optionsOrPredicate === 'function' ? undefined : optionsOrPredicate?.timeout;
-    const timeout = rawTimeout ?? this.defaultTimeoutOverride ?? DEFAULT_ACTION_TIMEOUT_MS;
+    const timeout =
+      rawTimeout ?? this.defaultTimeoutOverride ?? this.initialActionTimeout ?? DEFAULT_ACTION_TIMEOUT_MS;
     return await raceTestAbort(
       new Promise<unknown>((resolve, reject) => {
         let settled = false;
+        let predicateInFlight = false;
+        let cancelerEntry: {
+          event: string;
+          cancel: (err: Error) => void;
+          inFlight?: () => boolean;
+        } | null = null;
         const finish = (val: unknown) => {
           if (settled) return;
           settled = true;
           if (timer) clearTimeout(timer);
+          if (cancelerEntry) this.activeWaitForEventCancelers.delete(cancelerEntry);
           this.off(event, handler);
           resolve(val);
         };
@@ -886,20 +911,39 @@ export class BrowserContextImpl implements BrowserContext {
           if (settled) return;
           settled = true;
           if (timer) clearTimeout(timer);
+          if (cancelerEntry) this.activeWaitForEventCancelers.delete(cancelerEntry);
           this.off(event, handler);
           reject(err);
         };
         const handler = (...args: unknown[]) => {
+          if (settled) return;
           const val = args.length <= 1 ? args[0] : args;
           if (!predicate) {
             finish(val);
             return;
           }
-          Promise.resolve(predicate(val))
-            .then((matched) => {
-              if (matched) finish(val);
-            })
-            .catch((err) => fail(err));
+          try {
+            const res = predicate(val);
+            if (res && typeof (res as PromiseLike<unknown>).then === 'function') {
+              predicateInFlight = true;
+              Promise.resolve(res)
+                .then((matched) => {
+                  predicateInFlight = false;
+                  if (matched) finish(val);
+                  else if (event === 'close' && this.closed) {
+                    fail(new Error('Target page, context or browser has been closed'));
+                  }
+                })
+                .catch((err) => {
+                  predicateInFlight = false;
+                  fail(err);
+                });
+            } else if (res) {
+              finish(val);
+            }
+          } catch (err) {
+            fail(err);
+          }
         };
         const timer =
           timeout === 0
@@ -907,6 +951,8 @@ export class BrowserContextImpl implements BrowserContext {
             : setTimeout(() => {
                 fail(new TimeoutError(`context.waitForEvent('${event}') timed out after ${timeout}ms`));
               }, timeout);
+        cancelerEntry = { event, cancel: fail, inFlight: () => predicateInFlight };
+        this.activeWaitForEventCancelers.add(cancelerEntry);
         this.on(event, handler);
       })
     );
@@ -1175,6 +1221,17 @@ export class BrowserContextImpl implements BrowserContext {
       }
     }
     this.closed = true;
+    const cancelWaiters = (includeClose: boolean) => {
+      if (this.activeWaitForEventCancelers.size === 0) return;
+      const closedErr = new Error('Target page, context or browser has been closed');
+      for (const entry of [...this.activeWaitForEventCancelers]) {
+        if (!includeClose && entry.event === 'close') continue;
+        if (includeClose && entry.event === 'close' && entry.inFlight?.()) continue;
+        this.activeWaitForEventCancelers.delete(entry);
+        entry.cancel(closedErr);
+      }
+    };
+    cancelWaiters(false);
     this.tracingImpl?.dispose();
     this.stopServiceWorkerFeed();
     for (const sw of this.knownServiceWorkers.values()) {
@@ -1198,6 +1255,7 @@ export class BrowserContextImpl implements BrowserContext {
       await hook();
     }
     this.emit('close', this);
+    cancelWaiters(true);
     this.emitter.clearAll();
     if (harFlushError !== null) {
       throw harFlushError;

@@ -156,13 +156,6 @@ export declare class TimeoutError extends Error {
   constructor(message?: string);
 }
 export declare const errors: { readonly TimeoutError: typeof TimeoutError };
-export declare interface BrowserType {
-  name(): 'chromium' | 'webkit' | 'firefox';
-  launch(options?: Record<string, unknown>): Promise<never>;
-  connect(wsEndpoint: string, options?: Record<string, unknown>): Promise<never>;
-  connectOverCDP(endpointURL: string, options?: Record<string, unknown>): Promise<never>;
-  executablePath(): string;
-}
 export declare const chromium: BrowserType;
 export declare const webkit: BrowserType;
 export declare const firefox: BrowserType;

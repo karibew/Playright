@@ -2314,13 +2314,25 @@ export interface NewContextOptions {
   recordVideo?: RecordVideoOptions;
   /** Record a HAR archive of network traffic for this context. */
   recordHar?: RecordHarOptions;
+  /** Default timeout in ms for actions on pages in this context (never caps navigations). */
+  actionTimeout?: number;
+  /** Default timeout in ms for navigations on pages in this context. */
+  navigationTimeout?: number;
+}
+
+export interface BrowserType {
+  name(): EngineName | 'firefox';
+  launch(options?: LaunchOptions): Promise<Browser>;
+  connect(wsEndpoint: string, options?: Record<string, unknown>): Promise<never>;
+  connectOverCDP(endpointURL: string, options?: Record<string, unknown>): Promise<never>;
+  executablePath(): string;
 }
 
 export interface Browser {
   newContext(options?: NewContextOptions): Promise<BrowserContext>;
   newPage(options?: NewContextOptions): Promise<Page>;
   contexts(): BrowserContext[];
-  browserType(): { name(): EngineName };
+  browserType(): BrowserType;
   version(): string;
   isConnected(): boolean;
   close(): Promise<void>;
@@ -2359,6 +2371,9 @@ export interface Selectors {
 
 /** The `playwright` fixture: the parts a test suite uses. */
 export interface PlaywrightFixture {
+  chromium: BrowserType;
+  webkit: BrowserType;
+  firefox: BrowserType;
   request: { newContext(options?: APIRequestNewContextOptions): Promise<APIRequestContext> };
   selectors: Selectors;
 }
@@ -2893,13 +2908,6 @@ export declare class TimeoutError extends Error {
   constructor(message?: string);
 }
 export declare const errors: { readonly TimeoutError: typeof TimeoutError };
-export declare interface BrowserType {
-  name(): 'chromium' | 'webkit' | 'firefox';
-  launch(options?: Record<string, unknown>): Promise<never>;
-  connect(wsEndpoint: string, options?: Record<string, unknown>): Promise<never>;
-  connectOverCDP(endpointURL: string, options?: Record<string, unknown>): Promise<never>;
-  executablePath(): string;
-}
 export declare const chromium: BrowserType;
 export declare const webkit: BrowserType;
 export declare const firefox: BrowserType;

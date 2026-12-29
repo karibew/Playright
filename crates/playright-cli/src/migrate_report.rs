@@ -15,6 +15,31 @@ pub const MAX_SCANNED_FILES: usize = 10_000;
 /// (`SUPPORTED_OPTIONS`), including `defaultBrowserType` on `browser.newContext`.
 const SUPPORTED_METHOD_OPTIONS: &[(&str, &[&str])] = &[
     (
+        "browserType.launch",
+        &[
+            "headless",
+            "channel",
+            "executablePath",
+            "args",
+            "devtools",
+            "env",
+            "timeout",
+            "slowMo",
+            "ignoreDefaultArgs",
+            "proxy",
+        ],
+    ),
+    (
+        "request.newContext",
+        &[
+            "baseURL",
+            "extraHTTPHeaders",
+            "ignoreHTTPSErrors",
+            "storageState",
+            "timeout",
+        ],
+    ),
+    (
         "browser.newContext",
         &[
             "engine",
@@ -56,6 +81,7 @@ const SUPPORTED_METHOD_OPTIONS: &[(&str, &[&str])] = &[
         &["url", "notFound", "update", "updateMode", "updateContent"],
     ),
     ("context.storageState", &["path", "indexedDB"]),
+    ("clock.install", &["time"]),
     ("page.route", &["times"]),
     (
         "page.routeFromHAR",
@@ -1272,7 +1298,7 @@ fn scan_source_file(
                 "`playwright` / `playwright-core` imports",
                 FindingCategory::Import,
                 SupportStatus::Supported,
-                "Drop-in intercepted by `playright test` in both Bun and Node (programmatic `chromium.launch()` calls remain unsupported).",
+                "Drop-in intercepted by `playright test` in both Bun and Node, and programmatic `chromium.launch()` / `webkit.launch()` / `request.newContext()` are backed by `playrightd`.",
                 None,
                 rel_path,
                 line_no,
@@ -1322,6 +1348,7 @@ fn scan_source_file(
             || line.contains("browserName: \"webkit\"")
             || line.contains("defaultBrowserType: 'webkit'")
             || line.contains("defaultBrowserType: \"webkit\"")
+            || line.contains("webkit.launch(")
             || (is_config && (line.contains("devices['iPhone") || line.contains("devices[\"iPhone") || line.contains("devices['iPad") || line.contains("devices[\"iPad")))
         {
             *uses_webkit = true;
@@ -1337,7 +1364,7 @@ fn scan_source_file(
             );
         }
 
-        // --- Unsupported / Backlog APIs ---
+        // --- Programmatic Browser Launch & Backlog APIs ---
         if line.contains("chromium.launch(")
             || line.contains("webkit.launch(")
             || line.contains("browserType.launch(")
@@ -1346,8 +1373,8 @@ fn scan_source_file(
                 "api_browser_launch",
                 "Programmatic browserType.launch()",
                 FindingCategory::Api,
-                SupportStatus::Unsupported,
-                "Direct `chromium.launch()` / `browserType.launch()` is not supported; use `{ browser, context, page }` fixtures backed by PlayRight's shared daemon.",
+                SupportStatus::Supported,
+                "Programmatic `chromium.launch()` and `webkit.launch()` are supported standalone and in `globalSetup`, backed by PlayRight's shared `playrightd` daemon.",
                 None,
                 rel_path,
                 line_no,
@@ -1487,8 +1514,8 @@ fn scan_source_file(
                 "api_clock",
                 "Clock API (`page.clock` / `context.clock`)",
                 FindingCategory::Api,
-                SupportStatus::Partial,
-                "`clock` applies to open top documents and documents loaded after `install()`; already-loaded iframes keep the real clock.",
+                SupportStatus::Supported,
+                "`clock` applies to open pages, already-loaded same-origin/cross-origin iframes, and documents loaded after `install()`.",
                 None,
                 rel_path,
                 line_no,
@@ -1915,8 +1942,8 @@ fn scan_webserver_wait_regex(rel_path: &str, src: &str, builder: &mut ReportBuil
                     "config_webserver_wait_regex",
                     "webServer.wait stdout/stderr regex matching",
                     FindingCategory::Config,
-                    SupportStatus::Unsupported,
-                    "`webServer.wait` (`stdout`/`stderr` regex readiness & named capture groups) is not yet supported; use `webServer.url` or `webServer.port`.",
+                    SupportStatus::Supported,
+                    "`webServer.wait` (`stdout`/`stderr` regex readiness and named capture groups injected into `process.env`) is supported.",
                     None,
                     rel_path,
                     line_no,
@@ -2265,6 +2292,9 @@ fn classify_method_call(receiver: &str, method: &str) -> Option<(&'static str, u
         receiver
     };
     match (norm_receiver, method) {
+        ("chromium" | "webkit" | "browserType", "launch") => Some(("browserType.launch", 0)),
+        ("request", "newContext") => Some(("request.newContext", 0)),
+        ("clock", "install") => Some(("clock.install", 0)),
         ("browser", "newContext") => Some(("browser.newContext", 0)),
         ("context", "clearCookies") => Some(("context.clearCookies", 0)),
         ("context", "grantPermissions") => Some(("context.grantPermissions", 1)),

@@ -91,6 +91,7 @@ import {
 import {
   abortableDelay,
   DaemonSocketClient,
+  isPlayRightRpcError,
   isTestAbortedError,
   onPageUrl,
   raceTestAbort,
@@ -528,6 +529,70 @@ export class PageImpl implements Page {
     return this.browserContext.clock;
   }
 
+  /**
+   * Evaluates `script` in the main world of the main frame and every attached child frame
+   * (same-origin and cross-origin OOPIFs) concurrently. Ignores only explicit frame/target-gone
+   * transport errors; rethrows genuine JS evaluation errors (`ScriptEvaluationError`).
+   */
+  async evaluateInAllFramesMainWorld(
+    script: string,
+    awaitPromise: boolean,
+    timeoutMs = 10_000
+  ): Promise<void> {
+    if (this.closed) return;
+    await this.frameTreeOf()
+      .refresh()
+      .catch(() => {});
+    const liveFrames = this.frameTreeOf()
+      .frames()
+      .filter((f) => !f.isDetached());
+    const isBenignFrameGone = (err: unknown): boolean => {
+      const msg = err instanceof Error ? err.message : String(err);
+      // WebKit reports a removed WKFrameInfo as `ScriptEvaluationError: Unable to execute
+      // JavaScript: Target frame could not be found in the page`.
+      if (/Target frame could not be found/i.test(msg)) return true;
+      if (
+        isPlayRightRpcError(err) &&
+        (err.code === 'SCRIPT_EVALUATION_ERROR' || err.code === 'ScriptEvaluationError')
+      ) {
+        return false;
+      }
+      return /detached|not found|target closed|context.*destroyed|execution context|main world execution context unavailable|session.*closed|not live|frame.*gone|invalid frame/i.test(
+        msg
+      );
+    };
+    const targets = liveFrames.length > 0 ? liveFrames : [this.frameTreeOf().main];
+    await Promise.all(
+      targets.map(async (frame) => {
+        try {
+          if (frame === this.frameTreeOf().main) {
+            await this.client.send(
+              this.sessionId,
+              'eval',
+              { expression: script, timeout_ms: timeoutMs },
+              { timeoutMs: timeoutMs + 5_000 }
+            );
+          } else {
+            await this.client.send(
+              this.sessionId,
+              'eval_in_frame',
+              {
+                frame_id: (frame as { frameId?: string }).frameId,
+                expression: script,
+                await_promise: awaitPromise,
+                timeout_ms: timeoutMs,
+                main_world: true,
+              },
+              { timeoutMs: timeoutMs + 5_000 }
+            );
+          }
+        } catch (err) {
+          if (!isBenignFrameGone(err)) throw err;
+        }
+      })
+    );
+  }
+
   private frameTree: FrameTree | null = null;
 
   private frameTreeOf(): FrameTree {
@@ -567,6 +632,7 @@ export class PageImpl implements Page {
       },
       matchesUrl: matchesUrlPattern,
       defaultTimeout: () => this.defaultTimeout,
+      resolveNavTimeout: (override?: number) => this.resolveNavTimeout(override),
       handleHost: () => this.handleHost(),
     });
     return this.frameTree;
@@ -1387,15 +1453,17 @@ export class PageImpl implements Page {
 
   hasExplicitActionTimeout(): boolean {
     if (this.defaultTimeoutOverride !== undefined) return true;
-    if (this.browserContext && this.browserContext.getDefaultTimeoutOverride() !== undefined) {
-      return true;
+    if (this.browserContext) {
+      if (this.browserContext.getDefaultTimeoutOverride() !== undefined) return true;
+      if (this.browserContext.getInitialActionTimeout() !== undefined) return true;
     }
     return this.initialActionTimeout !== undefined;
   }
 
   /**
    * Resolves the action timeout following Playwright's precedence:
-   * per-call option > page.setDefaultTimeout > context.setDefaultTimeout > fallback.
+   * per-call option > page.setDefaultTimeout > context.setDefaultTimeout
+   * > use.actionTimeout > fallback.
    */
   resolveActionTimeout(override?: number, fallback = DEFAULT_ACTION_TIMEOUT_MS): number {
     if (override !== undefined) return override;
@@ -1403,16 +1471,21 @@ export class PageImpl implements Page {
     if (this.browserContext) {
       const ctxTimeout = this.browserContext.getDefaultTimeoutOverride();
       if (ctxTimeout !== undefined) return ctxTimeout;
-    } else if (this.initialActionTimeout !== undefined) {
+      const ctxInitial = this.browserContext.getInitialActionTimeout();
+      if (ctxInitial !== undefined) return ctxInitial;
+    }
+    if (this.initialActionTimeout !== undefined) {
       return this.initialActionTimeout;
     }
     return fallback;
   }
 
   /**
-   * Resolves the navigation timeout following Playwright's precedence:
+   * Resolves the navigation timeout following Playwright's exact precedence:
    * per-call option > page.setDefaultNavigationTimeout > page.setDefaultTimeout
-   * > context.setDefaultNavigationTimeout > context.setDefaultTimeout > fallback.
+   * > context.setDefaultNavigationTimeout > use.navigationTimeout
+   * > context.setDefaultTimeout > fallback.
+   * Note: config/use `actionTimeout` NEVER caps navigations (Playwright #20549).
    */
   private resolveNavigationTimeoutRaw(override?: number): number {
     if (override !== undefined) return override;
@@ -1425,11 +1498,13 @@ export class PageImpl implements Page {
     if (this.browserContext) {
       const ctxNav = this.browserContext.getDefaultNavigationTimeoutOverride();
       if (ctxNav !== undefined) return ctxNav;
+      const ctxInitialNav = this.browserContext.getInitialNavigationTimeout();
+      if (ctxInitialNav !== undefined) return ctxInitialNav;
       const ctxDefault = this.browserContext.getDefaultTimeoutOverride();
       if (ctxDefault !== undefined) return ctxDefault;
-    } else {
-      if (this.initialNavigationTimeout !== undefined) return this.initialNavigationTimeout;
-      if (this.initialActionTimeout !== undefined) return this.initialActionTimeout;
+    }
+    if (this.initialNavigationTimeout !== undefined) {
+      return this.initialNavigationTimeout;
     }
     return DEFAULT_NAVIGATION_TIMEOUT_MS;
   }
@@ -3314,6 +3389,42 @@ ${rawExpr}
     }
   }
 
+  private readonly activeWaitForEventCancelers = new Set<{
+    event: string;
+    cancel: (err: Error) => void;
+    inFlight?: () => boolean;
+  }>();
+  private ownedByNewPageClose: (() => Promise<void>) | null = null;
+
+  /**
+   * Internal: marks a page created via `browser.newPage()` so `page.close()` closes its
+   * implicit owning `BrowserContext` (matching Playwright's `browser.newPage()` contract).
+   */
+  setOwnedByNewPageClose(fn: () => Promise<void>): void {
+    this.ownedByNewPageClose = fn;
+  }
+
+  private cancelWaitForEventWaiters(includeClose: boolean): void {
+    if (this.activeWaitForEventCancelers.size === 0) return;
+    const closedErr = new Error('Target page, context or browser has been closed');
+    for (const entry of [...this.activeWaitForEventCancelers]) {
+      if (!includeClose && entry.event === 'close') continue;
+      if (includeClose && entry.event === 'close' && entry.inFlight?.()) continue;
+      this.activeWaitForEventCancelers.delete(entry);
+      entry.cancel(closedErr);
+    }
+  }
+
+  private raceWithTimeout<T>(promise: Promise<T>, ms: number, fallback: T): Promise<T> {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const timeoutPromise = new Promise<T>((resolve) => {
+      timer = setTimeout(() => resolve(fallback), ms);
+    });
+    return Promise.race([promise, timeoutPromise]).finally(() => {
+      if (timer) clearTimeout(timer);
+    });
+  }
+
   async cleanup(): Promise<void> {
     onPageUrl(this.sessionId, null);
     this.client.setSessionSlowMo(this.sessionId, undefined);
@@ -3326,6 +3437,7 @@ ${rawExpr}
     this.fileChooserEnablePromise = null;
     this.fileChooserWaiters = [];
     this.popupWaiters = [];
+    this.cancelWaitForEventWaiters(false);
     this.locatorHandlers = [];
     this.activeLocatorHandlerEntry = null;
     const rc = this.routeClient;
@@ -3334,10 +3446,13 @@ ${rawExpr}
     this.routeControlClient = null;
     if (rcc) {
       try {
-        await Promise.race([
-          rcc.send(this.sessionId, 'set_network_routes', { patterns: [] }, { privileged: true }),
-          new Promise<void>((resolve) => setTimeout(resolve, 500)),
-        ]);
+        await this.raceWithTimeout(
+          rcc
+            .send(this.sessionId, 'set_network_routes', { patterns: [] }, { privileged: true })
+            .then(() => undefined),
+          500,
+          undefined
+        );
       } catch {
         // Ignore cleanup failure when session is ending
       } finally {
@@ -3349,10 +3464,13 @@ ${rawExpr}
     this.dialogControlClient = null;
     if (dc) {
       try {
-        await Promise.race([
-          dc.send(this.sessionId, 'set_dialog_interception', { enabled: false }),
-          new Promise<void>((resolve) => setTimeout(resolve, 500)),
-        ]);
+        await this.raceWithTimeout(
+          dc
+            .send(this.sessionId, 'set_dialog_interception', { enabled: false })
+            .then(() => undefined),
+          500,
+          undefined
+        );
       } catch {
         // Ignore cleanup failure when session is ending
       } finally {
@@ -3366,10 +3484,13 @@ ${rawExpr}
     this.fileChooserControlClient = null;
     if (fcc) {
       try {
-        await Promise.race([
-          fcc.send(this.sessionId, 'set_file_chooser_interception', { enabled: false }),
-          new Promise<void>((resolve) => setTimeout(resolve, 500)),
-        ]);
+        await this.raceWithTimeout(
+          fcc
+            .send(this.sessionId, 'set_file_chooser_interception', { enabled: false })
+            .then(() => undefined),
+          500,
+          undefined
+        );
       } catch {
         // Ignore cleanup failure when session is ending
       } finally {
@@ -3424,10 +3545,11 @@ ${rawExpr}
       if (video.isFinalized()) return;
       const stopClient = new DaemonSocketClient(this.socketPath);
       try {
-        const resp = await Promise.race([
+        const resp = await this.raceWithTimeout(
           stopClient.send(this.sessionId, 'stop_video', undefined, { privileged: true }),
-          new Promise<null>((resolve) => setTimeout(() => resolve(null), 15_000)),
-        ]);
+          15_000,
+          null
+        );
         const payload = resp?.data?.payload as { path?: string } | null | undefined;
         if (payload && typeof payload.path === 'string' && payload.path.length > 0) {
           video.markFinalized(payload.path);
@@ -3473,12 +3595,20 @@ ${rawExpr}
     this.stopNetworkFeed();
     this.stopFrameFeed();
     this.stopDownloadFeed();
+    this.ownedByNewPageClose = null;
     this.browserContext?.unregisterPage(this);
     this.emit('close');
+    this.cancelWaitForEventWaiters(true);
   }
 
   async close(): Promise<void> {
     if (this.closed) return;
+    if (this.ownedByNewPageClose) {
+      const closeOwner = this.ownedByNewPageClose;
+      this.ownedByNewPageClose = null;
+      await closeOwner();
+      return;
+    }
     await this.flushNetworkNow().catch(() => undefined);
     await this.flushHarRecorders();
     this.closed = true;
@@ -3488,13 +3618,16 @@ ${rawExpr}
     if (!this.isPrimary) {
       const closeClient = new DaemonSocketClient(this.socketPath);
       try {
-        await Promise.race([
-          closeClient.send('default', 'close_session', {
-            target_session: this.sessionId,
-            all: false,
-          }),
-          new Promise<void>((resolve) => setTimeout(resolve, 500)),
-        ]);
+        await this.raceWithTimeout(
+          closeClient
+            .send('default', 'close_session', {
+              target_session: this.sessionId,
+              all: false,
+            })
+            .then(() => undefined),
+          500,
+          undefined
+        );
       } catch {
         // Best-effort close of child tab session
       } finally {
@@ -3502,6 +3635,7 @@ ${rawExpr}
       }
     }
     this.emit('close');
+    this.cancelWaitForEventWaiters(true);
   }
 
   async screenshot(options?: ScreenshotOptions): Promise<Uint8Array> {
@@ -3931,10 +4065,12 @@ ${rawExpr}
       return await raceTestAbort(
         new Promise<FileChooser>((resolve, reject) => {
           let settled = false;
+          let entry: { event: string; cancel: (err: Error) => void } | null = null;
           const finish = (fc: FileChooser) => {
             if (settled) return;
             settled = true;
             if (timer) clearTimeout(timer);
+            if (entry) this.activeWaitForEventCancelers.delete(entry);
             this.fileChooserWaiters = this.fileChooserWaiters.filter((w) => w !== waiter);
             resolve(fc);
           };
@@ -3942,6 +4078,7 @@ ${rawExpr}
             if (settled) return;
             settled = true;
             if (timer) clearTimeout(timer);
+            if (entry) this.activeWaitForEventCancelers.delete(entry);
             this.fileChooserWaiters = this.fileChooserWaiters.filter((w) => w !== waiter);
             reject(err);
           };
@@ -3951,6 +4088,8 @@ ${rawExpr}
               : setTimeout(() => {
                   fail(new TimeoutError(`waitForEvent('filechooser') timed out after ${timeout}ms`));
                 }, timeout);
+          entry = { event: 'filechooser', cancel: fail };
+          this.activeWaitForEventCancelers.add(entry);
           const waiter = async (fc: FileChooser) => {
             if (settled) return;
             if (!predicate) {
@@ -3973,19 +4112,28 @@ ${rawExpr}
       await this.ensureDialogLoop();
       return await raceTestAbort(new Promise<Dialog>((resolve, reject) => {
         let settled = false;
+        let entry: { event: string; cancel: (err: Error) => void } | null = null;
+        const fail = (err: unknown) => {
+          if (settled) return;
+          settled = true;
+          if (timer) clearTimeout(timer);
+          if (entry) this.activeWaitForEventCancelers.delete(entry);
+          this.dialogWaiters = this.dialogWaiters.filter((w) => w !== waiter);
+          reject(err);
+        };
         const timer =
           timeout === 0
             ? null
             : setTimeout(() => {
-                if (settled) return;
-                settled = true;
-                this.dialogWaiters = this.dialogWaiters.filter((w) => w !== waiter);
-                reject(new TimeoutError(`waitForEvent('dialog') timed out after ${timeout}ms`));
+                fail(new TimeoutError(`waitForEvent('dialog') timed out after ${timeout}ms`));
               }, timeout);
+        entry = { event: 'dialog', cancel: fail };
+        this.activeWaitForEventCancelers.add(entry);
         const waiter = (dialog: Dialog) => {
           if (settled) return;
           settled = true;
           if (timer) clearTimeout(timer);
+          if (entry) this.activeWaitForEventCancelers.delete(entry);
           resolve(dialog);
         };
         this.dialogWaiters.push(waiter);
@@ -3996,19 +4144,28 @@ ${rawExpr}
       this.ensurePopupLoop();
       return await raceTestAbort(new Promise<Page>((resolve, reject) => {
         let settled = false;
+        let entry: { event: string; cancel: (err: Error) => void } | null = null;
+        const fail = (err: unknown) => {
+          if (settled) return;
+          settled = true;
+          if (timer) clearTimeout(timer);
+          if (entry) this.activeWaitForEventCancelers.delete(entry);
+          this.popupWaiters = this.popupWaiters.filter((w) => w !== waiter);
+          reject(err);
+        };
         const timer =
           timeout === 0
             ? null
             : setTimeout(() => {
-                if (settled) return;
-                settled = true;
-                this.popupWaiters = this.popupWaiters.filter((w) => w !== waiter);
-                reject(new TimeoutError(`waitForEvent('popup') timed out after ${timeout}ms`));
+                fail(new TimeoutError(`waitForEvent('popup') timed out after ${timeout}ms`));
               }, timeout);
+        entry = { event: 'popup', cancel: fail };
+        this.activeWaitForEventCancelers.add(entry);
         const waiter = (popupPage: Page) => {
           if (settled) return;
           settled = true;
           if (timer) clearTimeout(timer);
+          if (entry) this.activeWaitForEventCancelers.delete(entry);
           resolve(popupPage);
         };
         this.popupWaiters.push(waiter);
@@ -4017,10 +4174,17 @@ ${rawExpr}
 
     return await raceTestAbort(new Promise<unknown>((resolve, reject) => {
       let settled = false;
+      let predicateInFlight = false;
+      let entry: {
+        event: string;
+        cancel: (err: Error) => void;
+        inFlight?: () => boolean;
+      } | null = null;
       const finish = (val: unknown) => {
         if (settled) return;
         settled = true;
         if (timer) clearTimeout(timer);
+        if (entry) this.activeWaitForEventCancelers.delete(entry);
         this.off(event, handler);
         resolve(val);
       };
@@ -4028,6 +4192,7 @@ ${rawExpr}
         if (settled) return;
         settled = true;
         if (timer) clearTimeout(timer);
+        if (entry) this.activeWaitForEventCancelers.delete(entry);
         this.off(event, handler);
         reject(err);
       };
@@ -4038,11 +4203,28 @@ ${rawExpr}
           finish(val);
           return;
         }
-        Promise.resolve(predicate(val))
-          .then((matched) => {
-            if (matched) finish(val);
-          })
-          .catch((err) => fail(err));
+        try {
+          const res = predicate(val);
+          if (res && typeof (res as PromiseLike<unknown>).then === 'function') {
+            predicateInFlight = true;
+            Promise.resolve(res)
+              .then((matched) => {
+                predicateInFlight = false;
+                if (matched) finish(val);
+                else if (event === 'close' && this.closed) {
+                  fail(new Error('Target page, context or browser has been closed'));
+                }
+              })
+              .catch((err) => {
+                predicateInFlight = false;
+                fail(err);
+              });
+          } else if (res) {
+            finish(val);
+          }
+        } catch (err) {
+          fail(err);
+        }
       };
       const timer =
         timeout === 0
@@ -4050,6 +4232,8 @@ ${rawExpr}
           : setTimeout(() => {
               fail(new TimeoutError(`waitForEvent('${event}') timed out after ${timeout}ms`));
             }, timeout);
+      entry = { event, cancel: fail, inFlight: () => predicateInFlight };
+      this.activeWaitForEventCancelers.add(entry);
       this.on(event, handler);
     }));
   }

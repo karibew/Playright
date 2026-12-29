@@ -554,6 +554,8 @@ pub enum Command {
         await_promise: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         timeout_ms: Option<u64>,
+        #[serde(default)]
+        main_world: bool,
     },
     /// Navigates a specific frame (`frame.goto(url)`).
     NavigateFrame {

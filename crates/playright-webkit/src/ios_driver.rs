@@ -507,6 +507,7 @@ mod macos {
                 fn eval_in_worker(&self, worker_id: &str, expression: &str, await_promise: bool) -> Result<serde_json::Value, EngineError>;
                 fn list_frames(&self) -> Result<Vec<FrameInfo>, EngineError>;
                 fn eval_in_frame(&self, frame_id: &str, expression: &str, await_promise: bool, timeout_ms: Option<u64>) -> Result<serde_json::Value, EngineError>;
+                fn eval_in_frame_main_world(&self, frame_id: &str, expression: &str, await_promise: bool, timeout_ms: Option<u64>) -> Result<serde_json::Value, EngineError>;
                 fn navigate_frame(&self, frame_id: &str, url: &str, wait_until: Option<&str>, timeout_ms: Option<u64>) -> Result<String, EngineError>;
                 fn navigate_frame_with_referer(&self, frame_id: &str, url: &str, referer: Option<&str>, wait_until: Option<&str>, timeout_ms: Option<u64>) -> Result<String, EngineError>;
                 fn wait_for_frame_load_state(&self, frame_id: &str, state: &str, timeout_ms: Option<u64>) -> Result<(), EngineError>;

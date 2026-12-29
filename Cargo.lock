@@ -491,6 +491,7 @@ dependencies = [
  "playright-protocol",
  "playright-vision",
  "playright-webkit",
+ "regex-automata",
  "rmp-serde",
  "serde",
  "serde_json",

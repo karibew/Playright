@@ -7,6 +7,25 @@
  */
 
 export const SUPPORTED_OPTIONS = {
+  'browserType.launch': [
+    'headless',
+    'channel',
+    'executablePath',
+    'args',
+    'devtools',
+    'env',
+    'timeout',
+    'slowMo',
+    'ignoreDefaultArgs',
+    'proxy',
+  ],
+  'request.newContext': [
+    'baseURL',
+    'extraHTTPHeaders',
+    'ignoreHTTPSErrors',
+    'storageState',
+    'timeout',
+  ],
   'browser.newContext': [
     'engine',
     'defaultBrowserType',
@@ -43,6 +62,7 @@ export const SUPPORTED_OPTIONS = {
   'context.route': ['times'],
   'context.routeFromHAR': ['url', 'notFound', 'update', 'updateMode', 'updateContent'],
   'context.storageState': ['path', 'indexedDB'],
+  'clock.install': ['time'],
   'page.route': ['times'],
   'page.routeFromHAR': ['url', 'notFound', 'update', 'updateMode', 'updateContent'],
   'page.goto': ['waitUntil', 'timeout', 'referer'],

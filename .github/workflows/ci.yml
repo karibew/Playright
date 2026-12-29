@@ -49,7 +49,7 @@ jobs:
         run: bunx --package=typescript@7.1.2 tsc --noEmit --strict packages/test/dist/index.d.ts packages/test/test.d.ts packages/test/dist/reporter.d.ts packages/test/reporter.d.ts
       - name: Run @crewkit/playright SDK unit tests
         # api_parity_surface.test.mjs runs in linux-upstream after bench/upstream npm ci (0 skips).
-        run: node --test packages/test/tests/*.test.ts packages/test/tests/sdk_audit_regressions.test.mjs packages/test/tests/pack_npm_tar_safety.test.mjs
+        run: node --test packages/test/tests/*.test.ts packages/test/tests/p0_dropin_unblockers.test.mjs packages/test/tests/sdk_audit_regressions.test.mjs packages/test/tests/pack_npm_tar_safety.test.mjs
       - name: Benchmark harness tests (fake agents, no browser)
         run: node --test bench/parallel-agents/test/unit.test.mjs bench/parallel-agents/test/integration.test.mjs
 
@@ -1135,6 +1135,7 @@ jobs:
               t3a1_api_history_and_route_cookie_parity_webkit
               v180_track3a2
               v180_track3a3
+              p0_dropin_unblockers
               v035_runtime
               v033_runner_regressions
               watch_and_live_ui

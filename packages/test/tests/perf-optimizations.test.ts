@@ -1038,7 +1038,7 @@ test('passes body before worker teardown fails', ({ explosive }) => {
             await new Promise((r) => setTimeout(r, 20));
           }
         },
-        pages: () => [{ evaluate: async () => undefined }],
+        evaluateInAllFrames: async () => undefined,
         browserName: () => 'chromium',
       });
       await Promise.all([clock.setFixedTime(1000), clock.pauseAt(2000)]);
