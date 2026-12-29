@@ -3,7 +3,7 @@ import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const pkgRoot = path.resolve(__dirname, '..');
@@ -71,24 +71,37 @@ const PLATFORMS = [
   },
 ];
 
-function validateTarArchiveSafe(tarballPath) {
-  const typeRes = spawnSync('tar', ['-tvzf', tarballPath], { encoding: 'utf8' });
-  if (typeRes.status !== 0) {
-    throw new Error(`tar -tvzf failed for ${tarballPath}: ${typeRes.stderr}`);
+// Match GNU tar (`mode owner/group size YYYY-MM-DD HH:MM[:SS] <path>`) and
+// BSD/macOS tar (`mode nlink user group size Mon DD (HH:MM|YYYY) <path>`).
+// Both emit a single space right before `<path>`, preserving paths with spaces.
+const GNU_TAR_LINE_RE = /^[-d]\S+\s+\S+\s+\d+\s+\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)? (.*)$/;
+const BSD_TAR_LINE_RE = /^[-d]\S+\s+\d+\s+\S+\s+\S+\s+\d+\s+(?:[A-Z][a-z]{2}\s+\d{1,2}|\d{1,2}\s+[A-Z][a-z]{2})\s+(?:\d{2}:\d{2}|\d{4}) (.*)$/;
+
+export function parseTarVerboseEntry(rawLine, tarballPath = '<tarball>') {
+  const line = rawLine.trimStart();
+  if (!line) return null;
+  const typeChar = line[0];
+  if (typeChar !== '-' && typeChar !== 'd') {
+    throw new Error(`Unsafe tar member type rejected in ${tarballPath}: ${line}`);
   }
-  for (const rawLine of typeRes.stdout.split(/\r?\n/)) {
-    const line = rawLine.trimStart();
-    if (!line) continue;
-    const typeChar = line[0];
-    if (typeChar !== '-' && typeChar !== 'd') {
-      throw new Error(`Unsafe tar member type rejected in ${tarballPath}: ${line}`);
-    }
+  const match = line.match(GNU_TAR_LINE_RE) || line.match(BSD_TAR_LINE_RE);
+  if (!match) {
+    throw new Error(`Unparseable tar -tvzf entry in ${tarballPath}: ${line}`);
   }
-  const pathRes = spawnSync('tar', ['-tzf', tarballPath], { encoding: 'utf8' });
-  if (pathRes.status !== 0) {
-    throw new Error(`tar -tzf failed for ${tarballPath}: ${pathRes.stderr}`);
+  return match[1];
+}
+
+export function validateTarArchiveSafe(tarballPath) {
+  const listRes = spawnSync('tar', ['-tvzf', tarballPath], {
+    encoding: 'utf8',
+    env: { ...process.env, LC_ALL: 'C', TZ: 'UTC' },
+  });
+  if (listRes.status !== 0) {
+    throw new Error(`tar -tvzf failed for ${tarballPath}: ${listRes.stderr}`);
   }
-  for (const rawEntry of pathRes.stdout.split(/\r?\n/)) {
+  for (const rawLine of listRes.stdout.split(/\r?\n/)) {
+    const rawEntry = parseTarVerboseEntry(rawLine, tarballPath);
+    if (rawEntry === null) continue;
     const entryName = rawEntry.replace(/^(\.\/)+/, '');
     if (!entryName || entryName === '.') continue;
     if (entryName.startsWith('/') || entryName.split('/').includes('..')) {
@@ -260,4 +273,18 @@ function main() {
   }
 }
 
-main();
+function isDirectExecution() {
+  if (!process.argv[1]) return false;
+  try {
+    return (
+      pathToFileURL(fs.realpathSync(process.argv[1])).href ===
+      pathToFileURL(fs.realpathSync(fileURLToPath(import.meta.url))).href
+    );
+  } catch {
+    return pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url;
+  }
+}
+
+if (isDirectExecution()) {
+  main();
+}

@@ -20,6 +20,15 @@ const serverCmd = rest.slice(0, sep);
 const agentCmd = rest.slice(sep + 1);
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
+function resolveGraceMs() {
+  const raw = process.env.WITH_SERVER_GRACE_MS;
+  if (raw === undefined || raw.trim() === '') return 3000;
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed)) return 3000;
+  return Math.min(30_000, Math.max(100, Math.trunc(parsed)));
+}
+const graceMs = resolveGraceMs();
+
 const server = spawn(serverCmd[0], serverCmd.slice(1), { stdio: 'inherit', detached: true });
 let serverExited = false;
 server.on('exit', () => { serverExited = true; });
@@ -34,11 +43,20 @@ function groupAlive(pgid) {
   }
 }
 
+async function waitGroupExit(pgid, timeoutMs) {
+  const deadline = Date.now() + timeoutMs;
+  while (groupAlive(pgid)) {
+    const remaining = deadline - Date.now();
+    if (remaining <= 0) break;
+    await sleep(Math.min(50, remaining));
+  }
+}
+
 async function stopServer() {
   for (const signal of ['SIGTERM', 'SIGKILL']) {
     if (!groupAlive(server.pid)) return;
     try { process.kill(-server.pid, signal); } catch { return; }
-    for (let i = 0; i < 30 && groupAlive(server.pid); i += 1) await sleep(100);
+    await waitGroupExit(server.pid, graceMs);
   }
 }
 
@@ -53,7 +71,7 @@ for (const signal of ['SIGINT', 'SIGTERM']) {
       for (const s of [signal, 'SIGKILL']) {
         if (!groupAlive(agent.pid)) break;
         try { process.kill(-agent.pid, s); } catch { break; }
-        for (let i = 0; i < 30 && groupAlive(agent.pid); i += 1) await sleep(100);
+        await waitGroupExit(agent.pid, graceMs);
       }
     }
     await stopServer();
@@ -68,7 +86,7 @@ while (Date.now() < readyBy && !serverExited && !stopping) {
     const res = await fetch(url, { signal: AbortSignal.timeout(2000) });
     if (res.ok) { ready = true; break; }
   } catch { /* not listening yet */ }
-  await sleep(250);
+  await sleep(50);
 }
 if (stopping) await new Promise(() => {}); // the signal handler exits
 if (!ready) {

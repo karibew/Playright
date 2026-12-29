@@ -114,6 +114,17 @@ test('reap signals only the process with the recorded start time', async () => {
   });
   assert.equal(stopped, 'stopped');
   assert.deepEqual(sent, [[8, 'SIGTERM']]);
+  // pid 9 exits shortly after SIGTERM: reap polls and returns well before waitMs.
+  let polls = 0;
+  const started = Date.now();
+  const early = await reap({ pid: 9, lstart: 'start-9' }, {
+    snapshot: () => (++polls <= 2 ? [P(9, 1, 'z')] : []),
+    kill: (pid, signal) => { sent.push([pid, signal]); },
+    waitMs: 2000,
+    pollMs: 20,
+  });
+  assert.equal(early, 'stopped');
+  assert.ok(Date.now() - started < 500, 'reap returned promptly after process exited');
 });
 
 test('a scenario can extend another and replace its top-level keys', () => {
