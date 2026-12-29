@@ -3128,10 +3128,21 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
                     decisionHandler(.allow, preferences)
                 }
                 if !hasCookieHdr {
+                    var decisionSettled = false
+                    let settleDecision: ([String: String]) -> Void = { finalHdrs in
+                        guard !decisionSettled else { return }
+                        decisionSettled = true
+                        finalizeMainAction(finalHdrs)
+                    }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(300)) {
+                        MainActor.assumeIsolated {
+                            settleDecision(reqHdrs)
+                        }
+                    }
                     dataStore.httpCookieStore.getAllCookies { [weak self] cookies in
                         MainActor.assumeIsolated {
                             guard let self = self, !self.isDisposed, gen == self.mainNavGeneration else {
-                                decisionHandler(.cancel, preferences)
+                                settleDecision(reqHdrs)
                                 return
                             }
                             var enrichedHdrs = reqHdrs
@@ -3144,7 +3155,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
                             ) {
                                 enrichedHdrs["cookie"] = Self.clip(cookieHdr, 4096)
                             }
-                            finalizeMainAction(enrichedHdrs)
+                            settleDecision(enrichedHdrs)
                         }
                     }
                     return
@@ -3910,9 +3921,24 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
                     bridgeCookieSnapOrder.append(reqId)
                     bridgeCookieSnaps[reqId] = .pending([])
                     let siteUrl = webView.url
-                    dataStore.httpCookieStore.getAllCookies { [weak self] cookies in
+                    let finishSnap: (String?) -> Void = { [weak self] cookieHdr in
+                        guard let self = self, !self.isDisposed else { return }
+                        if case .pending(let waiters) = self.bridgeCookieSnaps[reqId] {
+                            if waiters.isEmpty {
+                                self.bridgeCookieSnaps[reqId] = .ready(cookieHdr)
+                            } else {
+                                self.bridgeCookieSnaps.removeValue(forKey: reqId)
+                                for cb in waiters { cb(cookieHdr) }
+                            }
+                        }
+                    }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(300)) {
                         MainActor.assumeIsolated {
-                            guard let self = self, !self.isDisposed else { return }
+                            finishSnap(nil)
+                        }
+                    }
+                    dataStore.httpCookieStore.getAllCookies { cookies in
+                        MainActor.assumeIsolated {
                             let cookieHdr = Self.matchingCookieHeader(
                                 cookies: cookies,
                                 for: reqUrl,
@@ -3920,14 +3946,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
                                 isTopLevelNavigation: false,
                                 isSafeMethod: isSafeMethod
                             )
-                            if case .pending(let waiters) = self.bridgeCookieSnaps[reqId] {
-                                if waiters.isEmpty {
-                                    self.bridgeCookieSnaps[reqId] = .ready(cookieHdr)
-                                } else {
-                                    self.bridgeCookieSnaps.removeValue(forKey: reqId)
-                                    for cb in waiters { cb(cookieHdr) }
-                                }
-                            }
+                            finishSnap(cookieHdr)
                         }
                     }
                 }
@@ -3964,9 +3983,19 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
                     }
                 } else {
                     let siteUrl = webView.url
-                    dataStore.httpCookieStore.getAllCookies { [weak self] cookies in
+                    var emitted = false
+                    let emitOnce: (String?) -> Void = { cookieHdr in
+                        guard !emitted else { return }
+                        emitted = true
+                        emitWithCookie(cookieHdr)
+                    }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(300)) {
                         MainActor.assumeIsolated {
-                            guard let self = self, !self.isDisposed else { return }
+                            emitOnce(nil)
+                        }
+                    }
+                    dataStore.httpCookieStore.getAllCookies { cookies in
+                        MainActor.assumeIsolated {
                             let cookieHdr = Self.matchingCookieHeader(
                                 cookies: cookies,
                                 for: reqUrl,
@@ -3974,7 +4003,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
                                 isTopLevelNavigation: false,
                                 isSafeMethod: isSafeMethod
                             )
-                            emitWithCookie(cookieHdr)
+                            emitOnce(cookieHdr)
                         }
                     }
                 }
