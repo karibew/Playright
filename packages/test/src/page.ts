@@ -564,7 +564,7 @@ export class PageImpl implements Page {
             await this.client.send(
               this.sessionId,
               'eval',
-              { expression: script },
+              { expression: script, timeout_ms: timeoutMs },
               { timeoutMs: timeoutMs + 5_000 }
             );
           } else {

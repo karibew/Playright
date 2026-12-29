@@ -4870,7 +4870,7 @@ impl ChromiumPage {
 
         // For an in-process subframe whose executionContextCreated hasn't arrived yet, wait briefly.
         if ctx_id.is_none() && !is_session_root {
-            let wait_ms = if main_world_only { 1000 } else { 500 };
+            let wait_ms = if main_world_only { 2000 } else { 500 };
             let wait_deadline = tokio::time::Instant::now() + Duration::from_millis(wait_ms);
             while tokio::time::Instant::now() < wait_deadline {
                 tokio::time::sleep(Duration::from_millis(25)).await;

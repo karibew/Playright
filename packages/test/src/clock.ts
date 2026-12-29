@@ -23,19 +23,23 @@ export class ClockImpl {
 
   async install(options: { time?: number | string | Date } = {}): Promise<void> {
     assertSupportedOptions('clock.install', options);
-    await this.installIfNeeded();
     const time = options.time !== undefined ? parseTime(options.time) : Date.now();
-    await this.record('install', time);
+    const didInitialInstall = await this.installIfNeeded(time);
+    if (!didInitialInstall) {
+      await this.record('install', time);
+    }
   }
 
   async fastForward(ticks: number | string): Promise<void> {
+    const ms = parseTicks(ticks);
     await this.installIfNeeded();
-    await this.record('fastForward', parseTicks(ticks));
+    await this.record('fastForward', ms);
   }
 
   async pauseAt(time: number | string | Date): Promise<void> {
+    const ms = parseTime(time);
     await this.installIfNeeded();
-    await this.record('pauseAt', parseTime(time));
+    await this.record('pauseAt', ms);
   }
 
   async resume(): Promise<void> {
@@ -44,21 +48,27 @@ export class ClockImpl {
   }
 
   async runFor(ticks: number | string): Promise<void> {
+    const ms = parseTicks(ticks);
     await this.installIfNeeded();
-    await this.record('runFor', parseTicks(ticks));
+    await this.record('runFor', ms);
   }
 
   async setFixedTime(time: number | string | Date): Promise<void> {
+    const ms = parseTime(time);
     await this.installIfNeeded();
-    await this.record('setFixedTime', parseTime(time));
+    await this.record('setFixedTime', ms);
   }
 
   async setSystemTime(time: number | string | Date): Promise<void> {
+    const ms = parseTime(time);
     await this.installIfNeeded();
-    await this.record('setSystemTime', parseTime(time));
+    await this.record('setSystemTime', ms);
   }
 
   private async record(method: string, param?: number): Promise<void> {
+    if (param !== undefined && (typeof param !== 'number' || !Number.isFinite(param))) {
+      throw new Error(`Invalid clock argument: ${String(param)}`);
+    }
     const arg = param === undefined ? '' : `, ${param}`;
     await this.host.addInitScript(
       `globalThis.__prClock && globalThis.__prClock.controller.log(${JSON.stringify(method)}, ${Date.now()}${arg})`
@@ -70,9 +80,12 @@ export class ClockImpl {
     );
   }
 
-  private async installIfNeeded(): Promise<void> {
-    if (this.installed) return;
+  private async installIfNeeded(initialTime?: number): Promise<boolean> {
+    if (this.installed) return false;
+    let startedHere = false;
     if (!this.installPromise) {
+      startedHere = true;
+      const startTime = initialTime ?? Date.now();
       this.installPromise = (async () => {
         const { CLOCK_SOURCE } = await import('./clockSource.ts');
         // No trailing semicolon: WebKit wraps expressions as `return await (${script});`.
@@ -84,6 +97,9 @@ export class ClockImpl {
     })()`;
         await this.host.addInitScript(script);
         await this.host.evaluateInAllFrames(script, false);
+        // Initialize ClockController's wall-clock time to real Date.now() (or explicit install time)
+        // so calling fastForward/runFor/pauseAt/resume without prior install() never jumps to 1970.
+        await this.record('install', startTime);
         this.installed = true;
       })().catch((err) => {
         this.installPromise = null;
@@ -91,6 +107,7 @@ export class ClockImpl {
       });
     }
     await this.installPromise;
+    return startedHere;
   }
 }
 
@@ -99,6 +116,9 @@ function parseTicks(value: number | string): number {
   if (typeof value === 'number') {
     if (!Number.isFinite(value)) throw new Error(`Invalid ticks: ${value}`);
     return value;
+  }
+  if (typeof value !== 'string') {
+    throw new Error(`Clock only understands numbers, 'mm:ss' and 'hh:mm:ss'`);
   }
   if (!value) return 0;
   const parts = value.split(':');
@@ -115,9 +135,21 @@ function parseTicks(value: number | string): number {
 }
 
 function parseTime(time: number | string | Date): number {
-  if (!time) return 0;
-  if (typeof time === 'number') return time;
-  const date = typeof time === 'string' ? new Date(time) : time;
-  if (!Number.isFinite(date.getTime())) throw new Error(`Invalid date: ${time}`);
-  return date.getTime();
+  if (typeof time === 'number') {
+    if (!Number.isFinite(time)) throw new Error(`Invalid date: ${time}`);
+    return time;
+  }
+  if (typeof time === 'string') {
+    const ms = Date.parse(time);
+    if (!Number.isFinite(ms)) throw new Error(`Invalid date: ${time}`);
+    return ms;
+  }
+  if (time instanceof Date || Object.prototype.toString.call(time) === '[object Date]') {
+    const ms = Date.prototype.getTime.call(time);
+    if (typeof ms !== 'number' || !Number.isFinite(ms)) {
+      throw new Error(`Invalid date: ${time}`);
+    }
+    return ms;
+  }
+  throw new Error(`Invalid date: ${String(time)}`);
 }

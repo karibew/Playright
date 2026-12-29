@@ -137,12 +137,21 @@ test('next file cleanly resets to config.use.testIdAttribute (data-qa)', async (
     );
     assert!(out.status.success(), "Track B tests failed:\n{text}");
 
-    // Empty / whitespace test.use({ testIdAttribute: '   ' }) MUST fail loudly, never silently skip.
+    // Empty / whitespace test.use({ testIdAttribute: '   ' }) MUST fail only that test without
+    // aborting sibling tests in the same spec file (H-B2 Step 5).
     std::fs::write(
         work.join("tests/03-empty.spec.ts"),
-        r#"import { test } from '@playwright/test';
-test.use({ testIdAttribute: '   ' });
-test('rejects whitespace testIdAttribute', async () => {});
+        r#"import { test, expect } from '@playwright/test';
+
+test.describe('invalid whitespace attribute', () => {
+  test.use({ testIdAttribute: '   ' });
+  test('rejects whitespace testIdAttribute', async () => {});
+});
+
+test('sibling test still runs and passes after invalid describe', async ({ page }) => {
+  await page.setContent('<div data-qa="alive">ALIVE</div>');
+  await expect(page.getByTestId('alive')).toHaveText('ALIVE');
+});
 "#,
     )
     .unwrap();
@@ -159,8 +168,10 @@ test('rejects whitespace testIdAttribute', async () => {});
         String::from_utf8_lossy(&bad.stderr)
     );
     assert!(
-        !bad.status.success() && bad_text.contains("non-empty string"),
-        "expected whitespace testIdAttribute to fail loudly:\n{bad_text}"
+        !bad.status.success()
+            && bad_text.contains("non-empty string")
+            && bad_text.contains("sibling test still runs and passes"),
+        "expected whitespace testIdAttribute to fail only its own test while sibling passes:\n{bad_text}"
     );
 }
 

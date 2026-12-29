@@ -2283,9 +2283,6 @@ async function executeJob(
             };
             beginTestAbortScope();
             const prevTestIdAttr = getTestIdAttribute();
-            if (t.useOptions.testIdAttribute !== undefined) {
-              selectors.setTestIdAttribute(t.useOptions.testIdAttribute);
-            }
             if ((engine === 'webkit' || engine === 'ios-safari') && useOpts.locale && !runtime.warnedWebkitLocale) {
               runtime.warnedWebkitLocale = true;
               console.error(
@@ -2362,6 +2359,9 @@ async function executeJob(
             let telemetryEvents: Array<Record<string, unknown>> = [];
 
             try {
+              if (t.useOptions.testIdAttribute !== undefined) {
+                selectors.setTestIdAttribute(t.useOptions.testIdAttribute);
+              }
               const configDir = job.configPath ? path.dirname(job.configPath) : process.cwd();
               // The options the context was made with (after option fixtures resolved): later
               // contexts and request contexts inherit them, as in Playwright.

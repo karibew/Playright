@@ -233,12 +233,28 @@ test('clock applies to already-loaded same-origin and cross-origin iframes and s
   expect(await page2.evaluate(() => Date.now())).toBe(fixed2 + 60_000);
   await page2.close();
 });
+
+test('fastForward without prior install stays on real wall-clock time instead of jumping to 1970', async ({ page, context }) => {
+  await page.goto('/next');
+  const before = await page.evaluate(() => Date.now());
+  expect(before).toBeGreaterThan(1_700_000_000_000);
+
+  await Promise.all([
+    context.clock.fastForward(1_000),
+    context.clock.fastForward(2_000),
+  ]);
+  const after = await page.evaluate(() => Date.now());
+  expect(after).toBeGreaterThanOrEqual(before + 2_500);
+});
 "#,
     );
 
     let report = env.test_json(&["tests/p0d-clock.spec.ts"]);
     assert_passed_everywhere(
         &report,
-        &["clock applies to already-loaded same-origin and cross-origin iframes and syncs across pages"],
+        &[
+            "clock applies to already-loaded same-origin and cross-origin iframes and syncs across pages",
+            "fastForward without prior install stays on real wall-clock time instead of jumping to 1970",
+        ],
     );
 }

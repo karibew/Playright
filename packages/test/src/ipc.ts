@@ -197,6 +197,7 @@ interface PendingCall {
   reject: (err: Error) => void;
   sessionId: string;
   privileged: boolean;
+  timer?: ReturnType<typeof setTimeout>;
 }
 
 /** Thrown into every pending and future operation of a test once it has timed out. */
@@ -573,6 +574,7 @@ export class DaemonSocketClient {
     for (const [reqId, item] of [...this.pending]) {
       if (!item.privileged && sessionIds.has(item.sessionId)) {
         this.pending.delete(reqId);
+        if (item.timer) clearTimeout(item.timer);
         // The daemon still answers this request later: that reply must be dropped, not
         // handed to whichever request happens to be pending then.
         this.abandoned.add(reqId);
@@ -583,6 +585,7 @@ export class DaemonSocketClient {
 
   private rejectAllPending(err: Error): void {
     for (const item of this.pending.values()) {
+      if (item.timer) clearTimeout(item.timer);
       item.reject(err);
     }
     this.pending.clear();
@@ -832,6 +835,7 @@ export class DaemonSocketClient {
         if (firstKey !== undefined) {
           const item = this.pending.get(firstKey);
           this.pending.delete(firstKey);
+          if (item?.timer) clearTimeout(item.timer);
           item?.reject(parseErr);
         }
         continue;
@@ -849,12 +853,14 @@ export class DaemonSocketClient {
       const item = this.pending.get(resp.request_id);
       if (item) {
         this.pending.delete(resp.request_id);
+        if (item.timer) clearTimeout(item.timer);
         item.resolve(resp);
       } else if (this.pending.size > 0) {
         const fallbackKey = this.pending.keys().next().value;
         if (fallbackKey !== undefined) {
           const fb = this.pending.get(fallbackKey);
           this.pending.delete(fallbackKey);
+          if (fb?.timer) clearTimeout(fb.timer);
           fb?.resolve(resp);
         }
       }
@@ -898,7 +904,7 @@ export class DaemonSocketClient {
     sessionId: string,
     cmdType: string,
     args?: unknown,
-    opts?: { privileged?: boolean }
+    opts?: { privileged?: boolean; timeoutMs?: number }
   ): Promise<RpcResponseEnvelope> {
     const hooks = this.sessionHooks.get(sessionId);
     let resp: RpcResponseEnvelope;
@@ -922,16 +928,51 @@ export class DaemonSocketClient {
     return resp;
   }
 
+  private async connectWithTimeout(timeoutMs: number | undefined, cmdType: string): Promise<void> {
+    if (timeoutMs === undefined) {
+      await this.connect();
+      return;
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        this.connect(),
+        new Promise<never>((_resolve, reject) => {
+          timer = setTimeout(() => {
+            if (this.connectingSock && !this.connectingSock.destroyed) {
+              this.connectingSock.destroy();
+            }
+            reject(
+              new PlayRightTimeoutError({
+                code: 'TIMEOUT',
+                message: `playrightd RPC "${cmdType}" timed out connecting after ${timeoutMs}ms`,
+                retryable: false,
+              })
+            );
+          }, timeoutMs);
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+  }
+
   private async sendRaw(
     sessionId: string,
     cmdType: string,
     args?: unknown,
-    opts?: { privileged?: boolean }
+    opts?: { privileged?: boolean; timeoutMs?: number }
   ): Promise<RpcResponseEnvelope> {
     if (this.closed) {
       throw new Error('DaemonSocketClient is closed');
     }
     const privileged = !!opts?.privileged;
+    const rawTimeoutMs = opts?.timeoutMs;
+    const boundedTimeoutMs =
+      typeof rawTimeoutMs === 'number' && Number.isFinite(rawTimeoutMs) && rawTimeoutMs > 0
+        ? Math.min(Math.ceil(rawTimeoutMs), 2_147_483_647)
+        : undefined;
+    const deadlineAt = boundedTimeoutMs !== undefined ? Date.now() + boundedTimeoutMs : undefined;
     // Reuse the outermost tracked ApiCall's stack when available so happy-path commands never
     // allocate a duplicate `Error` (and never format `.stack` unless the daemon returns an error).
     const activeApiCall = privileged
@@ -968,9 +1009,13 @@ export class DaemonSocketClient {
         args = { ...(args as object), timeout_ms: Math.ceil(left) };
       }
     }
-    await this.connect();
+    const remainingForConnect =
+      deadlineAt !== undefined ? Math.max(1, Math.min(deadlineAt - Date.now(), 2_147_483_647)) : undefined;
+    await this.connectWithTimeout(remainingForConnect, cmdType);
     if (!this.socket || this.socket.destroyed) {
-      await this.connect();
+      const retryConnect =
+        deadlineAt !== undefined ? Math.max(1, Math.min(deadlineAt - Date.now(), 2_147_483_647)) : undefined;
+      await this.connectWithTimeout(retryConnect, cmdType);
     }
     const reqId = this.nextReqId++;
     const req = {
@@ -991,12 +1036,30 @@ export class DaemonSocketClient {
         reject(new Error('playrightd socket is closed'));
         return;
       }
-      this.pending.set(reqId, { resolve, reject, sessionId, privileged });
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      if (deadlineAt !== undefined) {
+        const remaining = Math.max(1, Math.min(deadlineAt - Date.now(), 2_147_483_647));
+        timer = setTimeout(() => {
+          const entry = this.pending.get(reqId);
+          if (!entry) return;
+          this.pending.delete(reqId);
+          this.abandoned.add(reqId);
+          entry.reject(
+            new PlayRightTimeoutError({
+              code: 'TIMEOUT',
+              message: `playrightd RPC "${cmdType}" timed out after ${boundedTimeoutMs}ms`,
+              retryable: false,
+            })
+          );
+        }, remaining);
+      }
+      this.pending.set(reqId, { resolve, reject, sessionId, privileged, timer });
       this.socket.write(frame, (writeErr) => {
         if (writeErr) {
           const entry = this.pending.get(reqId);
           if (entry) {
             this.pending.delete(reqId);
+            if (entry.timer) clearTimeout(entry.timer);
             entry.reject(writeErr);
           }
         }

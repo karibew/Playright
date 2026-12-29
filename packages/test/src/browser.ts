@@ -485,9 +485,21 @@ const WEBKIT_UNSUPPORTED_LAUNCH_OPTS = [
   'env',
 ] as const;
 
-function verifyLocalSocketOwnership(socketPath: string): void {
-  if (!fsSync.existsSync(socketPath)) return;
-  const st = fsSync.lstatSync(socketPath);
+const MAX_TIMER_MS = 2_147_483_647;
+
+function verifyLocalSocketOwnership(
+  socketPath: string,
+  opts?: { requireExists?: boolean }
+): void {
+  let st: fsSync.Stats;
+  try {
+    st = fsSync.lstatSync(socketPath);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT' && !opts?.requireExists) {
+      return;
+    }
+    throw err;
+  }
   if (st.isSymbolicLink() || !st.isSocket()) {
     throw new Error(
       `PlayRight: refusing to connect to non-socket or symlink path "${socketPath}"`
@@ -530,16 +542,16 @@ function buildColdStartEnv(options: LaunchOptions, runtimeDir?: string): NodeJS.
   return childEnv;
 }
 
-function warnWarmDaemonLaunchMismatch(
+export function warnWarmDaemonLaunchMismatch(
   options: LaunchOptions,
   launchInfo: Record<string, unknown> | undefined
 ): void {
   if (!launchInfo) return;
   const diffs: string[] = [];
-  if (options.headless !== undefined) {
-    const wantHeaded = options.headless === false || options.devtools === true;
-    if (typeof launchInfo.headed === 'boolean' && launchInfo.headed !== wantHeaded) {
-      diffs.push(`headless=${String(options.headless)}`);
+  if (options.headless !== undefined || options.devtools === true) {
+    const wantHeadless = options.headless !== false && options.devtools !== true;
+    if (typeof launchInfo.headless === 'boolean' && launchInfo.headless !== wantHeadless) {
+      diffs.push(`headless=${String(wantHeadless)}`);
     }
   }
   if (options.channel !== undefined && launchInfo.channel !== options.channel) {
@@ -558,8 +570,15 @@ function warnWarmDaemonLaunchMismatch(
     }
   }
   if (options.ignoreDefaultArgs !== undefined) {
-    if (JSON.stringify(launchInfo.ignore_default_args) !== JSON.stringify(options.ignoreDefaultArgs)) {
-      diffs.push('ignoreDefaultArgs');
+    const daemonHasIgnore = Boolean(launchInfo.has_ignore_default_args);
+    if (typeof options.ignoreDefaultArgs === 'boolean') {
+      if (options.ignoreDefaultArgs !== daemonHasIgnore) {
+        diffs.push('ignoreDefaultArgs');
+      }
+    } else if (Array.isArray(options.ignoreDefaultArgs)) {
+      if (options.ignoreDefaultArgs.length > 0 || daemonHasIgnore) {
+        diffs.push('ignoreDefaultArgs');
+      }
     }
   }
   if (options.env !== undefined && Object.keys(options.env).length > 0) {
@@ -576,7 +595,7 @@ function warnWarmDaemonLaunchMismatch(
 async function spawnDaemonStart(
   options: LaunchOptions,
   runtimeDir: string | undefined,
-  timeoutMs: number
+  timeoutMs: number | undefined
 ): Promise<void> {
   // @ts-expect-error -- JS helper shipped under ../bin/resolveBinary.mjs
   const { resolveBinaryPath } = (await import('../bin/resolveBinary.mjs')) as {
@@ -587,7 +606,7 @@ async function spawnDaemonStart(
 
   await new Promise<void>((resolve, reject) => {
     const child = spawn(binPath, ['daemon', 'start'], {
-      stdio: ['ignore', 'pipe', 'pipe'],
+      stdio: ['ignore', 'ignore', 'pipe'],
       env: childEnv,
     });
     let stderr = '';
@@ -596,20 +615,25 @@ async function spawnDaemonStart(
       if (stderr.length < 4096) stderr += chunk;
     });
     let settled = false;
-    const timer = setTimeout(() => {
-      if (settled) return;
-      settled = true;
-      try {
-        child.kill('SIGTERM');
-      } catch {
-        // already exited
-      }
-      reject(new Error(`playright daemon start timed out after ${timeoutMs}ms`));
-    }, timeoutMs);
+    const boundedMs =
+      timeoutMs !== undefined ? Math.min(Math.ceil(timeoutMs), MAX_TIMER_MS) : undefined;
+    const timer =
+      boundedMs !== undefined
+        ? setTimeout(() => {
+            if (settled) return;
+            settled = true;
+            try {
+              child.kill('SIGTERM');
+            } catch {
+              // already exited
+            }
+            reject(new Error(`playright daemon start timed out after ${boundedMs}ms`));
+          }, boundedMs)
+        : undefined;
     const finish = (err?: Error) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      if (timer) clearTimeout(timer);
       if (err) reject(err);
       else resolve();
     };
@@ -661,9 +685,20 @@ async function launchStandaloneBrowser(
       `PlayRight: browserType.launch() executablePath does not exist: ${String(options.executablePath)}`
     );
   }
+  let timeoutMs: number | undefined = 30_000;
+  if (options.timeout !== undefined) {
+    if (
+      typeof options.timeout !== 'number' ||
+      !Number.isFinite(options.timeout) ||
+      options.timeout < 0
+    ) {
+      throw new Error(
+        `PlayRight: browserType.launch() timeout must be a non-negative finite number, got ${String(options.timeout)}`
+      );
+    }
+    timeoutMs = options.timeout === 0 ? undefined : Math.min(Math.ceil(options.timeout), MAX_TIMER_MS);
+  }
 
-  const timeoutMs =
-    typeof options.timeout === 'number' && options.timeout > 0 ? options.timeout : 30_000;
   const remoteConfigured = Boolean(process.env.PLAYRIGHT_REMOTE?.trim());
   const explicitSocket = process.env.PLAYRIGHT_SOCKET?.trim();
   const activeSocket = getActiveDaemonSocketPath();
@@ -672,33 +707,39 @@ async function launchStandaloneBrowser(
     ? ''
     : explicitSocket || activeSocket || path.join(runtimeDir, 'playrightd.sock');
 
+  // Verify local socket ownership BEFORE constructing DaemonSocketClient so failed checks
+  // never register or leak a client handle.
+  if (!remoteConfigured) {
+    verifyLocalSocketOwnership(socketPath, { requireExists: Boolean(explicitSocket) });
+  }
+
   const client = new DaemonSocketClient(socketPath);
   let statusResp;
-  if (remoteConfigured) {
-    // Remote TCP daemon: never auto-spawn a local daemon.
-    statusResp = await client.send('default', 'status', undefined, { timeoutMs });
-  } else if (explicitSocket) {
-    // Explicit PLAYRIGHT_SOCKET: verify ownership and fail closed without auto-spawning elsewhere.
-    verifyLocalSocketOwnership(explicitSocket);
-    statusResp = await client.send('default', 'status', undefined, { timeoutMs });
-  } else {
-    verifyLocalSocketOwnership(socketPath);
+  if (remoteConfigured || explicitSocket) {
+    // Remote TCP daemon or explicit PLAYRIGHT_SOCKET: never auto-spawn a local daemon.
     try {
       statusResp = await client.send('default', 'status', undefined, { timeoutMs });
     } catch (err) {
+      client.close();
+      throw err;
+    }
+  } else {
+    try {
+      statusResp = await client.send('default', 'status', undefined, { timeoutMs });
+    } catch (err) {
+      client.close();
       const code = (err as NodeJS.ErrnoException)?.code;
       const msg = err instanceof Error ? err.message : String(err);
       const isConnectMiss =
         code === 'ENOENT' ||
         code === 'ECONNREFUSED' ||
-        /ENOENT|ECONNREFUSED|connect/i.test(msg);
+        code === 'ECONNRESET' ||
+        /\b(?:ENOENT|ECONNREFUSED|ECONNRESET)\b/.test(msg);
       if (!isConnectMiss) {
-        client.close();
         throw err;
       }
-      client.close();
       await spawnDaemonStart(options, activeSocket ? path.dirname(activeSocket) : runtimeDir, timeoutMs);
-      verifyLocalSocketOwnership(socketPath);
+      verifyLocalSocketOwnership(socketPath, { requireExists: true });
       const freshClient = new DaemonSocketClient(socketPath);
       return await finishStandaloneLaunch(engine, browserType, freshClient, socketPath, options, timeoutMs, undefined);
     }
@@ -717,7 +758,7 @@ async function finishStandaloneLaunch(
   client: DaemonSocketClient,
   socketPath: string,
   options: LaunchOptions,
-  timeoutMs: number,
+  timeoutMs: number | undefined,
   _launchInfo: Record<string, unknown> | undefined
 ): Promise<Browser> {
   // Fail-fast engine warm-up: validate engine availability (e.g. WebKit on Linux rejects with

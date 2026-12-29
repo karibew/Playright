@@ -123,25 +123,43 @@ fn is_blocked_captured_env(upper: &str) -> bool {
             | "IFS"
             | "BASH_ENV"
             | "ENV"
+            | "ZDOTDIR"
             | "HOME"
             | "SHELL"
             | "USER"
             | "TMPDIR"
             | "SSL_CERT_FILE"
+            | "SSL_CERT_DIR"
+            | "CURL_CA_BUNDLE"
+            | "REQUESTS_CA_BUNDLE"
             | "NODE_EXTRA_CA_CERTS"
             | "OPENSSL_CONF"
+            | "OPENSSL_MODULES"
+            | "OPENSSL_ENGINES"
             | "HTTP_PROXY"
             | "HTTPS_PROXY"
             | "ALL_PROXY"
             | "NO_PROXY"
             | "GIT_SSH_COMMAND"
             | "GIT_EXEC_PATH"
+            | "GIT_TEMPLATE_DIR"
+            | "SSH_AUTH_SOCK"
             | "PYTHONSTARTUP"
             | "PYTHONPATH"
+            | "PERL5OPT"
+            | "PERL5LIB"
+            | "RUBYOPT"
+            | "RUBYLIB"
+            | "GCONV_PATH"
+            | "XDG_CONFIG_HOME"
+            | "PWDEBUG"
     ) || upper.starts_with("LD_")
         || upper.starts_with("DYLD_")
         || upper.starts_with("PLAYRIGHT_")
+        || upper.starts_with("PLAYWRIGHT_")
         || upper.starts_with("BUN_")
+        || upper.starts_with("GIT_CONFIG_")
+        || upper.starts_with("NPM_CONFIG_")
 }
 
 fn is_valid_env_ident(upper: &str) -> bool {
@@ -183,6 +201,7 @@ fn compile_js_regex(stream_name: &str, spec: &RegexSpec) -> anyhow::Result<meta:
         .configure(
             meta::Config::new()
                 .nfa_size_limit(Some(MAX_REGEX_MEMORY_BYTES))
+                .dfa_size_limit(Some(MAX_REGEX_MEMORY_BYTES))
                 .hybrid_cache_capacity(MAX_REGEX_MEMORY_BYTES),
         )
         .build(&spec.source)
@@ -229,8 +248,7 @@ fn trim_front_utf8(buf: &mut String, max_bytes: usize) {
     buf.drain(..cut);
 }
 
-fn append_normalized_chunk(buf: &mut String, pending_cr: &mut bool, raw: &[u8]) {
-    let text = String::from_utf8_lossy(raw);
+fn push_normalized_str(buf: &mut String, pending_cr: &mut bool, text: &str) {
     for ch in text.chars() {
         if *pending_cr {
             *pending_cr = false;
@@ -244,6 +262,50 @@ fn append_normalized_chunk(buf: &mut String, pending_cr: &mut bool, raw: &[u8]) 
             *pending_cr = true;
         } else {
             buf.push(ch);
+        }
+    }
+}
+
+fn append_normalized_chunk(
+    buf: &mut String,
+    pending_cr: &mut bool,
+    pending_utf8: &mut Vec<u8>,
+    raw: &[u8],
+) {
+    let mut slice: &[u8];
+    let mut combined: Vec<u8>;
+    if pending_utf8.is_empty() {
+        slice = raw;
+    } else {
+        combined = std::mem::take(pending_utf8);
+        combined.extend_from_slice(raw);
+        slice = &combined;
+    }
+    while !slice.is_empty() {
+        match std::str::from_utf8(slice) {
+            Ok(valid) => {
+                push_normalized_str(buf, pending_cr, valid);
+                break;
+            }
+            Err(err) => {
+                let valid_up_to = err.valid_up_to();
+                if valid_up_to > 0 {
+                    // SAFETY: std::str::from_utf8 guaranteed `slice[..valid_up_to]` is valid UTF-8.
+                    let valid = std::str::from_utf8(&slice[..valid_up_to]).unwrap_or_default();
+                    push_normalized_str(buf, pending_cr, valid);
+                }
+                match err.error_len() {
+                    Some(invalid_len) => {
+                        push_normalized_str(buf, pending_cr, "\u{FFFD}");
+                        slice = &slice[valid_up_to + invalid_len..];
+                    }
+                    None => {
+                        // Incomplete multi-byte UTF-8 sequence at chunk end: carry up to 3 bytes.
+                        pending_utf8.extend_from_slice(&slice[valid_up_to..]);
+                        break;
+                    }
+                }
+            }
         }
     }
     trim_front_utf8(buf, MAX_WAIT_BUFFER_BYTES);
@@ -293,13 +355,24 @@ async fn match_and_drain_stream<R: AsyncRead + Unpin + Send + 'static>(
 ) -> Result<BTreeMap<String, String>, String> {
     let mut buf = String::new();
     let mut pending_cr = false;
+    let mut pending_utf8 = Vec::new();
     let mut chunk = [0u8; 8192];
     let mut caps = re.create_captures();
     loop {
         match reader.read(&mut chunk).await {
             Ok(0) => {
+                let mut flushed = false;
+                if !pending_utf8.is_empty() {
+                    let rem = std::mem::take(&mut pending_utf8);
+                    let tail = String::from_utf8_lossy(&rem);
+                    push_normalized_str(&mut buf, &mut pending_cr, &tail);
+                    flushed = true;
+                }
                 if pending_cr {
                     buf.push('\r');
+                    flushed = true;
+                }
+                if flushed {
                     trim_front_utf8(&mut buf, MAX_WAIT_BUFFER_BYTES);
                     re.captures(&buf, &mut caps);
                     if caps.is_match() {
@@ -311,7 +384,7 @@ async fn match_and_drain_stream<R: AsyncRead + Unpin + Send + 'static>(
                 ));
             }
             Ok(n) => {
-                append_normalized_chunk(&mut buf, &mut pending_cr, &chunk[..n]);
+                append_normalized_chunk(&mut buf, &mut pending_cr, &mut pending_utf8, &chunk[..n]);
                 re.captures(&buf, &mut caps);
                 if caps.is_match() {
                     let captured = extract_named_captures(&re, &buf, &caps)?;
@@ -538,13 +611,12 @@ impl Server {
                         (None, _) => Ok(BTreeMap::new()),
                     }
                 };
-                let (out_res, err_res) = tokio::join!(stdout_fut, stderr_fut);
-                let final_state = match (out_res, err_res) {
-                    (Ok(mut merged), Ok(err_caps)) => {
+                let final_state = match tokio::try_join!(stdout_fut, stderr_fut) {
+                    Ok((mut merged, err_caps)) => {
                         merged.extend(err_caps);
                         WaitState::Ready(merged)
                     }
-                    (Err(msg), _) | (_, Err(msg)) => WaitState::Failed(msg),
+                    Err(msg) => WaitState::Failed(msg),
                 };
                 let _ = tx.send(final_state);
             });
@@ -710,14 +782,10 @@ impl Pool {
         endpoint: Option<&Endpoint>,
         probed: Option<(u64, bool)>,
         ticket: Option<u64>,
+        compiled_wait: &mut Option<CompiledWait>,
     ) -> anyhow::Result<AcquireDecision> {
         anyhow::ensure!(!self.closed, "daemon shutting down");
         self.sweep().await;
-        // Validate & compile wait regexes BEFORE acquiring or spawning anything.
-        let compiled_wait = match request.wait.as_ref() {
-            Some(spec) => Some(compile_wait_spec(spec)?),
-            None => None,
-        };
         let key_origin = endpoint
             .map(|ep| ep.address(ep.port).origin)
             .unwrap_or_default();
@@ -825,7 +893,7 @@ impl Pool {
             key,
             endpoint,
             port,
-            compiled_wait,
+            compiled_wait.take(),
         )?);
         Ok(AcquireDecision::Granted {
             id: Some(self.next_id),
@@ -872,6 +940,11 @@ async fn acquire(
     if endpoint.as_ref().is_some_and(|ep| ep.port == 0) {
         req.env.remove(std::ffi::OsStr::new("PORT"));
     }
+    // Validate & compile wait regexes ONCE before acquiring the global pool mutex.
+    let mut compiled_wait = match req.wait.as_ref() {
+        Some(spec) => Some(compile_wait_spec(spec)?),
+        None => None,
+    };
     let changed = state.web_servers.lock().await.changed.clone();
     let mut ticket = None;
     let result = acquire_in_turn(
@@ -882,6 +955,7 @@ async fn acquire(
         &changed,
         &mut ticket,
         announced,
+        &mut compiled_wait,
     )
     .await;
     if let Some(t) = ticket {
@@ -890,6 +964,7 @@ async fn acquire(
     Ok(result?.map(|(id, address, reused_idle)| (endpoint, id, address, reused_idle)))
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn acquire_in_turn(
     state: &DaemonState,
     req: &Request,
@@ -898,6 +973,7 @@ async fn acquire_in_turn(
     changed: &Notify,
     ticket: &mut Option<u64>,
     announced: &mut bool,
+    compiled_wait: &mut Option<CompiledWait>,
 ) -> anyhow::Result<Option<(Option<u64>, Address, bool)>> {
     let mut probed: Option<(u64, bool)> = None;
     let mut probes = 0;
@@ -912,7 +988,7 @@ async fn acquire_in_turn(
             .web_servers
             .lock()
             .await
-            .acquire(req.clone(), endpoint, probed, *ticket)
+            .acquire(req.clone(), endpoint, probed, *ticket, compiled_wait)
             .await?;
         match decision {
             AcquireDecision::Granted {
@@ -1167,8 +1243,22 @@ mod tests {
             "HOME",
             "TMPDIR",
             "GIT_SSH_COMMAND",
+            "GIT_CONFIG_GLOBAL",
+            "GIT_TEMPLATE_DIR",
+            "SSH_AUTH_SOCK",
             "HTTPS_PROXY",
             "OPENSSL_CONF",
+            "OPENSSL_MODULES",
+            "SSL_CERT_DIR",
+            "CURL_CA_BUNDLE",
+            "ZDOTDIR",
+            "PERL5OPT",
+            "RUBYOPT",
+            "GCONV_PATH",
+            "PLAYWRIGHT_BROWSERS_PATH",
+            "NPM_CONFIG_REGISTRY",
+            "XDG_CONFIG_HOME",
+            "PWDEBUG",
             "PYTHONPATH",
         ] {
             let spec = WaitSpec {
@@ -1222,19 +1312,17 @@ mod tests {
         let re = compile_js_regex(
             "stdout",
             &RegexSpec {
-                source: r"^READY port=(?<dyn_port>\d+) tag=(?<server_tag>[a-z0-9_-]+)$".to_string(),
+                source: r"^READY port=(?<dyn_port>\d+) tag=(?<server_tag>[^\r\n]+)$".to_string(),
                 flags: "mi".to_string(),
             },
         )
         .unwrap();
         let (mut writer, reader) = tokio::io::duplex(4096);
         let matcher = tokio::spawn(match_and_drain_stream(reader, re, "stdout"));
-        // Split `\r\n` across chunks to prove boundary normalization.
+        // Split `\r\n` AND a 2-byte UTF-8 character (`é` = [0xC3, 0xA9]) across chunks.
         writer.write_all(b"booting...\r").await.unwrap();
-        writer
-            .write_all(b"\nready port=43210 tag=alpha-1\r\n")
-            .await
-            .unwrap();
+        writer.write_all(b"\nready port=43210 tag=caf\xc3").await.unwrap();
+        writer.write_all(b"\xa9-1\r\n").await.unwrap();
         // Write >300 KiB after match to verify continuous background draining never stalls!
         let big = vec![b'x'; 300 * 1024];
         writer.write_all(&big).await.unwrap();
@@ -1242,6 +1330,6 @@ mod tests {
 
         let caps = matcher.await.unwrap().expect("expected regex match");
         assert_eq!(caps.get("DYN_PORT").map(String::as_str), Some("43210"));
-        assert_eq!(caps.get("SERVER_TAG").map(String::as_str), Some("alpha-1"));
+        assert_eq!(caps.get("SERVER_TAG").map(String::as_str), Some("café-1"));
     }
 }

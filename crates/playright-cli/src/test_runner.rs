@@ -7534,7 +7534,7 @@ for (const hook of ['beforeAll', 'afterAll', 'beforeEach', 'afterEach']) {{
 const cfg = {{ ...(m.default ?? m) }};
 const normWaitRe = (v) => v instanceof RegExp ? {{ source: v.source, flags: v.flags }} : v;
 const normWs = (ws) => ws && typeof ws === 'object' && ws.wait && typeof ws.wait === 'object'
-  ? {{ ...ws, wait: {{ ...(ws.wait.stdout !== undefined ? {{ stdout: normWaitRe(ws.wait.stdout) }} : {{}}), ...(ws.wait.stderr !== undefined ? {{ stderr: normWaitRe(ws.wait.stderr) }} : {{}}) }} }}
+  ? {{ ...ws, wait: {{ ...ws.wait, ...(ws.wait.stdout !== undefined ? {{ stdout: normWaitRe(ws.wait.stdout) }} : {{}}), ...(ws.wait.stderr !== undefined ? {{ stderr: normWaitRe(ws.wait.stderr) }} : {{}}) }} }}
   : ws;
 if (Array.isArray(cfg.webServer)) cfg.webServer = cfg.webServer.map(normWs);
 else if (cfg.webServer) cfg.webServer = normWs(cfg.webServer);
@@ -7735,7 +7735,7 @@ async fn load_config_metadata(
          const cfg = {{ ...(m.default ?? m) }}; \
          const normWaitRe = (v) => v instanceof RegExp ? {{ source: v.source, flags: v.flags }} : v; \
          const normWs = (ws) => ws && typeof ws === 'object' && ws.wait && typeof ws.wait === 'object' \
-           ? {{ ...ws, wait: {{ ...(ws.wait.stdout !== undefined ? {{ stdout: normWaitRe(ws.wait.stdout) }} : {{}}), ...(ws.wait.stderr !== undefined ? {{ stderr: normWaitRe(ws.wait.stderr) }} : {{}}) }} }} \
+           ? {{ ...ws, wait: {{ ...ws.wait, ...(ws.wait.stdout !== undefined ? {{ stdout: normWaitRe(ws.wait.stdout) }} : {{}}), ...(ws.wait.stderr !== undefined ? {{ stderr: normWaitRe(ws.wait.stderr) }} : {{}}) }} }} \
            : ws; \
          if (Array.isArray(cfg.webServer)) cfg.webServer = cfg.webServer.map(normWs); \
          else if (cfg.webServer) cfg.webServer = normWs(cfg.webServer); \
