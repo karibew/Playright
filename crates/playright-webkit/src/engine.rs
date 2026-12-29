@@ -41,6 +41,50 @@ use crate::transport::{PageEventDispatch, PageRouteSink, WebKitTransport};
 
 static WK_SETTLE_GLOB_CACHE: CachedPatternMatcher<Arc<GlobSetMatcher>> = CachedPatternMatcher::new();
 
+fn parse_webkit_version_plist(raw: &str) -> Option<String> {
+    fn extract_key<'a>(raw: &'a str, key: &str) -> Option<&'a str> {
+        let needle = format!("<key>{key}</key>");
+        let pos = raw.find(&needle)?;
+        let rest = &raw[pos + needle.len()..];
+        let s = rest.find("<string>")?;
+        let after = &rest[s + 8..];
+        let e = after.find("</string>")?;
+        let candidate = after[..e].trim();
+        (!candidate.is_empty()).then_some(candidate)
+    }
+
+    if let Some(short) = extract_key(raw, "CFBundleShortVersionString") {
+        if short.contains('.') {
+            return Some(short.to_string());
+        }
+        if let Some(full) = extract_key(raw, "CFBundleVersion") {
+            if full.contains('.') {
+                return Some(full.to_string());
+            }
+        }
+        return Some(format!("{short}.0"));
+    }
+    if let Some(full) = extract_key(raw, "CFBundleVersion") {
+        return Some(if full.contains('.') {
+            full.to_string()
+        } else {
+            format!("{full}.0")
+        });
+    }
+    None
+}
+
+fn validate_user_agent(ua: &str) -> Result<(), EngineError> {
+    if ua.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+        return Err(EngineError::coded(
+            ErrorCode::InvalidRequest,
+            "invalid userAgent: must not contain CR, LF, or NUL characters".to_string(),
+            false,
+        ));
+    }
+    Ok(())
+}
+
 fn build_ignore_globset(patterns: &[String]) -> Arc<GlobSetMatcher> {
     Arc::new(GlobSetMatcher::from_patterns_lossy(patterns))
 }
@@ -122,6 +166,7 @@ impl WebKitEngine {
             && !opts.ignore_https_errors
             && opts.javascript_enabled
             && opts.accept_downloads
+            && !opts.offline
             && opts.proxy.is_none()
             && opts.user_agent.is_none()
             && !opts.is_mobile
@@ -132,7 +177,7 @@ impl WebKitEngine {
         transport: &Arc<WebKitTransport>,
     ) -> Result<PrewarmedWebKitSlot, EngineError> {
         let viewport = ViewportConfig::default();
-        let proxy = ContextProxy::start(BTreeMap::new(), None).await?;
+        let proxy = ContextProxy::start(BTreeMap::new(), None, None).await?;
         let res = match transport
             .call(
                 "create_context",
@@ -282,17 +327,8 @@ impl BrowserEngine for WebKitEngine {
             if let Ok(raw) = std::fs::read_to_string(
                 "/System/Library/Frameworks/WebKit.framework/Versions/A/Resources/version.plist",
             ) {
-                if let Some(pos) = raw.find("<key>CFBundleShortVersionString</key>") {
-                    let rest = &raw[pos..];
-                    if let Some(s) = rest.find("<string>") {
-                        let after = &rest[s + 8..];
-                        if let Some(e) = after.find("</string>") {
-                            let candidate = after[..e].trim();
-                            if !candidate.is_empty() {
-                                return candidate.to_string();
-                            }
-                        }
-                    }
+                if let Some(ver) = parse_webkit_version_plist(&raw) {
+                    return ver;
                 }
             }
             "18.0".to_string()
@@ -321,28 +357,16 @@ impl BrowserEngine for WebKitEngine {
         &self,
         opts: ContextOptions,
     ) -> Result<Box<dyn EngineContext>, EngineError> {
-        let mut unsupported: Vec<&'static str> = Vec::new();
         if opts.proxy.is_some() {
-            unsupported.push("proxy");
-        }
-        if opts.user_agent.is_some() {
-            unsupported.push("userAgent");
-        }
-        if opts.is_mobile {
-            unsupported.push("isMobile");
-        }
-        if opts.has_touch {
-            unsupported.push("hasTouch");
-        }
-        if !unsupported.is_empty() {
             return Err(EngineError::coded(
                 ErrorCode::UnsupportedByEngine,
-                format!(
-                    "use.{{{}}} is not supported by the WebKit engine; run this test on Chromium",
-                    unsupported.join(", ")
-                ),
+                "use.{proxy} is not supported by the WebKit engine; run this test on Chromium"
+                    .to_string(),
                 false,
             ));
+        }
+        if let Some(ref ua) = opts.user_agent {
+            validate_user_agent(ua)?;
         }
 
         // Fast-path: claim the 1-slot prewarmed standby context for default options.
@@ -393,8 +417,12 @@ impl BrowserEngine for WebKitEngine {
         let proxy = ContextProxy::start(
             opts.extra_headers.clone(),
             opts.http_credentials.clone(),
+            opts.user_agent.clone(),
         )
         .await?;
+        if opts.offline {
+            proxy.set_offline(true).await;
+        }
 
         let res = match self
             .transport
@@ -408,6 +436,10 @@ impl BrowserEngine for WebKitEngine {
                     "ignore_https_errors": opts.ignore_https_errors,
                     "javascript_enabled": opts.javascript_enabled,
                     "accept_downloads": opts.accept_downloads,
+                    "user_agent": opts.user_agent,
+                    "has_touch": opts.has_touch,
+                    "is_mobile": opts.is_mobile,
+                    "offline": opts.offline,
                     "proxy_port": proxy.port(),
                     "proxy_username": proxy.username(),
                     "proxy_password": proxy.password(),
@@ -688,6 +720,15 @@ impl EngineContext for WebKitContext {
     async fn set_offline(&self, offline: bool) -> Result<(), EngineError> {
         if self.proxy.is_active() {
             self.proxy.set_offline(offline).await;
+            self.transport
+                .call(
+                    "set_offline",
+                    json!({
+                        "context_id": self.context_id,
+                        "offline": offline,
+                    }),
+                )
+                .await?;
             return Ok(());
         }
         Err(EngineError::coded(
@@ -2047,6 +2088,36 @@ impl EnginePage for WebKitPage {
             self.mouse_down(button, count).await?;
             tokio::time::sleep(Duration::from_millis(delay_ms)).await;
             self.mouse_up(button, count).await?;
+        }
+        Ok(())
+    }
+
+    async fn touchscreen_tap(&self, x: f64, y: f64) -> Result<(), EngineError> {
+        // On macOS desktop WKWebView, synthesize touchstart/touchend on the hit element (when
+        // TouchEvent/Event is available) and follow with a trusted left click unless touchstart
+        // called preventDefault(), matching mobile touch-tap -> click semantics.
+        let touch_js = format!(
+            r#"(() => {{
+  const el = document.elementFromPoint({x}, {y});
+  if (!el) return false;
+  let canceled = false;
+  try {{
+    const ev1 = new Event('touchstart', {{ bubbles: true, cancelable: true, composed: true }});
+    canceled = !el.dispatchEvent(ev1);
+    const ev2 = new Event('touchend', {{ bubbles: true, cancelable: true, composed: true }});
+    el.dispatchEvent(ev2);
+  }} catch (_) {{}}
+  return canceled;
+}})()"#
+        );
+        let prevented = self
+            .eval_in_world("page", &touch_js, false)
+            .await
+            .ok()
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        if !prevented {
+            self.mouse_click(x, y, MouseButton::Left, 1).await?;
         }
         Ok(())
     }
@@ -4283,6 +4354,73 @@ mod settle_probe_tests {
         .unwrap();
         assert_eq!(third.as_ref().map(|d| d.dialog_id.as_str()), Some("d3"));
         assert!(started.elapsed() < Duration::from_millis(500));
+    }
+
+    #[test]
+    fn parse_webkit_version_plist_prefers_dotted_version() {
+        let macos_26 = r#"<plist><dict>
+            <key>CFBundleShortVersionString</key><string>22626</string>
+            <key>CFBundleVersion</key><string>22626.1.17.11.7</string>
+        </dict></plist>"#;
+        assert_eq!(
+            parse_webkit_version_plist(macos_26).as_deref(),
+            Some("22626.1.17.11.7")
+        );
+
+        let dotted_short = r#"<plist><dict>
+            <key>CFBundleShortVersionString</key><string>18.4</string>
+            <key>CFBundleVersion</key><string>20621.1.15</string>
+        </dict></plist>"#;
+        assert_eq!(
+            parse_webkit_version_plist(dotted_short).as_deref(),
+            Some("18.4")
+        );
+
+        let undotted_only = r#"<plist><dict>
+            <key>CFBundleShortVersionString</key><string>22626</string>
+        </dict></plist>"#;
+        assert_eq!(
+            parse_webkit_version_plist(undotted_only).as_deref(),
+            Some("22626.0")
+        );
+    }
+
+    #[test]
+    fn can_use_prewarmed_bypasses_emulated_context_options_and_validates_ua() {
+        let base = ContextOptions {
+            viewport: ViewportConfig::default(),
+            extra_headers: BTreeMap::new(),
+            ignore_https_errors: false,
+            is_mobile: false,
+            has_touch: false,
+            user_agent: None,
+            http_credentials: None,
+            javascript_enabled: true,
+            accept_downloads: true,
+            offline: false,
+            proxy: None,
+        };
+        assert!(WebKitEngine::can_use_prewarmed(&base));
+
+        let mut with_ua = base.clone();
+        with_ua.user_agent = Some("kit".to_string());
+        assert!(!WebKitEngine::can_use_prewarmed(&with_ua));
+
+        let mut with_touch = base.clone();
+        with_touch.has_touch = true;
+        assert!(!WebKitEngine::can_use_prewarmed(&with_touch));
+
+        let mut with_mobile = base.clone();
+        with_mobile.is_mobile = true;
+        assert!(!WebKitEngine::can_use_prewarmed(&with_mobile));
+
+        let mut with_offline = base.clone();
+        with_offline.offline = true;
+        assert!(!WebKitEngine::can_use_prewarmed(&with_offline));
+
+        assert!(validate_user_agent("PlayRightBot/2.0").is_ok());
+        assert!(validate_user_agent("bad\r\nX-Inject: 1").is_err());
+        assert!(validate_user_agent("bad\0nul").is_err());
     }
 }
 

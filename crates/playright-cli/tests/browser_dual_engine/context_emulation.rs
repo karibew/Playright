@@ -122,9 +122,12 @@ test('context.setExtraHTTPHeaders updates page, child page, and context.request'
 
 test('context.setOffline toggles offline mode', async ({ page, context, browserName }) => {
   await page.goto('/plain');
-  if (browserName === 'chromium') {
-    expect(await page.evaluate(() => navigator.onLine)).toBe(true);
-  }
+  expect(await page.evaluate(() => navigator.onLine)).toBe(true);
+  await page.evaluate(() => {
+    (window as any).__netEvents = [];
+    window.addEventListener('offline', () => (window as any).__netEvents.push('offline'));
+    window.addEventListener('online', () => (window as any).__netEvents.push('online'));
+  });
 
   try {
     await context.setOffline(true);
@@ -134,9 +137,7 @@ test('context.setOffline toggles offline mode', async ({ page, context, browserN
     }
     throw err;
   }
-  if (browserName === 'chromium') {
-    expect(await page.evaluate(() => navigator.onLine)).toBe(false);
-  }
+  expect(await page.evaluate(() => navigator.onLine)).toBe(false);
   const failed = await page.evaluate(async () => {
     try {
       await fetch('/ping');
@@ -148,9 +149,8 @@ test('context.setOffline toggles offline mode', async ({ page, context, browserN
   expect(failed).toBe(true);
 
   await context.setOffline(false);
-  if (browserName === 'chromium') {
-    expect(await page.evaluate(() => navigator.onLine)).toBe(true);
-  }
+  expect(await page.evaluate(() => navigator.onLine)).toBe(true);
+  expect(await page.evaluate(() => (window as any).__netEvents)).toEqual(['offline', 'online']);
   const text = await page.evaluate(async () => (await fetch('/ping')).text());
   expect(text).toBe('pong');
 });
@@ -202,15 +202,7 @@ test('context.setGeolocation sets, updates, validates, and clears coordinates', 
   await context.setGeolocation(null);
 });
 
-test('use.userAgent and use.locale work together via browser.newContext', async ({ browser, browserName }) => {
-  if (browserName === 'webkit') {
-    await expectRejects(
-      browser.newContext({ userAgent: 'PlayRightBot/2.0' }),
-      /not supported by the WebKit engine/i
-    );
-    return;
-  }
-
+test('use.userAgent and use.locale work together via browser.newContext', async ({ browser }) => {
   const ctx = await browser.newContext({
     userAgent: 'PlayRightBot/2.0',
     locale: 'fr-FR',
@@ -225,15 +217,7 @@ test('use.userAgent and use.locale work together via browser.newContext', async 
   await ctx.close();
 });
 
-test('use.isMobile and use.hasTouch emulate mobile/touch and survive setViewportSize', async ({ browser, browserName }) => {
-  if (browserName === 'webkit') {
-    await expectRejects(
-      browser.newContext({ isMobile: true, hasTouch: true }),
-      /not supported by the WebKit engine/i
-    );
-    return;
-  }
-
+test('use.isMobile and use.hasTouch emulate mobile/touch and survive setViewportSize', async ({ browser }) => {
   const ctx = await browser.newContext({
     viewport: { width: 390, height: 844 },
     isMobile: true,

@@ -224,6 +224,7 @@ mod macos {
                 http_credentials: opts.http_credentials,
                 javascript_enabled: opts.javascript_enabled,
                 accept_downloads: opts.accept_downloads,
+                offline: opts.offline,
                 proxy: opts.proxy,
             };
 

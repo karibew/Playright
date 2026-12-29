@@ -77,6 +77,8 @@ pub struct ContextOptions {
     pub javascript_enabled: bool,
     #[serde(default = "default_true")]
     pub accept_downloads: bool,
+    #[serde(default)]
+    pub offline: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy: Option<ProxySpec>,
 }

@@ -1657,6 +1657,7 @@ mod tests {
                 http_credentials: None,
                 javascript_enabled: true,
                 accept_downloads: true,
+                offline: false,
                 proxy: None,
             })
             .await

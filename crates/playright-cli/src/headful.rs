@@ -79,6 +79,7 @@ pub async fn run_auth_login(
                 http_credentials: None,
                 javascript_enabled: true,
                 accept_downloads: true,
+                offline: false,
                 proxy: None,
             })
             .await
@@ -306,6 +307,7 @@ pub async fn run_record(paths: &RuntimePaths, opts: RecordOpts<'_>) -> anyhow::R
                 http_credentials: None,
                 javascript_enabled: true,
                 accept_downloads: true,
+                offline: false,
                 proxy: None,
             })
             .await

@@ -2859,7 +2859,22 @@ pub async fn run_test_command(paths: &RuntimePaths, mut opts: TestCmdOpts) -> an
     // Ensure warm playrightd is already running before spawning worker processes
     // (`--list` only loads spec files and never touches a browser or webServer).
     if !opts.list {
-        let requested_launch = extract_requested_launch_options(&cfg_meta, opts.project.as_deref());
+        let mut requested_launch =
+            extract_requested_launch_options(&cfg_meta, opts.project.as_deref());
+        // Chromium launch-time options (such as `use.channel: "chrome"`) do not apply when
+        // CLI `--browser webkit` / `--engine webkit` explicitly targets a non-Chromium engine.
+        if matches!(
+            opts.engine_override,
+            Some(EngineKind::WebKit | EngineKind::IosSafari)
+        ) {
+            requested_launch.channel = None;
+            requested_launch.executable_path = None;
+            requested_launch.devtools = None;
+            requested_launch.args = None;
+            requested_launch.ignore_default_args = None;
+            requested_launch.proxy_server = None;
+            requested_launch.proxy_bypass = None;
+        }
         ensure_daemon_with_launch_options(paths, &requested_launch).await?;
     }
 

@@ -274,15 +274,13 @@ test('new Page, BrowserContext, Browser, and Locator APIs work end-to-end', asyn
   }}
   expect(expectErr).toContain('Primary Submit Control');
 
-  // Page.tap on touch-enabled context (WebKit hasTouch ships in T3B) + Browser.prependListener
-  if (browserName === 'chromium') {{
-    const touchCtx = await browser.newContext({{ hasTouch: true }});
-    const touchPage = await touchCtx.newPage();
-    await touchPage.goto(`${{BASE}}/controls`);
-    await touchPage.tap('#ev-btn');
-    await expect(touchPage.locator('#ev-log')).toHaveAttribute('data-clicked', 'yes');
-    await touchCtx.close();
-  }}
+  // Page.tap on touch-enabled context (Chromium + WebKit) + Browser.prependListener
+  const touchCtx = await browser.newContext({{ hasTouch: true }});
+  const touchPage = await touchCtx.newPage();
+  await touchPage.goto(`${{BASE}}/controls`);
+  await touchPage.tap('#ev-btn');
+  await expect(touchPage.locator('#ev-log')).toHaveAttribute('data-clicked', 'yes');
+  await touchCtx.close();
 
   // Browser.prependListener exists and returns browser
   const noop = () => {{}};

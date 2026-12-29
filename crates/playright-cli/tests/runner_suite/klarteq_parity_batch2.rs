@@ -162,6 +162,64 @@ fn klarteq_parity_full_68_kit_passes_under_bun_and_node() {
     stop.store(true, Ordering::Relaxed);
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn klarteq_parity_full_68_kit_passes_on_webkit() {
+    let env = RunnerEnv::with_shared_daemon("pr-klarteq-b2", "kit68-webkit");
+    let (port, stop) = spawn_batch2_server();
+    let work = &env.project_dir;
+    let kit_src = repo_root().join("bench/parity-kit");
+    let port_str = port.to_string();
+
+    for name in [
+        "gaps.spec.ts",
+        "param.spec.ts",
+        "silent.spec.ts",
+        "context.spec.ts",
+        "scope.spec.ts",
+        "playwright.config.ts",
+    ] {
+        let body = std::fs::read_to_string(kit_src.join(name))
+            .unwrap()
+            .replace("39978", &port_str);
+        std::fs::write(work.join(name), body).unwrap();
+    }
+
+    // Run the entire unmodified 68-test parity kit on WebKit (`--browser webkit` overrides
+    // `channel: "chrome"` in `bench/parity-kit/playwright.config.ts`).
+    let json_wk = work.join("out-webkit-68.json");
+    let out_wk = Command::new(playright_bin())
+        .current_dir(work)
+        .env("PLAYRIGHT_RUNTIME_DIR", &env.runtime_dir)
+        .env("PLAYRIGHT_TEST_PKG_DIR", sdk_dir())
+        .env("JSON_OUT", &json_wk)
+        .args([
+            "test",
+            "--browser",
+            "webkit",
+            "--workers=1",
+            "gaps.spec.ts",
+            "param.spec.ts",
+            "silent.spec.ts",
+            "context.spec.ts",
+            "scope.spec.ts",
+        ])
+        .output()
+        .expect("run 68-test kit under webkit");
+    let wk_text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out_wk.stdout),
+        String::from_utf8_lossy(&out_wk.stderr)
+    );
+    assert!(out_wk.status.success(), "68-test kit failed under WebKit:\n{wk_text}");
+    let parsed_wk: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&json_wk).unwrap()).unwrap();
+    assert_eq!(parsed_wk["stats"]["expected"].as_u64(), Some(68), "{parsed_wk}");
+    assert_eq!(parsed_wk["stats"]["unexpected"].as_u64(), Some(0), "{parsed_wk}");
+
+    stop.store(true, Ordering::Relaxed);
+}
+
 #[test]
 fn klarteq_batch2_strict_options_expect_configure_failure_messages_and_doctor() {
     let env = RunnerEnv::with_shared_daemon("pr-klarteq-b2", "opts-msgs");

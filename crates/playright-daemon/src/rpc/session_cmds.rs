@@ -107,6 +107,7 @@ pub(super) async fn handle_lease_test_context(
     entry.http_credentials = opts.http_credentials.clone();
     entry.javascript_enabled = opts.javascript_enabled;
     entry.accept_downloads = opts.accept_downloads;
+    entry.offline = opts.offline;
     entry.proxy = opts.proxy.clone();
     entry.record_video = opts.record_video.clone();
     entry.sync_meta();

@@ -314,6 +314,7 @@ pub struct SessionEntry {
     pub http_credentials: Option<playright_protocol::HttpCredentialsSpec>,
     pub javascript_enabled: bool,
     pub accept_downloads: bool,
+    pub offline: bool,
     pub proxy: Option<playright_protocol::ProxySpec>,
     pub record_video: Option<playright_protocol::RecordVideoSpec>,
     pub video_recorder: Option<crate::video::VideoRecorder>,
@@ -450,6 +451,7 @@ impl SessionEntry {
             http_credentials: None,
             javascript_enabled: true,
             accept_downloads: true,
+            offline: false,
             proxy: None,
             record_video: None,
             video_recorder: None,
@@ -1796,6 +1798,7 @@ impl DaemonState {
                         http_credentials: entry.http_credentials.clone(),
                         javascript_enabled: entry.javascript_enabled,
                         accept_downloads: entry.accept_downloads,
+                        offline: entry.offline,
                         proxy: entry.proxy.clone(),
                     })
                     .await
@@ -4350,6 +4353,7 @@ async fn capture_engine_for_diff(
             http_credentials: None,
             javascript_enabled: true,
             accept_downloads: true,
+            offline: false,
             proxy: None,
         })
         .await
@@ -5245,6 +5249,7 @@ mod engine_recovery_tests {
                 http_credentials: None,
                 javascript_enabled: true,
                 accept_downloads: true,
+                offline: false,
                 proxy: None,
             })
             .await
