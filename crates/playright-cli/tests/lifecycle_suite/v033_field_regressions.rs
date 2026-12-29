@@ -493,7 +493,7 @@ fn test_role_bracket_and_text_visibility_resolution() {
 #[test]
 fn test_stale_ref_diagnostics_and_hibernation_continuity() {
     let base = start_server();
-    let env = FieldEnv::with_idle_ms("staleref", "400", "900");
+    let env = FieldEnv::with_idle_ms("staleref", "800", "1800");
     let opened = env.json_ok(&["--session", "s", "open", &format!("{base}/refs-a")]);
     let refs = opened["data"]["payload"]["refs"].as_array().unwrap();
     assert_eq!(refs[1]["name"], "Beta");
@@ -708,7 +708,7 @@ fn test_refs_keep_their_meaning_across_a_daemon_restart() {
 #[test]
 fn test_refs_that_cannot_be_told_apart_are_refused_after_hibernation() {
     let base = start_server();
-    let env = FieldEnv::with_idle_ms("rows", "400", "900");
+    let env = FieldEnv::with_idle_ms("rows", "800", "1800");
     let opened = env.json_ok(&["--session", "w", "open", &format!("{base}/rows")]);
     let refs = opened["data"]["payload"]["refs"].as_array().unwrap().clone();
     let ref_of = |name: &str, nth: usize| -> String {
@@ -853,7 +853,7 @@ fn test_post_open_client_redirect_in_batch_refuses_unique_namesake_on_landing() 
 #[test]
 fn test_a_rebound_ref_is_refused_when_a_namesake_appeared() {
     let base = start_server();
-    let env = FieldEnv::with_idle_ms("inbox", "400", "900");
+    let env = FieldEnv::with_idle_ms("inbox", "800", "1800");
     let opened = env.json_ok(&["--session", "i", "open", &format!("{base}/inbox")]);
     let archive = opened["data"]["payload"]["refs"]
         .as_array()

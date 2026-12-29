@@ -193,10 +193,10 @@ fn ref_of(refs: &[Value], role: &str, name: &str, nth: usize) -> String {
 
 fn run_hibernation_recovery_suite(engine: &str) {
     let base = start_server();
-    // 900ms hibernate window gives ample margin for post-rehydration click + snap + eval
-    // on WebKit/CI while batching independent sessions so all 7 checks complete in just 2
-    // hibernation cycles instead of 7 sequential waits.
-    let env = TestEnv::with_idle_ms(&format!("rec-{engine}"), "8", "400", "900");
+    // 2000ms hibernate window (1000ms freeze) gives generous margin for post-rehydration
+    // click + snap + eval on 3-vCPU macOS CI WebKit runners while batching independent
+    // sessions so all 7 checks complete in just 2 hibernation cycles instead of 7.
+    let env = TestEnv::with_idle_ms(&format!("rec-{engine}"), "8", "1000", "2000");
 
     // Batch 1: open `a1..a4` + `v` up front so all 5 sessions transition to COLD together.
     let open_anchored = |sid: &str| {
@@ -292,7 +292,7 @@ fn test_hibernation_recovers_unnamed_and_anchored_namesake_refs_webkit() {
 #[test]
 fn test_hibernation_never_persists_secret_values_or_url_tokens_in_refs_or_drafts() {
     let base = start_server();
-    let env = TestEnv::with_idle_ms("secrets", "4", "400", "900");
+    let env = TestEnv::with_idle_ms("secrets", "4", "1000", "2000");
     let opened = env.json_ok(&["--session", "sec", "open", &format!("{base}/secrets")]);
     let refs = opened["data"]["payload"]["refs"].as_array().unwrap().clone();
     let pw_ref = ref_of(&refs, "textbox", "", 0);

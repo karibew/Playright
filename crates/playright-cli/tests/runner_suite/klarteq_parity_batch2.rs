@@ -211,7 +211,10 @@ fn klarteq_parity_full_68_kit_passes_on_webkit() {
             .unwrap()
             .replace("39978", &port_str);
         if name == "playwright.config.ts" {
-            body = body.replace("workers: 1,", "workers: 3, fullyParallel: true,");
+            // Cap at 2 workers on WebKit so 3-vCPU macOS CI runners (running with
+            // --test-threads=2) do not starve initial newContext+goto past the
+            // parity kit's 2000ms actionTimeout.
+            body = body.replace("workers: 1,", "workers: 2, fullyParallel: true,");
         }
         std::fs::write(work.join(name), body).unwrap();
     }
@@ -224,7 +227,7 @@ fn klarteq_parity_full_68_kit_passes_on_webkit() {
             "test",
             "--browser",
             "webkit",
-            "--workers=3",
+            "--workers=2",
             "gaps.spec.ts",
             "param.spec.ts",
             "silent.spec.ts",
