@@ -1,3 +1,5 @@
+mod common;
+
 #[cfg(target_os = "macos")]
 use std::ffi::CString;
 use std::os::unix::fs::PermissionsExt;
@@ -24,10 +26,13 @@ static ENV_COUNTER: AtomicU64 = AtomicU64::new(1);
 struct HardeningEnv {
     runtime_dir: PathBuf,
     project_dir: PathBuf,
+    shared_daemon: bool,
+    _shared_guard: common::SharedTestGuard,
 }
 
 impl HardeningEnv {
     fn new(name: &str) -> Self {
+        let guard = common::shared_test_guard();
         let id = ENV_COUNTER.fetch_add(1, Ordering::Relaxed);
         let base = std::env::temp_dir().join(format!(
             "pr-h-{name}-{}-{id}",
@@ -41,7 +46,27 @@ impl HardeningEnv {
         Self {
             runtime_dir,
             project_dir,
+            shared_daemon: false,
+            _shared_guard: guard,
         }
+    }
+
+    #[cfg(unix)]
+    fn with_shared_daemon(name: &str) -> Self {
+        let (runtime_dir, guard) = common::acquire_shared_daemon_runtime_dir();
+        let project_dir = common::unique_temp_dir("pr-h", name);
+        std::fs::create_dir_all(project_dir.join("tests")).unwrap();
+        Self {
+            runtime_dir,
+            project_dir,
+            shared_daemon: true,
+            _shared_guard: guard,
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn with_shared_daemon(name: &str) -> Self {
+        Self::new(name)
     }
 
     fn bin() -> &'static str {
@@ -91,9 +116,17 @@ impl HardeningEnv {
 
 impl Drop for HardeningEnv {
     fn drop(&mut self) {
-        let _ = self.run_in_project(&["daemon", "stop"]);
-        if let Some(parent) = self.runtime_dir.parent() {
-            let _ = std::fs::remove_dir_all(parent);
+        if self.shared_daemon {
+            let _ = std::fs::remove_dir_all(&self.project_dir);
+        } else {
+            if self.runtime_dir.join("playrightd.sock").exists()
+                || self.runtime_dir.join("playrightd.pid").exists()
+            {
+                let _ = self.run_in_project(&["daemon", "stop"]);
+            }
+            if let Some(parent) = self.runtime_dir.parent() {
+                let _ = std::fs::remove_dir_all(parent);
+            }
         }
     }
 }
@@ -592,11 +625,9 @@ async fn h3_lease_reaping_and_engine_crash_recovery() {
 #[tokio::test]
 async fn h4_shadow_dom_scoped_combinators_and_autowait() {
     let (base_url, _srv) = start_hardening_server().await;
-    let env = HardeningEnv::new("h4");
+    let env = HardeningEnv::with_shared_daemon("h4");
 
-    // Start daemon cleanly
-    env.run_ok(&["--session", "seed-h4", "open", &format!("{base_url}/shadow"), "--no-snap"]);
-
+    // Start daemon cleanly (already running when shared)
     let mut stream = rpc_connect(&env.socket_path()).await;
     let mut next_id = 1u64;
 
@@ -899,7 +930,7 @@ async fn h4_shadow_dom_scoped_combinators_and_autowait() {
 #[tokio::test]
 async fn h5_ts_sdk_hardened_behaviors_dual_engine() {
     let (base_url, _srv) = start_hardening_server().await;
-    let env = HardeningEnv::new("h5");
+    let env = HardeningEnv::with_shared_daemon("h5");
 
     let teardown_log = env.project_dir.join("teardown.log");
     let soft_log = env.project_dir.join("soft.log");
@@ -920,6 +951,7 @@ async fn h5_ts_sdk_hardened_behaviors_dual_engine() {
 
 export default defineConfig({{
   testDir: './tests',
+  fullyParallel: true,
   workers: 2,
   expect: {{ timeout: 5000 }},
   use: {{
@@ -1010,7 +1042,15 @@ test('07 toMatchScreenshot baseline and negated not.toMatchScreenshot', async ({
     )
     .unwrap();
 
-    env.run_ok(&["test", "tests/sdk-pass.spec.ts", "-u", "--workers", "2"]);
+    env.run_ok(&[
+        "test",
+        "tests/sdk-pass.spec.ts",
+        "-u",
+        "--grep",
+        "07 toMatchScreenshot",
+        "--workers",
+        "2",
+    ]);
     let pass_raw = env.run_ok(&["test", "tests/sdk-pass.spec.ts", "--workers", "2", "--json"]);
     let pass_json: Value = serde_json::from_str(&pass_raw).unwrap();
     assert_eq!(pass_json["stats"]["passed"], expected_passed, "{pass_raw}");
@@ -1224,7 +1264,7 @@ test('managed webServer serves page', async ({ page }) => {
 #[tokio::test]
 async fn h7_leased_test_sessions_are_unguessable_and_isolated() {
     let (base_url, _srv) = start_hardening_server().await;
-    let env = HardeningEnv::new("h7");
+    let env = HardeningEnv::with_shared_daemon("h7");
 
     // Start daemon with a normal CLI session so socket exists.
     env.run_ok(&[

@@ -5,10 +5,11 @@ use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-struct Env(PathBuf);
+struct Env(PathBuf, #[allow(dead_code)] crate::common::SharedTestGuard);
 
 impl Env {
     fn new(idle_secs: u64, base_path: &str) -> Self {
+        let guard = crate::common::shared_test_guard();
         let id = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -106,7 +107,7 @@ test('the surviving worker still sees the leased server', async ({ baseURL }) =>
 "#,
         )
         .unwrap();
-        Self(root)
+        Self(root, guard)
     }
 
     fn command(&self) -> Command {
@@ -188,7 +189,9 @@ impl Drop for Runner {
 
 impl Drop for Env {
     fn drop(&mut self) {
-        let _ = self.command().args(["daemon", "stop"]).output();
+        if self.0.join("rt/playrightd.sock").exists() || self.0.join("rt/playrightd.pid").exists() {
+            let _ = self.command().args(["daemon", "stop"]).output();
+        }
         let _ = fs::remove_dir_all(&self.0);
     }
 }
@@ -254,8 +257,8 @@ fn killing_the_first_runner_keeps_the_second_lease_until_release_then_idle() {
         .any(|p| p["pid"] == server.0 && p["kind"] == "web-server" && p["run_pid"].is_null()));
     first.0.kill().unwrap();
     first.0.wait().unwrap();
-    // Hold the second lease past the idle limit before the worker checks the same PID.
-    std::thread::sleep(Duration::from_millis(1400));
+    // Hold the second lease past the idle limit (1s + 50ms sweep) before the worker checks the same PID.
+    std::thread::sleep(Duration::from_millis(1150));
     fs::remove_file(env.0.join("hold")).unwrap();
     second.finish();
     assert!(env.0.join("worker-ok").exists());

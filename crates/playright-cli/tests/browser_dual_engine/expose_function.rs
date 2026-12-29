@@ -5,8 +5,8 @@
 //! Run with `--test-threads=1` (as CI does): every test starts its own daemon and browser.
 
 use crate::common::{
-    assert_all_passed_min as assert_all_passed, respond_bytes, start_http_server, RunnerEnv,
-    PROJECTS,
+    assert_all_passed_min as assert_all_passed, engines, respond_bytes, start_http_server,
+    RunnerEnv,
 };
 
 fn start_server() -> String {
@@ -235,5 +235,5 @@ test('exposeBinding works from a same-origin iframe', async ({ page }) => {
     );
 
     let report = env.test_json(&[]);
-    assert_all_passed(&report, 6 * PROJECTS.len());
+    assert_all_passed(&report, 6 * engines().len());
 }

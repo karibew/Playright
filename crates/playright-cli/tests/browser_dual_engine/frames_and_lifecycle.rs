@@ -5,7 +5,7 @@
 //! Run with `--test-threads=1` (as CI does): every test starts its own daemon and browser.
 
 use crate::common::{
-    assert_all_passed_min as assert_all_passed, respond, start_http_server, RunnerEnv, PROJECTS,
+    assert_all_passed_min as assert_all_passed, engines, respond, start_http_server, RunnerEnv,
 };
 
 fn start_server(origin_label: &'static str) -> String {
@@ -162,5 +162,5 @@ test('live frame lifecycle events: frameattached, framenavigated, framedetached'
     );
 
     let report = env.test_json(&["tests/frames.spec.ts"]);
-    assert_all_passed(&report, PROJECTS.len() * 2);
+    assert_all_passed(&report, engines().len() * 2);
 }

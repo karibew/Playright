@@ -25,10 +25,12 @@ struct Env {
     recorded: Vec<i32>,
     /// Process groups to kill the same way (the web server's `sh` wrappers).
     groups: Vec<i32>,
+    _shared_guard: crate::common::SharedTestGuard,
 }
 
 impl Env {
     fn new(name: &str) -> Self {
+        let guard = crate::common::shared_test_guard();
         let id = ENV_COUNTER.fetch_add(1, Ordering::Relaxed);
         let base = std::env::temp_dir().join(format!("pr-orphan-{name}-{}-{id}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
@@ -36,7 +38,7 @@ impl Env {
         let project_dir = base.join("project");
         std::fs::create_dir_all(&runtime_dir).unwrap();
         std::fs::create_dir_all(project_dir.join("tests")).unwrap();
-        Self { base, runtime_dir, project_dir, recorded: Vec::new(), groups: Vec::new() }
+        Self { base, runtime_dir, project_dir, recorded: Vec::new(), groups: Vec::new(), _shared_guard: guard }
     }
 
     fn command(&self, args: &[&str]) -> StdCommand {

@@ -1,5 +1,6 @@
 #![allow(dead_code)]
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -7,11 +8,12 @@ use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command as StdCommand, Output, Stdio};
 #[cfg(unix)]
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
 #[cfg(unix)]
-use std::sync::OnceLock;
+use std::sync::Once;
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -23,8 +25,213 @@ pub const PROJECTS: &[&str] = &["chromium", "webkit"];
 #[cfg(not(target_os = "macos"))]
 pub const PROJECTS: &[&str] = &["chromium"];
 
+static ACTIVE_ENGINES: OnceLock<&'static [&'static str]> = OnceLock::new();
+
 pub fn engines() -> &'static [&'static str] {
-    PROJECTS
+    ACTIVE_ENGINES.get_or_init(|| {
+        let raw = std::env::var("PLAYRIGHT_TEST_PROJECTS")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                std::env::var("PLAYRIGHT_TEST_ENGINES")
+                    .ok()
+                    .filter(|s| !s.trim().is_empty())
+            });
+        let Some(raw) = raw else {
+            return PROJECTS;
+        };
+        let tokens: Vec<String> = raw
+            .split(',')
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let wants_chromium = tokens.iter().any(|t| t == "chromium");
+        let wants_webkit = tokens.iter().any(|t| t == "webkit");
+        #[cfg(target_os = "macos")]
+        {
+            match (wants_chromium, wants_webkit) {
+                (true, true) => PROJECTS,
+                (true, false) => &["chromium"],
+                (false, true) => &["webkit"],
+                (false, false) => PROJECTS,
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (wants_chromium, wants_webkit);
+            PROJECTS
+        }
+    })
+}
+
+pub fn spec_workers() -> usize {
+    let default_workers: usize = if cfg!(target_os = "macos") { 2 } else { 4 };
+    std::env::var("PLAYRIGHT_TEST_SPEC_WORKERS")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .map(|n| n.clamp(1, 8))
+        .unwrap_or(default_workers)
+}
+
+struct RwGateState {
+    readers: usize,
+    writer: bool,
+    writer_thread: Option<ThreadId>,
+    writers_waiting: usize,
+}
+
+struct RwGate {
+    state: Mutex<RwGateState>,
+    cvar: Condvar,
+}
+
+impl RwGate {
+    const fn new() -> Self {
+        Self {
+            state: Mutex::new(RwGateState {
+                readers: 0,
+                writer: false,
+                writer_thread: None,
+                writers_waiting: 0,
+            }),
+            cvar: Condvar::new(),
+        }
+    }
+}
+
+struct MutexGate {
+    locked: Mutex<bool>,
+    cvar: Condvar,
+}
+
+impl MutexGate {
+    const fn new() -> Self {
+        Self {
+            locked: Mutex::new(false),
+            cvar: Condvar::new(),
+        }
+    }
+}
+
+static TEST_CONCURRENCY_GATE: RwGate = RwGate::new();
+static HEADED_TEST_GATE: MutexGate = MutexGate::new();
+
+/// Shared-mode concurrency guard. Acquired automatically by `RunnerEnv` so normal parallel
+/// tests run concurrently while yielding cleanly to `exclusive_test_guard()`.
+pub struct SharedTestGuard {
+    active: bool,
+}
+
+impl Drop for SharedTestGuard {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let mut st = TEST_CONCURRENCY_GATE
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        st.readers = st.readers.saturating_sub(1);
+        if st.readers == 0 {
+            TEST_CONCURRENCY_GATE.cvar.notify_all();
+        }
+    }
+}
+
+/// Exclusive-mode concurrency guard for soak or tight wall-clock timing tests so they never
+/// starve or flake under `--test-threads > 1`. Re-entrant on the owning thread.
+pub struct ExclusiveTestGuard {
+    active: bool,
+}
+
+impl Drop for ExclusiveTestGuard {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let mut st = TEST_CONCURRENCY_GATE
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        st.writer = false;
+        st.writer_thread = None;
+        TEST_CONCURRENCY_GATE.cvar.notify_all();
+    }
+}
+
+/// Serializes headed/Xvfb tests (e.g. `--debug`, `p4_2`, `p4_4`) across test threads.
+pub struct HeadedTestGuard {
+    active: bool,
+}
+
+impl Drop for HeadedTestGuard {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        let mut locked = HEADED_TEST_GATE
+            .locked
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *locked = false;
+        HEADED_TEST_GATE.cvar.notify_one();
+    }
+}
+
+pub fn shared_test_guard() -> SharedTestGuard {
+    let tid = std::thread::current().id();
+    let mut st = TEST_CONCURRENCY_GATE
+        .state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if st.writer && st.writer_thread == Some(tid) {
+        return SharedTestGuard { active: false };
+    }
+    while st.writer || st.writers_waiting > 0 {
+        st = TEST_CONCURRENCY_GATE
+            .cvar
+            .wait(st)
+            .unwrap_or_else(|e| e.into_inner());
+    }
+    st.readers += 1;
+    SharedTestGuard { active: true }
+}
+
+pub fn exclusive_test_guard() -> ExclusiveTestGuard {
+    let tid = std::thread::current().id();
+    let mut st = TEST_CONCURRENCY_GATE
+        .state
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    if st.writer && st.writer_thread == Some(tid) {
+        return ExclusiveTestGuard { active: false };
+    }
+    st.writers_waiting += 1;
+    while st.writer || st.readers > 0 {
+        st = TEST_CONCURRENCY_GATE
+            .cvar
+            .wait(st)
+            .unwrap_or_else(|e| e.into_inner());
+    }
+    st.writers_waiting -= 1;
+    st.writer = true;
+    st.writer_thread = Some(tid);
+    ExclusiveTestGuard { active: true }
+}
+
+pub fn headed_test_guard() -> HeadedTestGuard {
+    let mut locked = HEADED_TEST_GATE
+        .locked
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    while *locked {
+        locked = HEADED_TEST_GATE
+            .cvar
+            .wait(locked)
+            .unwrap_or_else(|e| e.into_inner());
+    }
+    *locked = true;
+    HeadedTestGuard { active: true }
 }
 
 pub fn playright_bin() -> &'static str {
@@ -216,37 +423,60 @@ where
 }
 
 #[cfg(unix)]
-static SHARED_RUNTIME_DIR: OnceLock<PathBuf> = OnceLock::new();
+static SHARED_RUNTIME_DIRS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 #[cfg(unix)]
-static SHARED_DAEMON: OnceLock<SharedDaemon> = OnceLock::new();
+static SHARED_ATEXIT_REGISTERED: Once = Once::new();
 #[cfg(unix)]
-static SHARED_ENGINE_WARMED: AtomicBool = AtomicBool::new(false);
+static SHARED_DAEMON_POOL: OnceLock<SharedDaemonPool> = OnceLock::new();
+#[cfg(unix)]
+static NEXT_DAEMON_SLOT: AtomicUsize = AtomicUsize::new(0);
 
-/// Process-scoped default-config `playrightd` reused across compatible integration tests
-/// inside a single test binary.
-///
-/// Rust `OnceLock` values do not run `Drop` at process exit, so clean shutdown is registered
-/// via `libc::atexit` before starting the daemon.
 #[cfg(unix)]
-struct SharedDaemon {
+thread_local! {
+    static THREAD_DAEMON_SLOT: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
+/// Process-scoped pool of warm default-config `playrightd` slots reused across compatible
+/// integration tests inside a single test binary.
+///
+/// Pool size is controlled by `PLAYRIGHT_TEST_DAEMON_SLOTS` (default `1`, clamped `1..=6`).
+/// Each test worker thread sticks to a deterministic round-robin slot, initialized lazily on
+/// first use, with its own `PLAYRIGHT_RUNTIME_DIR` and `playright-webkit` helper process.
+/// All initialized slots are cleanly stopped and removed in a single `libc::atexit` handler.
+#[cfg(unix)]
+struct SharedDaemonSlot {
     runtime_dir: PathBuf,
+    warmed: Mutex<bool>,
 }
 
 #[cfg(unix)]
-extern "C" fn stop_shared_daemon_atexit() {
+struct SharedDaemonPool {
+    slots: Vec<OnceLock<SharedDaemonSlot>>,
+}
+
+#[cfg(unix)]
+extern "C" fn stop_shared_daemons_atexit() {
     let _ = std::panic::catch_unwind(|| {
-        if let Some(runtime_dir) = SHARED_RUNTIME_DIR.get() {
-            let _ = StdCommand::new(playright_bin())
-                .args(["daemon", "stop"])
-                .env("PLAYRIGHT_RUNTIME_DIR", runtime_dir)
-                .env_remove("PLAYRIGHT_SESSION")
-                .env_remove("AGENT_SESSION_ID")
-                .env_remove("CLAUDE_SESSION_ID")
-                .env_remove("CODEX_THREAD_ID")
-                .env_remove("PLAYRIGHT_HEADED")
-                .env_remove("PLAYRIGHT_REMOTE")
-                .env_remove("PLAYRIGHT_REMOTE_TOKEN_FILE")
-                .output();
+        let dirs: Vec<PathBuf> = SHARED_RUNTIME_DIRS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        for runtime_dir in dirs {
+            if runtime_dir.join("playrightd.sock").exists()
+                || runtime_dir.join("playrightd.pid").exists()
+            {
+                let _ = StdCommand::new(playright_bin())
+                    .args(["daemon", "stop"])
+                    .env("PLAYRIGHT_RUNTIME_DIR", &runtime_dir)
+                    .env_remove("PLAYRIGHT_SESSION")
+                    .env_remove("AGENT_SESSION_ID")
+                    .env_remove("CLAUDE_SESSION_ID")
+                    .env_remove("CODEX_THREAD_ID")
+                    .env_remove("PLAYRIGHT_HEADED")
+                    .env_remove("PLAYRIGHT_REMOTE")
+                    .env_remove("PLAYRIGHT_REMOTE_TOKEN_FILE")
+                    .output();
+            }
             if let Some(parent) = runtime_dir.parent() {
                 let _ = std::fs::remove_dir_all(parent);
             }
@@ -255,17 +485,50 @@ extern "C" fn stop_shared_daemon_atexit() {
 }
 
 #[cfg(unix)]
-impl SharedDaemon {
-    fn get() -> &'static Self {
-        SHARED_DAEMON.get_or_init(|| {
+impl SharedDaemonPool {
+    fn pool() -> &'static Self {
+        SHARED_DAEMON_POOL.get_or_init(|| {
+            let count = std::env::var("PLAYRIGHT_TEST_DAEMON_SLOTS")
+                .ok()
+                .and_then(|s| s.trim().parse::<usize>().ok())
+                .map(|n| n.clamp(1, 6))
+                .unwrap_or(1);
+            let mut slots = Vec::with_capacity(count);
+            for _ in 0..count {
+                slots.push(OnceLock::new());
+            }
+            Self { slots }
+        })
+    }
+
+    fn slot_index(&self) -> usize {
+        let count = self.slots.len();
+        if count <= 1 {
+            return 0;
+        }
+        THREAD_DAEMON_SLOT.with(|cell| {
+            if let Some(idx) = cell.get() {
+                idx % count
+            } else {
+                let idx = NEXT_DAEMON_SLOT.fetch_add(1, Ordering::Relaxed) % count;
+                cell.set(Some(idx));
+                idx
+            }
+        })
+    }
+
+    fn acquire_slot() -> &'static SharedDaemonSlot {
+        let pool = Self::pool();
+        let slot_idx = pool.slot_index();
+        pool.slots[slot_idx].get_or_init(|| {
             let pid = std::process::id();
-            let candidate_root = std::env::temp_dir().join(format!("prsd-{pid}"));
+            let candidate_root = PathBuf::from("/tmp").join(format!("prsd-{pid}-{slot_idx}"));
             let candidate_sock = candidate_root.join("rt").join("playrightd.sock");
             // Keep `sun_path` <= 92 bytes (well under macOS's 104-byte sockaddr_un limit).
             let root = if candidate_sock.as_os_str().len() <= 92 {
                 candidate_root
             } else {
-                PathBuf::from("/tmp").join(format!("prsd-{pid}"))
+                PathBuf::from("/tmp").join(format!("p{pid}-{slot_idx}"))
             };
             let _ = std::fs::remove_dir_all(&root);
             let runtime_dir = root.join("rt");
@@ -273,16 +536,20 @@ impl SharedDaemon {
 
             // Register cleanup BEFORE starting the daemon so process exit always stops
             // playrightd and removes the isolated runtime dir.
-            let _ = SHARED_RUNTIME_DIR.set(runtime_dir.clone());
-            unsafe {
-                libc::atexit(stop_shared_daemon_atexit);
-            }
+            SHARED_ATEXIT_REGISTERED.call_once(|| unsafe {
+                libc::atexit(stop_shared_daemons_atexit);
+            });
+            SHARED_RUNTIME_DIRS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(runtime_dir.clone());
 
             let out = StdCommand::new(playright_bin())
                 .args(["daemon", "start"])
                 .current_dir(&root)
                 .env("PLAYRIGHT_RUNTIME_DIR", &runtime_dir)
-                .env("PLAYRIGHT_MAX_HOT_TABS", "6")
+                .env("PLAYRIGHT_MAX_WORKERS", "4")
+                .env("PLAYRIGHT_MAX_HOT_TABS", "12")
                 .env("PLAYRIGHT_FREEZE_SECS", "600")
                 .env("PLAYRIGHT_HIBERNATE_SECS", "600")
                 .env("PLAYRIGHT_TEST_PKG_DIR", test_pkg_dir())
@@ -292,33 +559,51 @@ impl SharedDaemon {
                 .env_remove("CODEX_THREAD_ID")
                 .env_remove("PLAYRIGHT_HEADED")
                 .env_remove("PLAYRIGHT_SWEEP_INTERVAL_MS")
+                .env_remove("PLAYRIGHT_FREEZE_MS")
+                .env_remove("PLAYRIGHT_HIBERNATE_MS")
+                .env_remove("PLAYRIGHT_RETENTION_IDLE_MS")
                 .env_remove("PLAYRIGHT_LAUNCH_OPTIONS_JSON")
                 .env_remove("PLAYRIGHT_CHROME_CHANNEL")
                 .env_remove("PLAYRIGHT_REMOTE")
                 .env_remove("PLAYRIGHT_REMOTE_TOKEN_FILE")
                 .output()
-                .expect("failed to execute playright daemon start for SharedDaemon");
+                .expect("failed to execute playright daemon start for SharedDaemonPool");
             assert!(
                 out.status.success(),
-                "SharedDaemon failed to start playrightd: {}",
+                "SharedDaemonPool slot {slot_idx} failed to start playrightd: {}",
                 RunnerEnv::text(&out)
             );
 
-            Self { runtime_dir }
+            SharedDaemonSlot {
+                runtime_dir,
+                warmed: Mutex::new(false),
+            }
         })
     }
+}
+
+/// Acquires a warm `SharedDaemonPool` slot's `PLAYRIGHT_RUNTIME_DIR` along with a shared
+/// concurrency guard. Intended for custom test harnesses (`HardeningEnv`, `Phase4..6Env`).
+#[cfg(unix)]
+pub fn acquire_shared_daemon_runtime_dir() -> (PathBuf, SharedTestGuard) {
+    let guard = shared_test_guard();
+    let slot = SharedDaemonPool::acquire_slot();
+    (slot.runtime_dir.clone(), guard)
 }
 
 /// Isolated PlayRight test environment: unique temp `PLAYRIGHT_RUNTIME_DIR` + `project_dir`,
 /// clean environment scrubbing, and guaranteed `daemon stop` + directory cleanup on `Drop`.
 ///
 /// Default-config `playright test` suites can opt into `with_shared_daemon*` constructors to
-/// share one process-scoped warm `playrightd` (cleaned up via `libc::atexit`) while still
+/// share a pooled process-scoped warm `playrightd` (cleaned up via `libc::atexit`) while still
 /// keeping an isolated per-test `project_dir`.
 pub struct RunnerEnv {
     pub runtime_dir: PathBuf,
     pub project_dir: PathBuf,
     shared_daemon: bool,
+    #[cfg(unix)]
+    shared_slot: Option<&'static SharedDaemonSlot>,
+    _shared_guard: SharedTestGuard,
     extra_env: Vec<(String, String)>,
     remove_env: Vec<String>,
     max_hot_tabs: &'static str,
@@ -329,6 +614,7 @@ pub struct RunnerEnv {
 
 impl RunnerEnv {
     pub fn new(prefix: &str, name: &str) -> Self {
+        let guard = shared_test_guard();
         let root = unique_temp_dir(prefix, name);
         let runtime_dir = root.join("rt");
         let project_dir = root.join("p");
@@ -338,6 +624,9 @@ impl RunnerEnv {
             runtime_dir,
             project_dir,
             shared_daemon: false,
+            #[cfg(unix)]
+            shared_slot: None,
+            _shared_guard: guard,
             extra_env: Vec::new(),
             remove_env: Vec::new(),
             max_hot_tabs: "6",
@@ -349,16 +638,19 @@ impl RunnerEnv {
 
     #[cfg(unix)]
     pub fn with_shared_daemon(prefix: &str, name: &str) -> Self {
-        let shared = SharedDaemon::get();
+        let guard = shared_test_guard();
+        let slot = SharedDaemonPool::acquire_slot();
         let project_dir = unique_temp_dir(prefix, name);
         std::fs::create_dir_all(project_dir.join("tests")).unwrap();
         Self {
-            runtime_dir: shared.runtime_dir.clone(),
+            runtime_dir: slot.runtime_dir.clone(),
             project_dir,
             shared_daemon: true,
+            shared_slot: Some(slot),
+            _shared_guard: guard,
             extra_env: Vec::new(),
             remove_env: Vec::new(),
-            max_hot_tabs: "6",
+            max_hot_tabs: "12",
             freeze_secs: "600",
             hibernate_secs: "600",
             sweep_interval_ms: None,
@@ -371,7 +663,7 @@ impl RunnerEnv {
     }
 
     fn write_engines_config(&self, base: Option<&str>) {
-        let projects: String = PROJECTS
+        let projects: String = engines()
             .iter()
             .map(|p| format!("    {{ name: '{p}', use: {{ engine: '{p}' }} }},\n"))
             .collect();
@@ -379,11 +671,12 @@ impl RunnerEnv {
             Some(b) => format!("  use: {{ baseURL: '{b}' }},\n"),
             None => String::new(),
         };
+        let workers = spec_workers();
         self.write(
             "playright.config.ts",
             &format!(
                 "import {{ defineConfig }} from '@crewkit/playright';\n\
-                 export default defineConfig({{\n  testDir: './tests',\n  workers: 1,\n\
+                 export default defineConfig({{\n  testDir: './tests',\n  fullyParallel: true,\n  workers: {workers},\n\
                  {use_line}  projects: [\n{projects}  ],\n}});\n"
             ),
         );
@@ -399,6 +692,21 @@ impl RunnerEnv {
             &format!(
                 "import {{ defineConfig }} from '@crewkit/playright';\n\
                  export default defineConfig({{ testDir: './tests', workers: 1, use: {{ {use_fields} }} }});\n"
+            ),
+        );
+    }
+
+    fn write_single_engine_parallel_config(&self, engine: &str, base: Option<&str>) {
+        let use_fields = match base {
+            Some(b) => format!("engine: '{engine}', baseURL: '{b}'"),
+            None => format!("engine: '{engine}'"),
+        };
+        let workers = spec_workers();
+        self.write(
+            "playright.config.ts",
+            &format!(
+                "import {{ defineConfig }} from '@crewkit/playright';\n\
+                 export default defineConfig({{ testDir: './tests', fullyParallel: true, workers: {workers}, use: {{ {use_fields} }} }});\n"
             ),
         );
     }
@@ -429,6 +737,17 @@ impl RunnerEnv {
     ) -> Self {
         let env = Self::with_shared_daemon(prefix, name);
         env.write_single_engine_config(engine, base);
+        env
+    }
+
+    pub fn with_shared_single_engine_parallel(
+        prefix: &str,
+        name: &str,
+        engine: &str,
+        base: Option<&str>,
+    ) -> Self {
+        let env = Self::with_shared_daemon(prefix, name);
+        env.write_single_engine_parallel_config(engine, base);
         env
     }
 
@@ -473,12 +792,35 @@ impl RunnerEnv {
         self
     }
 
+    pub fn with_idle_ms(mut self, freeze_ms: &'static str, hibernate_ms: &'static str) -> Self {
+        assert!(
+            !self.shared_daemon,
+            "cannot override ms idle timeouts on a SharedDaemon RunnerEnv"
+        );
+        self.extra_env
+            .push(("PLAYRIGHT_FREEZE_MS".to_string(), freeze_ms.to_string()));
+        self.extra_env.push((
+            "PLAYRIGHT_HIBERNATE_MS".to_string(),
+            hibernate_ms.to_string(),
+        ));
+        self
+    }
+
     pub fn with_fast_sweep(mut self) -> Self {
         assert!(
             !self.shared_daemon,
             "cannot override sweep interval on a SharedDaemon RunnerEnv"
         );
         self.sweep_interval_ms = Some("50");
+        self
+    }
+
+    pub fn with_sweep_ms(mut self, ms: &'static str) -> Self {
+        assert!(
+            !self.shared_daemon,
+            "cannot override sweep interval on a SharedDaemon RunnerEnv"
+        );
+        self.sweep_interval_ms = Some(ms);
         self
     }
 
@@ -658,10 +1000,22 @@ impl RunnerEnv {
 
     pub fn warm_engine(&self) {
         #[cfg(unix)]
-        if self.shared_daemon
-            && SHARED_ENGINE_WARMED.load(Ordering::Acquire)
-            && self.runtime_dir.join("playrightd.sock").exists()
-        {
+        if let Some(slot) = self.shared_slot {
+            let mut warmed = slot.warmed.lock().unwrap_or_else(|e| e.into_inner());
+            if *warmed && self.runtime_dir.join("playrightd.sock").exists() {
+                return;
+            }
+            self.write(
+                "warm/warm.spec.ts",
+                "import { test } from '@crewkit/playright';\ntest('warm', async ({ page }) => { await page.goto('about:blank'); });\n",
+            );
+            let out = self.run(&["test", "warm/warm.spec.ts"]);
+            assert!(
+                out.status.success(),
+                "warm-up run failed: {}",
+                Self::text(&out)
+            );
+            *warmed = true;
             return;
         }
         self.write(
@@ -674,10 +1028,6 @@ impl RunnerEnv {
             "warm-up run failed: {}",
             Self::text(&out)
         );
-        #[cfg(unix)]
-        if self.shared_daemon {
-            SHARED_ENGINE_WARMED.store(true, Ordering::Release);
-        }
     }
 
     pub fn cli_json(&self, args: &[&str]) -> Value {
@@ -739,7 +1089,7 @@ impl RunnerEnv {
                 Instant::now() < deadline,
                 "session '{session}' never reached {wanted} (last state: {state})"
             );
-            std::thread::sleep(Duration::from_millis(50));
+            std::thread::sleep(Duration::from_millis(25));
         }
     }
 }
@@ -749,7 +1099,11 @@ impl Drop for RunnerEnv {
         if self.shared_daemon {
             let _ = std::fs::remove_dir_all(&self.project_dir);
         } else {
-            let _ = self.run(&["daemon", "stop"]);
+            if self.runtime_dir.join("playrightd.sock").exists()
+                || self.runtime_dir.join("playrightd.pid").exists()
+            {
+                let _ = self.run(&["daemon", "stop"]);
+            }
             if let Some(parent) = self.runtime_dir.parent() {
                 let _ = std::fs::remove_dir_all(parent);
             }

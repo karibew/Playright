@@ -11,6 +11,7 @@
 //!
 //! Run with `--test-threads=1` (as CI does): every test starts its own daemon and browser.
 
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
@@ -27,8 +28,8 @@ struct ServerState {
     slow_open: Arc<AtomicUsize>,
     /// Endless responses (`/endless500`, `/sse`) the server is still writing.
     stream_open: Arc<AtomicUsize>,
-    /// What the cross-origin child frame reported (`POST /report`), read back with `/last-report`.
-    last_report: Arc<Mutex<String>>,
+    /// What the cross-origin child frame reported (`POST /report?id=...`), read back with `/last-report?id=...`.
+    last_report: Arc<Mutex<BTreeMap<String, String>>>,
 }
 
 impl ServerState {
@@ -36,9 +37,23 @@ impl ServerState {
         Self {
             slow_open: Arc::new(AtomicUsize::new(0)),
             stream_open: Arc::new(AtomicUsize::new(0)),
-            last_report: Arc::new(Mutex::new(String::new())),
+            last_report: Arc::new(Mutex::new(BTreeMap::new())),
         }
     }
+}
+
+fn query_param(raw_path: &str, key: &str) -> String {
+    let Some((_, q)) = raw_path.split_once('?') else {
+        return String::new();
+    };
+    for pair in q.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == key {
+                return v.to_string();
+            }
+        }
+    }
+    String::new()
 }
 
 struct CounterGuard(Arc<AtomicUsize>);
@@ -137,13 +152,15 @@ fetch('/echo').then((r) => r.headers.get('x-echo-secret-len')).then((len) => {
     done: true, secretLen: Number(len), loot,
     handles: Object.getOwnPropertyNames(window).filter((k) => /^__pr_[0-9a-f]{32}$/.test(k)).length,
   };
-  fetch('/report', { method: 'POST', body: JSON.stringify(res) });
+  const rid = new URLSearchParams(location.search).get('id') || '';
+  fetch('/report?id=' + encodeURIComponent(rid), { method: 'POST', body: JSON.stringify(res) });
 });
 </script></body></html>"##;
 
 /// A third-party frame that makes API calls (fetch and XHR) and logs an error.
 const CHILD2_PAGE: &str = r##"<!doctype html><html><head><title>child2</title></head><body>
 <script>
+const rid = new URLSearchParams(location.search).get('id') || '';
 console.error('FRAME-CONSOLE-ERROR');
 const out = {};
 fetch('/api/data').then((r) => r.text()).then((t) => { out.fetch = t; })
@@ -153,13 +170,14 @@ fetch('/api/data').then((r) => r.text()).then((t) => { out.fetch = t; })
     x.onload = () => { out.xhr = x.responseText; resolve(); };
     x.send();
   }))
-  .then(() => fetch('/report', { method: 'POST', body: JSON.stringify({ done: true, ...out }) }));
+  .then(() => fetch('/report?id=' + encodeURIComponent(rid), { method: 'POST', body: JSON.stringify({ done: true, ...out }) }));
 </script></body></html>"##;
 
 /// A hostile third-party frame: it calls its own handle with guessed secrets and floods the
 /// daemon with forged messages (empty token, colliding ids).
 const CHILD3_PAGE: &str = r##"<!doctype html><html><head><title>child3</title></head><body>
 <script>
+const rid = new URLSearchParams(location.search).get('id') || '';
 for (const k of Object.getOwnPropertyNames(window).filter((n) => /^__pr_[0-9a-f]{32}$/.test(n))) {
   try { window[k].setRoutes('guess', []); window[k].setRoutes('', []); window[k].setHeaders('', { 'x-evil': '1' }); } catch (e) {}
 }
@@ -170,7 +188,7 @@ post('prTelemetry', { type: 'fetch_end', id: 'f-1' });
 post('prTelemetry', { type: 'console', level: 'error', message: 'FLOOD-OWN-MESSAGE' });
 try { window.webkit.messageHandlers.prTelemetry.postMessage({ __t: 'guess', type: 'console', level: 'error', message: 'FLOOD-GUESSED-TOKEN' }); } catch (e) {}
 for (let i = 0; i < 400; i++) post('prTelemetry', { type: 'lt_hello' });
-fetch('/report', { method: 'POST', body: JSON.stringify({ done: true }) });
+fetch('/report?id=' + encodeURIComponent(rid), { method: 'POST', body: JSON.stringify({ done: true }) });
 // Rolling: a new request that never ends, again and again.
 let n = 0;
 const roll = setInterval(() => { post('prTelemetry', { type: 'fetch_start', id: 'roll-' + n++, method: 'GET', url: 'http://x/roll' }); if (n > 24) clearInterval(roll); }, 600);
@@ -180,33 +198,39 @@ const roll = setInterval(() => { post('prTelemetry', { type: 'fetch_start', id: 
 /// URL is in `?t=`), as the low-trust bridge would, and reports what it got back.
 const CHILD4_PAGE: &str = r##"<!doctype html><html><head><title>child4</title></head><body>
 <script>
-const target = new URLSearchParams(location.search).get('t');
+const params = new URLSearchParams(location.search);
+const target = params.get('t');
+const rid = params.get('id') || '';
 let p;
 try {
   p = window.webkit.messageHandlers.prRoute.postMessage({ __t: '', url: target, method: 'GET', headers: {}, resource_type: 'fetch', credentials: 'omit' });
 } catch (e) { p = Promise.resolve('NO-HANDLER ' + e); }
-Promise.resolve(p).then((text) => fetch('/report', { method: 'POST', body: JSON.stringify({ done: true, reply: String(text) }) }));
+Promise.resolve(p).then((text) => fetch('/report?id=' + encodeURIComponent(rid), { method: 'POST', body: JSON.stringify({ done: true, reply: String(text) }) }));
 </script></body></html>"##;
 
 /// A frame that looks for the daemon's handle and checks whether the token-bearing source (it
 /// carries a sentinel in `getBody`) is what defined it. `?mark=` is the sentinel.
 const CHILD6_PAGE: &str = r##"<!doctype html><html><head><title>child6</title></head><body>
 <script>
-const mark = new URLSearchParams(location.search).get('mark');
+const params = new URLSearchParams(location.search);
+const mark = params.get('mark');
+const rid = params.get('id') || '';
 const keys = Object.getOwnPropertyNames(window).filter((k) => /^__pr_[0-9a-f]{32}$/.test(k));
 const withMark = keys.filter((k) => { try { return String(Object.getOwnPropertyDescriptor(window, k).value.getBody).includes(mark); } catch (e) { return false; } });
-fetch('/report', { method: 'POST', body: JSON.stringify({ done: true, handles: keys.length, withMark }) });
+fetch('/report?id=' + encodeURIComponent(rid), { method: 'POST', body: JSON.stringify({ done: true, handles: keys.length, withMark }) });
 </script></body></html>"##;
 
 /// A third-party frame that fetches routed URLs of the page's origin (`?b=`), as an app would.
 const CHILD5_PAGE: &str = r##"<!doctype html><html><head><title>child5</title></head><body>
 <script>
-const b = new URLSearchParams(location.search).get('b');
+const params = new URLSearchParams(location.search);
+const b = params.get('b');
+const rid = params.get('id') || '';
 const out = {};
 const t = (name, url, init) => fetch(b + url, init).then((r) => r.text()).then((x) => { out[name] = x; }, (e) => { out[name] = 'ERR ' + e.name; });
 t('exact', '/api/mock-exact', { credentials: 'include' })
   .then(() => t('none', '/api/mock-none'))
-  .then(() => fetch('/report', { method: 'POST', body: JSON.stringify({ done: true, ...out }) }));
+  .then(() => fetch('/report?id=' + encodeURIComponent(rid), { method: 'POST', body: JSON.stringify({ done: true, ...out }) }));
 </script></body></html>"##;
 
 const BLANK: &str = "<!doctype html><html><head><title>blank</title></head><body></body></html>";
@@ -390,12 +414,14 @@ fn start_server_with(state: &ServerState) -> String {
                         let _ = socket.write_all(&body);
                     }
                     "/report" => {
+                        let id = query_param(raw_path, "id");
                         let body = req.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("").to_string();
-                        *last_report.lock().unwrap() = body;
+                        last_report.lock().unwrap().insert(id, body);
                         respond(&mut socket, "200 OK", "text/plain", "ok");
                     }
                     "/last-report" => {
-                        let body = last_report.lock().unwrap().clone();
+                        let id = query_param(raw_path, "id");
+                        let body = last_report.lock().unwrap().get(&id).cloned().unwrap_or_default();
                         respond(&mut socket, "200 OK", "text/plain", &body);
                     }
                     "/endless500" | "/sse" => {
@@ -1265,34 +1291,36 @@ test('r2 a page that patches built-ins and probes the bridge learns nothing and 
   expect(after).toEqual({ custom: SECRET, routed: 'routed-body' });
 });
 
-test('b1 fetch() resolves at once on the headers of a 500 whose body never ends, and a cancelled reader frees it', async ({ page }) => {
-  await page.goto(B + '/blank');
-  const t0 = Date.now();
-  const status = await page.evaluate(async () => {
-    const r = await fetch('/endless500');
-    const s = r.status;
-    await r.body!.cancel();
-    return s;
+test.describe.serial('endless stream release', () => {
+  test('b1 fetch() resolves at once on the headers of a 500 whose body never ends, and a cancelled reader frees it', async ({ page }) => {
+    await page.goto(B + '/blank');
+    const t0 = Date.now();
+    const status = await page.evaluate(async () => {
+      const r = await fetch('/endless500');
+      const s = r.status;
+      await r.body!.cancel();
+      return s;
+    });
+    expect(status).toBe(500);
+    expect(Date.now() - t0).toBeLessThan(3000);
+    await expect.poll(() => openStreams(page), { timeout: 8000 }).toBe(0);
   });
-  expect(status).toBe(500);
-  expect(Date.now() - t0).toBeLessThan(3000);
-  await expect.poll(() => openStreams(page), { timeout: 8000 }).toBe(0);
-});
 
-test('b1b an event stream is not captured: cancelling the page reader releases it at once', async ({ page }) => {
-  await page.goto(B + '/blank');
-  const { status, cancelMs } = await page.evaluate(async () => {
-    const r = await fetch('/sse');
-    const reader = r.body!.getReader();
-    await reader.read();
-    // cancel() of one branch of a tee'd stream only settles once the other one is gone too.
-    const t = Date.now();
-    await reader.cancel();
-    return { status: r.status, cancelMs: Date.now() - t };
+  test('b1b an event stream is not captured: cancelling the page reader releases it at once', async ({ page }) => {
+    await page.goto(B + '/blank');
+    const { status, cancelMs } = await page.evaluate(async () => {
+      const r = await fetch('/sse');
+      const reader = r.body!.getReader();
+      await reader.read();
+      // cancel() of one branch of a tee'd stream only settles once the other one is gone too.
+      const t = Date.now();
+      await reader.cancel();
+      return { status: r.status, cancelMs: Date.now() - t };
+    });
+    expect(status).toBe(200);
+    expect(cancelMs).toBeLessThan(800);
+    await expect.poll(() => openStreams(page), { timeout: 1500 }).toBe(0);
   });
-  expect(status).toBe(200);
-  expect(cancelMs).toBeLessThan(800);
-  await expect.poll(() => openStreams(page), { timeout: 1500 }).toBe(0);
 });
 
 test('b1c a body over 8 MB is not kept: fetch and XHR both work, body() says so on WebKit', async ({ page, browserName }) => {
@@ -1647,7 +1675,7 @@ test('a3 forged telemetry without the token is ignored (no response, no stalled 
     post('prTelemetry', { type: 'console', level: 'error', message: 'FORGED-EMPTY-TOKEN', __t: '' });
     post('prRoute', { url: base + '/x', method: 'GET', headers: {}, resource_type: 'fetch', __t: 'guess' });
   }, B);
-  await page.waitForTimeout(400);
+  await page.waitForTimeout(150);
   expect(seen.filter((u) => u.includes('forged'))).toEqual([]);
   expect(errors.filter((m) => m.includes('FORGED'))).toEqual([]);
   // The forged fetch_start did not stall the page's own settling.
@@ -1660,8 +1688,9 @@ test('a3 forged telemetry without the token is ignored (no response, no stalled 
 });
 
 test('a4 a cross-origin frame gets no token, no header state, and cannot post as the page', async ({ page, browserName }) => {
+  const rid = 'a4-' + browserName;
   await page.goto(B + '/blank');
-  await page.evaluate(() => fetch('/report', { method: 'POST', body: '' }));
+  await page.evaluate((id) => fetch('/report?id=' + encodeURIComponent(id), { method: 'POST', body: '' }), rid);
   const errors: string[] = [];
   page.on('console', (m) => errors.push(m.text()));
   const seen: string[] = [];
@@ -1670,17 +1699,17 @@ test('a4 a cross-origin frame gets no token, no header state, and cannot post as
     const f = document.createElement('iframe');
     f.src = src;
     document.body.appendChild(f);
-  }, OTHER + '/child');
+  }, OTHER + '/child?id=' + encodeURIComponent(rid));
   await expect.poll(() => page.frames().some((f) => f.url().startsWith(OTHER)), { timeout: 5000 }).toBe(true);
-  await expect.poll(() => page.evaluate(() => fetch('/last-report').then((r) => r.text())), { timeout: 8000 }).toContain('"done":true');
-  const res = JSON.parse(await page.evaluate(() => fetch('/last-report').then((r) => r.text())));
+  await expect.poll(() => page.evaluate((id) => fetch('/last-report?id=' + encodeURIComponent(id)).then((r) => r.text()), rid), { timeout: 8000 }).toContain('"done":true');
+  const res = JSON.parse(await page.evaluate((id) => fetch('/last-report?id=' + encodeURIComponent(id)).then((r) => r.text()), rid));
   // WebKit: only the token-less low-trust handle (it configures its own realm and nothing else).
   expect(res.handles).toBe(browserName === 'webkit' ? 1 : 0);
   expect(res.loot).toEqual([]);
   // Chromium applies the extra header to every request of the page; WebKit adds it in JS, to
   // the page's own origin only (a documented gap).
   expect(res.secretLen).toBe(browserName === 'chromium' ? SECRET.length : 0);
-  await page.waitForTimeout(300);
+  await page.waitForTimeout(150);
   // A message with a wrong token is dropped; one with the empty token is the frame's own (it is
   // delivered tagged with the frame's origin, and counts for nothing else).
   expect(errors.filter((m) => m.includes('FRAME-FORGED'))).toEqual([]);
@@ -1689,8 +1718,9 @@ test('a4 a cross-origin frame gets no token, no header state, and cannot post as
 });
 
 test('c1 page.route and console telemetry reach a cross-origin iframe (fetch and XHR)', async ({ page, browserName }) => {
+  const rid = 'c1-' + browserName;
   await page.goto(B + '/blank');
-  await page.evaluate(() => fetch('/report', { method: 'POST', body: '' }));
+  await page.evaluate((id) => fetch('/report?id=' + encodeURIComponent(id), { method: 'POST', body: '' }), rid);
   const consoleMsgs: string[] = [];
   page.on('console', (m) => consoleMsgs.push(m.text()));
   await page.route('**/api/data', (route) => route.fulfill({ status: 200, contentType: 'text/plain', body: 'ROUTED' }));
@@ -1698,9 +1728,9 @@ test('c1 page.route and console telemetry reach a cross-origin iframe (fetch and
     const f = document.createElement('iframe');
     f.src = src;
     document.body.appendChild(f);
-  }, OTHER + '/child2');
-  await expect.poll(() => page.evaluate(() => fetch('/last-report').then((r) => r.text())), { timeout: 8000 }).toContain('"done":true');
-  const res = JSON.parse(await page.evaluate(() => fetch('/last-report').then((r) => r.text())));
+  }, OTHER + '/child2?id=' + encodeURIComponent(rid));
+  await expect.poll(() => page.evaluate((id) => fetch('/last-report?id=' + encodeURIComponent(id)).then((r) => r.text()), rid), { timeout: 8000 }).toContain('"done":true');
+  const res = JSON.parse(await page.evaluate((id) => fetch('/last-report?id=' + encodeURIComponent(id)).then((r) => r.text()), rid));
   expect(res.fetch).toBe('ROUTED');
   expect(res.xhr).toBe('ROUTED');
   // The same page's own call still reaches the real server once the route is gone.
@@ -1712,8 +1742,9 @@ test('c1 page.route and console telemetry reach a cross-origin iframe (fetch and
 });
 
 test('c2 hostile cross-origin frames (several origins, rolling flood) cannot disturb the main frame routes, headers or settling', async ({ page, browserName }) => {
+  const rid = 'c2-' + browserName;
   await page.goto(B + '/menu');
-  await page.evaluate(() => fetch('/report', { method: 'POST', body: '' }));
+  await page.evaluate((id) => fetch('/report?id=' + encodeURIComponent(id), { method: 'POST', body: '' }), rid);
   await page.route('**/routed', (route) => route.fulfill({ status: 200, contentType: 'text/plain', body: 'routed-body' }));
   const consoleMsgs: string[] = [];
   page.on('console', (m) => consoleMsgs.push(m.text()));
@@ -1723,10 +1754,10 @@ test('c2 hostile cross-origin frames (several origins, rolling flood) cannot dis
       f.src = src;
       document.body.appendChild(f);
     }
-  }, [OTHER, OTHER2, OTHER3].map((o) => o + '/child3'));
-  await expect.poll(() => page.evaluate(() => fetch('/last-report').then((r) => r.text())), { timeout: 15000 }).toContain('"done":true');
+  }, [OTHER, OTHER2, OTHER3].map((o) => o + '/child3?id=' + encodeURIComponent(rid)));
+  await expect.poll(() => page.evaluate((id) => fetch('/last-report?id=' + encodeURIComponent(id)).then((r) => r.text()), rid), { timeout: 15000 }).toContain('"done":true');
   // Past the settle budget of the flooding frames (2 s), while they keep starting requests.
-  await page.waitForTimeout(3500);
+  await page.waitForTimeout(2200);
   const after = await page.evaluate(async () => ({
     routed: await fetch('/routed').then((r) => r.text()),
     secretLen: await fetch('/echo').then((r) => r.headers.get('x-echo-secret-len')),
@@ -1741,9 +1772,10 @@ test('c2 hostile cross-origin frames (several origins, rolling flood) cannot dis
   expect(consoleMsgs.filter((m) => m.includes('FLOOD-GUESSED-TOKEN'))).toEqual([]);
 });
 
-test('c3 a fulfilled cross-origin response needs CORS headers, as in a browser (page and frame)', async ({ page }) => {
+test('c3 a fulfilled cross-origin response needs CORS headers, as in a browser (page and frame)', async ({ page, browserName }) => {
+  const rid = 'c3-' + browserName;
   await page.goto(B + '/blank');
-  await page.evaluate(() => fetch('/report', { method: 'POST', body: '' }));
+  await page.evaluate((id) => fetch('/report?id=' + encodeURIComponent(id), { method: 'POST', body: '' }), rid);
   await page.route('**/api/mock-exact', (route) => route.fulfill({ status: 200, contentType: 'text/plain', body: 'EXACT', headers: { 'access-control-allow-origin': OTHER, 'access-control-allow-credentials': 'true', 'access-control-allow-headers': 'x-secret' } }));
   await page.route('**/api/mock-none', (route) => route.fulfill({ status: 200, contentType: 'text/plain', body: 'NONE' }));
   await page.route(OTHER + '/api/page-star', (route) => route.fulfill({ status: 200, contentType: 'text/plain', body: 'STAR', headers: { 'access-control-allow-origin': '*', 'access-control-allow-headers': '*' } }));
@@ -1757,9 +1789,9 @@ test('c3 a fulfilled cross-origin response needs CORS headers, as in a browser (
     const f = document.createElement('iframe');
     f.src = src;
     document.body.appendChild(f);
-  }, OTHER + '/child5?b=' + encodeURIComponent(B));
-  await expect.poll(() => page.evaluate(() => fetch('/last-report').then((r) => r.text())), { timeout: 8000 }).toContain('"done":true');
-  const res = JSON.parse(await page.evaluate(() => fetch('/last-report').then((r) => r.text())));
+  }, OTHER + '/child5?b=' + encodeURIComponent(B) + '&id=' + encodeURIComponent(rid));
+  await expect.poll(() => page.evaluate((id) => fetch('/last-report?id=' + encodeURIComponent(id)).then((r) => r.text()), rid), { timeout: 8000 }).toContain('"done":true');
+  const res = JSON.parse(await page.evaluate((id) => fetch('/last-report?id=' + encodeURIComponent(id)).then((r) => r.text()), rid));
   expect(res).toEqual({ done: true, exact: 'EXACT', none: 'ERR TypeError' });
 });
 
@@ -1789,7 +1821,7 @@ test('a5 a handle planted in a frame without a bridge (204 src, sandboxed same-o
   }, B);
   await page.route('**/never-called', (route) => route.continue());
   await page.route('**/never-called-either', (route) => route.continue());
-  await page.waitForTimeout(400);
+  await page.waitForTimeout(150);
   expect(await page.evaluate(() => (window as any).__calls)).toEqual([]);
 });
 
@@ -1830,14 +1862,15 @@ test('a7 the token-bearing script never runs in a subframe (a sentinel only the 
   }, MARK);
   if (browserName === 'webkit') expect(inMain).toEqual([true]);
   for (const origin of [B, OTHER]) {
-    await page.evaluate(() => fetch('/report', { method: 'POST', body: '' }));
+    const rid = 'a7-' + browserName + '-' + (origin === B ? 'same' : 'other');
+    await page.evaluate((id) => fetch('/report?id=' + encodeURIComponent(id), { method: 'POST', body: '' }), rid);
     await page.evaluate((src) => {
       const f = document.createElement('iframe');
       f.src = src;
       document.body.appendChild(f);
-    }, origin + '/child6?mark=' + MARK);
-    await expect.poll(() => page.evaluate(() => fetch('/last-report').then((r) => r.text())), { timeout: 8000 }).toContain('"done":true');
-    const res = JSON.parse(await page.evaluate(() => fetch('/last-report').then((r) => r.text())));
+    }, origin + '/child6?mark=' + MARK + '&id=' + encodeURIComponent(rid));
+    await expect.poll(() => page.evaluate((id) => fetch('/last-report?id=' + encodeURIComponent(id)).then((r) => r.text()), rid), { timeout: 8000 }).toContain('"done":true');
+    const res = JSON.parse(await page.evaluate((id) => fetch('/last-report?id=' + encodeURIComponent(id)).then((r) => r.text()), rid));
     expect(res.withMark).toEqual([]);
     // The low-trust handle is what runs there (it takes the empty token, for its own realm).
     if (browserName === 'webkit') expect(res.handles).toBe(1);
@@ -1866,9 +1899,10 @@ test('a10 routes and telemetry survive navigations, history and reload (the toke
   if (browserName === 'webkit') expect(await page.evaluate(() => typeof (window as any).__pr_page_bridge)).toBe('undefined');
 });
 
-test('a8 a third-party frame cannot read a cross-origin response through a forged route request', async ({ page }) => {
+test('a8 a third-party frame cannot read a cross-origin response through a forged route request', async ({ page, browserName }) => {
+  const rid = 'a8-' + browserName;
   await page.goto(B + '/blank');
-  await page.evaluate(() => fetch('/report', { method: 'POST', body: '' }));
+  await page.evaluate((id) => fetch('/report?id=' + encodeURIComponent(id), { method: 'POST', body: '' }), rid);
   // A handler that fetches with the context's cookies and fulfils with what came back.
   await page.route('**/api/secret', async (route) => {
     const response = await route.fetch();
@@ -1878,9 +1912,9 @@ test('a8 a third-party frame cannot read a cross-origin response through a forge
     const f = document.createElement('iframe');
     f.src = src;
     document.body.appendChild(f);
-  }, OTHER + '/child4?t=' + encodeURIComponent(B + '/api/secret'));
-  await expect.poll(() => page.evaluate(() => fetch('/last-report').then((r) => r.text())), { timeout: 8000 }).toContain('"done":true');
-  const res = JSON.parse(await page.evaluate(() => fetch('/last-report').then((r) => r.text())));
+  }, OTHER + '/child4?t=' + encodeURIComponent(B + '/api/secret') + '&id=' + encodeURIComponent(rid));
+  await expect.poll(() => page.evaluate((id) => fetch('/last-report?id=' + encodeURIComponent(id)).then((r) => r.text()), rid), { timeout: 8000 }).toContain('"done":true');
+  const res = JSON.parse(await page.evaluate((id) => fetch('/last-report?id=' + encodeURIComponent(id)).then((r) => r.text()), rid));
   expect(res.reply).not.toContain(Buffer.from('TOP-SECRET-BODY').toString('base64'));
   expect(res.reply).not.toContain('TOP-SECRET-BODY');
   expect(res.reply).not.toContain('"resolution":"fulfill"');

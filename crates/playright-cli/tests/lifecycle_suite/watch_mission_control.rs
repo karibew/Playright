@@ -224,6 +224,7 @@ fn send_http(
 
 #[test]
 fn watch_mission_control_v2_security_takeover_inspector_and_export() {
+    let _shared = crate::common::shared_test_guard();
     let fixture_port = start_fixture_server();
     let mut harness = WatchHarness::new("e2e");
 

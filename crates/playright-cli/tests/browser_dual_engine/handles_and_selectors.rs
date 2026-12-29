@@ -99,7 +99,7 @@ fn start_server() -> String {
 }
 
 fn new_env(name: &str, engine: &str, base: &str) -> RunnerEnv {
-    RunnerEnv::with_shared_single_engine("pr-handles", name, engine, Some(base))
+    RunnerEnv::with_shared_single_engine_parallel("pr-handles", name, engine, Some(base))
 }
 
 const SPEC: &str = r#"import { test, expect } from '@crewkit/playright';

@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use crate::common::{respond, start_http_server, ChildGuard, RunnerEnv, PROJECTS};
+use crate::common::{engines, respond, spec_workers, start_http_server, ChildGuard, RunnerEnv};
 
 const ZIP_MAGIC: [u8; 4] = [0x50, 0x4B, 0x03, 0x04];
 
@@ -45,16 +45,17 @@ fn new_env(name: &str, base: &str, extra_config: &str, extra_use: &str) -> Runne
     } else {
         format!("  {extra_config},\n")
     };
-    let projects: String = PROJECTS
+    let projects: String = engines()
         .iter()
         .map(|p| format!("    {{ name: '{p}', use: {{ engine: '{p}' }} }},\n"))
         .collect();
-    RunnerEnv::with_config(
+    let workers = spec_workers();
+    RunnerEnv::with_shared_config(
         "pr-trace",
         name,
         &format!(
             "import {{ defineConfig }} from '@crewkit/playright';\n\
-             export default defineConfig({{\n  testDir: './tests',\n  workers: 1,\n\
+             export default defineConfig({{\n  testDir: './tests',\n  fullyParallel: true,\n  workers: {workers},\n\
              {cfg_extra}  use: {{ {use_block} }},\n  projects: [\n{projects}  ],\n}});\n"
         ),
     )
@@ -190,7 +191,7 @@ test('records chunks and groups', async ({ page, context }, testInfo) => {
     assert_eq!(report["stats"]["failed"].as_u64(), Some(0), "report: {report}");
     assert_eq!(
         report["stats"]["passed"].as_u64(),
-        Some(PROJECTS.len() as u64),
+        Some(engines().len() as u64),
         "report: {report}"
     );
 
@@ -205,7 +206,7 @@ test('records chunks and groups', async ({ page, context }, testInfo) => {
     }
     assert_eq!(
         chunk1_paths.len(),
-        PROJECTS.len(),
+        engines().len(),
         "expected chunk1.zip for every project"
     );
 
@@ -331,19 +332,19 @@ test('failing test retains trace', async ({ page }) => {
     let report = env.test_json(&[]);
     assert_eq!(
         report["stats"]["passed"].as_u64(),
-        Some(PROJECTS.len() as u64),
+        Some(engines().len() as u64),
         "report: {report}"
     );
     assert_eq!(
         report["stats"]["failed"].as_u64(),
-        Some(PROJECTS.len() as u64),
+        Some(engines().len() as u64),
         "report: {report}"
     );
 
     let traces = find_trace_zips(&env.project_dir.join("test-results"));
     assert_eq!(
         traces.len(),
-        PROJECTS.len(),
+        engines().len(),
         "only failing tests should retain trace.zip, found: {traces:?}"
     );
     for t in &traces {
@@ -403,14 +404,14 @@ test('flaky test gets trace on retry', async ({ page }, testInfo) => {
     assert_eq!(report["stats"]["failed"].as_u64(), Some(0), "report: {report}");
     assert_eq!(
         report["stats"]["passed"].as_u64(),
-        Some(PROJECTS.len() as u64),
+        Some(engines().len() as u64),
         "report: {report}"
     );
 
     let traces = find_trace_zips(&env.project_dir.join("test-results"));
     assert_eq!(
         traces.len(),
-        PROJECTS.len(),
+        engines().len(),
         "expected one trace.zip per project on retry 1, found: {traces:?}"
     );
 }

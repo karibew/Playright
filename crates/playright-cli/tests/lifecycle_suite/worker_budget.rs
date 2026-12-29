@@ -60,6 +60,7 @@ impl Drop for Fixture {
 
 #[test]
 fn queued_runner_inherits_slot_after_sigkill() {
+    let _shared = crate::common::shared_test_guard();
     let id = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -161,6 +162,7 @@ test('lease', async ({ page, context }) => {
 
 #[test]
 fn queued_runner_honors_global_timeout_while_waiting_for_slots() {
+    let _shared = crate::common::shared_test_guard();
     let id = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -195,7 +197,7 @@ test('hold', async () => {
     let started = Instant::now();
     let out = env
         .command()
-        .args(["test", "--workers=1", "--global-timeout=1500", "--output", "second-results"])
+        .args(["test", "--workers=1", "--global-timeout=600", "--output", "second-results"])
         .env("RUN_NAME", "second")
         .output()
         .unwrap();
@@ -203,7 +205,7 @@ test('hold', async () => {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(1), "expected exit 1:\n{stderr}");
     assert!(
-        stderr.contains("Timed out waiting 1500ms for the entire test run"),
+        stderr.contains("Timed out waiting 600ms for the entire test run"),
         "missing global timeout message:\n{stderr}"
     );
     assert!(

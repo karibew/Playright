@@ -7,12 +7,17 @@ use serde_json::{json, Value};
 
 struct McpTestEnv {
     runtime_dir: PathBuf,
+    _shared_guard: crate::common::SharedTestGuard,
 }
 
 impl McpTestEnv {
     fn new(name: &str) -> Self {
+        let guard = crate::common::shared_test_guard();
         let dir = crate::common::unique_temp_dir("pr-mcp", name);
-        Self { runtime_dir: dir }
+        Self {
+            runtime_dir: dir,
+            _shared_guard: guard,
+        }
     }
 
     fn bin() -> &'static str {

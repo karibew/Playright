@@ -6,8 +6,8 @@
 use std::time::Duration;
 
 use crate::common::{
-    assert_all_passed_min as assert_all_passed, respond_bytes, start_http_server, RunnerEnv,
-    PROJECTS,
+    assert_all_passed_min as assert_all_passed, engines, respond_bytes, start_http_server,
+    RunnerEnv,
 };
 
 // Minimal valid 1x1 red PNG (67 bytes).
@@ -244,5 +244,5 @@ test('waitUntil networkidle waits for async fetch triggered by inline script', a
     );
 
     let report = env.test_json(&[]);
-    assert_all_passed(&report, 6 * PROJECTS.len());
+    assert_all_passed(&report, 6 * engines().len());
 }

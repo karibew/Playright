@@ -9,8 +9,8 @@
 //! Run with `--test-threads=1` (as CI does): every test starts its own daemon and browser.
 
 use crate::common::{
-    assert_passed_on_all_engines_exact as assert_all_passed, respond, start_http_server, RunnerEnv,
-    PROJECTS,
+    assert_passed_on_all_engines_exact as assert_all_passed, engines, respond, spec_workers,
+    start_http_server, RunnerEnv,
 };
 
 const PAGE: &str = include_str!("../fixtures/v035_assertions_page.html");
@@ -29,16 +29,17 @@ fn start_server() -> String {
 }
 
 fn new_env(name: &str) -> RunnerEnv {
-    let projects: String = PROJECTS
+    let projects: String = engines()
         .iter()
         .map(|p| format!("    {{ name: '{p}', use: {{ engine: '{p}' }} }},\n"))
         .collect();
+    let workers = spec_workers();
     RunnerEnv::with_shared_config(
         "pr-v035",
         name,
         &format!(
             "import {{ defineConfig }} from '@crewkit/playright';\n\
-             export default defineConfig({{\n  testDir: './tests',\n  workers: 1,\n  \
+             export default defineConfig({{\n  testDir: './tests',\n  fullyParallel: true,\n  workers: {workers},\n  \
              expect: {{ toPass: {{ timeout: 300 }} }},\n  \
              projects: [\n{projects}  ],\n}});\n"
         ),
@@ -65,14 +66,14 @@ test('toHaveId', async ({ page }) => {
   const el = page.locator('#hasid');
   await expect(el).toHaveId('hasid');
   await expect(el).toHaveId(/has/);
-  await expect(el).not.toHaveId('nope', { timeout: 200 });
-  const bad = await fails(expect(el).toHaveId('nope', { timeout: 200 }));
+  await expect(el).not.toHaveId('nope', { timeout: 80 });
+  const bad = await fails(expect(el).toHaveId('nope', { timeout: 80 }));
   expect(bad).toContain('toHaveId');
   expect(bad).toContain('hasid');
-  const neg = await fails(expect(el).not.toHaveId('hasid', { timeout: 200 }));
+  const neg = await fails(expect(el).not.toHaveId('hasid', { timeout: 80 }));
   expect(neg).toContain('not.toHaveId');
   // The id is set later: the assertion retries until it holds.
-  await page.evaluate(() => setTimeout(() => { document.getElementById('plain')!.id = 'later'; }, 150));
+  await page.evaluate(() => setTimeout(() => { document.getElementById('plain')!.id = 'later'; }, 60));
   await expect(page.locator('div', { hasText: 'plain' })).toHaveId('later');
 });
 
@@ -84,17 +85,17 @@ test('toBeEmpty', async ({ page }) => {
   await expect(page.locator('#d-empty')).toBeEmpty();
   await expect(page.locator('#d-kids')).toBeEmpty();
   await expect(page.locator('#i-full')).not.toBeEmpty();
-  await expect(page.locator('#d-text')).not.toBeEmpty({ timeout: 200 });
-  const full = await fails(expect(page.locator('#i-full')).toBeEmpty({ timeout: 200 }));
+  await expect(page.locator('#d-text')).not.toBeEmpty({ timeout: 80 });
+  const full = await fails(expect(page.locator('#i-full')).toBeEmpty({ timeout: 80 }));
   expect(full).toContain('toBeEmpty()');
   expect(full).toContain('notEmpty');
-  const neg = await fails(expect(page.locator('#d-empty')).not.toBeEmpty({ timeout: 200 }));
+  const neg = await fails(expect(page.locator('#d-empty')).not.toBeEmpty({ timeout: 80 }));
   expect(neg).toContain('not.toBeEmpty()');
   // A locator that matches nothing fails in both directions.
-  await fails(expect(page.locator('#missing')).toBeEmpty({ timeout: 200 }));
-  await fails(expect(page.locator('#missing')).not.toBeEmpty({ timeout: 200 }));
+  await fails(expect(page.locator('#missing')).toBeEmpty({ timeout: 80 }));
+  await fails(expect(page.locator('#missing')).not.toBeEmpty({ timeout: 80 }));
   // Retries until the value is cleared.
-  await page.evaluate(() => setTimeout(() => { (document.getElementById('i-full') as HTMLInputElement).value = ''; }, 150));
+  await page.evaluate(() => setTimeout(() => { (document.getElementById('i-full') as HTMLInputElement).value = ''; }, 60));
   await expect(page.locator('#i-full')).toBeEmpty();
 });
 
@@ -105,21 +106,21 @@ test('toBeAttached', async ({ page }) => {
   await expect(page.locator('#d2')).toBeAttached();
   await expect(page.locator('#missing')).not.toBeAttached();
   await expect(page.locator('#missing')).toBeAttached({ attached: false });
-  const missing = await fails(expect(page.locator('#missing')).toBeAttached({ timeout: 200 }));
+  const missing = await fails(expect(page.locator('#missing')).toBeAttached({ timeout: 80 }));
   expect(missing).toContain('toBeAttached()');
   expect(missing).toContain('element(s) not found');
-  const present = await fails(expect(page.locator('#plain')).toBeAttached({ attached: false, timeout: 200 }));
+  const present = await fails(expect(page.locator('#plain')).toBeAttached({ attached: false, timeout: 80 }));
   expect(present).toContain('toBeAttached({ attached: false })');
   expect(present).toContain('Received: attached');
-  const neg = await fails(expect(page.locator('#plain')).not.toBeAttached({ timeout: 200 }));
+  const neg = await fails(expect(page.locator('#plain')).not.toBeAttached({ timeout: 80 }));
   expect(neg).toContain('not.toBeAttached()');
   // Several matches are a strict-mode violation, as in Playwright.
-  const strict = await fails(expect(page.locator('span')).toBeAttached({ timeout: 200 }));
+  const strict = await fails(expect(page.locator('span')).toBeAttached({ timeout: 80 }));
   expect(strict).toContain('strict mode violation');
   // Waits for the element to be added, then to be removed.
-  await page.evaluate(() => setTimeout(() => { document.body.insertAdjacentHTML('beforeend', '<p id="late">late</p>'); }, 150));
+  await page.evaluate(() => setTimeout(() => { document.body.insertAdjacentHTML('beforeend', '<p id="late">late</p>'); }, 60));
   await expect(page.locator('#late')).toBeAttached();
-  await page.evaluate(() => setTimeout(() => { document.getElementById('late')!.remove(); }, 150));
+  await page.evaluate(() => setTimeout(() => { document.getElementById('late')!.remove(); }, 60));
   await expect(page.locator('#late')).not.toBeAttached();
 });
 
@@ -134,14 +135,14 @@ test('toBeEditable', async ({ page }) => {
   await expect(page.locator('#ro')).not.toBeEditable();
   // A label stands for its control (a read-only input here).
   await expect(page.locator('#lbl')).not.toBeEditable();
-  const ro = await fails(expect(page.locator('#ro')).toBeEditable({ timeout: 200 }));
+  const ro = await fails(expect(page.locator('#ro')).toBeEditable({ timeout: 80 }));
   expect(ro).toContain('toBeEditable()');
   expect(ro).toContain('Received: readOnly');
-  const dis = await fails(expect(page.locator('#dis')).toBeEditable({ timeout: 200 }));
+  const dis = await fails(expect(page.locator('#dis')).toBeEditable({ timeout: 80 }));
   expect(dis).toContain('Received: disabled');
-  const rtb = await fails(expect(page.locator('#rtb')).toBeEditable({ timeout: 200 }));
+  const rtb = await fails(expect(page.locator('#rtb')).toBeEditable({ timeout: 80 }));
   expect(rtb).toContain('Received: readOnly');
-  const neg = await fails(expect(page.locator('#i-empty')).not.toBeEditable({ timeout: 200 }));
+  const neg = await fails(expect(page.locator('#i-empty')).not.toBeEditable({ timeout: 80 }));
   expect(neg).toContain('not.toBeEditable()');
   // An element that can be neither edited nor read-only fails at once, in both directions.
   const msg = 'Element is not an <input>, <textarea>, <select> or [contenteditable] and does not have a role allowing [aria-readonly]';
@@ -151,7 +152,7 @@ test('toBeEditable', async ({ page }) => {
   expect(await fails(expect(page.locator('#btn')).toBeEditable({ timeout: 3000 }))).toContain(msg);
   expect(Date.now() - started).toBeLessThan(2500);
   // Retries until the field becomes editable.
-  await page.evaluate(() => setTimeout(() => { document.getElementById('ro')!.removeAttribute('readonly'); }, 150));
+  await page.evaluate(() => setTimeout(() => { document.getElementById('ro')!.removeAttribute('readonly'); }, 60));
   await expect(page.locator('#ro')).toBeEditable();
 });
 
@@ -160,12 +161,12 @@ test('toHaveValues', async ({ page }) => {
   const multi = page.locator('#multi');
   await expect(multi).toHaveValues(['a', 'c']);
   await expect(multi).toHaveValues([/A/i, 'c']);
-  await expect(multi).not.toHaveValues(['a'], { timeout: 200 });
-  await expect(multi).not.toHaveValues(['c', 'a'], { timeout: 200 });
-  const bad = await fails(expect(multi).toHaveValues(['a'], { timeout: 200 }));
+  await expect(multi).not.toHaveValues(['a'], { timeout: 80 });
+  await expect(multi).not.toHaveValues(['c', 'a'], { timeout: 80 });
+  const bad = await fails(expect(multi).toHaveValues(['a'], { timeout: 80 }));
   expect(bad).toContain('toHaveValues(expected)');
   expect(bad).toContain('"c"');
-  const neg = await fails(expect(multi).not.toHaveValues(['a', 'c'], { timeout: 200 }));
+  const neg = await fails(expect(multi).not.toHaveValues(['a', 'c'], { timeout: 80 }));
   expect(neg).toContain('not.toHaveValues(expected)');
   const started = Date.now();
   const single = await fails(expect(page.locator('#sel')).toHaveValues(['a'], { timeout: 3000 }));
@@ -184,12 +185,12 @@ test('toHaveAccessibleName', async ({ page }) => {
   await expect(named).toHaveAccessibleName('full name', { ignoreCase: true });
   await expect(named).toHaveAccessibleName(/^Full/);
   await expect(page.locator('#b-desc')).toHaveAccessibleName('X');
-  await expect(named).not.toHaveAccessibleName('full name', { timeout: 200 });
+  await expect(named).not.toHaveAccessibleName('full name', { timeout: 80 });
   // A string is matched whole, not as a substring.
-  const sub = await fails(expect(named).toHaveAccessibleName('Full', { timeout: 200 }));
+  const sub = await fails(expect(named).toHaveAccessibleName('Full', { timeout: 80 }));
   expect(sub).toContain('toHaveAccessibleName(expected)');
   expect(sub).toContain('Received: "Full Name"');
-  const neg = await fails(expect(named).not.toHaveAccessibleName('Full Name', { timeout: 200 }));
+  const neg = await fails(expect(named).not.toHaveAccessibleName('Full Name', { timeout: 80 }));
   expect(neg).toContain('not.toHaveAccessibleName(expected)');
 });
 
@@ -202,13 +203,13 @@ test('toHaveAccessibleDescription', async ({ page }) => {
   await expect(page.locator('#b-title')).toHaveAccessibleDescription(/title DESC/, { ignoreCase: true });
   // A dangling aria-describedby wins over the title: the description is empty.
   await expect(page.locator('#b-both')).toHaveAccessibleDescription('');
-  const both = await fails(expect(page.locator('#b-both')).toHaveAccessibleDescription('T', { timeout: 200 }));
+  const both = await fails(expect(page.locator('#b-both')).toHaveAccessibleDescription('T', { timeout: 80 }));
   expect(both).toContain('Received: ""');
-  const vis = await fails(expect(page.locator('#b-desc')).toHaveAccessibleDescription('First desc', { timeout: 200 }));
+  const vis = await fails(expect(page.locator('#b-desc')).toHaveAccessibleDescription('First desc', { timeout: 80 }));
   expect(vis).toContain('toHaveAccessibleDescription(expected)');
-  const neg = await fails(expect(page.locator('#b-title')).not.toHaveAccessibleDescription('Title desc', { timeout: 200 }));
+  const neg = await fails(expect(page.locator('#b-title')).not.toHaveAccessibleDescription('Title desc', { timeout: 80 }));
   expect(neg).toContain('not.toHaveAccessibleDescription(expected)');
-  await page.evaluate(() => setTimeout(() => { document.getElementById('d1')!.textContent = 'Changed'; }, 150));
+  await page.evaluate(() => setTimeout(() => { document.getElementById('d1')!.textContent = 'Changed'; }, 60));
   await expect(page.locator('#b-desc')).toHaveAccessibleDescription('Changed Hidden desc');
 });
 "#;
@@ -365,7 +366,7 @@ test('toBeCloseTo', async () => {
   expect(await fails(() => expect(1).toBeCloseTo('1' as any))).toContain(
     'Matcher error: expected value must be a number\n\nExpected has type:  string\nExpected has value: "1"');
   let v = 0;
-  await expect.poll(() => (v += 0.25), { timeout: 2000, intervals: [10] }).toBeCloseTo(1);
+  await expect.poll(() => (v += 0.25), { timeout: 800, intervals: [10] }).toBeCloseTo(1);
   expect.soft(0.1 + 0.2).toBeCloseTo(0.3);
   const custom = await fails(() => expect(0.31, 'ratio is off').toBeCloseTo(0.3));
   expect(custom.startsWith('ratio is off')).toBe(true);
@@ -425,7 +426,7 @@ test('toPass reads its defaults from the config', async () => {
 test('toPass', async () => {
   await expect(async () => { expect(1).toBe(1); }).toPass({ timeout: 500 });
   let n = 0;
-  await expect(() => { n++; expect(n).toBe(3); }).toPass({ timeout: 2000, intervals: [10] });
+  await expect(() => { n++; expect(n).toBe(3); }).toPass({ timeout: 800, intervals: [10] });
   expect(n).toBe(3);
   // Without a timeout of its own it keeps trying (the test's timeout bounds it).
   let m = 0;

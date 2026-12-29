@@ -6,7 +6,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::common::{respond, start_http_server, RunnerEnv, PROJECTS};
+use crate::common::{engines, respond, spec_workers, start_http_server, RunnerEnv};
 
 const EBML_MAGIC: [u8; 4] = [0x1A, 0x45, 0xDF, 0xA3];
 
@@ -35,16 +35,17 @@ fn new_env(name: &str, base: &str, extra_use: &str) -> RunnerEnv {
     } else {
         format!("baseURL: '{base}', {extra_use}")
     };
-    let projects: String = PROJECTS
+    let projects: String = engines()
         .iter()
         .map(|p| format!("    {{ name: '{p}', use: {{ engine: '{p}' }} }},\n"))
         .collect();
+    let workers = spec_workers();
     RunnerEnv::with_shared_config(
         "pr-video",
         name,
         &format!(
             "import {{ defineConfig }} from '@crewkit/playright';\n\
-             export default defineConfig({{\n  testDir: './tests',\n  workers: 1,\n  \
+             export default defineConfig({{\n  testDir: './tests',\n  fullyParallel: true,\n  workers: {workers},\n  \
              use: {{ {use_block} }},\n  projects: [\n{projects}  ],\n}});\n"
         ),
     )
@@ -119,7 +120,7 @@ test('records video when use.video is on', async ({ page }) => {
     let results_videos = find_webm_files(&env.project_dir.join("test-results"));
     assert_eq!(
         results_videos.len(),
-        PROJECTS.len(),
+        engines().len(),
         "expected one .webm per project in test-results, got {results_videos:?}"
     );
     for vp in &results_videos {
@@ -160,13 +161,13 @@ test('failing test retains video', async ({ page }) => {
     );
 
     let report = env.test_json(&[]);
-    assert_eq!(report["stats"]["passed"], PROJECTS.len());
-    assert_eq!(report["stats"]["failed"], PROJECTS.len());
+    assert_eq!(report["stats"]["passed"], engines().len());
+    assert_eq!(report["stats"]["failed"], engines().len());
 
     let all_videos = find_webm_files(&env.project_dir.join("test-results"));
     assert_eq!(
         all_videos.len(),
-        PROJECTS.len(),
+        engines().len(),
         "expected only failing tests to retain videos, got {all_videos:?}"
     );
     for vp in &all_videos {
@@ -246,5 +247,5 @@ test('newContext recordVideo, path, saveAs, delete, and off returns null', async
         report["stats"]["failed"], 0,
         "unexpected failure: {report:#}"
     );
-    assert_eq!(report["stats"]["passed"], PROJECTS.len());
+    assert_eq!(report["stats"]["passed"], engines().len());
 }
