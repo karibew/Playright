@@ -74,6 +74,7 @@ const PLATFORMS = [
 
 const TAR_BLOCK_SIZE = 512;
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
+const PAX_CRITICAL_KEYS = new Set(['path', 'linkpath', 'size']);
 
 function isZeroBlock(buf, offset) {
   for (let i = 0; i < TAR_BLOCK_SIZE; i++) {
@@ -173,13 +174,19 @@ function parsePaxRecords(payload, tarballPath) {
       throw new Error(`Unsafe NUL byte in PAX header key in ${tarballPath}`);
     }
     const key = keyBuf.toString('utf8');
+    if (key.startsWith('GNU.sparse.')) {
+      throw new Error(`Unsafe PAX sparse attribute '${key}' rejected in ${tarballPath}`);
+    }
     const valBuf = body.subarray(eqIdx + 1);
     // Binary extended attributes (e.g. macOS SCHILY.xattr.com.apple.provenance) may carry raw bytes;
-    // security-relevant path/linkpath/size metadata must never contain NUL bytes.
-    if ((key === 'path' || key === 'linkpath' || key === 'size') && valBuf.includes(0)) {
-      throw new Error(`Unsafe NUL byte in PAX '${key}' header in ${tarballPath}`);
-    }
-    if (key === 'path' || key === 'linkpath' || key === 'size') {
+    // security-relevant path/linkpath/size metadata must never contain NUL bytes or duplicates.
+    if (PAX_CRITICAL_KEYS.has(key)) {
+      if (valBuf.includes(0)) {
+        throw new Error(`Unsafe NUL byte in PAX '${key}' header in ${tarballPath}`);
+      }
+      if (records.has(key)) {
+        throw new Error(`Duplicate PAX '${key}' attribute rejected in ${tarballPath}`);
+      }
       records.set(key, valBuf.toString('utf8'));
     }
     pos = recEnd;
@@ -236,8 +243,7 @@ export function validateTarBufferSafe(tarBuf, tarballPath = '<tarball>') {
   let offset = 0;
   let sawEntry = false;
   let sawEndOfArchive = false;
-  let globalPaxPath = null;
-  let globalPaxSize = null;
+  let sawPaxLocal = false;
   let nextPaxPath = null;
   let nextPaxSize = null;
   let nextGnuLongName = null;
@@ -273,9 +279,25 @@ export function validateTarBufferSafe(tarBuf, tarballPath = '<tarball>') {
       );
     }
 
+    if (isDirectory && (headerSize !== 0 || (nextPaxSize !== null && nextPaxSize !== 0))) {
+      throw new Error(
+        `Unsafe non-zero size on tar directory entry rejected in ${tarballPath}`
+      );
+    }
+    if (
+      (isRegularFile || isDirectory) &&
+      nextPaxSize !== null &&
+      headerSize !== 0 &&
+      nextPaxSize !== headerSize
+    ) {
+      throw new Error(
+        `Mismatched PAX size (${nextPaxSize}) and USTAR header size (${headerSize}) rejected in ${tarballPath}`
+      );
+    }
+
     const effectiveSize =
       !isPaxLocal && !isPaxGlobal && !isGnuLongName
-        ? (nextPaxSize ?? globalPaxSize ?? headerSize)
+        ? (nextPaxSize ?? headerSize)
         : headerSize;
     const dataStart = offset + TAR_BLOCK_SIZE;
     const paddedSize = Math.ceil(effectiveSize / TAR_BLOCK_SIZE) * TAR_BLOCK_SIZE;
@@ -285,6 +307,16 @@ export function validateTarBufferSafe(tarBuf, tarballPath = '<tarball>') {
     }
 
     if (isPaxLocal || isPaxGlobal) {
+      if (isPaxGlobal && (sawPaxLocal || nextGnuLongName !== null)) {
+        throw new Error(
+          `Unexpected PAX global header after pending extended header in ${tarballPath}`
+        );
+      }
+      if (isPaxLocal && sawPaxLocal) {
+        throw new Error(
+          `Multiple consecutive PAX extended headers rejected in ${tarballPath}`
+        );
+      }
       const records = parsePaxRecords(
         tarBuf.subarray(dataStart, dataStart + effectiveSize),
         tarballPath
@@ -292,27 +324,43 @@ export function validateTarBufferSafe(tarBuf, tarballPath = '<tarball>') {
       if (records.has('linkpath')) {
         throw new Error(`Unsafe PAX linkpath attribute rejected in ${tarballPath}`);
       }
+      if (isPaxGlobal) {
+        if (records.has('path')) {
+          throw new Error(`Unsafe PAX global 'path' attribute rejected in ${tarballPath}`);
+        }
+        if (records.has('size')) {
+          throw new Error(`Unsafe PAX global 'size' attribute rejected in ${tarballPath}`);
+        }
+        offset = nextOffset;
+        continue;
+      }
+      sawPaxLocal = true;
       if (records.has('size')) {
         const rawSize = records.get('size');
-        if (!/^\d+$/.test(rawSize)) {
+        if (!/^(?:0|[1-9]\d*)$/.test(rawSize)) {
           throw new Error(`Invalid PAX size attribute in ${tarballPath}: ${rawSize}`);
         }
         const parsedSize = Number(rawSize);
         if (!Number.isSafeInteger(parsedSize) || parsedSize < 0) {
           throw new Error(`Out-of-range PAX size attribute in ${tarballPath}: ${rawSize}`);
         }
-        if (isPaxLocal) nextPaxSize = parsedSize;
-        else globalPaxSize = parsedSize;
+        nextPaxSize = parsedSize;
       }
       if (records.has('path')) {
-        if (isPaxLocal) nextPaxPath = records.get('path');
-        else globalPaxPath = records.get('path');
+        const rawPath = records.get('path');
+        if (rawPath.length === 0) {
+          throw new Error(`Unsafe empty PAX 'path' attribute rejected in ${tarballPath}`);
+        }
+        nextPaxPath = rawPath;
       }
       offset = nextOffset;
       continue;
     }
 
     if (isGnuLongName) {
+      if (nextGnuLongName !== null) {
+        throw new Error(`Duplicate GNU longname header rejected in ${tarballPath}`);
+      }
       const rawLong = tarBuf.subarray(dataStart, dataStart + effectiveSize);
       // GNU tar terminates longname data with a trailing NUL byte (and optional padding NULs).
       let trimmedEnd = rawLong.length;
@@ -320,6 +368,9 @@ export function validateTarBufferSafe(tarBuf, tarballPath = '<tarball>') {
         trimmedEnd--;
       }
       const nameSlice = rawLong.subarray(0, trimmedEnd);
+      if (nameSlice.length === 0) {
+        throw new Error(`Unsafe empty GNU longname in ${tarballPath}`);
+      }
       if (nameSlice.includes(0)) {
         throw new Error(`Unsafe embedded NUL in GNU longname in ${tarballPath}`);
       }
@@ -328,21 +379,63 @@ export function validateTarBufferSafe(tarBuf, tarballPath = '<tarball>') {
       continue;
     }
 
+    if (nextPaxPath !== null && nextGnuLongName !== null) {
+      throw new Error(
+        `Ambiguous tar entry combining PAX 'x' path and GNU 'L' longname rejected in ${tarballPath}`
+      );
+    }
+    if (nextPaxSize !== null && nextGnuLongName !== null) {
+      throw new Error(
+        `Ambiguous tar entry combining PAX 'x' size and GNU 'L' longname rejected in ${tarballPath}`
+      );
+    }
+
+    const linkname = readCStringField(header, 157, 100);
+    if (linkname.length > 0) {
+      throw new Error(
+        `Unsafe non-empty linkname field on tar entry rejected in ${tarballPath}: ${linkname}`
+      );
+    }
+
     const ustarName = readCStringField(header, 0, 100);
     const magic = header.subarray(257, 263).toString('ascii');
-    const ustarPrefix =
-      magic === 'ustar\0' || magic === 'ustar ' ? readCStringField(header, 345, 155) : '';
+    // Only POSIX USTAR ('ustar\0') uses bytes 345..500 as a path prefix; OldGNU ('ustar ')
+    // stores atime/ctime/sparse metadata there and tar ignores it as a path prefix.
+    const ustarPrefix = magic === 'ustar\0' ? readCStringField(header, 345, 155) : '';
     const ustarPath = ustarPrefix ? `${ustarPrefix}/${ustarName}` : ustarName;
 
-    const effectivePath = nextPaxPath ?? nextGnuLongName ?? globalPaxPath ?? ustarPath;
+    // Legacy V7/BSD/GNU tar treats a regular-file header ('0'/'\0') whose path ends with '/'
+    // as a directory with 0 data blocks; reject non-zero size to prevent header smuggling.
+    const hasTrailingSlash =
+      (nextPaxPath?.endsWith('/') ?? false) ||
+      (nextGnuLongName?.endsWith('/') ?? false) ||
+      ustarName.endsWith('/') ||
+      ustarPath.endsWith('/');
+    if (hasTrailingSlash && (headerSize !== 0 || (nextPaxSize !== null && nextPaxSize !== 0))) {
+      throw new Error(
+        `Unsafe non-zero size on trailing-slash tar entry rejected in ${tarballPath}`
+      );
+    }
+
+    const effectivePath = nextPaxPath ?? nextGnuLongName ?? ustarPath;
     assertSafeEntryPath(effectivePath, isDirectory, tarballPath);
 
-    // Also validate raw USTAR header path when an extended header overrode it so legacy
-    // extractors that ignore PAX/GNU extensions cannot be tricked by a malicious fallback path.
-    if ((nextPaxPath !== null || nextGnuLongName !== null) && ustarPath && ustarPath !== effectivePath) {
+    // Validate every non-null path candidate independently so no tar implementation
+    // (POSIX USTAR, OldGNU, GNU longname, or PAX) can resolve an unsafe fallback path.
+    if (nextPaxPath !== null) {
+      assertSafeEntryPath(nextPaxPath, isDirectory, tarballPath);
+    }
+    if (nextGnuLongName !== null) {
+      assertSafeEntryPath(nextGnuLongName, isDirectory, tarballPath);
+    }
+    if (ustarName.length > 0 || (nextPaxPath === null && nextGnuLongName === null)) {
+      assertSafeEntryPath(ustarName, isDirectory, tarballPath);
+    }
+    if (ustarPath.length > 0 && ustarPath !== ustarName) {
       assertSafeEntryPath(ustarPath, isDirectory, tarballPath);
     }
 
+    sawPaxLocal = false;
     nextPaxPath = null;
     nextPaxSize = null;
     nextGnuLongName = null;
@@ -350,7 +443,7 @@ export function validateTarBufferSafe(tarBuf, tarballPath = '<tarball>') {
     offset = nextOffset;
   }
 
-  if (nextPaxPath !== null || nextPaxSize !== null || nextGnuLongName !== null) {
+  if (sawPaxLocal || nextPaxPath !== null || nextPaxSize !== null || nextGnuLongName !== null) {
     throw new Error(`Truncated tar archive (dangling extended header) in ${tarballPath}`);
   }
   if (!sawEntry) {

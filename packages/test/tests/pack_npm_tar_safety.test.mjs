@@ -82,9 +82,9 @@ function buildTar(entries, { eofBlocks = 2 } = {}) {
   return Buffer.concat(chunks);
 }
 
-function makePaxPayload(recordMap) {
+function makeRawPaxPayload(pairs) {
   const parts = [];
-  for (const [k, v] of Object.entries(recordMap)) {
+  for (const [k, v] of pairs) {
     const body = Buffer.from(` ${k}=${v}\n`, 'utf8');
     let len = body.length + 1;
     while (String(len).length + body.length !== len) {
@@ -93,6 +93,10 @@ function makePaxPayload(recordMap) {
     parts.push(Buffer.from(String(len), 'ascii'), body);
   }
   return Buffer.concat(parts);
+}
+
+function makePaxPayload(recordMap) {
+  return makeRawPaxPayload(Object.entries(recordMap));
 }
 
 function withGzipTarball(tarBuf, fn) {
@@ -259,6 +263,254 @@ describe('pack-npm validateTarArchiveSafe (direct binary USTAR/PAX/GNU parser)',
     assert.throws(() => validateTarBufferSafe(smuggled), /non-zero tar block after EOF/);
   });
 
+  test('rejects PAX global (g) path/size/linkpath and GNU.sparse.* smuggling (#164 bypasses 1 & 2)', () => {
+    // Bypass #1: PAX 'g' size=512 + decoy regular file (headerSize=0) + smuggled 512B symlink header
+    const smuggledSymlink = makeTarHeader({
+      name: 'bin/pwn',
+      typeflag: '2',
+      linkname: '/etc/passwd',
+      size: 0,
+    });
+    const paxGlobalSizeSmuggle = Buffer.concat([
+      makeTarHeader({ name: 'pax_global_header', typeflag: 'g', size: makePaxPayload({ size: '512' }).length }),
+      padData(makePaxPayload({ size: '512' })),
+      makeTarHeader({ name: 'bin/decoy', typeflag: '0', size: 0 }),
+      smuggledSymlink,
+      Buffer.alloc(BLOCK * 2, 0),
+    ]);
+    withGzipTarball(paxGlobalSizeSmuggle, (tgz) => {
+      assert.throws(() => validateTarArchiveSafe(tgz), /Unsafe PAX global 'size'/);
+    });
+
+    // Bypass #2: PAX 'g' path=bin/safe + USTAR ../evil fallback
+    const paxGlobalPathBypass = buildTar([
+      { name: 'pax_global_header', typeflag: 'g', data: makePaxPayload({ path: 'bin/safe' }) },
+      { name: '../evil', typeflag: '0', data: 'pwned' },
+    ]);
+    withGzipTarball(paxGlobalPathBypass, (tgz) => {
+      assert.throws(() => validateTarArchiveSafe(tgz), /Unsafe PAX global 'path'/);
+    });
+
+    // PAX 'g' with linkpath rejected
+    const paxGlobalLinkpath = buildTar([
+      { name: 'pax_global_header', typeflag: 'g', data: makePaxPayload({ linkpath: '/etc/passwd' }) },
+      { name: 'bin/safe', typeflag: '0', data: 'ok' },
+    ]);
+    assert.throws(() => validateTarBufferSafe(paxGlobalLinkpath), /Unsafe PAX linkpath/);
+
+    // GNU.sparse.* rejected in both PAX 'g' and PAX 'x'
+    for (const typeflag of ['g', 'x']) {
+      const sparseTar = buildTar([
+        {
+          name: 'PaxHeader/sparse',
+          typeflag,
+          data: makePaxPayload({ 'GNU.sparse.major': '1', 'GNU.sparse.name': '../evil' }),
+        },
+        { name: 'bin/safe', typeflag: '0', data: 'ok' },
+      ]);
+      assert.throws(() => validateTarBufferSafe(sparseTar), /Unsafe PAX sparse/);
+    }
+
+    // Benign PAX 'g' metadata (e.g. git archive comment / mtime) remains allowed
+    const benignGlobal = buildTar([
+      { name: 'pax_global_header', typeflag: 'g', data: makePaxPayload({ comment: 'abc123', mtime: '1700000000' }) },
+      { name: 'bin/playright', typeflag: '0', data: 'ok' },
+    ]);
+    assert.doesNotThrow(() => validateTarBufferSafe(benignGlobal));
+  });
+
+  test('rejects OldGNU magic="ustar " prefix spoofing, POSIX USTAR unsafe raw name, and non-empty linkname (#164 bypass 3)', () => {
+    // Bypass #3: OldGNU magic="ustar " ignores bytes 345..500 as prefix; real tar extracts "/tmp/pwn"
+    const oldGnuSpoof = buildTar([
+      {
+        name: '/tmp/pwn',
+        prefix: 'safe',
+        magic: 'ustar ',
+        version: ' \0',
+        typeflag: '0',
+        data: 'pwned',
+      },
+    ]);
+    withGzipTarball(oldGnuSpoof, (tgz) => {
+      assert.throws(() => validateTarArchiveSafe(tgz), /Unsafe absolute tar entry path/);
+    });
+
+    // POSIX USTAR magic="ustar\0" with safe prefix + absolute or traversing raw name must also fail
+    const posixAbsName = buildTar([
+      { name: '/tmp/pwn', prefix: 'safe', magic: 'ustar\0', version: '00', typeflag: '0', data: 'pwned' },
+    ]);
+    assert.throws(() => validateTarBufferSafe(posixAbsName), /Unsafe absolute tar entry path/);
+
+    const posixRelTraversalName = buildTar([
+      { name: '../evil', prefix: 'safe', magic: 'ustar\0', version: '00', typeflag: '0', data: 'pwned' },
+    ]);
+    assert.throws(() => validateTarBufferSafe(posixRelTraversalName), /Unsafe tar entry path traversal/);
+
+    // Non-empty linkname field rejected on regular files ('0', '\0') and directories ('5')
+    for (const typeflag of ['0', 0, '5']) {
+      const linknameTar = buildTar([
+        { name: 'bin/safe', typeflag, linkname: '/etc/passwd', data: typeflag === '5' ? '' : 'ok' },
+      ]);
+      assert.throws(() => validateTarBufferSafe(linknameTar), /Unsafe non-empty linkname/);
+    }
+  });
+
+  test('rejects combined GNU L + PAX x path headers and unsafe fallback candidates (#164 bypass 4)', () => {
+    // Bypass #4: GNU 'L' ("../evil") + PAX 'x' ("bin/safe") before regular file
+    const gnuThenPax = buildTar([
+      { name: '././@LongLink', typeflag: 'L', data: Buffer.from('../evil\0', 'utf8') },
+      { name: 'PaxHeader/p', typeflag: 'x', data: makePaxPayload({ path: 'bin/safe' }) },
+      { name: 'bin/safe', typeflag: '0', data: 'pwned' },
+    ]);
+    withGzipTarball(gnuThenPax, (tgz) => {
+      assert.throws(() => validateTarArchiveSafe(tgz), /combining PAX 'x' path and GNU 'L' longname/);
+    });
+
+    // Reverse order: PAX 'x' ("bin/safe") + GNU 'L' ("../evil")
+    const paxThenGnu = buildTar([
+      { name: 'PaxHeader/p', typeflag: 'x', data: makePaxPayload({ path: 'bin/safe' }) },
+      { name: '././@LongLink', typeflag: 'L', data: Buffer.from('../evil\0', 'utf8') },
+      { name: 'bin/safe', typeflag: '0', data: 'pwned' },
+    ]);
+    assert.throws(() => validateTarBufferSafe(paxThenGnu), /combining PAX 'x' path and GNU 'L' longname/);
+
+    // Combining PAX 'x' path + GNU 'L' rejected even if both paths look safe
+    const bothSafe = buildTar([
+      { name: '././@LongLink', typeflag: 'L', data: Buffer.from('bin/a\0', 'utf8') },
+      { name: 'PaxHeader/p', typeflag: 'x', data: makePaxPayload({ path: 'bin/b' }) },
+      { name: 'bin/c', typeflag: '0', data: 'ok' },
+    ]);
+    assert.throws(() => validateTarBufferSafe(bothSafe), /combining PAX 'x' path and GNU 'L' longname/);
+
+    // Duplicate GNU 'L' headers before one entry rejected
+    const dupGnuL = buildTar([
+      { name: '././@LongLink', typeflag: 'L', data: Buffer.from('../evil\0', 'utf8') },
+      { name: '././@LongLink', typeflag: 'L', data: Buffer.from('bin/safe\0', 'utf8') },
+      { name: 'bin/safe', typeflag: '0', data: 'pwned' },
+    ]);
+    assert.throws(() => validateTarBufferSafe(dupGnuL), /Duplicate GNU longname/);
+
+    // PAX 'x' safe path cannot mask an unsafe USTAR fallback name or prefix/name combo
+    const paxSafeUstarEvil = buildTar([
+      { name: 'PaxHeader/p', typeflag: 'x', data: makePaxPayload({ path: 'bin/safe' }) },
+      { name: '/tmp/pwn', prefix: 'safe', magic: 'ustar\0', typeflag: '0', data: 'pwned' },
+    ]);
+    assert.throws(() => validateTarBufferSafe(paxSafeUstarEvil), /Unsafe absolute tar entry path/);
+  });
+
+  test('rejects duplicate PAX keys, PAX x size mismatches, and non-zero directory sizes', () => {
+    // Duplicate path, size, and linkpath inside a single PAX 'x' block
+    const dupPathSingle = buildTar([
+      {
+        name: 'PaxHeader/dup',
+        typeflag: 'x',
+        data: makeRawPaxPayload([
+          ['path', '../evil'],
+          ['path', 'bin/safe'],
+        ]),
+      },
+      { name: 'bin/safe', typeflag: '0', data: 'pwned' },
+    ]);
+    assert.throws(() => validateTarBufferSafe(dupPathSingle), /Duplicate PAX 'path'/);
+
+    const dupSizeSingle = buildTar([
+      {
+        name: 'PaxHeader/dup',
+        typeflag: 'x',
+        data: makeRawPaxPayload([
+          ['size', '512'],
+          ['size', '2'],
+        ]),
+      },
+      { name: 'bin/safe', typeflag: '0', data: 'ok' },
+    ]);
+    assert.throws(() => validateTarBufferSafe(dupSizeSingle), /Duplicate PAX 'size'/);
+
+    const dupLinkpathSingle = buildTar([
+      {
+        name: 'PaxHeader/dup',
+        typeflag: 'x',
+        data: makeRawPaxPayload([
+          ['linkpath', 'a'],
+          ['linkpath', 'b'],
+        ]),
+      },
+      { name: 'bin/safe', typeflag: '0', data: 'ok' },
+    ]);
+    assert.throws(() => validateTarBufferSafe(dupLinkpathSingle), /Duplicate PAX 'linkpath'/);
+
+    // Multiple consecutive PAX 'x' headers before one entry (duplicate keys OR non-overlapping size+mtime symlink smuggling)
+    const dupPathMulti = buildTar([
+      { name: 'PaxHeader/p1', typeflag: 'x', data: makePaxPayload({ path: '../evil' }) },
+      { name: 'PaxHeader/p2', typeflag: 'x', data: makePaxPayload({ path: 'bin/safe' }) },
+      { name: 'bin/safe', typeflag: '0', data: 'pwned' },
+    ]);
+    assert.throws(() => validateTarBufferSafe(dupPathMulti), /Multiple consecutive PAX extended headers/);
+
+    const dupSizeMulti = buildTar([
+      { name: 'PaxHeader/s1', typeflag: 'x', data: makePaxPayload({ size: '2' }) },
+      { name: 'PaxHeader/s2', typeflag: 'x', data: makePaxPayload({ size: '2' }) },
+      { name: 'bin/safe', typeflag: '0', data: 'ok' },
+    ]);
+    assert.throws(() => validateTarBufferSafe(dupSizeMulti), /Multiple consecutive PAX extended headers/);
+
+    const doublePaxSizeDropSmuggle = Buffer.concat([
+      makeTarHeader({ name: 'PaxHeader/s1', typeflag: 'x', size: makePaxPayload({ size: '512' }).length }),
+      padData(makePaxPayload({ size: '512' })),
+      makeTarHeader({ name: 'PaxHeader/s2', typeflag: 'x', size: makePaxPayload({ mtime: '1700000000' }).length }),
+      padData(makePaxPayload({ mtime: '1700000000' })),
+      makeTarHeader({ name: 'bin/decoy', typeflag: '0', size: 0 }),
+      makeTarHeader({ name: 'bin/pwn', typeflag: '2', linkname: '/etc/passwd', size: 0 }),
+      Buffer.alloc(BLOCK * 2, 0),
+    ]);
+    assert.throws(() => validateTarBufferSafe(doublePaxSizeDropSmuggle), /Multiple consecutive PAX extended headers/);
+
+    // PAX 'x' size mismatch when USTAR headerSize is non-zero
+    const sizeMismatchLarger = buildTar([
+      { name: 'PaxHeader/sz', typeflag: 'x', data: makePaxPayload({ size: '512' }) },
+      { name: 'bin/safe', typeflag: '0', size: 10, data: Buffer.alloc(512, 0x41) },
+    ]);
+    assert.throws(() => validateTarBufferSafe(sizeMismatchLarger), /Mismatched PAX size/);
+
+    const sizeMismatchZeroPax = buildTar([
+      { name: 'PaxHeader/sz', typeflag: 'x', data: makePaxPayload({ size: '0' }) },
+      { name: 'bin/safe', typeflag: '0', size: 10, data: '0123456789' },
+    ]);
+    assert.throws(() => validateTarBufferSafe(sizeMismatchZeroPax), /Mismatched PAX size/);
+
+    // Valid PAX 'x' size matching USTAR headerSize or with headerSize === 0 remains allowed
+    const validPaxSizeMatch = buildTar([
+      { name: 'PaxHeader/sz', typeflag: 'x', data: makePaxPayload({ size: '5' }) },
+      { name: 'bin/safe', typeflag: '0', size: 5, data: 'hello' },
+    ]);
+    assert.doesNotThrow(() => validateTarBufferSafe(validPaxSizeMatch));
+
+    const validPaxSizeZeroHeader = buildTar([
+      { name: 'PaxHeader/sz', typeflag: 'x', data: makePaxPayload({ size: '5' }) },
+      { name: 'bin/safe', typeflag: '0', size: 0, data: 'hello' },
+    ]);
+    assert.doesNotThrow(() => validateTarBufferSafe(validPaxSizeZeroHeader));
+
+    // Directory with non-zero size (USTAR or PAX) rejected to prevent header-skipping smuggling
+    const dirNonZeroSize = Buffer.concat([
+      makeTarHeader({ name: 'bin/', typeflag: '5', size: 512 }),
+      makeTarHeader({ name: 'bin/pwn', typeflag: '2', linkname: '/etc/passwd', size: 0 }),
+      Buffer.alloc(BLOCK * 2, 0),
+    ]);
+    assert.throws(() => validateTarBufferSafe(dirNonZeroSize), /Unsafe non-zero size on tar directory/);
+
+    // Regular file ('0'/'\0') with trailing '/' and non-zero size (treated as 0-byte dir by bsdtar) rejected
+    const trailingSlashRegSmuggle = Buffer.concat([
+      makeTarHeader({ name: 'bin/dir/', typeflag: '0', size: 512 }),
+      makeTarHeader({ name: 'bin/pwn', typeflag: '2', linkname: '/etc/passwd', size: 0 }),
+      Buffer.alloc(BLOCK * 2, 0),
+    ]);
+    assert.throws(
+      () => validateTarBufferSafe(trailingSlashRegSmuggle),
+      /Unsafe non-zero size on trailing-slash tar entry/
+    );
+  });
+
   test('accepts real tar -czf archives produced by system tar and rejects tar -czf containing a symlink', () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pr-tar-real-'));
     try {
@@ -275,6 +527,17 @@ describe('pack-npm validateTarArchiveSafe (direct binary USTAR/PAX/GNU parser)',
       });
       assert.equal(rGood.status, 0, rGood.stderr);
       assert.doesNotThrow(() => validateTarArchiveSafe(goodTgz));
+
+      // Also verify default macOS tar -czf (which may emit PAX xattr headers without COPYFILE_DISABLE)
+      const goodDefaultEnvTgz = path.join(dir, 'good-default-env.tar.gz');
+      const envWithoutCopyfileDisable = { ...process.env };
+      delete envWithoutCopyfileDisable.COPYFILE_DISABLE;
+      const rGoodDefault = spawnSync('tar', ['-C', stageGood, '-czf', goodDefaultEnvTgz, '.'], {
+        env: envWithoutCopyfileDisable,
+        encoding: 'utf8',
+      });
+      assert.equal(rGoodDefault.status, 0, rGoodDefault.stderr);
+      assert.doesNotThrow(() => validateTarArchiveSafe(goodDefaultEnvTgz));
 
       const stageBad = path.join(dir, 'bad');
       fs.mkdirSync(path.join(stageBad, 'bin'), { recursive: true });
