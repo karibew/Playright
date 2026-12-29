@@ -40,13 +40,13 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.bun/install/cache
-          key: bun-install-cache-${{ runner.os }}-${{ runner.arch }}-typescript-5.8.2
+          key: bun-install-cache-${{ runner.os }}-${{ runner.arch }}-typescript-7.1.2
       - name: Test Node-only stripTypeScriptTypes SDK build fallback
         run: BUN_BIN=/nonexistent node packages/test/scripts/build.mjs
       - name: Build @crewkit/playright SDK dist
         run: node packages/test/scripts/build.mjs
       - name: Typecheck @crewkit/playright dist/*.d.ts
-        run: bunx --package=typescript@5.8.2 tsc --noEmit --strict packages/test/dist/index.d.ts packages/test/test.d.ts packages/test/dist/reporter.d.ts packages/test/reporter.d.ts
+        run: bunx --package=typescript@7.1.2 tsc --noEmit --strict packages/test/dist/index.d.ts packages/test/test.d.ts packages/test/dist/reporter.d.ts packages/test/reporter.d.ts
       - name: Run @crewkit/playright SDK unit tests
         # api_parity_surface.test.mjs runs in linux-upstream after bench/upstream npm ci (0 skips).
         run: node --test packages/test/tests/*.test.ts packages/test/tests/sdk_audit_regressions.test.mjs packages/test/tests/pack_npm_tar_safety.test.mjs
@@ -472,7 +472,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.bun/install/cache
-          key: bun-install-cache-${{ runner.os }}-${{ runner.arch }}-typescript-5.8.2
+          key: bun-install-cache-${{ runner.os }}-${{ runner.arch }}-typescript-7.1.2
       - name: Download prebuilt Linux binaries
         uses: actions/download-artifact@v4
         with:
@@ -569,7 +569,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.bun/install/cache
-          key: bun-install-cache-${{ runner.os }}-${{ runner.arch }}-typescript-5.8.2
+          key: bun-install-cache-${{ runner.os }}-${{ runner.arch }}-typescript-7.1.2
       - name: Download prebuilt Linux binaries
         uses: actions/download-artifact@v4
         with:
@@ -679,7 +679,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.bun/install/cache
-          key: bun-install-cache-${{ runner.os }}-${{ runner.arch }}-typescript-5.8.2
+          key: bun-install-cache-${{ runner.os }}-${{ runner.arch }}-typescript-7.1.2
       - name: Download prebuilt Linux binaries
         uses: actions/download-artifact@v4
         with:
@@ -800,7 +800,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.bun/install/cache
-          key: bun-install-cache-${{ runner.os }}-${{ runner.arch }}-typescript-5.8.2
+          key: bun-install-cache-${{ runner.os }}-${{ runner.arch }}-typescript-7.1.2
       - name: Download prebuilt Linux binaries
         uses: actions/download-artifact@v4
         with:
@@ -903,7 +903,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.bun/install/cache
-          key: bun-install-cache-${{ runner.os }}-${{ runner.arch }}-typescript-5.8.2
+          key: bun-install-cache-${{ runner.os }}-${{ runner.arch }}-typescript-7.1.2
       - name: Download prebuilt macOS binaries
         uses: actions/download-artifact@v4
         with:
@@ -1036,7 +1036,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.bun/install/cache
-          key: bun-install-cache-${{ runner.os }}-${{ runner.arch }}-typescript-5.8.2
+          key: bun-install-cache-${{ runner.os }}-${{ runner.arch }}-typescript-7.1.2
       - name: Download prebuilt macOS binaries
         uses: actions/download-artifact@v4
         with:
@@ -1158,7 +1158,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: ~/.bun/install/cache
-          key: bun-install-cache-${{ runner.os }}-${{ runner.arch }}-typescript-5.8.2
+          key: bun-install-cache-${{ runner.os }}-${{ runner.arch }}-typescript-7.1.2
       - name: Download prebuilt macOS binaries
         uses: actions/download-artifact@v4
         with:
