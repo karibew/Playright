@@ -198,8 +198,6 @@ jobs:
 
           for entry in manifest["unit_non_daemon"]:
               run_bin(f"unit:{entry['package']}:{entry['name']}", entry, 2)
-          for entry in manifest["unit_daemon"]:
-              run_bin(f"unit:{entry['package']}:{entry['name']}", entry, 1)
           run_bin("integration:cli_offline", manifest["integration"]["cli_offline"], 4)
           PY
       - name: Package prebuilt Linux test binaries
@@ -221,6 +219,8 @@ jobs:
               "runner_suite",
           ]
           paths = [manifest["bins"]["playright"], "target/debug/test-bins.json"]
+          for entry in manifest["unit_daemon"]:
+              paths.append(entry["path"])
           for name in stage2:
               paths.append(manifest["integration"][name]["path"])
           for p in paths:
@@ -401,8 +401,6 @@ jobs:
 
           for entry in manifest["unit_non_daemon"]:
               run_bin(f"unit:{entry['package']}:{entry['name']}", entry, 2)
-          for entry in manifest["unit_daemon"]:
-              run_bin(f"unit:{entry['package']}:{entry['name']}", entry, 1)
           run_bin("integration:cli_offline", manifest["integration"]["cli_offline"], 4)
           PY
           node --test bench/parallel-agents/test/unit.test.mjs bench/parallel-agents/test/integration.test.mjs
@@ -432,6 +430,8 @@ jobs:
               manifest["bins"]["playright-webkit"],
               "target/debug/test-bins.json",
           ]
+          for entry in manifest["unit_daemon"]:
+              paths.append(entry["path"])
           for name in stage2:
               paths.append(manifest["integration"][name]["path"])
           for p in paths:
@@ -701,7 +701,7 @@ jobs:
           python3 - <<'PY'
           import json, os
           m = json.load(open("target/debug/test-bins.json", encoding="utf-8"))
-          for p in list(m["bins"].values()) + [e["path"] for e in m["integration"].values()]:
+          for p in list(m["bins"].values()) + [e["path"] for e in m["integration"].values()] + [e["path"] for e in m["unit_daemon"]]:
               if os.path.isfile(p):
                   os.chmod(p, os.stat(p).st_mode | 0o111)
           PY
@@ -740,6 +740,26 @@ jobs:
           mkdir -p "$HOME/.local/bin"
           ln -sf "$SHELL_BIN" "$HOME/.local/bin/chrome-headless-shell"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Run playright-daemon unit tests against pinned chrome-headless-shell
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, subprocess
+          root = os.getcwd()
+          manifest = json.load(open("target/debug/test-bins.json", encoding="utf-8"))
+          for entry in manifest["unit_daemon"]:
+              bin_abs = os.path.join(root, entry["path"])
+              cwd = os.path.join(root, entry["manifest_dir"])
+              env = os.environ.copy()
+              env["CARGO_MANIFEST_DIR"] = cwd
+              label = f"unit:{entry['package']}:{entry['name']}"
+              print(f"::group::{label} ({entry['path']} --test-threads=1)", flush=True)
+              res = subprocess.run([bin_abs, "--test-threads=1"], cwd=cwd, env=env)
+              print("::endgroup::", flush=True)
+              if res.returncode != 0:
+                  raise SystemExit(f"{label} failed with exit code {res.returncode}")
+          PY
       - name: Run lifecycle_suite and strict-RSS acceptance suites
         shell: bash
         run: |
@@ -1173,7 +1193,7 @@ jobs:
           python3 - <<'PY'
           import json, os
           m = json.load(open("target/debug/test-bins.json", encoding="utf-8"))
-          for p in list(m["bins"].values()) + [e["path"] for e in m["integration"].values()]:
+          for p in list(m["bins"].values()) + [e["path"] for e in m["integration"].values()] + [e["path"] for e in m["unit_daemon"]]:
               if os.path.isfile(p):
                   os.chmod(p, os.stat(p).st_mode | 0o111)
           PY
@@ -1213,6 +1233,28 @@ jobs:
           "$SHELL_BIN" --version
       - name: Resolve the WebKit network fixture on loopback
         run: echo '127.0.0.1 playright-test.localhost' | sudo tee -a /etc/hosts
+      - name: Run playright-daemon unit tests against pinned chrome-headless-shell
+        shell: bash
+        run: |
+          set -euo pipefail
+          export TMPDIR="$(mktemp -d /tmp/pr.XXXXXX)"
+          trap 'rm -rf "$TMPDIR"' EXIT
+          python3 - <<'PY'
+          import json, os, subprocess
+          root = os.getcwd()
+          manifest = json.load(open("target/debug/test-bins.json", encoding="utf-8"))
+          for entry in manifest["unit_daemon"]:
+              bin_abs = os.path.join(root, entry["path"])
+              cwd = os.path.join(root, entry["manifest_dir"])
+              env = os.environ.copy()
+              env["CARGO_MANIFEST_DIR"] = cwd
+              label = f"unit:{entry['package']}:{entry['name']}"
+              print(f"::group::{label} ({entry['path']} --test-threads=1)", flush=True)
+              res = subprocess.run([bin_abs, "--test-threads=1"], cwd=cwd, env=env)
+              print("::endgroup::", flush=True)
+              if res.returncode != 0:
+                  raise SystemExit(f"{label} failed with exit code {res.returncode}")
+          PY
       - name: Run macOS lifecycle, hardening, and acceptance suites
         shell: bash
         env:
