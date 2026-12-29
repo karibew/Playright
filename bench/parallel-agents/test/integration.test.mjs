@@ -59,7 +59,7 @@ const port = () => {
   return allocated;
 };
 
-describe('parallel-agents integration', { concurrency: true }, () => {
+describe('parallel-agents integration', { concurrency: 4 }, () => {
   test('reports orphans, survives a SIGKILLed agent, and reaps only what it attributed', async () => {
     const { status, report, out } = await runHarness((dir) => ({
       name: 'fake agents',
@@ -155,17 +155,17 @@ describe('parallel-agents integration', { concurrency: true }, () => {
     test(`a bad exit planned after its agent finished makes the run invalid (${label})`, async () => {
       const agents = (dir) => [
         { name: 'quick', cwd: dir, command: ['sh', '-c', 'sleep 0.2'] },
-        ...(withSlowAgent ? [{ name: 'slow', cwd: dir, command: ['sh', '-c', 'sleep 1.5'] }] : []),
+        ...(withSlowAgent ? [{ name: 'slow', cwd: dir, command: ['sh', '-c', 'sleep 2.8'] }] : []),
       ];
       const { status, report } = await runHarness((dir) => ({
         name: 'missed bad exit',
         tool: 'fake',
         agents: agents(dir),
-        badExits: [{ agent: 'quick-0', afterMs: 1200, signal: 'SIGKILL' }],
+        badExits: [{ agent: 'quick-0', afterMs: 2500, signal: 'SIGKILL' }],
       }));
       assert.equal(status, 1);
       assert.equal(report.valid, false);
-      assert.match(report.problems.join('\n'), /quick-0 exited at .* before its bad exit at 1\.2 s/);
+      assert.match(report.problems.join('\n'), /quick-0 exited at .* before its bad exit at 2\.5 s/);
     });
   }
 
