@@ -551,7 +551,12 @@ export class PageImpl implements Page {
       // WebKit reports a removed WKFrameInfo as `ScriptEvaluationError: Unable to execute
       // JavaScript: Target frame could not be found in the page`.
       if (/Target frame could not be found/i.test(msg)) return true;
-      if (isPlayRightRpcError(err) && err.code === 'ScriptEvaluationError') return false;
+      if (
+        isPlayRightRpcError(err) &&
+        (err.code === 'SCRIPT_EVALUATION_ERROR' || err.code === 'ScriptEvaluationError')
+      ) {
+        return false;
+      }
       return /detached|not found|target closed|context.*destroyed|execution context|main world execution context unavailable|session.*closed|not live|frame.*gone|invalid frame/i.test(
         msg
       );

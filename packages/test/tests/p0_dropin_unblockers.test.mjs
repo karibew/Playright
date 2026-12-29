@@ -19,7 +19,7 @@ import { ClockImpl } from '../src/clock.ts';
 import { BrowserContextImpl } from '../src/browserContext.ts';
 import { PageImpl } from '../src/page.ts';
 import { buildColdStartEnv, makeBrowser, warnWarmDaemonLaunchMismatch } from '../src/browser.ts';
-import { DaemonSocketClient, testAbortState } from '../src/ipc.ts';
+import { DaemonSocketClient, PlayRightRpcError, testAbortState } from '../src/ipc.ts';
 import { DEFAULT_ACTION_TIMEOUT_MS, DEFAULT_NAVIGATION_TIMEOUT_MS } from '../src/networkTypes.ts';
 
 function fakeClient() {
@@ -406,6 +406,42 @@ test('P0 regressions: waitForEvent("close") resolves, pauseAt(<pastDate>) works 
     cNav.setDefaultTimeout(5_000);
     assert.equal(pNav.defaultTimeout, 5_000);
     assert.equal(pNav.navigationTimeout, 60_000);
+  }
+
+  // 5b. SDK S1 (final audit): evaluateInAllFramesMainWorld MUST rethrow wire SCRIPT_EVALUATION_ERROR
+  //     even when its message contains "not found", while ignoring WebKit "Target frame could not be found".
+  {
+    let mode = 'script_err';
+    const evalClient = {
+      send: async (_sid, cmd) => {
+        if (cmd === 'list_frames') return { status: 'ok', data: { payload: [] } };
+        if (cmd === 'eval') {
+          if (mode === 'script_err') {
+            throw new PlayRightRpcError({
+              code: 'SCRIPT_EVALUATION_ERROR',
+              message: 'Error: user record not found',
+              retryable: false,
+            });
+          }
+          throw new PlayRightRpcError({
+            code: 'SCRIPT_EVALUATION_ERROR',
+            message: 'Unable to execute JavaScript: Target frame could not be found in the page (line 0)',
+            retryable: false,
+          });
+        }
+        return { status: 'ok', data: { payload: null } };
+      },
+      setSessionSlowMo: () => {},
+      setSessionHook: () => {},
+      close: () => {},
+    };
+    const pEval = new PageImpl(evalClient, '/tmp/fake.sock', 's-eval-err', {});
+    await assert.rejects(
+      () => pEval.evaluateInAllFramesMainWorld('throw 1', true),
+      /user record not found/
+    );
+    mode = 'webkit_frame_gone';
+    await pEval.evaluateInAllFramesMainWorld('1', true);
   }
 
   // 6. SDK S1: DaemonSocketClient.connectWithTimeout() does NOT destroy a shared connecting socket

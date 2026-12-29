@@ -506,7 +506,10 @@ if (process.platform === 'darwin') {{
   assert.equal(await wp.title(), 'P0-OK');
   await wb.close();
 }} else {{
-  await assert.rejects(() => webkit.launch(), /UnsupportedByEngine/);
+  await assert.rejects(
+    () => webkit.launch(),
+    (err) => err?.code === 'UNSUPPORTED_BY_ENGINE' || /UnsupportedByEngine/i.test(err?.message ?? '')
+  );
 }}
 
 console.log('STANDALONE_P0E_OK');

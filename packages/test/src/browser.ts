@@ -318,6 +318,7 @@ export function makeBrowser(args: {
         o.recordVideo
       );
       if (!connected || closingPromise) {
+        await extra.context.close().catch(() => undefined);
         await args.client
           .send(extra.sessionId, 'release_test_context', {}, { privileged: true })
           .catch(() => undefined);

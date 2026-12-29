@@ -118,23 +118,42 @@ struct CompiledWait {
     stderr: Option<CompiledStreamRegex>,
 }
 
-struct AbortOnDrop(Arc<std::sync::Mutex<Vec<JoinHandle<()>>>>);
+type DrainHandleList = Arc<std::sync::Mutex<(bool, Vec<JoinHandle<()>>)>>;
+
+struct AbortOnDrop(DrainHandleList);
 
 impl AbortOnDrop {
     fn new() -> Self {
-        Self(Arc::new(std::sync::Mutex::new(Vec::new())))
+        Self(Arc::new(std::sync::Mutex::new((false, Vec::new()))))
     }
 
-    fn handle_list(&self) -> Arc<std::sync::Mutex<Vec<JoinHandle<()>>>> {
+    fn handle_list(&self) -> DrainHandleList {
         Arc::clone(&self.0)
     }
 
-    fn abort_all(&self) {
-        if let Ok(mut list) = self.0.lock() {
-            for handle in list.drain(..) {
+    fn push_to(list: &DrainHandleList, handle: JoinHandle<()>) {
+        if let Ok(mut guard) = list.lock() {
+            if guard.0 {
+                handle.abort();
+            } else {
+                guard.1.push(handle);
+            }
+        } else {
+            handle.abort();
+        }
+    }
+
+    fn abort_list(list: &DrainHandleList) {
+        if let Ok(mut guard) = list.lock() {
+            guard.0 = true;
+            for handle in guard.1.drain(..) {
                 handle.abort();
             }
         }
+    }
+
+    fn abort_all(&self) {
+        Self::abort_list(&self.0);
     }
 }
 
@@ -214,6 +233,126 @@ fn is_valid_env_ident(upper: &str) -> bool {
         && chars.all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
 }
 
+/// Returns true when a regex can match across a `\n` boundary.
+/// Carefully ignores `\n`/`\r` inside negated character classes (`[^...]`) and escaped `\\n`,
+/// while recognizing `/s`, inline `(?s)`, `\n`, `\x0a`, `\u000a`, `\s`, `[\s\S]`, etc.
+fn regex_can_match_newline(source: &str, dot_matches_new_line: bool) -> bool {
+    if dot_matches_new_line {
+        return true;
+    }
+    let bytes = source.as_bytes();
+    let mut i = 0;
+    let mut in_class = false;
+    let mut negated_class = false;
+    let mut class_has_pos_neg_pair = 0u8; // bit 0: \s, bit 1: \S, bit 2: \d, bit 3: \D, bit 4: \w, bit 5: \W
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' && i + 1 < bytes.len() {
+            let next = bytes[i + 1];
+            if !in_class || !negated_class {
+                match next {
+                    b'n' | b's' | b'v' | b'f' => {
+                        if !in_class {
+                            return true;
+                        }
+                        if next == b's' {
+                            class_has_pos_neg_pair |= 1 << 0;
+                        } else {
+                            return true;
+                        }
+                    }
+                    b'S' if in_class => class_has_pos_neg_pair |= 1 << 1,
+                    b'd' if in_class => class_has_pos_neg_pair |= 1 << 2,
+                    b'D' if in_class => class_has_pos_neg_pair |= 1 << 3,
+                    b'w' if in_class => class_has_pos_neg_pair |= 1 << 4,
+                    b'W' if in_class => class_has_pos_neg_pair |= 1 << 5,
+                    b'x' if i + 3 < bytes.len()
+                        && bytes[i + 2..i + 4].eq_ignore_ascii_case(b"0a") =>
+                    {
+                        return true;
+                    }
+                    b'u' => {
+                        if i + 5 < bytes.len() && bytes[i + 2..i + 6].eq_ignore_ascii_case(b"000a") {
+                            return true;
+                        }
+                        if i + 4 < bytes.len() && bytes[i + 2] == b'{' {
+                            if let Some(rel_end) = bytes[i + 3..].iter().position(|&c| c == b'}') {
+                                let hex = &source[i + 3..i + 3 + rel_end];
+                                if u32::from_str_radix(hex, 16).ok() == Some(0x0a) {
+                                    return true;
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            i += 2;
+            continue;
+        }
+        if !in_class {
+            if b == b'\n' {
+                return true;
+            }
+            if b == b'[' {
+                in_class = true;
+                negated_class = i + 1 < bytes.len() && bytes[i + 1] == b'^';
+                class_has_pos_neg_pair = 0;
+                i += if negated_class { 2 } else { 1 };
+                continue;
+            }
+            if b == b'(' && i + 2 < bytes.len() && bytes[i + 1] == b'?' {
+                // Check inline flags like `(?s)` or `(?is:...)` before `-`.
+                let mut j = i + 2;
+                let mut saw_minus = false;
+                while j < bytes.len() && bytes[j] != b')' && bytes[j] != b':' {
+                    match bytes[j] {
+                        b'-' => saw_minus = true,
+                        b's' if !saw_minus => return true,
+                        b'i' | b'm' | b'u' | b'x' | b'U' | b'R' | b's' => {}
+                        _ => break,
+                    }
+                    j += 1;
+                }
+            }
+        } else {
+            if b == b'\n' && !negated_class {
+                return true;
+            }
+            if b == b']' {
+                if !negated_class
+                    && ((class_has_pos_neg_pair & 0b000011) == 0b000011
+                        || (class_has_pos_neg_pair & 0b001100) == 0b001100
+                        || (class_has_pos_neg_pair & 0b110000) == 0b110000
+                        || (class_has_pos_neg_pair & 0b000001) != 0)
+                {
+                    return true;
+                }
+                in_class = false;
+                negated_class = false;
+                class_has_pos_neg_pair = 0;
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+fn pool_key_for(request: &Request, key_origin: &str) -> anyhow::Result<[u8; 32]> {
+    let wait_tuple = request
+        .wait
+        .as_ref()
+        .map(|w| (w.stdout.as_ref(), w.stderr.as_ref()));
+    Ok(Sha256::digest(rmp_serde::to_vec_named(&(
+        &request.cwd,
+        &request.command,
+        &request.env,
+        key_origin,
+        wait_tuple,
+    ))?)
+    .into())
+}
+
 fn compile_js_regex(stream_name: &str, spec: &RegexSpec) -> anyhow::Result<CompiledStreamRegex> {
     anyhow::ensure!(
         spec.source.len() <= MAX_WAIT_PATTERN_BYTES,
@@ -261,11 +400,7 @@ fn compile_js_regex(stream_name: &str, spec: &RegexSpec) -> anyhow::Result<Compi
             "webServer.wait.{stream_name} cannot capture protected environment variable '{upper}'"
         );
     }
-    let cross_line = dot_matches_new_line
-        || spec.source.contains("\\n")
-        || spec.source.contains("\\r")
-        || spec.source.contains("\\x0a")
-        || spec.source.contains('\n');
+    let cross_line = regex_can_match_newline(&spec.source, dot_matches_new_line);
     Ok(CompiledStreamRegex { re, cross_line })
 }
 
@@ -399,20 +534,19 @@ async fn match_and_drain_stream<R: AsyncRead + Unpin + Send + 'static>(
     mut reader: R,
     compiled: CompiledStreamRegex,
     stream_name: &'static str,
-    drain_handles: Arc<std::sync::Mutex<Vec<JoinHandle<()>>>>,
+    drain_handles: DrainHandleList,
 ) -> Result<BTreeMap<String, String>, String> {
     let mut buf = String::new();
     let mut pending_cr = false;
     let mut pending_utf8 = Vec::new();
     let mut chunk = [0u8; 8192];
     let mut caps = compiled.re.create_captures();
+    let mut last_line_end = 0usize;
     let spawn_drain = |mut r: R| {
         let h = tokio::spawn(async move {
             let _ = tokio::io::copy(&mut r, &mut tokio::io::sink()).await;
         });
-        if let Ok(mut list) = drain_handles.lock() {
-            list.push(h);
-        }
+        AbortOnDrop::push_to(&drain_handles, h);
     };
     loop {
         match reader.read(&mut chunk).await {
@@ -461,11 +595,25 @@ async fn match_and_drain_stream<R: AsyncRead + Unpin + Send + 'static>(
                         trim_front_utf8(&mut buf, MAX_WAIT_BUFFER_BYTES);
                     }
                 } else {
-                    // Cross-line regex (`/s` or explicit `\n`): scan only up to the last complete
-                    // `\n` when at least one new line arrived, with amortized O(1) compaction.
+                    // Cross-line regex (`/s`, `\s`, `[\s\S]`, explicit `\n`): first test each
+                    // newly completed line (so `^...$` without `/m` still works on single lines
+                    // like `/^Started\s+port=(?<port>\d+)$/`), then test `&buf[..last_nl]` across
+                    // lines (stripping trailing `\n` so `$` matches the end of the completed block).
                     if buf[prev_len..].contains('\n') {
+                        let mut line_off = last_line_end.min(buf.len());
+                        while let Some(rel_nl) = buf[line_off..].find('\n') {
+                            let line = &buf[line_off..line_off + rel_nl];
+                            compiled.re.captures(line, &mut caps);
+                            if caps.is_match() {
+                                let captured = extract_named_captures(&compiled.re, line, &caps)?;
+                                spawn_drain(reader);
+                                return Ok(captured);
+                            }
+                            line_off += rel_nl + 1;
+                        }
+                        last_line_end = line_off;
                         if let Some(last_nl) = buf.rfind('\n') {
-                            let complete = &buf[..=last_nl];
+                            let complete = &buf[..last_nl];
                             compiled.re.captures(complete, &mut caps);
                             if caps.is_match() {
                                 let captured =
@@ -476,7 +624,10 @@ async fn match_and_drain_stream<R: AsyncRead + Unpin + Send + 'static>(
                         }
                     }
                     if buf.len() >= MAX_WAIT_BUFFER_BYTES * 2 {
+                        let before = buf.len();
                         trim_front_utf8(&mut buf, MAX_WAIT_BUFFER_BYTES);
+                        let drained = before - buf.len();
+                        last_line_end = last_line_end.saturating_sub(drained);
                     }
                 }
             }
@@ -716,11 +867,7 @@ impl Server {
                         WaitState::Ready(merged)
                     }
                     Err(msg) => {
-                        if let Ok(mut list) = drain_list.lock() {
-                            for h in list.drain(..) {
-                                h.abort();
-                            }
-                        }
+                        AbortOnDrop::abort_list(&drain_list);
                         WaitState::Failed(msg)
                     }
                 };
@@ -900,14 +1047,7 @@ impl Pool {
             .unwrap_or_default();
         // Keep only a fingerprint, never a second long-lived copy of the runner's
         // environment. The BTreeMap gives stable ordering. Each run probes its own path.
-        let key: [u8; 32] = Sha256::digest(rmp_serde::to_vec(&(
-            &request.cwd,
-            &request.command,
-            &request.env,
-            &key_origin,
-            &request.wait,
-        ))?)
-        .into();
+        let key = pool_key_for(&request, &key_origin)?;
         let make_address = |port: u16| -> Address {
             match endpoint {
                 Some(ep) => ep.address(port),
@@ -920,11 +1060,11 @@ impl Pool {
                 },
             }
         };
-        if let Some(server) = self
-            .servers
-            .iter_mut()
-            .find(|s| s.key == key && !s.wait_failed())
-        {
+        if let Some(server) = self.servers.iter_mut().find(|s| {
+            s.key == key
+                && !s.wait_failed()
+                && !(endpoint.is_none() && !request.reuse_existing && s.idle_since.is_some())
+        }) {
             let reused_idle = server.idle_since.is_some();
             server.leases += 1;
             server.idle_since = None;
@@ -1558,5 +1698,99 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err4.contains("exceeds"), "unexpected error: {err4}");
+    }
+
+    #[test]
+    fn pool_key_distinguishes_stdout_and_stderr_wait_specs() {
+        let base_req = Request {
+            cwd: PathBuf::from("/tmp/project"),
+            command: "node server.mjs".to_string(),
+            url: String::new(),
+            env: BTreeMap::new(),
+            reuse_existing: true,
+            timeout_ms: 15_000,
+            held: 0,
+            wait: None,
+        };
+        let mut req_out = base_req.clone();
+        req_out.wait = Some(WaitSpec {
+            stdout: Some(RegexSpec {
+                source: "READY".to_string(),
+                flags: String::new(),
+            }),
+            stderr: None,
+        });
+        let mut req_err = base_req;
+        req_err.wait = Some(WaitSpec {
+            stdout: None,
+            stderr: Some(RegexSpec {
+                source: "READY".to_string(),
+                flags: String::new(),
+            }),
+        });
+        assert_ne!(
+            pool_key_for(&req_out, "").unwrap(),
+            pool_key_for(&req_err, "").unwrap(),
+            "wait.stdout and wait.stderr must NEVER collide on the same warm-pool SHA-256 key"
+        );
+    }
+
+    #[tokio::test]
+    async fn cross_line_classification_handles_negated_classes_and_multiline_patterns() {
+        // 1. Negated class `[^\r\n]+` MUST stay on single-line path so `$` and `^` without `/m` match!
+        let re_end = compile_js_regex(
+            "stdout",
+            &RegexSpec {
+                source: r"READY=(?<val>[^\r\n]+)$".to_string(),
+                flags: String::new(),
+            },
+        )
+        .unwrap();
+        assert!(!re_end.cross_line, "[^\\r\\n]+ must not be classified as cross_line");
+        let (mut w1, r1) = tokio::io::duplex(256);
+        w1.write_all(b"booting...\nREADY=ok-end\r\n").await.unwrap();
+        drop(w1);
+        let d1 = AbortOnDrop::new();
+        let c1 = match_and_drain_stream(r1, re_end, "stdout", d1.handle_list())
+            .await
+            .unwrap();
+        assert_eq!(c1.get("VAL").map(String::as_str), Some("ok-end"));
+
+        let re_start = compile_js_regex(
+            "stdout",
+            &RegexSpec {
+                source: r"^READY=(?<val>[^\r\n]+)".to_string(),
+                flags: String::new(),
+            },
+        )
+        .unwrap();
+        assert!(!re_start.cross_line);
+        let (mut w2, r2) = tokio::io::duplex(256);
+        w2.write_all(b"booting...\nREADY=ok-start\n").await.unwrap();
+        drop(w2);
+        let d2 = AbortOnDrop::new();
+        let c2 = match_and_drain_stream(r2, re_start, "stdout", d2.handle_list())
+            .await
+            .unwrap();
+        assert_eq!(c2.get("VAL").map(String::as_str), Some("ok-start"));
+
+        // 2. Genuine cross-line `\s+` pattern matches both single-line `^...$` AND across two lines.
+        let re_ws = compile_js_regex(
+            "stdout",
+            &RegexSpec {
+                source: r"Started\s+port=(?<port>\d+)$".to_string(),
+                flags: String::new(),
+            },
+        )
+        .unwrap();
+        assert!(re_ws.cross_line);
+        let (mut w3, r3) = tokio::io::duplex(256);
+        w3.write_all(b"booting...\nStarted\nport=8123\n").await.unwrap();
+        drop(w3);
+        let d3 = AbortOnDrop::new();
+        let c3 = match_and_drain_stream(r3, re_ws, "stdout", d3.handle_list())
+            .await
+            .unwrap();
+        assert_eq!(c3.get("PORT").map(String::as_str), Some("8123"));
     }
 }
