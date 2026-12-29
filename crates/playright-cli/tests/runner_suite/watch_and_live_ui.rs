@@ -281,6 +281,7 @@ test('checkout flow', async () => {
 
 #[test]
 fn watch_cancels_inflight_run_immediately_on_mid_run_save() {
+    let _exclusive = common::exclusive_test_guard();
     let env = RunnerEnv::new("watch-cancel");
     env.ensure_daemon_warm();
     let started_marker = env.project_dir.join(".playright-slow-started");

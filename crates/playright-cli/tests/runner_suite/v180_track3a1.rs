@@ -28,88 +28,93 @@ fn spawn_t3a1_server() -> (u16, Arc<AtomicBool>, Arc<AtomicUsize>) {
         while !stop_bg.load(Ordering::Relaxed) {
             match listener.accept() {
                 Ok((mut stream, _)) => {
-                    let _ = stream.set_nonblocking(false);
-                    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
-                    let mut buf = [0u8; 8192];
-                    let n = stream.read(&mut buf).unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]);
-                    let mut lines = req.lines();
-                    let first = lines.next().unwrap_or("");
-                    let path = first.split_whitespace().nth(1).unwrap_or("/");
-                    let mut headers = BTreeMap::new();
-                    for line in lines {
-                        if line.is_empty() {
-                            break;
+                    let page1_hits_conn = Arc::clone(&page1_hits_bg);
+                    thread::spawn(move || {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                        let mut buf = [0u8; 8192];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        if n == 0 {
+                            return;
                         }
-                        if let Some((k, v)) = line.split_once(':') {
-                            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let mut lines = req.lines();
+                        let first = lines.next().unwrap_or("");
+                        let path = first.split_whitespace().nth(1).unwrap_or("/");
+                        let mut headers = BTreeMap::new();
+                        for line in lines {
+                            if line.is_empty() {
+                                break;
+                            }
+                            if let Some((k, v)) = line.split_once(':') {
+                                headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+                            }
                         }
-                    }
 
-                    let (status, content_type, extra_hdrs, body) = if path == "/page1" {
-                        page1_hits_bg.fetch_add(1, Ordering::Relaxed);
-                        (
-                            "200 OK",
-                            "text/html; charset=utf-8",
-                            "Cache-Control: no-store\r\nX-Page-Id: one\r\nSet-Cookie: sid=histcookie; Path=/\r\n",
-                            "<!doctype html><title>Page 1</title><h1 id=\"h\">Page One</h1><a href=\"/page2\">Next</a>".to_string(),
-                        )
-                    } else if path == "/page2" {
-                        (
-                            "200 OK",
-                            "text/html; charset=utf-8",
-                            "Cache-Control: no-store\r\nX-Page-Id: two\r\n",
-                            "<!doctype html><title>Page 2</title><h1 id=\"h\">Page Two</h1>".to_string(),
-                        )
-                    } else if path == "/echo" || path.starts_with("/echo?") {
-                        let json = serde_json::to_string(&headers).unwrap();
-                        (
-                            "200 OK",
-                            "application/json",
-                            "Cache-Control: no-store\r\n",
-                            json,
-                        )
-                    } else if path == "/set-httponly" {
-                        (
-                            "200 OK",
-                            "text/html; charset=utf-8",
-                            "Cache-Control: no-store\r\nSet-Cookie: secret_ho=topsecret; HttpOnly; Path=/\r\n",
-                            "<!doctype html><title>Set HttpOnly</title><p id=\"ok\">cookie set</p>".to_string(),
-                        )
-                    } else if path == "/r1" {
-                        (
-                            "302 Found",
-                            "text/plain",
-                            "Location: /r2\r\nCache-Control: no-store\r\n",
-                            String::new(),
-                        )
-                    } else if path == "/r2" {
-                        (
-                            "302 Found",
-                            "text/plain",
-                            "Location: /r3\r\nCache-Control: no-store\r\n",
-                            String::new(),
-                        )
-                    } else if path == "/r3" {
-                        (
-                            "200 OK",
-                            "text/html; charset=utf-8",
-                            "Cache-Control: no-store\r\nX-Final-Hop: r3\r\n",
-                            "<!doctype html><title>Redirect Final</title><h1 id=\"final\">Arrived r3</h1>".to_string(),
-                        )
-                    } else if path == "/iframe-inner" {
-                        (
-                            "200 OK",
-                            "text/html; charset=utf-8",
-                            "Cache-Control: no-store\r\n",
-                            "<!doctype html><button id=\"inner-btn\">Inside Frame</button>".to_string(),
-                        )
-                    } else if path == "/controls" {
-                        (
-                            "200 OK",
-                            "text/html; charset=utf-8",
-                            "Cache-Control: no-store\r\n",
-                            r#"<!doctype html>
+                        let (status, content_type, extra_hdrs, body) = if path == "/page1" {
+                            page1_hits_conn.fetch_add(1, Ordering::Relaxed);
+                            (
+                                "200 OK",
+                                "text/html; charset=utf-8",
+                                "Cache-Control: no-store\r\nX-Page-Id: one\r\nSet-Cookie: sid=histcookie; Path=/\r\n",
+                                "<!doctype html><title>Page 1</title><h1 id=\"h\">Page One</h1><a href=\"/page2\">Next</a>".to_string(),
+                            )
+                        } else if path == "/page2" {
+                            (
+                                "200 OK",
+                                "text/html; charset=utf-8",
+                                "Cache-Control: no-store\r\nX-Page-Id: two\r\n",
+                                "<!doctype html><title>Page 2</title><h1 id=\"h\">Page Two</h1>".to_string(),
+                            )
+                        } else if path == "/echo" || path.starts_with("/echo?") {
+                            let json = serde_json::to_string(&headers).unwrap();
+                            (
+                                "200 OK",
+                                "application/json",
+                                "Cache-Control: no-store\r\n",
+                                json,
+                            )
+                        } else if path == "/set-httponly" {
+                            (
+                                "200 OK",
+                                "text/html; charset=utf-8",
+                                "Cache-Control: no-store\r\nSet-Cookie: secret_ho=topsecret; HttpOnly; Path=/\r\n",
+                                "<!doctype html><title>Set HttpOnly</title><p id=\"ok\">cookie set</p>".to_string(),
+                            )
+                        } else if path == "/r1" {
+                            (
+                                "302 Found",
+                                "text/plain",
+                                "Location: /r2\r\nCache-Control: no-store\r\n",
+                                String::new(),
+                            )
+                        } else if path == "/r2" {
+                            (
+                                "302 Found",
+                                "text/plain",
+                                "Location: /r3\r\nCache-Control: no-store\r\n",
+                                String::new(),
+                            )
+                        } else if path == "/r3" {
+                            (
+                                "200 OK",
+                                "text/html; charset=utf-8",
+                                "Cache-Control: no-store\r\nX-Final-Hop: r3\r\n",
+                                "<!doctype html><title>Redirect Final</title><h1 id=\"final\">Arrived r3</h1>".to_string(),
+                            )
+                        } else if path == "/iframe-inner" {
+                            (
+                                "200 OK",
+                                "text/html; charset=utf-8",
+                                "Cache-Control: no-store\r\n",
+                                "<!doctype html><button id=\"inner-btn\">Inside Frame</button>".to_string(),
+                            )
+                        } else if path == "/controls" {
+                            (
+                                "200 OK",
+                                "text/html; charset=utf-8",
+                                "Cache-Control: no-store\r\n",
+                                r#"<!doctype html>
                             <section id="wrap">
                               <input id="cb" type="checkbox" />
                               <input id="inp" type="text" />
@@ -126,17 +131,18 @@ fn spawn_t3a1_server() -> (u16, Arc<AtomicBool>, Arc<AtomicUsize>) {
                                 log.dataset.clicked = 'yes';
                               });
                             </script>"#
-                                .to_string(),
-                        )
-                    } else {
-                        ("404 Not Found", "text/plain", "", "not found".to_string())
-                    };
+                                    .to_string(),
+                            )
+                        } else {
+                            ("404 Not Found", "text/plain", "", "not found".to_string())
+                        };
 
-                    let resp = format!(
-                        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\n{extra_hdrs}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
-                    );
-                    let _ = stream.write_all(resp.as_bytes());
+                        let resp = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\n{extra_hdrs}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    });
                 }
                 Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     thread::sleep(std::time::Duration::from_millis(5));
@@ -466,10 +472,14 @@ test('credentials omit does not fabricate HttpOnly cookies and Set-Cookie does n
 fn t3a1_api_history_and_route_cookie_parity_chromium() {
     let env = RunnerEnv::with_shared_daemon("pr-v180-t3a1", "chromium");
     let (port, stop, page1_hits) = spawn_t3a1_server();
+    env.write(
+        "playwright.config.ts",
+        "import { defineConfig } from '@playwright/test';\nexport default defineConfig({ testDir: '.', fullyParallel: true, workers: 3 });\n",
+    );
     let spec = write_t3a1_spec(&env.project_dir, port);
 
     let out = env
-        .command(&["test", "--workers=1", "--browser=chromium", spec.to_str().unwrap()])
+        .command(&["test", "--workers=3", "--browser=chromium", spec.to_str().unwrap()])
         .output()
         .expect("run t3a1 spec on chromium");
 
@@ -496,10 +506,14 @@ fn t3a1_api_history_and_route_cookie_parity_chromium() {
 fn t3a1_api_history_and_route_cookie_parity_webkit() {
     let env = RunnerEnv::with_shared_daemon("pr-v180-t3a1-wk", "webkit");
     let (port, stop, page1_hits) = spawn_t3a1_server();
+    env.write(
+        "playwright.config.ts",
+        "import { defineConfig } from '@playwright/test';\nexport default defineConfig({ testDir: '.', fullyParallel: true, workers: 3 });\n",
+    );
     let spec = write_t3a1_spec(&env.project_dir, port);
 
     let out = env
-        .command(&["test", "--workers=1", "--browser=webkit", spec.to_str().unwrap()])
+        .command(&["test", "--workers=3", "--browser=webkit", spec.to_str().unwrap()])
         .output()
         .expect("run t3a1 spec on webkit");
 

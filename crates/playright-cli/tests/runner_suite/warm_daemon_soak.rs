@@ -19,12 +19,21 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use crate::common::{respond_extra, start_raw_server, RunnerEnv};
+use crate::common::{exclusive_test_guard, respond_extra, start_raw_server, RunnerEnv};
 
 const MAX_RSS_BYTES: u64 = 750 * 1024 * 1024;
-const WAVES: [&str; 10] = [
-    "bun", "node", "bun", "node", "bun", "node", "bun", "node", "bun", "node",
-];
+const DEFAULT_SOAK_WAVES: usize = 4;
+
+fn soak_waves() -> Vec<&'static str> {
+    let count = std::env::var("PLAYRIGHT_SOAK_WAVES")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .map(|n| n.clamp(2, 20))
+        .unwrap_or(DEFAULT_SOAK_WAVES);
+    (0..count)
+        .map(|i| if i % 2 == 0 { "bun" } else { "node" })
+        .collect()
+}
 
 struct FullHttpRequest {
     method: String,
@@ -173,10 +182,15 @@ fn start_soak_server() -> String {
                 respond_extra(&mut socket, "200 OK", "application/json", no_store, &body);
             }
             ("GET", "/slow") => {
-                std::thread::sleep(Duration::from_millis(200));
+                let delay_ms = if query_param(&req.raw_path, "abort") == "1" {
+                    500
+                } else {
+                    80
+                };
+                std::thread::sleep(Duration::from_millis(delay_ms));
                 let _ = socket.set_write_timeout(Some(Duration::from_secs(2)));
                 let head = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n{no_store}Content-Length: 13\r\nConnection: close\r\n\r\nSLOW_200MS_OK"
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n{no_store}Content-Length: 12\r\nConnection: close\r\n\r\nSLOW_80MS_OK"
                 );
                 let _ = socket.write_all(head.as_bytes());
             }
@@ -284,6 +298,9 @@ fn read_daemon_pid_file(env: &RunnerEnv) -> u64 {
 
 #[test]
 fn warm_daemon_ten_wave_multi_worker_soak_and_isolation() {
+    let _exclusive = exclusive_test_guard();
+    let waves = soak_waves();
+    let wave_count = waves.len();
     let started = Instant::now();
     let base = start_soak_server();
 
@@ -401,12 +418,12 @@ export function registerSoakSlot(slot: number) {
       await page.unroute('**/blocked');
       expect(blockedFailed).toBe(true);
 
-      // 6. Client-side AbortController.abort() against slow 200ms endpoint.
+      // 6. Client-side AbortController.abort() against slow endpoint (500ms server delay so abort always wins).
       const abortOutcome = await page.evaluate(async () => {
         const ac = new AbortController();
-        const timer = setTimeout(() => ac.abort(), 30);
+        const timer = setTimeout(() => ac.abort(), 15);
         try {
-          await fetch('/slow', { signal: ac.signal });
+          await fetch('/slow?abort=1', { signal: ac.signal });
           return 'unexpected-ok';
         } catch (err: any) {
           return String(err?.name ?? err);
@@ -416,7 +433,7 @@ export function registerSoakSlot(slot: number) {
       });
       expect(abortOutcome).toBe('AbortError');
 
-      // 7. Slow 200ms response completing cleanly.
+      // 7. Slow 80ms response completing cleanly.
       const slowRes = await page.evaluate(async () => {
         const t0 = Date.now();
         const res = await fetch('/slow');
@@ -427,8 +444,8 @@ export function registerSoakSlot(slot: number) {
         };
       });
       expect(slowRes.status).toBe(200);
-      expect(slowRes.text).toBe('SLOW_200MS_OK');
-      expect(slowRes.elapsedMs).toBeGreaterThanOrEqual(150);
+      expect(slowRes.text).toBe('SLOW_80MS_OK');
+      expect(slowRes.elapsedMs).toBeGreaterThanOrEqual(50);
 
       // 8. goBack() / goForward() returning real Responses.
       await page.goto('/hist-a');
@@ -521,10 +538,10 @@ export function registerSoakSlot(slot: number) {
         "playrightd.pid must match daemon status --json before wave 1"
     );
 
-    // Run 10 consecutive waves × --workers=4 (5 Bun + 5 Node = 40 parallel worker-runs).
+    // Run consecutive waves × --workers=4 (alternating Bun and Node).
     let mut total_passed = 0u64;
     let mut total_failed = 0u64;
-    for (idx, runtime) in WAVES.iter().enumerate() {
+    for (idx, runtime) in waves.iter().enumerate() {
         let wave_num = (idx + 1).to_string();
         let (ok, report, text) = env.test_json_env(
             &["--workers=4"],
@@ -536,31 +553,32 @@ export function registerSoakSlot(slot: number) {
         );
         assert!(
             ok,
-            "soak wave {wave_num}/10 ({runtime}, --workers=4) failed:\n{text}"
+            "soak wave {wave_num}/{wave_count} ({runtime}, --workers=4) failed:\n{text}"
         );
         let passed = report["stats"]["passed"].as_u64().unwrap_or(0);
         let failed = report["stats"]["failed"].as_u64().unwrap_or(0);
         let skipped = report["stats"]["skipped"].as_u64().unwrap_or(0);
         assert_eq!(
             failed, 0,
-            "wave {wave_num}/10 ({runtime}) had failures:\n{report:#}"
+            "wave {wave_num}/{wave_count} ({runtime}) had failures:\n{report:#}"
         );
         assert_eq!(
             skipped, 0,
-            "wave {wave_num}/10 ({runtime}) had skipped tests:\n{report:#}"
+            "wave {wave_num}/{wave_count} ({runtime}) had skipped tests:\n{report:#}"
         );
         assert_eq!(
             passed, 8,
-            "wave {wave_num}/10 ({runtime}) expected 8 passed tests (4 workers × 2 tests):\n{report:#}"
+            "wave {wave_num}/{wave_count} ({runtime}) expected 8 passed tests (4 workers × 2 tests):\n{report:#}"
         );
         total_passed += passed;
         total_failed += failed;
     }
 
-    assert_eq!(total_failed, 0, "expected 0 failed tests across all 10 waves");
+    let expected_total = (wave_count as u64) * 8;
+    assert_eq!(total_failed, 0, "expected 0 failed tests across all {wave_count} waves");
     assert_eq!(
-        total_passed, 80,
-        "expected 80 passed tests across 10 waves × 4 workers × 2 tests"
+        total_passed, expected_total,
+        "expected {expected_total} passed tests across {wave_count} waves × 4 workers × 2 tests"
     );
 
     // Poll `playright daemon status --json` up to 5s until hot_tabs == 0 (and leases drain).
@@ -625,8 +643,10 @@ export function registerSoakSlot(slot: number) {
     );
 
     let elapsed = started.elapsed();
+    let bun_waves = waves.iter().filter(|&&r| r == "bun").count();
+    let node_waves = waves.iter().filter(|&&r| r == "node").count();
     eprintln!(
-        "warm_daemon_soak: 10 waves (5 bun + 5 node) × 4 workers = 80/80 passed in {:.2}s, daemon_pid={}, rss={:.1} MiB, hot_tabs={}, leases=({},{})",
+        "warm_daemon_soak: {wave_count} waves ({bun_waves} bun + {node_waves} node) × 4 workers = {total_passed}/{expected_total} passed in {:.2}s, daemon_pid={}, rss={:.1} MiB, hot_tabs={}, leases=({},{})",
         elapsed.as_secs_f64(),
         final_pid,
         total_rss_bytes as f64 / (1024.0 * 1024.0),

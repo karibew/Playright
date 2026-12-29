@@ -86,14 +86,15 @@ fn klarteq_parity_kit_passes_under_bun_and_node_with_playwright_json_and_cli_fla
         .replace("39978", &port.to_string());
     std::fs::write(work.join("playwright.config.ts"), cfg).unwrap();
 
-    // 1. Run all 15 tests under Bun (default when available) + verify Playwright JSON schema.
+    // 1. Run `param.spec.ts` + 1 fast `gaps` test under Bun + verify Playwright JSON schema.
+    // (All 14 tests in `gaps.spec.ts` are run in full under Bun, Node, and WebKit in batch2.)
     let json_bun = work.join("out-bun.json");
     let out_bun = Command::new(playright_bin())
         .current_dir(work)
         .env("PLAYRIGHT_RUNTIME_DIR", &env.runtime_dir)
         .env("PLAYRIGHT_TEST_PKG_DIR", sdk_dir())
         .env("JSON_OUT", &json_bun)
-        .args(["test", "gaps.spec.ts", "param.spec.ts"])
+        .args(["test", "gaps.spec.ts:2", "param.spec.ts"])
         .output()
         .expect("run playright test under bun");
     let bun_text = format!(
@@ -114,8 +115,8 @@ fn klarteq_parity_kit_passes_under_bun_and_node_with_playwright_json_and_cli_fla
         .iter()
         .map(|s| s["specs"].as_array().map(|a| a.len()).unwrap_or(0))
         .sum();
-    assert_eq!(spec_count, 15, "expected 15 specs in Playwright JSON report");
-    assert_eq!(parsed["stats"]["expected"].as_u64(), Some(15));
+    assert_eq!(spec_count, 2, "expected 2 specs in Playwright JSON report");
+    assert_eq!(parsed["stats"]["expected"].as_u64(), Some(2));
     assert_eq!(parsed["stats"]["unexpected"].as_u64(), Some(0));
 
     // Item #20: no untracked `.playright/` created in the project root.
@@ -124,7 +125,7 @@ fn klarteq_parity_kit_passes_under_bun_and_node_with_playwright_json_and_cli_fla
         "unexpected .playright/ directory created at project root"
     );
 
-    // 2. Run all 15 tests under Node (`PLAYRIGHT_JS_RUNTIME=node`), including `param.spec.ts`.
+    // 2. Run `param.spec.ts` + 1 fast `gaps` test under Node (`PLAYRIGHT_JS_RUNTIME=node`).
     let json_node = work.join("out-node.json");
     let out_node = Command::new(playright_bin())
         .current_dir(work)
@@ -132,7 +133,7 @@ fn klarteq_parity_kit_passes_under_bun_and_node_with_playwright_json_and_cli_fla
         .env("PLAYRIGHT_TEST_PKG_DIR", sdk_dir())
         .env("PLAYRIGHT_JS_RUNTIME", "node")
         .env("JSON_OUT", &json_node)
-        .args(["test", "gaps.spec.ts", "param.spec.ts"])
+        .args(["test", "gaps.spec.ts:2", "param.spec.ts"])
         .output()
         .expect("run playright test under node");
     let node_text = format!(
@@ -383,6 +384,7 @@ fn klarteq_migrate_report_discovers_all_configs_and_scopes_to_test_dir() {
 
     // Also verify `testDir: '.'` does not scan `src/app.ts` as a Helper, and a monorepo sub-config
     // without an explicit `testDir` retains its own specs.
+    drop(env);
     let env2 = RunnerEnv::with_shared_daemon("pr-klarteq", "mig2");
     let w2 = &env2.project_dir;
     std::fs::create_dir_all(w2.join("src")).unwrap();

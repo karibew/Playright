@@ -8,10 +8,10 @@ use std::collections::BTreeSet;
 
 use serde::Deserialize;
 
-use crate::common::RunnerEnv;
+use crate::common::{exclusive_test_guard, RunnerEnv};
 
 fn new_env(name: &str) -> RunnerEnv {
-    RunnerEnv::new("pr-fully-parallel", name).with_env("PLAYRIGHT_MAX_WORKERS", "4")
+    RunnerEnv::with_shared_daemon("pr-fully-parallel", name)
 }
 
 #[derive(Debug, Deserialize)]
@@ -51,6 +51,7 @@ fn max_concurrency(entries: &[TimingEntry]) -> usize {
 
 #[test]
 fn test_fully_parallel_runs_single_file_tests_concurrently() {
+    let _exclusive = exclusive_test_guard();
     let env = new_env("concurrent");
     let log_path = env.project_dir.join("timings.jsonl");
     env.write(
@@ -176,6 +177,7 @@ test('par-2', async () => {
     );
 
     // 2. `fullyParallel: false` keeps tests in one file sequential on a single worker.
+    drop(env);
     let seq_env = new_env("default-seq");
     let seq_log = seq_env.project_dir.join("seq.jsonl");
     seq_env.write(
@@ -221,6 +223,7 @@ for (const name of ['a', 'b', 'c']) {{
     );
 
     // 3. `test.describe.configure({ mode: 'parallel' })` enables per-test concurrency even when `fullyParallel: false`.
+    drop(seq_env);
     let cfg_env = new_env("configure-parallel");
     let cfg_log = cfg_env.project_dir.join("cfg.jsonl");
     cfg_env.write(

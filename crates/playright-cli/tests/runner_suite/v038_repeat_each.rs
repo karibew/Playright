@@ -21,12 +21,7 @@ impl std::ops::Deref for RunnerEnv {
 
 impl RunnerEnv {
     fn new(name: &str) -> Self {
-        Self(
-            common::RunnerEnv::new("pr-v038", name)
-                .with_max_hot_tabs("4")
-                // The three repetitions synchronize at a barrier, even on small CI runners.
-                .with_env("PLAYRIGHT_MAX_WORKERS", "3"),
-        )
+        Self(common::RunnerEnv::with_shared_daemon("pr-v038", name))
     }
 
     fn text(out: &std::process::Output) -> String {
