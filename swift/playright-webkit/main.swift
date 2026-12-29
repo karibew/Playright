@@ -323,6 +323,10 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
     var pendingDocRequestId: String? = nil
     var pendingDocRedirectFromId: String? = nil
     var pendingDocRequestUrl: String? = nil
+    var pendingDocRequestMethod: String = "GET"
+    /// Main-frame navigation action staged during an in-flight provisional navigation while
+    /// awaiting `didReceiveServerRedirectForProvisionalNavigation` (or a new provisional load).
+    var stagedDocAction: (url: String, method: String, headers: [String: String])? = nil
     /// Per-origin granted permissions (`"*"` = all origins, or normalized `"scheme://host[:port]"`).
     var grantedPermissions: [String: Set<String>] = [:]
     var pendingStorageOrigins: [String: [[String: String]]] = [:]
@@ -1019,6 +1023,15 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
         provisionalNavigationInFlight = true
         navStartingAt = nil
         rotateToken()
+        if pendingDocRequestId == nil, let staged = stagedDocAction {
+            stagedDocAction = nil
+            _ = emitMainFrameDocRequestStarted(
+                urlStr: staged.url,
+                method: staged.method,
+                reqHdrs: staged.headers,
+                redirFrom: nil
+            )
+        }
     }
 
     /// `request` with the context's extra headers added, or nil when it has them all (or is not a
@@ -1144,6 +1157,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
         registerDownload(download, fallbackURL: navigationResponse.response.url)
         if navigationResponse.isForMainFrame {
             provisionalNavigationInFlight = false
+            clearPendingDocTracking()
             reportCurrentUrl()
             server?.emitEvent(event: "navigation_ended", pageId: pageId, payload: [:])
         }
@@ -2727,8 +2741,48 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
 
     // MARK: - WKNavigationDelegate
 
+    private func clearPendingDocTracking(keepStaged: Bool = false) {
+        pendingDocRequestId = nil
+        pendingDocRedirectFromId = nil
+        pendingDocRequestUrl = nil
+        pendingDocRequestMethod = "GET"
+        if !keepStaged {
+            stagedDocAction = nil
+        }
+    }
+
+    @discardableResult
+    private func emitMainFrameDocRequestStarted(
+        urlStr: String,
+        method: String,
+        reqHdrs: [String: String],
+        redirFrom: String?
+    ) -> String {
+        lastMainFrameRequestHeaders = reqHdrs
+        let minted = "wk-doc-\(nextDocReqSeq)"
+        nextDocReqSeq += 1
+        pendingDocRequestId = minted
+        pendingDocRedirectFromId = redirFrom
+        pendingDocRequestUrl = urlStr
+        pendingDocRequestMethod = method
+        var kind: [String: Any] = [
+            "type": "request_started",
+            "method": Self.clip(method, 16),
+            "url": Self.clip(urlStr, 4096),
+            "resource_type": "document",
+            "request_headers": reqHdrs,
+            "request_id": minted,
+        ]
+        if let rfrom = redirFrom {
+            kind["redirected_from_request_id"] = rfrom
+        }
+        server?.emitEvent(event: "telemetry", pageId: pageId, payload: ["kind": kind])
+        return minted
+    }
+
     func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
         provisionalNavigationInFlight = false
+        clearPendingDocTracking()
         navDidCommit = true
         downloadNameHints.removeAll()
         if Self.isNonBlankUrl(webView.url?.absoluteString) {
@@ -2752,6 +2806,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
         provisionalNavigationInFlight = false
+        clearPendingDocTracking()
         resetInFlight()
         abortPendingRoutes(reason: "WebContent process terminated")
         abortPendingBindings(reason: "WebContent process terminated")
@@ -2782,36 +2837,59 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
     }
 
     func webView(_ webView: WKWebView, didReceiveServerRedirectForProvisionalNavigation navigation: WKNavigation!) {
-        if let prevId = pendingDocRequestId {
-            let prevUrl = pendingDocRequestUrl ?? webView.url?.absoluteString ?? ""
+        let staged = stagedDocAction
+        stagedDocAction = nil
+        let nextUrl = staged?.url ?? webView.url?.absoluteString ?? ""
+        let prevId = pendingDocRequestId
+        let prevUrl = pendingDocRequestUrl ?? ""
+        let prevRedirFrom = pendingDocRedirectFromId
+        let prevMethod = pendingDocRequestMethod
+        let prevHeaders = lastMainFrameRequestHeaders
+
+        if let prevId = prevId {
             if !prevUrl.isEmpty && !isNativeProxiedHttpString(prevUrl) {
                 var respHeaders: [String: String] = [:]
-                if let nextUrl = webView.url?.absoluteString, !nextUrl.isEmpty, nextUrl != prevUrl {
-                    respHeaders["location"] = nextUrl
+                if !nextUrl.isEmpty {
+                    respHeaders["location"] = Self.clip(nextUrl, 4096)
+                }
+                var redirKind: [String: Any] = [
+                    "type": "http_request",
+                    "method": Self.clip(prevMethod, 16),
+                    "url": Self.clip(prevUrl, 4096),
+                    "status": 302,
+                    "status_text": "Found",
+                    "request_id": prevId,
+                    "request_headers": prevHeaders,
+                    "response_headers": respHeaders,
+                ]
+                if let prevFrom = prevRedirFrom {
+                    redirKind["redirected_from_request_id"] = prevFrom
                 }
                 server?.emitEvent(event: "telemetry", pageId: pageId, payload: [
-                    "kind": [
-                        "type": "http_request",
-                        "method": "GET",
-                        "url": Self.clip(prevUrl, 4096),
-                        "status": 302,
-                        "status_text": "Found",
-                        "request_id": prevId,
-                        "request_headers": lastMainFrameRequestHeaders,
-                        "response_headers": respHeaders,
-                    ]
+                    "kind": redirKind
                 ])
             }
-            pendingDocRedirectFromId = prevId
-            pendingDocRequestId = nil
+        }
+
+        if !nextUrl.isEmpty,
+           (nextUrl.hasPrefix("http://") || nextUrl.hasPrefix("https://")),
+           !isNativeProxiedHttpString(nextUrl) {
+            let nextMethod = staged?.method ?? "GET"
+            let nextHeaders = staged?.headers ?? prevHeaders
+            _ = emitMainFrameDocRequestStarted(
+                urlStr: nextUrl,
+                method: nextMethod,
+                reqHdrs: nextHeaders,
+                redirFrom: prevId
+            )
+        } else {
+            clearPendingDocTracking()
         }
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         provisionalNavigationInFlight = false
-        pendingDocRequestId = nil
-        pendingDocRedirectFromId = nil
-        pendingDocRequestUrl = nil
+        clearPendingDocTracking()
         let finalUrl = webView.url?.absoluteString ?? "about:blank"
         if Self.isNonBlankUrl(finalUrl) {
             sawNavigationActivity = true
@@ -2832,18 +2910,16 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
         provisionalNavigationInFlight = false
-        pendingDocRequestId = nil
-        pendingDocRedirectFromId = nil
-        pendingDocRequestUrl = nil
+        clearPendingDocTracking()
         sawNavigationActivity = true
         completePendingNavigation(.failure(error))
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
         provisionalNavigationInFlight = false
-        pendingDocRequestId = nil
-        pendingDocRedirectFromId = nil
-        pendingDocRequestUrl = nil
+        let nsErr = error as NSError
+        let isCancelled = nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled
+        clearPendingDocTracking(keepStaged: isCancelled)
         sawNavigationActivity = true
         // The page stays on its document: report its URL again before `navigation_ended` releases
         // the action, and once more on the next turn in case WebKit had not put it back yet.
@@ -2909,40 +2985,51 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
            (urlStr.hasPrefix("http://") || urlStr.hasPrefix("https://")),
            !isNativeProxiedHttp(url) {
             let reqHdrs = Self.clampHeaders(navigationAction.request.allHTTPHeaderFields)
+            let method = navigationAction.request.httpMethod ?? "GET"
             let isMain = navigationAction.targetFrame?.isMainFrame ?? false
             var docReqId: String? = nil
-            var redirFrom: String? = nil
             if isMain {
-                lastMainFrameRequestHeaders = reqHdrs
-                let minted = "wk-doc-\(nextDocReqSeq)"
-                nextDocReqSeq += 1
-                docReqId = minted
-                redirFrom = pendingDocRedirectFromId
-                pendingDocRedirectFromId = nil
-                pendingDocRequestId = minted
-                pendingDocRequestUrl = urlStr
+                if provisionalNavigationInFlight && !isOffline {
+                    // During an in-flight provisional navigation, WKWebView invokes
+                    // `decidePolicyFor navigationAction` for a server redirect target *before*
+                    // `didReceiveServerRedirectForProvisionalNavigation`. Stage the incoming
+                    // action without overwriting the active hop (`pendingDocRequestId`), so
+                    // `didReceiveServerRedirectForProvisionalNavigation` closes the previous
+                    // hop with a 302 `http_request` and opens the redirected hop linked via
+                    // `redirected_from_request_id`.
+                    stagedDocAction = (url: urlStr, method: method, headers: reqHdrs)
+                } else {
+                    let redirFrom: String?
+                    if provisionalNavigationInFlight {
+                        redirFrom = pendingDocRequestId
+                    } else {
+                        clearPendingDocTracking()
+                        redirFrom = nil
+                    }
+                    docReqId = emitMainFrameDocRequestStarted(
+                        urlStr: urlStr,
+                        method: method,
+                        reqHdrs: reqHdrs,
+                        redirFrom: redirFrom
+                    )
+                }
+            } else {
+                var kind: [String: Any] = [
+                    "type": "request_started",
+                    "method": Self.clip(method, 16),
+                    "url": Self.clip(urlStr, 4096),
+                    "resource_type": "document",
+                    "request_headers": reqHdrs,
+                ]
+                if let frameOrigin = navigationAction.targetFrame.flatMap({ $0.isMainFrame ? nil : Self.originString($0.securityOrigin) }) {
+                    kind["frame_origin"] = frameOrigin
+                }
+                server?.emitEvent(event: "telemetry", pageId: pageId, payload: ["kind": kind])
             }
-            var kind: [String: Any] = [
-                "type": "request_started",
-                "method": Self.clip(navigationAction.request.httpMethod ?? "GET", 16),
-                "url": Self.clip(urlStr, 4096),
-                "resource_type": "document",
-                "request_headers": reqHdrs,
-            ]
-            if let rid = docReqId {
-                kind["request_id"] = rid
-            }
-            if let rfrom = redirFrom {
-                kind["redirected_from_request_id"] = rfrom
-            }
-            if let frameOrigin = navigationAction.targetFrame.flatMap({ $0.isMainFrame ? nil : Self.originString($0.securityOrigin) }) {
-                kind["frame_origin"] = frameOrigin
-            }
-            server?.emitEvent(event: "telemetry", pageId: pageId, payload: ["kind": kind])
             if isOffline {
                 var failKind: [String: Any] = [
                     "type": "request_failed",
-                    "method": Self.clip(navigationAction.request.httpMethod ?? "GET", 16),
+                    "method": Self.clip(method, 16),
                     "url": Self.clip(urlStr, 4096),
                     "error_text": "net::ERR_INTERNET_DISCONNECTED",
                     "request_headers": reqHdrs,
@@ -2974,18 +3061,21 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
                 }
                 let baseReqHeaders = navigationResponse.isForMainFrame ? lastMainFrameRequestHeaders : [:]
                 let docReqId = navigationResponse.isForMainFrame ? pendingDocRequestId : nil
+                let docRedirFrom = navigationResponse.isForMainFrame ? pendingDocRedirectFromId : nil
+                let docMethod = navigationResponse.isForMainFrame ? pendingDocRequestMethod : "GET"
                 if navigationResponse.isForMainFrame {
-                    pendingDocRequestId = nil
+                    clearPendingDocTracking()
                 }
                 let statusCode = http.statusCode
                 let statusText = HTTPURLResponse.localizedString(forStatusCode: statusCode)
                 let clippedUrl = Self.clip(url, 4096)
+                let clippedMethod = Self.clip(docMethod, 16)
                 let clampedRespHeaders = Self.clampHeaders(respHeaders)
                 let emitDocTelemetry: ([String: String]) -> Void = { [weak self] reqHdrs in
                     guard let self = self else { return }
                     var reqKind: [String: Any] = [
                         "type": "http_request",
-                        "method": "GET",
+                        "method": clippedMethod,
                         "url": clippedUrl,
                         "status": statusCode,
                         "status_text": statusText,
@@ -2993,19 +3083,21 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
                         "response_headers": clampedRespHeaders,
                     ]
                     if let rid = docReqId { reqKind["request_id"] = rid }
+                    if let rfrom = docRedirFrom { reqKind["redirected_from_request_id"] = rfrom }
                     self.server?.emitEvent(event: "telemetry", pageId: self.pageId, payload: [
                         "kind": reqKind
                     ])
                     if statusCode >= 400 {
                         var failKind: [String: Any] = [
                             "type": "http_failure",
-                            "method": "GET",
+                            "method": clippedMethod,
                             "url": url,
                             "status": statusCode,
                             "request_headers": reqHdrs,
                             "body_preview": NSNull()
                         ]
                         if let rid = docReqId { failKind["request_id"] = rid }
+                        if let rfrom = docRedirFrom { failKind["redirected_from_request_id"] = rfrom }
                         self.server?.emitEvent(event: "telemetry", pageId: self.pageId, payload: [
                             "kind": failKind
                         ])

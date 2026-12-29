@@ -70,6 +70,27 @@ fn spawn_t3a1_server() -> (u16, Arc<AtomicBool>, Arc<AtomicUsize>) {
                             "Cache-Control: no-store\r\n",
                             json,
                         )
+                    } else if path == "/r1" {
+                        (
+                            "302 Found",
+                            "text/plain",
+                            "Location: /r2\r\nCache-Control: no-store\r\n",
+                            String::new(),
+                        )
+                    } else if path == "/r2" {
+                        (
+                            "302 Found",
+                            "text/plain",
+                            "Location: /r3\r\nCache-Control: no-store\r\n",
+                            String::new(),
+                        )
+                    } else if path == "/r3" {
+                        (
+                            "200 OK",
+                            "text/html; charset=utf-8",
+                            "Cache-Control: no-store\r\nX-Final-Hop: r3\r\n",
+                            "<!doctype html><title>Redirect Final</title><h1 id=\"final\">Arrived r3</h1>".to_string(),
+                        )
                     } else if path == "/iframe-inner" {
                         (
                             "200 OK",
@@ -286,6 +307,74 @@ test('new Page, BrowserContext, Browser, and Locator APIs work end-to-end', asyn
   const noop = () => {{}};
   expect(browser.prependListener('disconnected', noop)).toBe(browser);
   browser.off('disconnected', noop);
+}});
+
+test('goto multi-hop document redirect chain exposes redirectedFrom and redirectedTo without request listener', async ({{ page }}) => {{
+  // Intentionally attach NO page.on('request') listener.
+  const res = await page.goto(`${{BASE}}/r1`);
+  expect(res).not.toBeNull();
+  expect(res!.status()).toBe(200);
+  expect(res!.url()).toBe(`${{BASE}}/r3`);
+  await expect(page.locator('#final')).toHaveText('Arrived r3');
+
+  const req3 = res!.request();
+  expect(req3.url()).toBe(`${{BASE}}/r3`);
+  expect(req3.redirectedTo()).toBeNull();
+
+  const req2 = req3.redirectedFrom();
+  expect(req2).not.toBeNull();
+  expect(req2!.url()).toBe(`${{BASE}}/r2`);
+  expect(req2!.redirectedTo()).toBe(req3);
+
+  const req1 = req2!.redirectedFrom();
+  expect(req1).not.toBeNull();
+  expect(req1!.url()).toBe(`${{BASE}}/r1`);
+  expect(req1!.redirectedFrom()).toBeNull();
+  expect(req1!.redirectedTo()).toBe(req2);
+
+  // Follow-up 1-hop redirect on the same page resets chain cleanly.
+  const resSingle = await page.goto(`${{BASE}}/r2`);
+  expect(resSingle).not.toBeNull();
+  expect(resSingle!.status()).toBe(200);
+  const singleFinal = resSingle!.request();
+  expect(singleFinal.url()).toBe(`${{BASE}}/r3`);
+  const singlePrev = singleFinal.redirectedFrom();
+  expect(singlePrev).not.toBeNull();
+  expect(singlePrev!.url()).toBe(`${{BASE}}/r2`);
+  expect(singlePrev!.redirectedFrom()).toBeNull();
+  expect(singlePrev!.redirectedTo()).toBe(singleFinal);
+}});
+
+test('goto multi-hop document redirect chain exposes redirectedFrom and redirectedTo with request listener', async ({{ page }}) => {{
+  const seenDocs: any[] = [];
+  page.on('request', (req) => {{
+    if (req.resourceType() === 'document') seenDocs.push(req);
+  }});
+
+  const res = await page.goto(`${{BASE}}/r1`);
+  expect(res).not.toBeNull();
+  expect(res!.status()).toBe(200);
+  expect(res!.url()).toBe(`${{BASE}}/r3`);
+
+  const req3 = res!.request();
+  const req2 = req3.redirectedFrom();
+  const req1 = req2?.redirectedFrom() ?? null;
+  expect(req3.url()).toBe(`${{BASE}}/r3`);
+  expect(req2?.url()).toBe(`${{BASE}}/r2`);
+  expect(req1?.url()).toBe(`${{BASE}}/r1`);
+  expect(req1?.redirectedFrom()).toBeNull();
+  expect(req1?.redirectedTo()).toBe(req2);
+  expect(req2?.redirectedTo()).toBe(req3);
+  expect(req3.redirectedTo()).toBeNull();
+
+  await expect.poll(() => seenDocs.map((r) => r.url())).toEqual([
+    `${{BASE}}/r1`,
+    `${{BASE}}/r2`,
+    `${{BASE}}/r3`,
+  ]);
+  expect(seenDocs[0]).toBe(req1);
+  expect(seenDocs[1]).toBe(req2);
+  expect(seenDocs[2]).toBe(req3);
 }});
 "#
     );
