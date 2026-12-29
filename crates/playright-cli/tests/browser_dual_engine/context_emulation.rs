@@ -118,6 +118,18 @@ test('context.setExtraHTTPHeaders updates page, child page, and context.request'
   const second = JSON.parse(await page.evaluate(() => document.body.innerText));
   expect(second['x-dyn']).toBe('beta');
   expect(second['x-second']).toBeUndefined();
+
+  // Page-scoped extra headers overlay context headers without leaking to sibling tabs.
+  await page.setExtraHTTPHeaders({ 'X-Dyn': 'page-override', 'x-page-only': 'primary' });
+  await page.goto('/echo-headers');
+  const primaryMerged = JSON.parse(await page.evaluate(() => document.body.innerText));
+  expect(primaryMerged['x-dyn']).toBe('page-override');
+  expect(primaryMerged['x-page-only']).toBe('primary');
+
+  await child.goto('/echo-headers');
+  const siblingIsolated = JSON.parse(await child.evaluate(() => document.body.innerText));
+  expect(siblingIsolated['x-dyn']).toBe('beta');
+  expect(siblingIsolated['x-page-only']).toBeUndefined();
 });
 
 test('context.setOffline toggles offline mode', async ({ page, context, browserName }) => {

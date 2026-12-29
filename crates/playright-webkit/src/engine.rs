@@ -669,6 +669,8 @@ impl EngineContext for WebKitContext {
     }
 
     async fn set_extra_headers(&self, headers: BTreeMap<String, String>) -> Result<(), EngineError> {
+        playright_protocol::validate_extra_headers(&headers)
+            .map_err(|msg| EngineError::coded(ErrorCode::InvalidRequest, msg, false))?;
         if self.proxy.is_active() {
             self.proxy.set_extra_headers(headers.clone()).await;
         }
@@ -1617,8 +1619,21 @@ impl EnginePage for WebKitPage {
                 .map_err(|msg| EngineError::coded(ErrorCode::InvalidRequest, msg, false))?;
         }
         self.clear_tracked_handles().await;
-        let nav_ref_id = if let Some(r) = referer.filter(|s| !s.is_empty()) {
-            Some(self.proxy.register_nav_referer(url, r).await)
+        let nav_ref_id = if self.proxy.is_active() {
+            if let Some(r) = referer.filter(|s| !s.is_empty()) {
+                Some(
+                    self.proxy
+                        .register_nav_referer(Some(&self.page_id), url, r)
+                        .await,
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let nav_page_id = if self.proxy.is_active() {
+            Some(self.proxy.register_pending_nav_page(&self.page_id, url).await)
         } else {
             None
         };
@@ -1639,6 +1654,9 @@ impl EnginePage for WebKitPage {
             .await;
         if let Some(id) = nav_ref_id {
             self.proxy.clear_nav_referer(id).await;
+        }
+        if let Some(id) = nav_page_id {
+            self.proxy.clear_pending_nav_page(id).await;
         }
         let res = call_res.map_err(|e| {
             if e.code() == ErrorCode::NavigationTimeout {
@@ -1726,16 +1744,34 @@ impl EnginePage for WebKitPage {
 
     async fn reload(&self, timeout_ms: u64) -> Result<(), EngineError> {
         self.clear_tracked_handles().await;
+        let nav_page_id = if self.proxy.is_active() {
+            if let Some((cur_url, _)) = self.committed_url().await {
+                Some(
+                    self.proxy
+                        .register_pending_nav_page(&self.page_id, &cur_url)
+                        .await,
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let rpc_timeout = Duration::from_millis(timeout_ms)
             .saturating_add(Duration::from_secs(5))
             .max(Duration::from_secs(30));
-        self.transport
+        let res = self
+            .transport
             .call_with_timeout(
                 "reload",
                 json!({ "page_id": self.page_id, "timeout_ms": timeout_ms }),
                 rpc_timeout,
             )
-            .await?;
+            .await;
+        if let Some(id) = nav_page_id {
+            self.proxy.clear_pending_nav_page(id).await;
+        }
+        res?;
         Ok(())
     }
 
@@ -1825,6 +1861,26 @@ impl EnginePage for WebKitPage {
                 Err(EngineError::coded(ErrorCode::InvalidRequest, why.to_string(), false))
             }
         }
+    }
+
+    async fn set_extra_headers(&self, headers: BTreeMap<String, String>) -> Result<(), EngineError> {
+        playright_protocol::validate_extra_headers(&headers)
+            .map_err(|msg| EngineError::coded(ErrorCode::InvalidRequest, msg, false))?;
+        if self.proxy.is_active() {
+            self.proxy
+                .set_page_extra_headers(&self.page_id, headers.clone())
+                .await;
+        }
+        self.transport
+            .call(
+                "set_page_extra_headers",
+                json!({
+                    "page_id": self.page_id,
+                    "headers": headers,
+                }),
+            )
+            .await?;
+        Ok(())
     }
 
     async fn eval_json(&self, script: &str, await_promise: bool) -> Result<Value, EngineError> {
@@ -2150,7 +2206,23 @@ impl EnginePage for WebKitPage {
         }
 
         let css_json = serde_json::to_string(&fallback_css).unwrap_or("null".into());
-        if clear {
+        if force || clear {
+            let select_js = if clear {
+                r#"if (typeof target.select === 'function') target.select();
+  else if (target.isContentEditable) {
+    const doc = target.ownerDocument || document;
+    const win = doc.defaultView || window;
+    const r = doc.createRange();
+    r.selectNodeContents(target);
+    const s = win.getSelection();
+    if (s) {
+      s.removeAllRanges();
+      s.addRange(r);
+    }
+  }"#
+            } else {
+                ""
+            };
             let prep_js = format!(
                 r#"(() => {{
   const css = {css_json};
@@ -2159,23 +2231,12 @@ impl EnginePage for WebKitPage {
   if (!target) return false;
   window.__pr_loc_target = target;
   target.focus();
-  if (typeof target.select === 'function') target.select();
-  else if (target.isContentEditable) {{
-    const doc = target.ownerDocument || document;
-    const win = doc.defaultView || window;
-    const r = doc.createRange();
-    r.selectNodeContents(target);
-    const s = win.getSelection();
-    if (s) {{
-      s.removeAllRanges();
-      s.addRange(r);
-    }}
-  }}
+  {select_js}
   return true;
 }})()"#
             );
             let _ = self.eval_in_world("playright", &prep_js, false).await;
-            if value.is_empty() {
+            if clear && value.is_empty() {
                 self.key_press("Backspace").await?;
             }
         }
@@ -3286,8 +3347,16 @@ impl EnginePage for WebKitPage {
         let total_ms = timeout_ms.unwrap_or(30_000);
         let deadline = tokio::time::Instant::now() + Duration::from_millis(total_ms);
         let mut events_rx = self.subscribe_events();
-        let nav_ref_id = if let Some(r) = referer.filter(|s| !s.is_empty()) {
-            Some(self.proxy.register_nav_referer(url, r).await)
+        let nav_ref_id = if self.proxy.is_active() {
+            if let Some(r) = referer.filter(|s| !s.is_empty()) {
+                Some(
+                    self.proxy
+                        .register_nav_referer(Some(&self.page_id), url, r)
+                        .await,
+                )
+            } else {
+                None
+            }
         } else {
             None
         };

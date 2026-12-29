@@ -213,7 +213,8 @@ mod macos {
                 .clone()
                 .unwrap_or_else(|| default_ios_user_agent(&self.device));
 
-            // Desktop WebKit rejects user_agent/is_mobile/has_touch; IosSafariContext emulates them.
+            // IosSafariContext injects its own iOS-specific UA/touch/screen/safe-area init script,
+            // so keep desktop WebKit's generic mobile/touch/UA overrides disabled here.
             let webkit_opts = ContextOptions {
                 viewport: effective_viewport.clone(),
                 extra_headers: opts.extra_headers,

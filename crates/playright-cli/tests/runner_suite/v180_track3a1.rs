@@ -61,13 +61,20 @@ fn spawn_t3a1_server() -> (u16, Arc<AtomicBool>, Arc<AtomicUsize>) {
                             "Cache-Control: no-store\r\nX-Page-Id: two\r\n",
                             "<!doctype html><title>Page 2</title><h1 id=\"h\">Page Two</h1>".to_string(),
                         )
-                    } else if path == "/echo" {
+                    } else if path == "/echo" || path.starts_with("/echo?") {
                         let json = serde_json::to_string(&headers).unwrap();
                         (
                             "200 OK",
                             "application/json",
                             "Cache-Control: no-store\r\n",
                             json,
+                        )
+                    } else if path == "/set-httponly" {
+                        (
+                            "200 OK",
+                            "text/html; charset=utf-8",
+                            "Cache-Control: no-store\r\nSet-Cookie: secret_ho=topsecret; HttpOnly; Path=/\r\n",
+                            "<!doctype html><title>Set HttpOnly</title><p id=\"ok\">cookie set</p>".to_string(),
                         )
                     } else if path == "/r1" {
                         (
@@ -361,6 +368,93 @@ test('goto multi-hop document redirect chain exposes redirectedFrom and redirect
   expect(seenDocs[0]).toBe(req1);
   expect(seenDocs[1]).toBe(req2);
   expect(seenDocs[2]).toBe(req3);
+}});
+
+test('page.setExtraHTTPHeaders isolates sibling tabs and merges with context.setExtraHTTPHeaders', async ({{ browser }}) => {{
+  const ctx = await browser.newContext();
+  await ctx.setExtraHTTPHeaders({{ 'x-ctx-hdr': 'ctx-v1', 'x-shared-hdr': 'from-ctx' }});
+  const p1 = await ctx.newPage();
+  const p2 = await ctx.newPage();
+
+  await p1.setExtraHTTPHeaders({{ 'X-Shared-Hdr': 'from-p1', 'x-page-only': 'only-p1' }});
+
+  await p1.goto(`${{BASE}}/echo?tab=p1`);
+  const h1 = JSON.parse(await p1.evaluate(() => document.body.innerText));
+  expect(h1['x-ctx-hdr']).toBe('ctx-v1');
+  expect(h1['x-shared-hdr']).toBe('from-p1');
+  expect(h1['x-page-only']).toBe('only-p1');
+
+  await p2.goto(`${{BASE}}/echo?tab=p2`);
+  const h2 = JSON.parse(await p2.evaluate(() => document.body.innerText));
+  expect(h2['x-ctx-hdr']).toBe('ctx-v1');
+  expect(h2['x-shared-hdr']).toBe('from-ctx');
+  expect(h2['x-page-only']).toBeUndefined();
+
+  // Updating context headers preserves p1's page overrides while updating p2.
+  await ctx.setExtraHTTPHeaders({{ 'x-ctx-hdr': 'ctx-v2', 'x-shared-hdr': 'from-ctx-v2' }});
+  const h1Fetch = await p1.evaluate(async () => (await fetch('/echo?f=1')).json());
+  expect(h1Fetch['x-ctx-hdr']).toBe('ctx-v2');
+  expect(h1Fetch['x-shared-hdr']).toBe('from-p1');
+  expect(h1Fetch['x-page-only']).toBe('only-p1');
+
+  const h2Fetch = await p2.evaluate(async () => (await fetch('/echo?f=2')).json());
+  expect(h2Fetch['x-ctx-hdr']).toBe('ctx-v2');
+  expect(h2Fetch['x-shared-hdr']).toBe('from-ctx-v2');
+  expect(h2Fetch['x-page-only']).toBeUndefined();
+
+  await ctx.close();
+}});
+
+test('offline context fails page.goto to loopback fast with ERR_INTERNET_DISCONNECTED', async ({{ browser }}) => {{
+  const ctx = await browser.newContext({{ offline: true }});
+  const p = await ctx.newPage();
+  const t0 = Date.now();
+  let errMsg = '';
+  try {{
+    await p.goto(`${{BASE}}/page1`, {{ timeout: 10000 }});
+  }} catch (err: any) {{
+    errMsg = String(err?.message ?? err);
+  }}
+  const elapsed = Date.now() - t0;
+  expect(errMsg).toMatch(/ERR_INTERNET_DISCONNECTED/i);
+  expect(elapsed).toBeLessThan(5000);
+  await ctx.close();
+}});
+
+test('credentials omit does not fabricate HttpOnly cookies and Set-Cookie does not leak into its own request', async ({{ browser }}) => {{
+  const ctx = await browser.newContext();
+  const p = await ctx.newPage();
+
+  // Fresh context: /set-httponly sets HttpOnly cookie, so the initial request MUST NOT report it.
+  const firstResp = await p.goto(`${{BASE}}/set-httponly`);
+  expect(firstResp).not.toBeNull();
+  expect(firstResp!.status()).toBe(200);
+  const firstReqHdrs = await firstResp!.request().allHeaders();
+  expect(firstReqHdrs.cookie ?? '').not.toContain('secret_ho');
+
+  // fetch with credentials: 'omit' must NOT send or fabricate the HttpOnly cookie.
+  const omitRespPromise = p.waitForResponse((r) => r.url().includes('/echo?omit=1'));
+  const omitEcho = await p.evaluate(async () => {{
+    const r = await fetch('/echo?omit=1', {{ credentials: 'omit' }});
+    return r.json();
+  }});
+  const omitResp = await omitRespPromise;
+  expect(omitEcho.cookie).toBeUndefined();
+  const omitReqHdrs = await omitResp.request().allHeaders();
+  expect(omitReqHdrs.cookie ?? '').not.toContain('secret_ho');
+
+  // Same-origin fetch with default credentials DOES send and report the HttpOnly cookie.
+  const inclRespPromise = p.waitForResponse((r) => r.url().includes('/echo?incl=1'));
+  const inclEcho = await p.evaluate(async () => {{
+    const r = await fetch('/echo?incl=1', {{ credentials: 'same-origin' }});
+    return r.json();
+  }});
+  const inclResp = await inclRespPromise;
+  expect(inclEcho.cookie).toContain('secret_ho=topsecret');
+  const inclReqHdrs = await inclResp.request().allHeaders();
+  expect(inclReqHdrs.cookie).toContain('secret_ho=topsecret');
+
+  await ctx.close();
 }});
 "#
     );
