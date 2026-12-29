@@ -490,7 +490,7 @@ export async function startServer({ host = '127.0.0.1', port = 0 } = {}) {
 <head><meta charset="utf-8"><title>Popup Opener</title></head>
 <body>
   <h1>Popup Opener</h1>
-  <a id="popup-link" href="/popup-target" target="_blank">Open Popup Link</a>
+  <a id="popup-link" href="/popup-target" target="_blank" rel="opener">Open Popup Link</a>
   <button id="popup-btn" type="button" onclick="window.open('/popup-target?via=js', '_blank')">Open Popup JS</button>
 </body>
 </html>`

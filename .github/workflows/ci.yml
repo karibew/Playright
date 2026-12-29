@@ -113,6 +113,14 @@ jobs:
         with:
           name: runner-compatibility
           path: bench/upstream/test-results/compatibility.json
+      - name: Run upstream Playwright page conformance suite
+        run: nice -n 19 node bench/upstream/page/run-page.mjs
+      - name: Publish page conformance results
+        if: always() && hashFiles('bench/upstream/page/test-results/page-conformance.json') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: page-conformance
+          path: bench/upstream/page/test-results/page-conformance.json
 
   macos-apple-silicon:
     runs-on: macos-15

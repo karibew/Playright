@@ -30,12 +30,16 @@ mod v035_runtime;
 mod v038_project_dependencies;
 #[path = "runner_suite/v038_repeat_each.rs"]
 mod v038_repeat_each;
+#[path = "runner_suite/v180_track2.rs"]
+mod v180_track2;
 #[path = "runner_suite/v180_track3a1.rs"]
 mod v180_track3a1;
 #[path = "runner_suite/v180_track3a2.rs"]
 mod v180_track3a2;
 #[path = "runner_suite/v180_track3a3.rs"]
 mod v180_track3a3;
+#[path = "runner_suite/warm_daemon_soak.rs"]
+mod warm_daemon_soak;
 #[path = "runner_suite/watch_and_live_ui.rs"]
 mod watch_and_live_ui;
 #[path = "runner_suite/worker_crash_regressions.rs"]

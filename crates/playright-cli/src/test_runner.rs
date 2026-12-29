@@ -7040,6 +7040,7 @@ fn ensure_runtime_symlink(paths: &RuntimePaths, pkg_dir: &Path) -> anyhow::Resul
     let reporter_target_json = serde_json::to_string(&bun_reporter.to_string_lossy().as_ref())?;
     let preload_src = format!(
         "import {{ plugin }} from 'bun';\n\
+         import {{ createRequire }} from 'node:module';\n\
          const TARGET = {target_json};\n\
          const REPORTER_TARGET = {reporter_target_json};\n\
          const sdkMod = await import(TARGET);\n\
@@ -7076,7 +7077,14 @@ fn ensure_runtime_symlink(paths: &RuntimePaths, pkg_dir: &Path) -> anyhow::Resul
                build.module(spec, () => ({{ exports: reporterExports, loader: 'object' }}));\n\
              }}\n\
            }},\n\
-         }});\n"
+         }});\n\
+         // Prime CJS module cache for every virtual specifier before any user ESM import runs.\n\
+         // Without this, Bun throws `TypeError: Requested module is already fetched.` when a\n\
+         // worker loads an ESM spec and later a CJS spec requiring the same virtual specifier.\n\
+         const primeRequire = createRequire(import.meta.url);\n\
+         for (const spec of [...SPECS, ...REPORTER_SPECS]) {{\n\
+           try {{ primeRequire(spec); }} catch {{}}\n\
+         }}\n"
     );
     let preload_path = paths.runtime_dir.join("bun-preload.mjs");
     let needs_write = std::fs::read_to_string(&preload_path)

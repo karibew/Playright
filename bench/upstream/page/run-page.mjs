@@ -1,4 +1,4 @@
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -227,6 +227,60 @@ function parseCliArgs(argv) {
   return { workers, extraArgs, filtered };
 }
 
+function spawnAsync(cmd, args, { cwd, env, timeout }) {
+  return new Promise((resolvePromise) => {
+    const proc = spawn(cmd, args, {
+      cwd,
+      env,
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let stdout = '';
+    let stderr = '';
+    let timedOut = false;
+    let settled = false;
+
+    const timer =
+      timeout > 0
+        ? setTimeout(() => {
+            timedOut = true;
+            try {
+              proc.kill('SIGKILL');
+            } catch {
+              // Ignore if already exited
+            }
+          }, timeout)
+        : null;
+
+    proc.stdout?.setEncoding('utf8');
+    proc.stdout?.on('data', (chunk) => {
+      stdout += chunk;
+    });
+    proc.stderr?.setEncoding('utf8');
+    proc.stderr?.on('data', (chunk) => {
+      stderr += chunk;
+    });
+
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      resolvePromise(result);
+    };
+
+    proc.on('error', (err) => {
+      finish({ status: null, signal: null, stdout, stderr, error: err });
+    });
+    proc.on('close', (code, signal) => {
+      const error = timedOut
+        ? Object.assign(new Error(`Command timed out after ${timeout}ms: ${cmd} ${args.join(' ')}`), {
+            code: 'ETIMEDOUT',
+          })
+        : null;
+      finish({ status: code, signal, stdout, stderr, error });
+    });
+  });
+}
+
 async function main() {
   if (!baseline || typeof baseline.version !== 'string' || typeof baseline.failures !== 'object' || baseline.failures === null) {
     throw new Error('Invalid baseline-page.json format');
@@ -261,15 +315,14 @@ async function main() {
   let child;
   try {
     const args = ['test', `--workers=${workers}`, '--reporter=json', ...extraArgs];
-    child = spawnSync(cli, args, {
+    child = await spawnAsync(cli, args, {
       cwd: pageDir,
       env,
-      encoding: 'utf8',
       timeout: RUN_TIMEOUT_MS,
     });
   } finally {
-    spawnSync(cli, ['daemon', 'stop'], { env, cwd: work, timeout: 10_000 });
     await srv.close();
+    spawnSync(cli, ['daemon', 'stop'], { env, cwd: work, timeout: 10_000 });
   }
 
   try {

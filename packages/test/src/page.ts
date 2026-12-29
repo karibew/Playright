@@ -1486,6 +1486,7 @@ export class PageImpl implements Page {
       this.currentUrl = resolved;
     }
     await this.refreshFramesAfterNavigation();
+    await this.hydrateNavigationNetwork(navSinceSeq, navEpoch);
     return this.makeDocumentResponse(cap?.http_status, navSinceSeq, navEpoch);
   }
 
@@ -1506,6 +1507,7 @@ export class PageImpl implements Page {
     const cap = resp.data?.payload as { url?: string; http_status?: number } | undefined;
     if (cap?.url) this.currentUrl = cap.url;
     await this.refreshFramesAfterNavigation();
+    await this.hydrateNavigationNetwork(navSinceSeq, navEpoch);
     return this.makeDocumentResponse(cap?.http_status, navSinceSeq, navEpoch);
   }
 
@@ -1540,6 +1542,7 @@ export class PageImpl implements Page {
     if (cap?.url) this.currentUrl = cap.url;
     await this.refreshFramesAfterNavigation();
     if (typeof cap?.http_status !== 'number') return null;
+    await this.hydrateNavigationNetwork(navSinceSeq, navEpoch);
     return this.makeDocumentResponse(cap.http_status, navSinceSeq, navEpoch);
   }
 
@@ -1561,6 +1564,7 @@ export class PageImpl implements Page {
     if (cap?.url) this.currentUrl = cap.url;
     await this.refreshFramesAfterNavigation();
     if (typeof cap?.http_status !== 'number') return null;
+    await this.hydrateNavigationNetwork(navSinceSeq, navEpoch);
     return this.makeDocumentResponse(cap.http_status, navSinceSeq, navEpoch);
   }
 
@@ -2835,6 +2839,58 @@ ${rawExpr}
       await abortableDelay(Math.min(15, Math.max(1, deadline - Date.now())));
     }
     return null;
+  }
+
+  /**
+   * Hydrates `requestsById` (including redirect chains and response headers) from daemon
+   * network telemetry emitted since `sinceSeq`, so `goto()`/`reload()`/`goBack()`/`goForward()`
+   * return a `Response` with synchronous `.headers()` and `.request().redirectedFrom()` even
+   * when no `page.on('request'/'response')` listener was attached beforehand.
+   */
+  private async hydrateNavigationNetwork(
+    sinceSeq: number,
+    expectedNavEpoch: number
+  ): Promise<void> {
+    if (this.closed || !/^https?:/i.test(this.currentUrl)) return;
+    const docUrlNoHash = this.stripUrlHash(this.currentUrl);
+    const hasHydratedDoc = (): boolean => {
+      for (const [rid, req] of this.requestsById.entries()) {
+        if (this.requestNavEpochById.get(rid) !== expectedNavEpoch) continue;
+        if (
+          this.stripUrlHash(req.url()) === docUrlNoHash &&
+          req.resourceType().toLowerCase() === 'document'
+        ) {
+          return req.existingResponse() !== null;
+        }
+      }
+      return false;
+    };
+    if (hasHydratedDoc()) return;
+    const deadline = Date.now() + 150;
+    while (!this.closed) {
+      try {
+        const list = await this.readNetwork(this.client, sinceSeq);
+        for (const ev of list) {
+          const k = ev.kind;
+          const reqUrl = String(k.url ?? '');
+          const rt = typeof k.resource_type === 'string' ? k.resource_type : undefined;
+          if (!reqUrl || this.isIgnoredNetworkUrl(reqUrl, rt)) continue;
+          const rid =
+            typeof k.request_id === 'string' && k.request_id ? k.request_id : undefined;
+          if (k.type === 'request_started') {
+            this.makeStartedRequest(reqUrl, ev.seq, k);
+            if (rid) this.requestNavEpochById.set(rid, expectedNavEpoch);
+          } else if (k.type === 'http_request' || k.type === 'http_failure') {
+            this.makeNetworkResponse(reqUrl, Number(k.status ?? 0), k);
+            if (rid) this.requestNavEpochById.set(rid, expectedNavEpoch);
+          }
+        }
+      } catch {
+        return;
+      }
+      if (hasHydratedDoc() || Date.now() >= deadline) return;
+      await abortableDelay(Math.min(15, Math.max(1, deadline - Date.now())));
+    }
   }
 
   /** Response describing the main document after a navigation, or `null` for non-HTTP documents. */
@@ -4185,6 +4241,7 @@ instrumentApi(PageImpl.prototype, 'page', undefined, [
   'deliverFrames',
   'syncTelemetryWatermark',
   'currentNetworkSeq',
+  'hydrateNavigationNetwork',
   'pollTerminalNetworkHeaders',
   'runRouteLoop',
   'syncFetchPatterns',

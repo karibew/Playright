@@ -641,7 +641,7 @@ export function dispatchRouteIntercept(
     makeRequest({
       url: () => overrides.url ?? payload.url,
       method: () => overrides.method ?? payload.method,
-      headers: () => overrides.headers ?? payload.headers ?? {},
+      headers: () => headerRecord(overrides.headers ?? payload.headers ?? {}),
       postData: postDataText,
       resourceType: () => (payload.resource_type || 'other').toLowerCase(),
       resolveFrame: ctx.resolveFrame

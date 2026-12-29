@@ -41,10 +41,9 @@ test.describe('navigation', () => {
   });
 
   test('goBack() at history start returns null', async ({ page }) => {
-    await page.goto('/page-a');
     const back = await page.goBack();
     expect(back).toBeNull();
-    await expect(page).toHaveURL(/\/page-a$/);
+    await expect(page).toHaveURL('about:blank');
   });
 
   test('goForward() at history end returns null', async ({ page }) => {
