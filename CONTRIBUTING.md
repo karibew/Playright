@@ -58,7 +58,7 @@ skills/playright/       # Agent skill manual (SKILL.md)
    ```bash
    BUN_BIN=/nonexistent node packages/test/scripts/build.mjs
    node packages/test/scripts/build.mjs
-   bunx --package=typescript@5.8.2 tsc --noEmit --strict packages/test/dist/index.d.ts packages/test/test.d.ts
+   bunx --package=typescript@7.1.2 tsc --noEmit --strict packages/test/dist/index.d.ts packages/test/test.d.ts
    ```
 
 2. **Rust workspace & Swift WebKit helper**:

@@ -2,7 +2,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { stripVTControlCharacters } from 'node:util';
 import baseline from './baseline-page.json' with { type: 'json' };
 import { startServer } from './server.mjs';
@@ -187,8 +187,15 @@ const VALUE_FLAGS = new Set([
 
 const FILTER_FLAGS = new Set(['--grep', '--grep-invert', '-g', '--project', '--shard']);
 
-function parseCliArgs(argv) {
+export function parseCliArgs(argv, env = process.env) {
   let workers = '2';
+  const envWorkers = env.UPSTREAM_PAGE_WORKERS?.trim();
+  if (envWorkers) {
+    if (!/^[1-9]\d*$/.test(envWorkers)) {
+      throw new Error(`Invalid UPSTREAM_PAGE_WORKERS value: ${envWorkers}`);
+    }
+    workers = envWorkers;
+  }
   const extraArgs = [];
   let filtered = false;
 
@@ -200,9 +207,9 @@ function parseCliArgs(argv) {
       workers = val;
       continue;
     }
-    if (arg === '--workers' && i + 1 < argv.length) {
-      const val = argv[++i].trim();
-      if (!/^[1-9]\d*$/.test(val)) throw new Error(`Invalid --workers value: ${val}`);
+    if (arg === '--workers') {
+      const val = (argv[++i] ?? '').trim();
+      if (!/^[1-9]\d*$/.test(val)) throw new Error(`Invalid --workers value: ${val || '(missing)'}`);
       workers = val;
       continue;
     }
@@ -309,23 +316,26 @@ async function main() {
   delete env.NO_COLOR;
   delete env.PLAYWRIGHT_JSON_OUTPUT_FILE;
 
-  const srv = await startServer({ host: '127.0.0.1', port: 0 });
-  env.PAGE_CONFORMANCE_BASE_URL = srv.url;
-
-  let child;
   try {
-    const args = ['test', `--workers=${workers}`, '--reporter=json', ...extraArgs];
-    child = await spawnAsync(cli, args, {
-      cwd: pageDir,
-      env,
-      timeout: RUN_TIMEOUT_MS,
-    });
-  } finally {
-    await srv.close();
-    spawnSync(cli, ['daemon', 'stop'], { env, cwd: work, timeout: 10_000 });
-  }
+    const srv = await startServer({ host: '127.0.0.1', port: 0 });
+    env.PAGE_CONFORMANCE_BASE_URL = srv.url;
 
-  try {
+    let child;
+    try {
+      const args = ['test', `--workers=${workers}`, '--reporter=json', ...extraArgs];
+      child = await spawnAsync(cli, args, {
+        cwd: pageDir,
+        env,
+        timeout: RUN_TIMEOUT_MS,
+      });
+    } finally {
+      try {
+        await srv.close();
+      } finally {
+        spawnSync(cli, ['daemon', 'stop'], { env, cwd: work, timeout: 10_000 });
+      }
+    }
+
     if (child.error) throw child.error;
 
     const combinedOutput = stripVTControlCharacters(`${child.stdout || ''}\n${child.stderr || ''}`).trim();
@@ -376,6 +386,18 @@ async function main() {
   }
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+function isDirectExecution() {
+  if (!process.argv[1]) return false;
+  try {
+    return (
+      pathToFileURL(realpathSync(process.argv[1])).href ===
+      pathToFileURL(realpathSync(fileURLToPath(import.meta.url))).href
+    );
+  } catch {
+    return pathToFileURL(resolve(process.argv[1])).href === import.meta.url;
+  }
+}
+
+if (isDirectExecution()) {
   await main();
 }

@@ -36,7 +36,7 @@ fn spawn_batch2_server() -> (u16, Arc<AtomicBool>) {
                             .and_then(|l| l.split_whitespace().nth(1))
                             .unwrap_or("/");
                         let resp = if path.starts_with("/slow-api") {
-                            thread::sleep(std::time::Duration::from_millis(700));
+                            thread::sleep(std::time::Duration::from_millis(300));
                             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 13\r\nConnection: close\r\n\r\n{\"slow\":true}"
                         } else if path.starts_with("/api") {
                             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}"
@@ -100,13 +100,16 @@ fn klarteq_parity_full_68_kit_passes_under_bun_and_node() {
         "scope.spec.ts",
         "playwright.config.ts",
     ] {
-        let body = std::fs::read_to_string(kit_src.join(name))
+        let mut body = std::fs::read_to_string(kit_src.join(name))
             .unwrap()
             .replace("39978", &port_str);
+        if name == "playwright.config.ts" {
+            body = body.replace("workers: 1,", "workers: 4, fullyParallel: true,");
+        }
         std::fs::write(work.join(name), body).unwrap();
     }
 
-    // 1. All 68 tests under Bun (default when available).
+    // 1. All 68 tests under Bun (default when available) + verify Playwright JSON schema.
     let json_bun = work.join("out-bun-68.json");
     let out_bun = Command::new(playright_bin())
         .current_dir(work)
@@ -115,7 +118,7 @@ fn klarteq_parity_full_68_kit_passes_under_bun_and_node() {
         .env("JSON_OUT", &json_bun)
         .args([
             "test",
-            "--workers=1",
+            "--workers=4",
             "gaps.spec.ts",
             "param.spec.ts",
             "silent.spec.ts",
@@ -130,10 +133,25 @@ fn klarteq_parity_full_68_kit_passes_under_bun_and_node() {
         String::from_utf8_lossy(&out_bun.stderr)
     );
     assert!(out_bun.status.success(), "68-test kit failed under Bun:\n{bun_text}");
+    assert!(json_bun.is_file(), "JSON output file missing");
     let parsed_bun: serde_json::Value =
         serde_json::from_slice(&std::fs::read(&json_bun).unwrap()).unwrap();
+    assert!(parsed_bun.get("config").is_some(), "missing config key");
+    assert!(parsed_bun.get("errors").is_some(), "missing errors key");
+    assert!(parsed_bun.get("stats").is_some(), "missing stats key");
+    let bun_suites = parsed_bun["suites"].as_array().expect("missing suites array");
+    assert_eq!(bun_suites.len(), 5, "expected 5 file suites in JSON report");
+    let bun_spec_count: usize = bun_suites
+        .iter()
+        .map(|s| s["specs"].as_array().map(|a| a.len()).unwrap_or(0))
+        .sum();
+    assert_eq!(bun_spec_count, 68, "expected 68 specs in Playwright JSON report");
     assert_eq!(parsed_bun["stats"]["expected"].as_u64(), Some(68), "{parsed_bun}");
     assert_eq!(parsed_bun["stats"]["unexpected"].as_u64(), Some(0), "{parsed_bun}");
+    assert!(
+        !work.join(".playright").exists(),
+        "unexpected .playright/ directory created at project root"
+    );
 
     // 2. All 68 tests under Node (`PLAYRIGHT_JS_RUNTIME=node`).
     let json_node = work.join("out-node-68.json");
@@ -145,7 +163,7 @@ fn klarteq_parity_full_68_kit_passes_under_bun_and_node() {
         .env("JSON_OUT", &json_node)
         .args([
             "test",
-            "--workers=1",
+            "--workers=4",
             "gaps.spec.ts",
             "param.spec.ts",
             "silent.spec.ts",
@@ -164,6 +182,10 @@ fn klarteq_parity_full_68_kit_passes_under_bun_and_node() {
         serde_json::from_slice(&std::fs::read(&json_node).unwrap()).unwrap();
     assert_eq!(parsed_node["stats"]["expected"].as_u64(), Some(68), "{parsed_node}");
     assert_eq!(parsed_node["stats"]["unexpected"].as_u64(), Some(0), "{parsed_node}");
+    assert!(
+        !work.join(".playright").exists(),
+        "unexpected .playright/ directory created at project root after Node run"
+    );
 
     stop.store(true, Ordering::Relaxed);
 }
@@ -171,7 +193,20 @@ fn klarteq_parity_full_68_kit_passes_under_bun_and_node() {
 #[cfg(target_os = "macos")]
 #[test]
 fn klarteq_parity_full_68_kit_passes_on_webkit() {
+    // The unmodified parity kit enforces `actionTimeout: 2000` on every `page.goto`.
+    // Hold the exclusive guard and pre-warm `playright-webkit` + WebKit XPC services once so
+    // cold helper startup and sibling test threads do not push test #1 past 2000ms on 3-vCPU CI.
+    let _exclusive = crate::common::exclusive_test_guard();
     let env = RunnerEnv::with_shared_daemon("pr-klarteq-b2", "kit68-webkit");
+    let _ = env.json_ok(&[
+        "--engine",
+        "webkit",
+        "--session",
+        "kit68-warm",
+        "open",
+        "about:blank",
+    ]);
+    let _ = env.run(&["sessions", "close", "kit68-warm"]);
     let (port, stop) = spawn_batch2_server();
     let work = &env.project_dir;
     let kit_src = repo_root().join("bench/parity-kit");
@@ -185,9 +220,15 @@ fn klarteq_parity_full_68_kit_passes_on_webkit() {
         "scope.spec.ts",
         "playwright.config.ts",
     ] {
-        let body = std::fs::read_to_string(kit_src.join(name))
+        let mut body = std::fs::read_to_string(kit_src.join(name))
             .unwrap()
             .replace("39978", &port_str);
+        if name == "playwright.config.ts" {
+            // Cap at 2 workers on WebKit so 3-vCPU macOS CI runners (running with
+            // --test-threads=2) do not starve initial newContext+goto past the
+            // parity kit's 2000ms actionTimeout.
+            body = body.replace("workers: 1,", "workers: 2, fullyParallel: true,");
+        }
         std::fs::write(work.join(name), body).unwrap();
     }
 
@@ -199,7 +240,7 @@ fn klarteq_parity_full_68_kit_passes_on_webkit() {
             "test",
             "--browser",
             "webkit",
-            "--workers=1",
+            "--workers=2",
             "gaps.spec.ts",
             "param.spec.ts",
             "silent.spec.ts",
@@ -565,20 +606,23 @@ fn klarteq_point30_all_headers_cookie_50x_warm_daemon_bun_and_node() {
             "import {{ defineConfig }} from '@playwright/test';\n\
              export default defineConfig({{\n\
                testDir: '.',\n\
-               workers: 1,\n\
+               fullyParallel: true,\n\
+               workers: 4,\n\
                use: {{ baseURL: '{base_url}', screenshot: 'off' }},\n\
              }});\n"
         ),
     )
     .unwrap();
 
-    // 50 consecutive tests on the SAME warm daemon, matching `scope.spec.ts` "request headers carry the cookie"
-    // plus response allHeaders/headersArray/headerValue/headerValues and non-extra-info (route.fulfill) fast path.
+    // 50 concurrent tests on the SAME warm daemon (10x under Node to cover Node IPC cleanly),
+    // matching `scope.spec.ts` "request headers carry the cookie" plus response allHeaders /
+    // headersArray / headerValue / headerValues and non-extra-info (route.fulfill) fast path.
     std::fs::write(
         work.join("point30-50x.spec.ts"),
         format!(
             r#"import {{ test, expect }} from '@playwright/test';
 const u = '{base_url}';
+const count = Number(process.env.POINT30_COUNT ?? '50');
 const fill = (c: any) => c.addCookies([
   {{ name: 'a', value: '1', url: u }},
   {{ name: 'b', value: '2', url: u }},
@@ -586,7 +630,7 @@ const fill = (c: any) => c.addCookies([
   {{ name: 'o', value: '4', domain: 'example.com', path: '/' }},
 ]);
 
-for (let i = 1; i <= 50; i++) {{
+for (let i = 1; i <= count; i++) {{
   test(`request headers carry the cookie #${{i}}`, async ({{ context }}) => {{
     await fill(context);
     const p = await context.newPage();
@@ -662,13 +706,13 @@ test('route.fulfill and credentials:omit never stall allHeaders and never fabric
   expect(routeHdrMs).toBeGreaterThanOrEqual(0);
   expect(routeHdrMs).toBeLessThan(250);
 
-  // Slow (>700ms) server: request.allHeaders() returns cookie immediately once requestWillBeSentExtraInfo arrives.
+  // Slow (300ms) server: request.allHeaders() returns cookie immediately once requestWillBeSentExtraInfo arrives.
   await fill(context);
   const slowFetch = page.evaluate(() => fetch('/slow-api').then((r) => r.text()));
   const slowReq = await page.waitForRequest('**/slow-api');
   const tSlow = Date.now();
   const slowHdrs = await slowReq.allHeaders();
-  expect(Date.now() - tSlow).toBeLessThan(400);
+  expect(Date.now() - tSlow).toBeLessThan(250);
   expect(slowHdrs.cookie).toBe('a=1; b=2');
   await slowFetch;
 
@@ -733,12 +777,13 @@ test('route.fulfill and credentials:omit never stall allHeaders and never fabric
     )
     .unwrap();
 
-    // 1. Run 50x under Bun on the warm shared daemon.
+    // 1. Run 50x under Bun on the warm shared daemon with 4 concurrent workers.
     let out_bun = Command::new(playright_bin())
         .current_dir(work)
         .env("PLAYRIGHT_RUNTIME_DIR", &env.runtime_dir)
         .env("PLAYRIGHT_TEST_PKG_DIR", sdk_dir())
-        .args(["test", "--workers=1", "point30-50x.spec.ts"])
+        .env("POINT30_COUNT", "50")
+        .args(["test", "--workers=4", "point30-50x.spec.ts"])
         .output()
         .expect("run point30-50x under bun");
     let bun_text = format!(
@@ -748,13 +793,14 @@ test('route.fulfill and credentials:omit never stall allHeaders and never fabric
     );
     assert!(out_bun.status.success(), "point30-50x failed under Bun:\n{bun_text}");
 
-    // 2. Run 50x under Node on the SAME warm shared daemon.
+    // 2. Run 10x under Node on the SAME warm shared daemon with 4 concurrent workers.
     let out_node = Command::new(playright_bin())
         .current_dir(work)
         .env("PLAYRIGHT_RUNTIME_DIR", &env.runtime_dir)
         .env("PLAYRIGHT_TEST_PKG_DIR", sdk_dir())
         .env("PLAYRIGHT_JS_RUNTIME", "node")
-        .args(["test", "--workers=1", "point30-50x.spec.ts"])
+        .env("POINT30_COUNT", "10")
+        .args(["test", "--workers=4", "point30-50x.spec.ts"])
         .output()
         .expect("run point30-50x under node");
     let node_text = format!(

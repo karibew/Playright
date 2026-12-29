@@ -15,10 +15,13 @@ static ENV_COUNTER: AtomicU64 = AtomicU64::new(1);
 struct Phase4Env {
     runtime_dir: PathBuf,
     project_dir: PathBuf,
+    shared_daemon: bool,
+    _shared_guard: crate::common::SharedTestGuard,
 }
 
 impl Phase4Env {
     fn new(name: &str) -> Self {
+        let guard = crate::common::shared_test_guard();
         let id = ENV_COUNTER.fetch_add(1, Ordering::Relaxed);
         let base = std::env::temp_dir().join(format!(
             "pr-p4-{name}-{}-{id}",
@@ -32,7 +35,27 @@ impl Phase4Env {
         Self {
             runtime_dir,
             project_dir,
+            shared_daemon: false,
+            _shared_guard: guard,
         }
+    }
+
+    #[cfg(unix)]
+    fn with_shared_daemon(name: &str) -> Self {
+        let (runtime_dir, guard) = crate::common::acquire_shared_daemon_runtime_dir();
+        let project_dir = crate::common::unique_temp_dir("pr-p4", name);
+        std::fs::create_dir_all(project_dir.join("tests")).unwrap();
+        Self {
+            runtime_dir,
+            project_dir,
+            shared_daemon: true,
+            _shared_guard: guard,
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn with_shared_daemon(name: &str) -> Self {
+        Self::new(name)
     }
 
     fn bin() -> &'static str {
@@ -72,14 +95,22 @@ impl Phase4Env {
 
 impl Drop for Phase4Env {
     fn drop(&mut self) {
-        let _ = self.run_in_project(&["daemon", "stop"]);
-        if let Some(parent) = self.runtime_dir.parent() {
-            let _ = std::fs::remove_dir_all(parent);
+        if self.shared_daemon {
+            let _ = std::fs::remove_dir_all(&self.project_dir);
+        } else {
+            if self.runtime_dir.join("playrightd.sock").exists()
+                || self.runtime_dir.join("playrightd.pid").exists()
+            {
+                let _ = self.run_in_project(&["daemon", "stop"]);
+            }
+            if let Some(parent) = self.runtime_dir.parent() {
+                let _ = std::fs::remove_dir_all(parent);
+            }
         }
     }
 }
 
-use crate::common::ChildGuard;
+use crate::common::{headed_test_guard, ChildGuard};
 
 fn find_free_port() -> u16 {
     let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -479,6 +510,7 @@ async fn p4_1_watch_mission_control_dashboard_and_remote_actions() {
 
 #[tokio::test]
 async fn p4_2_auth_login_takeover_and_headful_recorder() {
+    let _headed = headed_test_guard();
     let rec_ready = Arc::new(AtomicBool::new(false));
     let (base_url, _srv) = start_phase4_server(Arc::clone(&rec_ready)).await;
     let env = Phase4Env::new("authrec");
@@ -581,7 +613,7 @@ async fn p4_2_auth_login_takeover_and_headful_recorder() {
 async fn p4_3_init_migrate_and_dist_sdk_verification() {
     let rec_ready = Arc::new(AtomicBool::new(false));
     let (base_url, _srv) = start_phase4_server(rec_ready).await;
-    let env = Phase4Env::new("initmig");
+    let env = Phase4Env::with_shared_daemon("initmig");
 
     // 1. Verify dist/ JS & d.ts self-contained package
     let sdk_dist = PathBuf::from(concat!(
@@ -659,6 +691,7 @@ test('migrated Playwright spec executes cleanly', async ({{ page }}) => {{
 
 #[tokio::test]
 async fn p4_4_beton_phase4_security_headful_and_sdk_regressions() {
+    let _headed = headed_test_guard();
     let rec_ready = Arc::new(AtomicBool::new(false));
     let (base_url, _srv) = start_phase4_server(Arc::clone(&rec_ready)).await;
     let env = Phase4Env::new("p4beton");

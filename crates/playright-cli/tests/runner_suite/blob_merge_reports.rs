@@ -8,9 +8,18 @@ use serde_json::Value;
 
 use crate::common::RunnerEnv;
 
-fn new_env(name: &str) -> RunnerEnv {
+fn new_env_isolated(name: &str) -> RunnerEnv {
     RunnerEnv::new("pr-blob", name)
         .with_max_hot_tabs("4")
+        .without_env("PLAYWRIGHT_BLOB_OUTPUT_DIR")
+        .without_env("PLAYWRIGHT_BLOB_OUTPUT_NAME")
+        .without_env("PLAYWRIGHT_BLOB_OUTPUT_FILE")
+        .without_env("PLAYWRIGHT_JSON_OUTPUT_NAME")
+        .without_env("PLAYWRIGHT_JUNIT_OUTPUT_NAME")
+}
+
+fn new_env(name: &str) -> RunnerEnv {
+    RunnerEnv::with_shared_daemon("pr-blob", name)
         .without_env("PLAYWRIGHT_BLOB_OUTPUT_DIR")
         .without_env("PLAYWRIGHT_BLOB_OUTPUT_NAME")
         .without_env("PLAYWRIGHT_BLOB_OUTPUT_FILE")
@@ -26,7 +35,7 @@ fn spec(title: &str) -> String {
 
 #[test]
 fn test_blob_reporter_writes_shard_aware_zips_and_merges_into_all_reporters() {
-    let env = new_env("shd");
+    let env = new_env_isolated("shd");
     for name in ["a", "b", "c", "d", "e"] {
         env.write(&format!("tests/{name}.spec.ts"), &spec(&format!("test {name}")));
     }

@@ -64,7 +64,8 @@ impl TestDir {
 
 impl Drop for TestDir {
     fn drop(&mut self) {
-        if self.paths().socket_path.exists() {
+        let p = self.paths();
+        if p.socket_path.exists() || p.pid_path.exists() {
             let _ = self.command().args(["daemon", "stop"]).output();
         }
         let _ = fs::remove_dir_all(&self.0);
@@ -296,13 +297,24 @@ fn idle_daemon_reclaims_stale_data_without_a_test_or_daemon_exit() {
     let p = env.paths();
     fs::write(&p.config_path, "[retention.results]\nmax_mb=0\n").unwrap();
     let result = env.0.join("results.json");
-    env.json(&["daemon", "start"]);
+    let start_out = env
+        .command()
+        .env("PLAYRIGHT_RETENTION_IDLE_MS", "100")
+        .env("PLAYRIGHT_SWEEP_INTERVAL_MS", "25")
+        .args(["--json", "daemon", "start"])
+        .output()
+        .unwrap();
+    assert!(
+        start_out.status.success(),
+        "daemon start failed: {}",
+        String::from_utf8_lossy(&start_out.stderr)
+    );
     retention::write(&p, Kind::Results, &result, b"stale").unwrap();
-    for _ in 0..90 {
+    for _ in 0..200 {
         if !result.exists() {
             break;
         }
-        std::thread::sleep(std::time::Duration::from_millis(100));
+        std::thread::sleep(std::time::Duration::from_millis(25));
     }
     assert!(!result.exists());
     assert!(p.socket_path.exists());

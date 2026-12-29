@@ -18,7 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
 
-use crate::common::RunnerEnv;
+use crate::common::{engines, RunnerEnv};
 
 fn spawn_t3a2_server() -> (u16, Arc<AtomicBool>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind t3a2 server");
@@ -31,49 +31,53 @@ fn spawn_t3a2_server() -> (u16, Arc<AtomicBool>) {
         while !stop_bg.load(Ordering::Relaxed) {
             match listener.accept() {
                 Ok((mut stream, _)) => {
-                    let _ = stream.set_nonblocking(false);
-                    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
-                    let mut buf = [0u8; 8192];
-                    let n = stream.read(&mut buf).unwrap_or(0);
-                    let req = String::from_utf8_lossy(&buf[..n]);
-                    let mut lines = req.lines();
-                    let first = lines.next().unwrap_or("");
-                    let path = first.split_whitespace().nth(1).unwrap_or("/");
-                    let mut headers = BTreeMap::new();
-                    for line in lines {
-                        if line.is_empty() {
-                            break;
+                    thread::spawn(move || {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+                        let mut buf = [0u8; 8192];
+                        let n = stream.read(&mut buf).unwrap_or(0);
+                        if n == 0 {
+                            return;
                         }
-                        if let Some((k, v)) = line.split_once(':') {
-                            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let mut lines = req.lines();
+                        let first = lines.next().unwrap_or("");
+                        let path = first.split_whitespace().nth(1).unwrap_or("/");
+                        let mut headers = BTreeMap::new();
+                        for line in lines {
+                            if line.is_empty() {
+                                break;
+                            }
+                            if let Some((k, v)) = line.split_once(':') {
+                                headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+                            }
                         }
-                    }
 
-                    let (status, ctype, body) = if path == "/referer-echo" {
-                        let referer = headers.get("referer").cloned().unwrap_or_default();
-                        let ref_json = serde_json::to_string(&referer).unwrap();
-                        (
-                            "200 OK",
-                            "text/html; charset=utf-8",
-                            format!(
-                                r#"<!doctype html><title>Ref</title>
+                        let (status, ctype, body) = if path == "/referer-echo" {
+                            let referer = headers.get("referer").cloned().unwrap_or_default();
+                            let ref_json = serde_json::to_string(&referer).unwrap();
+                            (
+                                "200 OK",
+                                "text/html; charset=utf-8",
+                                format!(
+                                    r#"<!doctype html><title>Ref</title>
 <pre id="wire-referer"></pre>
 <script>document.getElementById('wire-referer').textContent = {ref_json};</script>"#
-                            ),
-                        )
-                    } else if path == "/frame-host" {
-                        (
-                            "200 OK",
-                            "text/html; charset=utf-8",
-                            r#"<!doctype html><title>Frame Host</title>
+                                ),
+                            )
+                        } else if path == "/frame-host" {
+                            (
+                                "200 OK",
+                                "text/html; charset=utf-8",
+                                r#"<!doctype html><title>Frame Host</title>
 <iframe id="child" name="child" src="/referer-echo"></iframe>"#
-                                .to_string(),
-                        )
-                    } else if path == "/covered" {
-                        (
-                            "200 OK",
-                            "text/html; charset=utf-8",
-                            r#"<!doctype html><title>Covered Controls</title>
+                                    .to_string(),
+                            )
+                        } else if path == "/covered" {
+                            (
+                                "200 OK",
+                                "text/html; charset=utf-8",
+                                r#"<!doctype html><title>Covered Controls</title>
 <style>
   .wrap { position: relative; width: 260px; height: 140px; }
   #covered-input { position: absolute; left: 10px; top: 10px; width: 180px; height: 28px; }
@@ -94,13 +98,13 @@ fn spawn_t3a2_server() -> (u16, Arc<AtomicBool>) {
   window.__blockerClicks = 0;
   document.getElementById('blocker').addEventListener('click', () => { window.__blockerClicks++; });
 </script>"#
-                                .to_string(),
-                        )
-                    } else if path == "/delay-click" {
-                        (
-                            "200 OK",
-                            "text/html; charset=utf-8",
-                            r#"<!doctype html><title>Delay Click</title>
+                                    .to_string(),
+                            )
+                        } else if path == "/delay-click" {
+                            (
+                                "200 OK",
+                                "text/html; charset=utf-8",
+                                r#"<!doctype html><title>Delay Click</title>
 <button id="hold-btn" style="width:160px;height:48px;">Hold Me</button>
 <script>
   window.__holds = [];
@@ -114,13 +118,13 @@ fn spawn_t3a2_server() -> (u16, Arc<AtomicBool>) {
     }
   });
 </script>"#
-                                .to_string(),
-                        )
-                    } else if path == "/drag" {
-                        (
-                            "200 OK",
-                            "text/html; charset=utf-8",
-                            r#"<!doctype html><title>Drag Positions</title>
+                                    .to_string(),
+                            )
+                        } else if path == "/drag" {
+                            (
+                                "200 OK",
+                                "text/html; charset=utf-8",
+                                r#"<!doctype html><title>Drag Positions</title>
 <style>
   html, body { margin: 0; padding: 0; }
   #src { position: absolute; left: 40px; top: 40px; width: 100px; height: 100px; background: #3b82f6; }
@@ -148,13 +152,13 @@ fn spawn_t3a2_server() -> (u16, Arc<AtomicBool>) {
     }
   });
 </script>"#
-                                .to_string(),
-                        )
-                    } else if path == "/styled-shot" {
-                        (
-                            "200 OK",
-                            "text/html; charset=utf-8",
-                            r#"<!doctype html><title>Styled Shot</title>
+                                    .to_string(),
+                            )
+                        } else if path == "/styled-shot" {
+                            (
+                                "200 OK",
+                                "text/html; charset=utf-8",
+                                r#"<!doctype html><title>Styled Shot</title>
 <style>
   html, body { margin: 0; padding: 0; background: transparent; }
   #swatch { position: absolute; left: 20px; top: 20px; width: 80px; height: 60px; background: #ef4444; }
@@ -162,37 +166,38 @@ fn spawn_t3a2_server() -> (u16, Arc<AtomicBool>) {
 </style>
 <div id="swatch"></div>
 <div id="mask-me"></div>"#
-                                .to_string(),
-                        )
-                    } else if path.starts_with("/stabilize") {
-                        let instant = path.contains("instant=1");
-                        let script = if instant {
-                            "document.getElementById('panel').style.background = '#2563eb';"
-                        } else {
-                            "setTimeout(() => { document.getElementById('panel').style.background = '#2563eb'; }, 1000);"
-                        };
-                        (
-                            "200 OK",
-                            "text/html; charset=utf-8",
-                            format!(
-                                r#"<!doctype html><title>Stabilize</title>
+                                    .to_string(),
+                            )
+                        } else if path.starts_with("/stabilize") {
+                            let instant = path.contains("instant=1");
+                            let script = if instant {
+                                "document.getElementById('panel').style.background = '#2563eb';"
+                            } else {
+                                "setTimeout(() => { document.getElementById('panel').style.background = '#2563eb'; }, 600);"
+                            };
+                            (
+                                "200 OK",
+                                "text/html; charset=utf-8",
+                                format!(
+                                    r#"<!doctype html><title>Stabilize</title>
 <style>
   html, body {{ margin: 0; padding: 0; background: #ffffff; }}
   #panel {{ position: absolute; left: 10px; top: 10px; width: 120px; height: 80px; background: #ef4444; }}
 </style>
 <div id="panel"></div>
 <script>{script}</script>"#
-                            ),
-                        )
-                    } else {
-                        ("404 Not Found", "text/plain", "not found".to_string())
-                    };
+                                ),
+                            )
+                        } else {
+                            ("404 Not Found", "text/plain", "not found".to_string())
+                        };
 
-                    let resp = format!(
-                        "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                        body.len()
-                    );
-                    let _ = stream.write_all(resp.as_bytes());
+                        let resp = format!(
+                            "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    });
                 }
                 Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                     thread::sleep(std::time::Duration::from_millis(5));
@@ -208,17 +213,18 @@ fn spawn_t3a2_server() -> (u16, Arc<AtomicBool>) {
 fn track3a2_options_and_screenshot_parity() {
     let (port, stop) = spawn_t3a2_server();
     let base = format!("http://127.0.0.1:{port}");
-    let projects_cfg = if cfg!(target_os = "macos") {
-        "projects: [\n    { name: 'chromium', use: { engine: 'chromium' } },\n    { name: 'webkit', use: { engine: 'webkit' } },\n  ]"
-    } else {
-        "projects: [\n    { name: 'chromium', use: { engine: 'chromium' } },\n  ]"
-    };
+    let active = engines();
+    let projects_entries: String = active
+        .iter()
+        .map(|e| format!("    {{ name: '{e}', use: {{ engine: '{e}' }} }},\n"))
+        .collect();
+    let projects_cfg = format!("projects: [\n{projects_entries}  ]");
     let env = RunnerEnv::with_shared_config(
         "pr-t3a2",
         "options",
         &format!(
             "import {{ defineConfig }} from '@crewkit/playright';\n\
-             export default defineConfig({{\n  testDir: './tests',\n  workers: 1,\n  \
+             export default defineConfig({{\n  testDir: './tests',\n  fullyParallel: true,\n  workers: 3,\n  \
              use: {{ baseURL: '{base}', viewport: {{ width: 400, height: 300 }} }},\n  \
              {projects_cfg},\n}});\n"
         ),
@@ -526,25 +532,25 @@ test('page.screenshot style and toHaveScreenshot clip, stylePath, omitBackground
     expect(String(err)).toContain("A snapshot doesn't exist at");
   }
 
-  // Now navigate to /stabilize (turns blue after 1000ms):
-  // - timeout: 250 MUST fail
+  // Now navigate to /stabilize (turns blue after 600ms):
+  // - timeout: 150 MUST fail
   await page.goto('/stabilize', { waitUntil: 'domcontentloaded' });
   await expectRejects(
     () =>
       expect(page).toHaveScreenshot('stabilize.png', {
         clip: { x: 0, y: 0, width: 140, height: 100 },
         scale: 'css',
-        timeout: 250,
+        timeout: 150,
       }),
     /Screenshot mismatch/i
   );
 
-  // - timeout: 3500 MUST pass by polling until the panel stabilizes after ~1000ms
+  // - timeout: 2500 MUST pass by polling until the panel stabilizes after ~600ms
   await page.goto('/stabilize', { waitUntil: 'domcontentloaded' });
   await expect(page).toHaveScreenshot('stabilize.png', {
     clip: { x: 0, y: 0, width: 140, height: 100 },
     scale: 'css',
-    timeout: 3500,
+    timeout: 2500,
   });
 });
 "#,
@@ -557,7 +563,7 @@ test('page.screenshot style and toHaveScreenshot clip, stylePath, omitBackground
         Some(0),
         "Track 3A-2 acceptance suite failed: {report:#}"
     );
-    let expected_passed = if cfg!(target_os = "macos") { 9 } else { 5 };
+    let expected_passed: u64 = active.iter().map(|e| if *e == "chromium" { 5 } else { 4 }).sum();
     assert_eq!(
         report["stats"]["passed"].as_u64(),
         Some(expected_passed),

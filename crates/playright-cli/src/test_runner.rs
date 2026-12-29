@@ -5858,6 +5858,7 @@ impl WorkerRun {
 
 /// Grace above a test's JS timeout before the runner kills a wedged worker: gives a normal async
 /// timeout time to fire in JS and emit `test_teardown`, while interrupting a synchronous loop.
+/// Overridable via `PLAYRIGHT_SYNC_LOOP_WATCHDOG_GRACE_MS` (clamped 200..=60_000).
 const SYNC_LOOP_WATCHDOG_GRACE_MS: u64 = 1_500;
 /// Upper bound for the teardown of a test whose timeout already struck in JS, in case teardown
 /// itself wedges. Overridable via `PLAYRIGHT_TEARDOWN_WATCHDOG_GRACE_MS` (clamped 200..=60_000).
@@ -5866,20 +5867,37 @@ const TEARDOWN_WATCHDOG_GRACE_MS: u64 = 15_000;
 /// Overridable via `PLAYRIGHT_POST_BODY_ALLOWANCE_MS` (clamped 200..=60_000).
 const POST_BODY_ALLOWANCE_MS: u64 = 5_000;
 
-fn teardown_watchdog_grace_ms() -> u64 {
-    std::env::var("PLAYRIGHT_TEARDOWN_WATCHDOG_GRACE_MS")
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
+fn parse_watchdog_ms(raw: Option<&str>, default_ms: u64) -> u64 {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
         .map(|v| v.clamp(200, 60_000))
-        .unwrap_or(TEARDOWN_WATCHDOG_GRACE_MS)
+        .unwrap_or(default_ms)
+}
+
+fn sync_loop_watchdog_grace_ms() -> u64 {
+    parse_watchdog_ms(
+        std::env::var("PLAYRIGHT_SYNC_LOOP_WATCHDOG_GRACE_MS")
+            .ok()
+            .as_deref(),
+        SYNC_LOOP_WATCHDOG_GRACE_MS,
+    )
+}
+
+fn teardown_watchdog_grace_ms() -> u64 {
+    parse_watchdog_ms(
+        std::env::var("PLAYRIGHT_TEARDOWN_WATCHDOG_GRACE_MS")
+            .ok()
+            .as_deref(),
+        TEARDOWN_WATCHDOG_GRACE_MS,
+    )
 }
 
 fn post_body_allowance_ms() -> u64 {
-    std::env::var("PLAYRIGHT_POST_BODY_ALLOWANCE_MS")
-        .ok()
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .map(|v| v.clamp(200, 60_000))
-        .unwrap_or(POST_BODY_ALLOWANCE_MS)
+    parse_watchdog_ms(
+        std::env::var("PLAYRIGHT_POST_BODY_ALLOWANCE_MS")
+            .ok()
+            .as_deref(),
+        POST_BODY_ALLOWANCE_MS,
+    )
 }
 
 #[derive(Deserialize)]
@@ -6042,6 +6060,7 @@ impl PersistentWorker {
             drop(stdin);
         }
         let grace_ms = teardown_watchdog_grace_ms();
+        let sync_loop_grace_ms = sync_loop_watchdog_grace_ms();
         let mut deadline = tokio::time::Instant::now() + Duration::from_millis(grace_ms);
         let mut tearing_down_worker = false;
         let mut active_timeout_ms: u64 = grace_ms;
@@ -6064,7 +6083,7 @@ impl PersistentWorker {
                                     active_timeout_ms = timeout_ms;
                                     deadline = tokio::time::Instant::now()
                                         + Duration::from_millis(
-                                            timeout_ms.saturating_add(SYNC_LOOP_WATCHDOG_GRACE_MS),
+                                            timeout_ms.saturating_add(sync_loop_grace_ms),
                                         );
                                 }
                             }
@@ -6191,6 +6210,7 @@ fn apply_worker_event(
     tearing_down_worker: &mut bool,
     stop: &RunStopState,
     live_list: Option<&LiveListReporter>,
+    sync_loop_grace_ms: u64,
     teardown_grace_ms: u64,
     post_body_ms: u64,
 ) -> EventStep {
@@ -6202,7 +6222,7 @@ fn apply_worker_event(
             *test_started = Some(now);
             *watchdog_deadline = (*tearing_down_worker).then(|| {
                 now + std::time::Duration::from_millis(
-                    timeout_ms.saturating_add(SYNC_LOOP_WATCHDOG_GRACE_MS),
+                    timeout_ms.saturating_add(sync_loop_grace_ms),
                 )
             });
             EventStep::Continue
@@ -6250,7 +6270,7 @@ fn apply_worker_event(
                 Some(
                     origin
                         + std::time::Duration::from_millis(
-                            timeout_ms.saturating_add(SYNC_LOOP_WATCHDOG_GRACE_MS),
+                            timeout_ms.saturating_add(sync_loop_grace_ms),
                         ),
                 )
             } else {
@@ -6409,6 +6429,7 @@ async fn run_on_persistent_worker(
         };
     }
 
+    let sync_loop_grace_ms = sync_loop_watchdog_grace_ms();
     let teardown_grace_ms = teardown_watchdog_grace_ms();
     let post_body_ms = post_body_allowance_ms();
     let mut run = WorkerRun::default();
@@ -6537,6 +6558,7 @@ async fn run_on_persistent_worker(
                 &mut tearing_down_worker,
                 stop,
                 live_list,
+                sync_loop_grace_ms,
                 teardown_grace_ms,
                 post_body_ms,
             ) {
@@ -6632,6 +6654,7 @@ async fn run_single_worker(
         buf
     });
 
+    let sync_loop_grace_ms = sync_loop_watchdog_grace_ms();
     let teardown_grace_ms = teardown_watchdog_grace_ms();
     let post_body_ms = post_body_allowance_ms();
     let mut run = WorkerRun::default();
@@ -6713,6 +6736,7 @@ async fn run_single_worker(
                 &mut tearing_down_worker,
                 stop,
                 live_list,
+                sync_loop_grace_ms,
                 teardown_grace_ms,
                 post_body_ms,
             ) {
@@ -11634,5 +11658,34 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn sync_loop_watchdog_grace_ms_parses_and_clamps() {
+        assert_eq!(parse_watchdog_ms(None, SYNC_LOOP_WATCHDOG_GRACE_MS), 1_500);
+        assert_eq!(
+            parse_watchdog_ms(Some("300"), SYNC_LOOP_WATCHDOG_GRACE_MS),
+            300
+        );
+        assert_eq!(
+            parse_watchdog_ms(Some("  450  "), SYNC_LOOP_WATCHDOG_GRACE_MS),
+            450
+        );
+        assert_eq!(
+            parse_watchdog_ms(Some("50"), SYNC_LOOP_WATCHDOG_GRACE_MS),
+            200
+        );
+        assert_eq!(
+            parse_watchdog_ms(Some("120000"), SYNC_LOOP_WATCHDOG_GRACE_MS),
+            60_000
+        );
+        assert_eq!(
+            parse_watchdog_ms(Some("not-a-number"), SYNC_LOOP_WATCHDOG_GRACE_MS),
+            1_500
+        );
+        // Without PLAYRIGHT_SYNC_LOOP_WATCHDOG_GRACE_MS set in env, default stays 1_500.
+        if std::env::var_os("PLAYRIGHT_SYNC_LOOP_WATCHDOG_GRACE_MS").is_none() {
+            assert_eq!(sync_loop_watchdog_grace_ms(), 1_500);
+        }
     }
 }

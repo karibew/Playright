@@ -6,8 +6,8 @@
 //! Run with `--test-threads=1` (as CI does): every test starts its own daemon and browser.
 
 use crate::common::{
-    assert_passed_on_all_engines_exact as assert_all_passed, respond, start_http_server, RunnerEnv,
-    PROJECTS,
+    assert_passed_on_all_engines_exact as assert_all_passed, engines, respond, start_http_server,
+    RunnerEnv,
 };
 
 const PAGE: &str = r##"<!doctype html>
@@ -147,27 +147,27 @@ test('toHaveJSProperty', async ({ page }) => {
   await expect(page.locator('#js-input')).toHaveJSProperty('tagName', 'INPUT');
 
   // Auto-retrying when property mutates asynchronously
-  await page.evaluate(() => setTimeout(() => { (document.getElementById('js-target') as any).count = 99; }, 150));
+  await page.evaluate(() => setTimeout(() => { (document.getElementById('js-target') as any).count = 99; }, 60));
   await expect(el).toHaveJSProperty('count', 99);
 
   // Negation & failure messages
   await expect(el).not.toHaveJSProperty('count', 42);
-  const bad = await fails(expect(el).toHaveJSProperty('count', 123, { timeout: 200 }));
+  const bad = await fails(expect(el).toHaveJSProperty('count', 123, { timeout: 80 }));
   expect(bad).toContain('toHaveJSProperty("count")');
   expect(bad).toContain('Expected: 123');
   expect(bad).toContain('Received: 99');
 
-  const neg = await fails(expect(el).not.toHaveJSProperty('count', 99, { timeout: 200 }));
+  const neg = await fails(expect(el).not.toHaveJSProperty('count', 99, { timeout: 80 }));
   expect(neg).toContain('not.toHaveJSProperty("count")');
 
   // Missing element fails in both directions
-  const missPos = await fails(expect(page.locator('#nope')).toHaveJSProperty('loaded', true, { timeout: 200 }));
+  const missPos = await fails(expect(page.locator('#nope')).toHaveJSProperty('loaded', true, { timeout: 80 }));
   expect(missPos).toContain('element not found');
-  const missNeg = await fails(expect(page.locator('#nope')).not.toHaveJSProperty('loaded', true, { timeout: 200 }));
+  const missNeg = await fails(expect(page.locator('#nope')).not.toHaveJSProperty('loaded', true, { timeout: 80 }));
   expect(missNeg).toContain('element not found');
 
   // Strict mode violation (>1 match)
-  const strict = await fails(expect(page.locator('.dup')).toHaveJSProperty('tagName', 'DIV', { timeout: 200 }));
+  const strict = await fails(expect(page.locator('.dup')).toHaveJSProperty('tagName', 'DIV', { timeout: 80 }));
   expect(strict.toLowerCase()).toContain('strict');
 });
 
@@ -202,24 +202,24 @@ test('toHaveRole', async ({ page }) => {
   // Auto-retrying when role changes asynchronously
   await page.evaluate(() => setTimeout(() => {
     document.getElementById('r-dynamic')!.setAttribute('role', 'dialog');
-  }, 150));
+  }, 60));
   await expect(page.locator('#r-dynamic')).toHaveRole('dialog');
 
   // Failure messages
-  const bad = await fails(expect(page.locator('#r-btn')).toHaveRole('link', { timeout: 200 }));
+  const bad = await fails(expect(page.locator('#r-btn')).toHaveRole('link', { timeout: 80 }));
   expect(bad).toContain('toHaveRole(expected)');
   expect(bad).toContain('"link"');
   expect(bad).toContain('"button"');
 
-  const neg = await fails(expect(page.locator('#r-btn')).not.toHaveRole('button', { timeout: 200 }));
+  const neg = await fails(expect(page.locator('#r-btn')).not.toHaveRole('button', { timeout: 80 }));
   expect(neg).toContain('not.toHaveRole(expected)');
 
   // Missing element fails in both directions
-  await fails(expect(page.locator('#nope')).toHaveRole('button', { timeout: 200 }));
-  await fails(expect(page.locator('#nope')).not.toHaveRole('button', { timeout: 200 }));
+  await fails(expect(page.locator('#nope')).toHaveRole('button', { timeout: 80 }));
+  await fails(expect(page.locator('#nope')).not.toHaveRole('button', { timeout: 80 }));
 
   // Strict mode violation
-  const strict = await fails(expect(page.locator('.dup')).toHaveRole('button', { timeout: 200 }));
+  const strict = await fails(expect(page.locator('.dup')).toHaveRole('button', { timeout: 80 }));
   expect(strict.toLowerCase()).toContain('strict');
 });
 
@@ -259,23 +259,23 @@ test('toHaveAccessibleErrorMessage', async ({ page }) => {
     const msg = document.getElementById('msg-dynamic')!;
     msg.style.display = 'inline';
     msg.textContent = 'Now invalid';
-  }, 150));
+  }, 60));
   await expect(page.locator('#e-dynamic')).toHaveAccessibleErrorMessage('Now invalid');
 
   // Failure messages
-  const bad = await fails(expect(page.locator('#e-valid-err')).toHaveAccessibleErrorMessage('Wrong', { timeout: 200 }));
+  const bad = await fails(expect(page.locator('#e-valid-err')).toHaveAccessibleErrorMessage('Wrong', { timeout: 80 }));
   expect(bad).toContain('toHaveAccessibleErrorMessage(expected)');
   expect(bad).toContain('Email is required.');
 
-  const neg = await fails(expect(page.locator('#e-valid-err')).not.toHaveAccessibleErrorMessage('Email is required.', { timeout: 200 }));
+  const neg = await fails(expect(page.locator('#e-valid-err')).not.toHaveAccessibleErrorMessage('Email is required.', { timeout: 80 }));
   expect(neg).toContain('not.toHaveAccessibleErrorMessage(expected)');
 
   // Missing element fails in both directions
-  await fails(expect(page.locator('#nope')).toHaveAccessibleErrorMessage('', { timeout: 200 }));
-  await fails(expect(page.locator('#nope')).not.toHaveAccessibleErrorMessage('x', { timeout: 200 }));
+  await fails(expect(page.locator('#nope')).toHaveAccessibleErrorMessage('', { timeout: 80 }));
+  await fails(expect(page.locator('#nope')).not.toHaveAccessibleErrorMessage('x', { timeout: 80 }));
 
   // Strict mode violation
-  const strict = await fails(expect(page.locator('.dup')).toHaveAccessibleErrorMessage('', { timeout: 200 }));
+  const strict = await fails(expect(page.locator('.dup')).toHaveAccessibleErrorMessage('', { timeout: 80 }));
   expect(strict.toLowerCase()).toContain('strict');
 });
 
@@ -291,9 +291,9 @@ test('soft assertions for #57 matchers', async ({ page }) => {
 const SOFT_FAIL_SPEC: &str = r#"
 test('soft assertion failures continue test and report errors', async ({ page }) => {
   await page.goto(B + '/page');
-  await expect.soft(page.locator('#js-target')).toHaveJSProperty('count', 999, { timeout: 150 });
-  await expect.soft(page.locator('#r-btn')).toHaveRole('link', { timeout: 150 });
-  await expect.soft(page.locator('#e-valid-err')).toHaveAccessibleErrorMessage('Nope', { timeout: 150 });
+  await expect.soft(page.locator('#js-target')).toHaveJSProperty('count', 999, { timeout: 80 });
+  await expect.soft(page.locator('#r-btn')).toHaveRole('link', { timeout: 80 });
+  await expect.soft(page.locator('#e-valid-err')).toHaveAccessibleErrorMessage('Nope', { timeout: 80 });
   // Execution reached here despite 3 soft failures above:
   await expect(page.locator('#r-btn')).toHaveRole('button');
 });
@@ -327,8 +327,8 @@ fn test_expect_js_prop_role_error_message_soft_failures() {
     env.write("tests/soft.spec.ts", &spec(SOFT_FAIL_SPEC, &base));
     let report = env.test_json(&["tests/soft.spec.ts"]);
     let tests = report["tests"].as_array().expect("tests array");
-    assert_eq!(tests.len(), PROJECTS.len());
-    for project in PROJECTS {
+    assert_eq!(tests.len(), engines().len());
+    for project in engines() {
         let r = tests
             .iter()
             .find(|t| t["projectName"] == *project)

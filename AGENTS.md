@@ -54,7 +54,7 @@ PlayRight acceptance suites launch real browsers on an active developer machine:
 
 - **Clippy (CI enforces `-D warnings`):**
   `nice -n 19 cargo clippy -j 2 --workspace --all-targets -- -D warnings`
-- **TypeScript SDK (`packages/test/dist/` is tracked in Git):** after any change in `packages/test/src/`, run `node packages/test/scripts/build.mjs`, verify strict `.d.ts` typecheck (`bunx --package=typescript@5.8.2 tsc --noEmit --strict packages/test/dist/index.d.ts packages/test/test.d.ts`) when public types change, and commit `dist/` with the change.
+- **TypeScript SDK (`packages/test/dist/` is tracked in Git):** after any change in `packages/test/src/`, run `node packages/test/scripts/build.mjs`, verify strict `.d.ts` typecheck (`bunx --package=typescript@7.1.2 tsc --noEmit --strict packages/test/dist/index.d.ts packages/test/test.d.ts`) when public types change, and commit `dist/` with the change.
 - **Safety & hygiene:**
   - Never read `trials/**/.auth/*`.
   - Never commit local untracked notes or scratch files.

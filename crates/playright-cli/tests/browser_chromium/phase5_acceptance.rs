@@ -16,10 +16,13 @@ static ENV_COUNTER: AtomicU64 = AtomicU64::new(1);
 struct Phase5Env {
     runtime_dir: PathBuf,
     project_dir: PathBuf,
+    shared_daemon: bool,
+    _shared_guard: crate::common::SharedTestGuard,
 }
 
 impl Phase5Env {
     fn new(name: &str) -> Self {
+        let guard = crate::common::shared_test_guard();
         let id = ENV_COUNTER.fetch_add(1, Ordering::Relaxed);
         let base = std::env::temp_dir().join(format!("pr5-{name}-{}-{id}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
@@ -30,7 +33,27 @@ impl Phase5Env {
         Self {
             runtime_dir,
             project_dir,
+            shared_daemon: false,
+            _shared_guard: guard,
         }
+    }
+
+    #[cfg(unix)]
+    fn with_shared_daemon(name: &str) -> Self {
+        let (runtime_dir, guard) = crate::common::acquire_shared_daemon_runtime_dir();
+        let project_dir = crate::common::unique_temp_dir("pr5", name);
+        std::fs::create_dir_all(project_dir.join("tests")).unwrap();
+        Self {
+            runtime_dir,
+            project_dir,
+            shared_daemon: true,
+            _shared_guard: guard,
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn with_shared_daemon(name: &str) -> Self {
+        Self::new(name)
     }
 
     fn bin() -> &'static str {
@@ -83,9 +106,17 @@ impl Phase5Env {
 
 impl Drop for Phase5Env {
     fn drop(&mut self) {
-        let _ = self.run_in_dir(&self.project_dir, &["daemon", "stop"], &[]);
-        if let Some(parent) = self.runtime_dir.parent() {
-            let _ = std::fs::remove_dir_all(parent);
+        if self.shared_daemon {
+            let _ = std::fs::remove_dir_all(&self.project_dir);
+        } else {
+            if self.runtime_dir.join("playrightd.sock").exists()
+                || self.runtime_dir.join("playrightd.pid").exists()
+            {
+                let _ = self.run_in_dir(&self.project_dir, &["daemon", "stop"], &[]);
+            }
+            if let Some(parent) = self.runtime_dir.parent() {
+                let _ = std::fs::remove_dir_all(parent);
+            }
         }
     }
 }
@@ -515,7 +546,7 @@ with zipfile.ZipFile(out, 'w', zipfile.ZIP_DEFLATED) as zf:
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn p5_2_enterprise_parity_dual_engine_framelocator_dialogs_popups_cookies_dragto() {
     let (base_url, _srv) = start_parity_server().await;
-    let env = Phase5Env::new("parity");
+    let env = Phase5Env::with_shared_daemon("parity");
     env.link_sdk();
 
     let state_dir = env.project_dir.join("state-out");
@@ -526,6 +557,7 @@ async fn p5_2_enterprise_parity_dual_engine_framelocator_dialogs_popups_cookies_
     } else {
         "[ { name: 'chromium', use: { engine: 'chromium' } } ]"
     };
+    let workers = crate::common::spec_workers();
 
     std::fs::write(
         env.project_dir.join("playright.config.ts"),
@@ -535,7 +567,8 @@ async fn p5_2_enterprise_parity_dual_engine_framelocator_dialogs_popups_cookies_
 export default defineConfig({{
   testDir: './tests',
   timeout: 25000,
-  workers: 1,
+  fullyParallel: true,
+  workers: {workers},
   use: {{
     baseURL: '{base_url}',
     actionTimeout: 7000,
@@ -682,7 +715,7 @@ test('locator.dragTo and page.dragAndDrop transfer HTML5 drag payload', async ({
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn p5_3_beton_phase5_regressions() {
     let (base_url, _srv) = start_parity_server().await;
-    let env = Phase5Env::new("beton5");
+    let env = Phase5Env::with_shared_daemon("beton5");
     env.link_sdk();
 
     let sample_upload = env.project_dir.join("sample.txt");
@@ -693,6 +726,7 @@ async fn p5_3_beton_phase5_regressions() {
     } else {
         "[ { name: 'chromium', use: { engine: 'chromium' } } ]"
     };
+    let workers = crate::common::spec_workers();
 
     std::fs::write(
         env.project_dir.join("playright.config.ts"),
@@ -702,7 +736,8 @@ async fn p5_3_beton_phase5_regressions() {
 export default defineConfig({{
   testDir: './tests',
   timeout: 30000,
-  workers: 1,
+  fullyParallel: true,
+  workers: {workers},
   use: {{
     baseURL: '{base_url}',
     actionTimeout: 7000,
@@ -910,6 +945,7 @@ test('RFC 6265 cookies, multi-tab storageState, and synchronous page.url() on cl
             Some("/popup-child"),
             "CLI WebKit <a target=\"_blank\"> must stay in single tab: {path_raw}"
         );
+        let _ = env.run_in_dir(&env.project_dir, &["sessions", "close", "cli-wk"], &[]);
     }
 
     // Verify `mcp install` preserves existing symlink target and 0600 permissions

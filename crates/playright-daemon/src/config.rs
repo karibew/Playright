@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use playright_cdp::IgnoreDefaultArgs;
 use playright_protocol::ViewportConfig;
@@ -92,6 +93,10 @@ pub struct DaemonConfig {
     pub max_web_servers: usize,
     pub web_server_idle_secs: u64,
     pub frame_cache_max_mb: usize,
+    /// Optional millisecond override for the quiet-period threshold before full retention GC
+    /// (`PLAYRIGHT_RETENTION_IDLE_MS`). Defaults to 2000ms when `None`.
+    #[serde(skip)]
+    pub retention_idle_ms: Option<u64>,
 }
 
 impl Default for DaemonConfig {
@@ -103,7 +108,14 @@ impl Default for DaemonConfig {
             max_web_servers: 2,
             web_server_idle_secs: 30,
             frame_cache_max_mb: 256,
+            retention_idle_ms: None,
         }
+    }
+}
+
+impl DaemonConfig {
+    pub fn retention_idle(&self) -> Duration {
+        Duration::from_millis(self.retention_idle_ms.unwrap_or(2_000))
     }
 }
 
@@ -114,6 +126,14 @@ pub struct MemoryConfig {
     pub prewarmed_contexts: usize,
     pub freeze_after_secs: u64,
     pub hibernate_after_secs: u64,
+    /// Optional millisecond override for `freeze_after_secs` (`PLAYRIGHT_FREEZE_MS`).
+    /// When `None`, `freeze_after()` uses `Duration::from_secs(freeze_after_secs)`.
+    #[serde(skip)]
+    pub freeze_after_ms: Option<u64>,
+    /// Optional millisecond override for `hibernate_after_secs` (`PLAYRIGHT_HIBERNATE_MS`).
+    /// When `None`, `hibernate_after()` uses `Duration::from_secs(hibernate_after_secs)`.
+    #[serde(skip)]
+    pub hibernate_after_ms: Option<u64>,
     pub respect_macos_memory_pressure: bool,
 }
 
@@ -124,7 +144,25 @@ impl Default for MemoryConfig {
             prewarmed_contexts: 1,
             freeze_after_secs: 30,
             hibernate_after_secs: 600,
+            freeze_after_ms: None,
+            hibernate_after_ms: None,
             respect_macos_memory_pressure: true,
+        }
+    }
+}
+
+impl MemoryConfig {
+    pub fn freeze_after(&self) -> Duration {
+        match self.freeze_after_ms {
+            Some(ms) => Duration::from_millis(ms),
+            None => Duration::from_secs(self.freeze_after_secs),
+        }
+    }
+
+    pub fn hibernate_after(&self) -> Duration {
+        match self.hibernate_after_ms {
+            Some(ms) => Duration::from_millis(ms),
+            None => Duration::from_secs(self.hibernate_after_secs),
         }
     }
 }
@@ -283,9 +321,13 @@ impl PlayRightConfig {
                 cfg.daemon.idle_timeout_secs = n;
             }
         }
-        if std::env::var("PLAYRIGHT_NO_HIBERNATE").as_deref() == Ok("1") {
-            cfg.memory.hibernate_after_secs = 0;
-        }
+        apply_ms_idle_overrides(
+            &mut cfg,
+            std::env::var("PLAYRIGHT_FREEZE_MS").ok().as_deref(),
+            std::env::var("PLAYRIGHT_HIBERNATE_MS").ok().as_deref(),
+            std::env::var("PLAYRIGHT_RETENTION_IDLE_MS").ok().as_deref(),
+            std::env::var("PLAYRIGHT_NO_HIBERNATE").as_deref() == Ok("1"),
+        );
         if let Ok(raw) = std::env::var("PLAYRIGHT_LAUNCH_OPTIONS_JSON") {
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
                 if let Some(exe) = v.get("executablePath").and_then(|x| x.as_str()) {
@@ -396,6 +438,43 @@ impl PlayRightConfig {
     }
 }
 
+const MIN_IDLE_OVERRIDE_MS: u64 = 20;
+
+fn parse_optional_ms_override(raw: Option<&str>) -> Option<u64> {
+    let n = raw?.trim().parse::<u64>().ok()?;
+    Some(if n == 0 { 0 } else { n.max(MIN_IDLE_OVERRIDE_MS) })
+}
+
+fn apply_ms_idle_overrides(
+    cfg: &mut PlayRightConfig,
+    freeze_ms: Option<&str>,
+    hibernate_ms: Option<&str>,
+    retention_idle_ms: Option<&str>,
+    no_hibernate: bool,
+) {
+    if let Some(ms) = parse_optional_ms_override(freeze_ms) {
+        cfg.memory.freeze_after_ms = Some(ms);
+    }
+    if let Some(ms) = parse_optional_ms_override(hibernate_ms) {
+        cfg.memory.hibernate_after_ms = Some(ms);
+    }
+    if let Some(raw) = retention_idle_ms {
+        if let Ok(n) = raw.trim().parse::<u64>() {
+            cfg.daemon.retention_idle_ms = Some(n.max(MIN_IDLE_OVERRIDE_MS));
+        }
+    }
+    if let Some(f_ms) = cfg.memory.freeze_after_ms.filter(|&ms| ms > 0) {
+        let hib_ms = u64::try_from(cfg.memory.hibernate_after().as_millis()).unwrap_or(u64::MAX);
+        if hib_ms > 0 && hib_ms < f_ms {
+            cfg.memory.hibernate_after_ms = Some(f_ms);
+        }
+    }
+    if no_hibernate {
+        cfg.memory.hibernate_after_secs = 0;
+        cfg.memory.hibernate_after_ms = Some(0);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -406,6 +485,55 @@ mod tests {
         let cfg = MemoryConfig::default();
         assert_eq!(cfg.freeze_after_secs, 30);
         assert_eq!(cfg.hibernate_after_secs, 600);
+        assert_eq!(cfg.freeze_after(), Duration::from_secs(30));
+        assert_eq!(cfg.hibernate_after(), Duration::from_secs(600));
+        assert_eq!(DaemonConfig::default().retention_idle(), Duration::from_secs(2));
+    }
+
+    #[test]
+    fn idle_ms_overrides_clamp_and_preserve_ordering_and_backcompat() {
+        // Direct mutation of *_secs remains honored when *_ms overrides are absent.
+        let mut cfg = PlayRightConfig::default();
+        cfg.memory.freeze_after_secs = 1;
+        cfg.memory.hibernate_after_secs = 5;
+        assert_eq!(cfg.memory.freeze_after(), Duration::from_secs(1));
+        assert_eq!(cfg.memory.hibernate_after(), Duration::from_secs(5));
+        assert_eq!(cfg.daemon.retention_idle(), Duration::from_millis(2_000));
+
+        // Fast test overrides down to 20ms; sub-20ms non-zero values clamp up to 20ms.
+        let mut fast = PlayRightConfig::default();
+        apply_ms_idle_overrides(&mut fast, Some("5"), Some("200"), Some("10"), false);
+        assert_eq!(fast.memory.freeze_after(), Duration::from_millis(20));
+        assert_eq!(fast.memory.hibernate_after(), Duration::from_millis(200));
+        assert_eq!(fast.daemon.retention_idle(), Duration::from_millis(20));
+
+        // When freeze_ms is set, non-zero hibernate_after is clamped >= freeze_after.
+        let mut ordered = PlayRightConfig::default();
+        apply_ms_idle_overrides(&mut ordered, Some("500"), Some("200"), Some("100"), false);
+        assert_eq!(ordered.memory.freeze_after(), Duration::from_millis(500));
+        assert_eq!(ordered.memory.hibernate_after(), Duration::from_millis(500));
+        assert_eq!(ordered.daemon.retention_idle(), Duration::from_millis(100));
+
+        // Zero disables freeze/hibernate, and PLAYRIGHT_NO_HIBERNATE overrides hibernate_ms.
+        let mut disabled = PlayRightConfig::default();
+        apply_ms_idle_overrides(&mut disabled, Some("0"), Some("200"), None, true);
+        assert_eq!(disabled.memory.freeze_after(), Duration::ZERO);
+        assert_eq!(disabled.memory.hibernate_after(), Duration::ZERO);
+        assert_eq!(disabled.daemon.retention_idle(), Duration::from_millis(2_000));
+
+        // Invalid values are ignored without changing production defaults.
+        let mut invalid = PlayRightConfig::default();
+        apply_ms_idle_overrides(&mut invalid, Some("abc"), Some("-5"), Some("nope"), false);
+        assert_eq!(invalid.memory.freeze_after(), Duration::from_secs(30));
+        assert_eq!(invalid.memory.hibernate_after(), Duration::from_secs(600));
+        assert_eq!(invalid.daemon.retention_idle(), Duration::from_millis(2_000));
+
+        // Extreme hibernate_after_secs does not truncate/wrap when freeze_ms is set.
+        let mut extreme = PlayRightConfig::default();
+        extreme.memory.hibernate_after_secs = u64::MAX;
+        apply_ms_idle_overrides(&mut extreme, Some("500"), None, None, false);
+        assert_eq!(extreme.memory.freeze_after(), Duration::from_millis(500));
+        assert_eq!(extreme.memory.hibernate_after(), Duration::from_secs(u64::MAX));
     }
 
     #[test]

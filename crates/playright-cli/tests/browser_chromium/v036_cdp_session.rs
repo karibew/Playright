@@ -107,18 +107,20 @@ test('detach ends the session and leaves the page working', async ({ page, brows
   await expect(page).toHaveTitle('plain');
 });
 
-test('an override left attached by one test', async ({ page, browserName }) => {
-  if (browserName !== 'chromium') return;
-  await page.goto('/plain');
-  const session = await page.context().newCDPSession(page);
-  await session.send('Emulation.setUserAgentOverride', { userAgent: 'cdp-leak' });
-  expect(await page.evaluate(() => navigator.userAgent)).toBe('cdp-leak');
-});
+test.describe.serial('override isolation', () => {
+  test('an override left attached by one test', async ({ page, browserName }) => {
+    if (browserName !== 'chromium') return;
+    await page.goto('/plain');
+    const session = await page.context().newCDPSession(page);
+    await session.send('Emulation.setUserAgentOverride', { userAgent: 'cdp-leak' });
+    expect(await page.evaluate(() => navigator.userAgent)).toBe('cdp-leak');
+  });
 
-test('does not reach the next test', async ({ page, browserName }) => {
-  if (browserName !== 'chromium') return;
-  await page.goto('/plain');
-  expect(await page.evaluate(() => navigator.userAgent)).not.toBe('cdp-leak');
+  test('does not reach the next test', async ({ page, browserName }) => {
+    if (browserName !== 'chromium') return;
+    await page.goto('/plain');
+    expect(await page.evaluate(() => navigator.userAgent)).not.toBe('cdp-leak');
+  });
 });
 "#;
 

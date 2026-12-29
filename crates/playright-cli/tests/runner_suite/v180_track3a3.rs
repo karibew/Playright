@@ -21,7 +21,7 @@ use std::time::Duration;
 
 use base64::Engine as _;
 
-use crate::common::RunnerEnv;
+use crate::common::{engines, RunnerEnv};
 
 #[derive(Default)]
 struct TrafficAudit {
@@ -281,8 +281,9 @@ fn v180_track3a3_proxy_auth_isolation_http_creds_downloads_and_permissions() {
     let env = RunnerEnv::with_shared_config(
         "pr-t3a3",
         "context-auth-proxy",
-        "import { defineConfig } from '@crewkit/playright';\nexport default defineConfig({ testDir: './tests', workers: 1 });\n",
+        "import { defineConfig } from '@crewkit/playright';\nexport default defineConfig({ testDir: './tests', fullyParallel: true, workers: 2 });\n",
     );
+    let active = engines();
 
     let origin_direct = format!("http://127.0.0.1:{origin_port}");
     let origin_proxied = format!("http://origin.test:{origin_port}");
@@ -491,7 +492,7 @@ test('(c) acceptDownloads: false cancels downloads on Chromium', async ({{ brows
   try {{
     const page = await ctxDeny.newPage();
     await page.goto(`${{ORIGIN_DIRECT}}/download-page`);
-    const dlWait = page.waitForEvent('download', {{ timeout: 700 }});
+    const dlWait = page.waitForEvent('download', {{ timeout: 350 }});
     await page.click('#dl-link');
     let timedOut = false;
     try {{
@@ -504,7 +505,7 @@ test('(c) acceptDownloads: false cancels downloads on Chromium', async ({{ brows
     // Child page in same context also denies downloads.
     const child = await ctxDeny.newPage();
     await child.goto(`${{ORIGIN_DIRECT}}/download-page`);
-    const childDlWait = child.waitForEvent('download', {{ timeout: 700 }});
+    const childDlWait = child.waitForEvent('download', {{ timeout: 350 }});
     await child.click('#dl-link');
     let childTimedOut = false;
     try {{
@@ -548,21 +549,28 @@ test('(d) permissions at context lease and invalid proxy.server rejection on Chr
 "#
     );
 
-    env.write("tests/t3a3_chromium.spec.ts", &spec);
-    let report = env.test_json(&["tests/t3a3_chromium.spec.ts", "--browser", "chromium"]);
-    assert_eq!(
-        report["stats"]["failed"].as_u64(),
-        Some(0),
-        "Chromium Track 3A-3 suite failed: {report:#}"
-    );
-    assert_eq!(
-        report["stats"]["passed"].as_u64(),
-        Some(4),
-        "expected 4 Chromium Track 3A-3 tests to pass: {report:#}"
-    );
+    if active.contains(&"chromium") {
+        env.write("tests/t3a3_chromium.spec.ts", &spec);
+        // Run Chromium tests with --workers=1 so concurrent browser.newContext() calls do not
+        // toggle Chromium's global CDP Browser.setDownloadBehavior(eventsEnabled) during test (c).
+        let report = env.test_json(&[
+            "tests/t3a3_chromium.spec.ts",
+            "--browser",
+            "chromium",
+            "--workers=1",
+        ]);
+        assert_eq!(
+            report["stats"]["failed"].as_u64(),
+            Some(0),
+            "Chromium Track 3A-3 suite failed: {report:#}"
+        );
+        assert_eq!(
+            report["stats"]["passed"].as_u64(),
+            Some(4),
+            "expected 4 Chromium Track 3A-3 tests to pass: {report:#}"
+        );
 
-    // Verify wire-level audit log: ZERO cross-leakage between proxy and origin credentials!
-    {
+        // Verify wire-level audit log: ZERO cross-leakage between proxy and origin credentials!
         let log = audit.lock().unwrap();
         assert!(log.proxy_hits >= 3, "expected proxy hits >= 3, got {}", log.proxy_hits);
         assert!(
@@ -595,7 +603,7 @@ test('(d) permissions at context lease and invalid proxy.server rejection on Chr
     // macOS WebKit parity checks: acceptDownloads: false, permissions at lease time,
     // setHTTPCredentials(null), and explicit UnsupportedByEngine for per-context proxy.
     #[cfg(target_os = "macos")]
-    {
+    if active.contains(&"webkit") {
         let origin_wk_proxy = format!("http://playright-test.localhost:{origin_port}");
         let wk_spec = format!(
             r#"
@@ -610,7 +618,7 @@ test('WebKit: acceptDownloads: false cancels downloads', async ({{ browser }}) =
   try {{
     const page = await ctxDeny.newPage();
     await page.goto(`${{ORIGIN_DIRECT}}/download-page`);
-    const dlWait = page.waitForEvent('download', {{ timeout: 700 }});
+    const dlWait = page.waitForEvent('download', {{ timeout: 350 }});
     await page.click('#dl-link');
     let timedOut = false;
     try {{

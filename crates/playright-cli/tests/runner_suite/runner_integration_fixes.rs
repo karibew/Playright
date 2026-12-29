@@ -27,15 +27,15 @@ fn config(extra: &str) -> String {
 #[test]
 fn slow_after_each_within_the_test_timeout_passes() {
     let env = new_env("afe")
-        .with_env("PLAYRIGHT_TEARDOWN_WATCHDOG_GRACE_MS", "1500")
-        .with_env("PLAYRIGHT_POST_BODY_ALLOWANCE_MS", "1500");
-    env.write("playright.config.ts", &config("timeout: 8000,"));
+        .with_env("PLAYRIGHT_TEARDOWN_WATCHDOG_GRACE_MS", "400")
+        .with_env("PLAYRIGHT_POST_BODY_ALLOWANCE_MS", "400");
+    env.write("playright.config.ts", &config("timeout: 3000,"));
     env.write(
         "tests/slow.spec.ts",
         r#"import { test, expect } from '@crewkit/playright';
 
 test.afterEach(async () => {
-  await new Promise((r) => setTimeout(r, 2000));
+  await new Promise((r) => setTimeout(r, 650));
 });
 
 test('body is quick, afterEach is slow', async () => {
@@ -55,7 +55,7 @@ test('body is quick, afterEach is slow', async () => {
 fn after_each_exceeding_timeout_fails_cleanly_in_js() {
     let env = new_env("afe-to");
     env.warm_engine();
-    env.write("playright.config.ts", &config("timeout: 2000,"));
+    env.write("playright.config.ts", &config("timeout: 600,"));
     env.write(
         "tests/after-each-timeout.spec.ts",
         r#"import { test, expect } from '@crewkit/playright';
@@ -66,10 +66,10 @@ const pidFile = path.join(process.cwd(), 'worker-pid.txt');
 
 test.describe('exceeds timeout within post-body allowance', () => {
   test.afterEach(async () => {
-    await new Promise((r) => setTimeout(r, 4000));
+    await new Promise((r) => setTimeout(r, 2000));
   });
 
-  test('slow afterEach exceeds 2s timeout', async () => {
+  test('slow afterEach exceeds 600ms timeout', async () => {
     fs.writeFileSync(pidFile, String(process.pid));
     expect(1).toBe(1);
   });
@@ -92,12 +92,12 @@ test('worker was not killed and respawned', async () => {
 "#,
     );
     let (code, report, text) = env.test_json_bounded(&["tests/after-each-timeout.spec.ts"], 60);
-    let slow = find(&report, "slow afterEach exceeds 2s timeout");
+    let slow = find(&report, "slow afterEach exceeds 600ms timeout");
     assert_eq!(slow["status"], "failed", "{text}\n{report:#}");
-    assert_eq!(slow["errorMessage"], r#"Test timeout of 2000ms exceeded while running "afterEach" hook."#, "{report:#}");
+    assert_eq!(slow["errorMessage"], r#"Test timeout of 600ms exceeded while running "afterEach" hook."#, "{report:#}");
     let hanging = find(&report, "hanging afterEach fails in JS");
     assert_eq!(hanging["status"], "failed", "{text}\n{report:#}");
-    assert_eq!(hanging["errorMessage"], r#"Test timeout of 2000ms exceeded while running "afterEach" hook."#, "{report:#}");
+    assert_eq!(hanging["errorMessage"], r#"Test timeout of 600ms exceeded while running "afterEach" hook."#, "{report:#}");
     let same_worker = find(&report, "worker was not killed and respawned");
     assert_eq!(same_worker["status"], "passed", "{text}\n{report:#}");
     assert_eq!(code, Some(1), "{text}");
@@ -108,15 +108,15 @@ test('worker was not killed and respawned', async () => {
 /// test killed and blamed.
 #[test]
 fn slow_hooks_before_the_test_do_not_trip_the_watchdog() {
-    let env = new_env("hooks");
-    env.write("playright.config.ts", &config("timeout: 3000,"));
+    let env = new_env("hooks").with_env("PLAYRIGHT_SYNC_LOOP_WATCHDOG_GRACE_MS", "300");
+    env.write("playright.config.ts", &config("timeout: 1100,"));
     env.write(
         "tests/hooks.spec.ts",
         r#"import { test, expect } from '@crewkit/playright';
 
 test.describe('first', () => {
   test.afterAll(async () => {
-    await new Promise((r) => setTimeout(r, 2500));
+    await new Promise((r) => setTimeout(r, 800));
   });
   test('first test', async () => {
     expect(1).toBe(1);
@@ -125,7 +125,7 @@ test.describe('first', () => {
 
 test.describe('second', () => {
   test.beforeAll(async () => {
-    await new Promise((r) => setTimeout(r, 2500));
+    await new Promise((r) => setTimeout(r, 800));
   });
   test('second test', async () => {
     expect(2).toBe(2);
@@ -144,9 +144,9 @@ test.describe('second', () => {
 /// once its retries are used up.
 #[test]
 fn watchdog_killed_test_is_retried_in_a_new_worker() {
-    let env = new_env("wdr");
+    let env = new_env("wdr").with_env("PLAYRIGHT_SYNC_LOOP_WATCHDOG_GRACE_MS", "300");
     env.warm_engine();
-    env.write("playright.config.ts", &config("timeout: 1500, retries: 1,"));
+    env.write("playright.config.ts", &config("timeout: 400, retries: 1,"));
     env.write(
         "tests/loop.spec.ts",
         r#"import { test, expect } from '@crewkit/playright';
@@ -170,7 +170,7 @@ test('hangs every time', async () => {
     let always = find(&report, "hangs every time");
     assert_eq!(always["status"], "failed", "{report:#}");
     assert_eq!(always["retry"], 1, "{report:#}");
-    assert_eq!(always["errorMessage"], "Test timeout of 1500ms exceeded.", "{report:#}");
+    assert_eq!(always["errorMessage"], "Test timeout of 400ms exceeded.", "{report:#}");
     assert_eq!(code, Some(1), "{text}");
 }
 
@@ -289,7 +289,7 @@ test('very slow test', async () => {{
             marker = marker.to_string_lossy()
         ),
     );
-    let (code, report, text) = env.test_json_bounded(&["--global-timeout", "3000"], 60);
+    let (code, report, text) = env.test_json_bounded(&["--global-timeout", "1000"], 60);
     assert_eq!(code, Some(1), "{text}");
     assert!(marker.exists(), "the slow test never began within the global timeout:\n{text}");
     let t = find(&report, "very slow test");
@@ -308,13 +308,13 @@ fn global_timeout_with_no_test_in_flight_does_not_save_passed() {
     env.write("playright.config.ts", &config("globalSetup: './setup.ts',"));
     env.write(
         "setup.ts",
-        "export default async function () { await new Promise((r) => setTimeout(r, 1500)); }\n",
+        "export default async function () { await new Promise((r) => setTimeout(r, 800)); }\n",
     );
     env.write(
         "tests/ok.spec.ts",
         "import { test } from '@crewkit/playright';\ntest('ok', async () => {});\n",
     );
-    let out = env.run(&["test", "--global-timeout", "500", "--json"]);
+    let out = env.run(&["test", "--global-timeout", "350", "--json"]);
     assert_eq!(out.status.code(), Some(1), "{}", String::from_utf8_lossy(&out.stderr));
     let last = std::fs::read_to_string(env.project_dir.join("test-results/.last-run.json")).unwrap();
     let last: Value = serde_json::from_str(&last).unwrap();
@@ -327,7 +327,7 @@ fn global_timeout_with_no_test_in_flight_does_not_save_passed() {
 /// file tells.
 #[test]
 fn max_failures_reports_the_other_workers_running_test_as_interrupted() {
-    let env = new_env("mf");
+    let env = new_env("mf").with_env("PLAYRIGHT_MAX_WORKERS", "2");
     env.warm_engine();
     env.write("playright.config.ts", &config("").replace("workers: 1", "workers: 2"));
     let marker = env.project_dir.join("began.txt");
@@ -338,9 +338,9 @@ fn max_failures_reports_the_other_workers_running_test_as_interrupted() {
 import fs from 'node:fs';
 
 test('fails late', async () => {{
-  const deadline = Date.now() + 2500;
+  const deadline = Date.now() + 1500;
   while (!fs.existsSync({marker:?}) && Date.now() < deadline) {{
-    await new Promise((r) => setTimeout(r, 50));
+    await new Promise((r) => setTimeout(r, 25));
   }}
   expect(1).toBe(2);
 }});
@@ -375,9 +375,9 @@ test('still running', async () => {{
 /// as a failure after the attempts are used up, not respawn workers forever.
 #[test]
 fn hanging_before_all_with_retries_ends_after_the_attempts() {
-    let env = new_env("bah");
+    let env = new_env("bah").with_env("PLAYRIGHT_SYNC_LOOP_WATCHDOG_GRACE_MS", "300");
     env.warm_engine();
-    env.write("playright.config.ts", &config("timeout: 1500, retries: 1,"));
+    env.write("playright.config.ts", &config("timeout: 400, retries: 1,"));
     env.write(
         "tests/hang.spec.ts",
         r#"import { test } from '@crewkit/playright';
@@ -401,7 +401,7 @@ test.describe('group', () => {
 #[test]
 fn never_ending_final_after_all_fails_with_a_hook_timeout() {
     let env = new_env("aah");
-    env.write("playright.config.ts", &config("timeout: 1500,"));
+    env.write("playright.config.ts", &config("timeout: 500,"));
     env.write(
         "tests/after.spec.ts",
         r#"import { test } from '@crewkit/playright';
@@ -412,7 +412,7 @@ test('fine', async () => {});
     );
     let (code, report, text) = env.test_json_bounded(&["tests/after.spec.ts"], 60);
     assert_eq!(find(&report, "fine")["status"], "failed", "{report:#}");
-    assert!(find(&report, "fine")["errorMessage"].as_str().unwrap().contains(r#""afterAll" hook timeout of 1500ms exceeded."#), "{text}");
+    assert!(find(&report, "fine")["errorMessage"].as_str().unwrap().contains(r#""afterAll" hook timeout of 500ms exceeded."#), "{text}");
     assert_eq!(code, Some(1), "{text}");
 }
 
@@ -420,8 +420,8 @@ test('fine', async () => {});
 /// while the final test is still in flight, and the run ends.
 #[test]
 fn blocking_final_after_all_is_killed_by_the_watchdog() {
-    let env = new_env("aab");
-    env.write("playright.config.ts", &config("timeout: 1500,"));
+    let env = new_env("aab").with_env("PLAYRIGHT_SYNC_LOOP_WATCHDOG_GRACE_MS", "300");
+    env.write("playright.config.ts", &config("timeout: 400,"));
     env.write(
         "tests/after.spec.ts",
         r#"import { test } from '@crewkit/playright';
@@ -442,19 +442,19 @@ test('fine', async () => {});
 /// "Test timeout" from the watchdog.
 #[test]
 fn late_failure_keeps_its_error_through_slow_post_body_work() {
-    let env = new_env("late");
+    let env = new_env("late").with_env("PLAYRIGHT_SYNC_LOOP_WATCHDOG_GRACE_MS", "300");
     env.warm_engine();
-    env.write("playright.config.ts", &config("timeout: 3000,"));
+    env.write("playright.config.ts", &config("timeout: 1000,"));
     env.write(
         "tests/late.spec.ts",
         r#"import { test, expect } from '@crewkit/playright';
 
 test.afterEach(async () => {
-  await new Promise((r) => setTimeout(r, 2200));
+  await new Promise((r) => setTimeout(r, 700));
 });
 
 test('fails late', async () => {
-  await new Promise((r) => setTimeout(r, 2700));
+  await new Promise((r) => setTimeout(r, 750));
   expect(1).toBe(2);
 });
 "#,
@@ -559,8 +559,8 @@ test('never started', () => { throw new Error('unexpected'); });
 #[test]
 fn worker_fixture_shutdown_cannot_hang_or_exit_silently() {
     for (name, shutdown) in [("fixture-exit", "process.exit(0)"), ("fixture-loop", "for (;;) {}")] {
-        let env = new_env(name);
-        env.write("playright.config.ts", &config("timeout: 2000,"));
+        let env = new_env(name).with_env("PLAYRIGHT_SYNC_LOOP_WATCHDOG_GRACE_MS", "300");
+        env.write("playright.config.ts", &config("timeout: 400,"));
         env.write(
             "tests/cleanup.spec.ts",
             &format!(r#"import {{ test as base }} from '@crewkit/playright';

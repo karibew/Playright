@@ -3686,7 +3686,8 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
     }
 
     func listFramesPayload() -> [[String: Any]] {
-        trackedFrames["main"]?.url = webView.url?.absoluteString ?? trackedFrames["main"]?.url ?? "about:blank"
+        let currentUrl = trackedFrames["main"]?.url ?? "about:blank"
+        trackedFrames["main"]?.url = webView.url?.absoluteString ?? currentUrl
         let sorted = trackedFrames.values.sorted { $0.order < $1.order }
         return sorted.map { f in
             var obj: [String: Any] = [

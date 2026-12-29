@@ -231,6 +231,7 @@ async fn attempt0_failure_materializes_show_trace_zip_and_capsule_while_passing_
     let base_url = start_local_auth_test_server();
     let state = fresh_daemon_state("e2e", |cfg| {
         cfg.memory.freeze_after_secs = 1;
+        cfg.memory.freeze_after_ms = Some(100);
         cfg.memory.hibernate_after_secs = 600;
     });
 
@@ -679,7 +680,9 @@ async fn attempt0_failure_materializes_show_trace_zip_and_capsule_while_passing_
     assert!(hib_fast.flight_recorder.is_active());
     assert!(hib_fast.flight_recorder.used_bytes() > 0);
 
-    // Spawn `sweeper_loop` (`freeze_after_secs = 1`) and wait for automatic `HOT` -> `FROZEN` transition
+    // Spawn `sweeper_loop` (`freeze_after_ms = 100`, `sweep = 25ms`) and wait for automatic `HOT` -> `FROZEN` transition
+    let prev_sweep = std::env::var_os("PLAYRIGHT_SWEEP_INTERVAL_MS");
+    std::env::set_var("PLAYRIGHT_SWEEP_INTERVAL_MS", "25");
     let sweep_state = Arc::clone(&state);
     let sweep_handle = tokio::spawn(async move {
         sweeper_loop(sweep_state).await;
@@ -694,9 +697,14 @@ async fn attempt0_failure_materializes_show_trace_zip_and_capsule_while_passing_
             tokio::time::Instant::now() < deadline,
             "session did not transition to FROZEN in time (state={cur_state})"
         );
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
     sweep_handle.abort();
+    if let Some(prev) = prev_sweep {
+        std::env::set_var("PLAYRIGHT_SWEEP_INTERVAL_MS", prev);
+    } else {
+        std::env::remove_var("PLAYRIGHT_SWEEP_INTERVAL_MS");
+    }
 
     // Ring buffer MUST be deactivated and shrunk to 0 bytes immediately upon `FROZEN`!
     assert!(!hib_fast.flight_recorder.is_active());

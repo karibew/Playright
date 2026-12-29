@@ -12,10 +12,12 @@ struct RemoteFixture {
     server_rt: PathBuf,
     client_rt: PathBuf,
     daemon: Option<Child>,
+    _shared_guard: crate::common::SharedTestGuard,
 }
 
 impl RemoteFixture {
     fn new(tag: &str) -> Self {
+        let guard = crate::common::shared_test_guard();
         let id = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -30,6 +32,7 @@ impl RemoteFixture {
             server_rt,
             client_rt,
             daemon: None,
+            _shared_guard: guard,
         }
     }
 

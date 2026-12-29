@@ -56,6 +56,10 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-${{ matrix.target }}
+          cache-on-failure: false
       - uses: oven-sh/setup-bun@v2
       - uses: actions/setup-node@v4
         with:
@@ -63,7 +67,7 @@ jobs:
       - name: Build @crewkit/playright SDK
         run: node packages/test/scripts/build.mjs
       - name: Build Rust release binary
-        run: cargo build --release --target ${{ matrix.target }}
+        run: cargo build --release --locked --target ${{ matrix.target }}
       - name: Package tarball
         shell: bash
         run: |
@@ -137,7 +141,7 @@ jobs:
           generate_release_notes: true
 
   publish-npm:
-    needs: [build-release, publish-release]
+    needs: [verify-browser-pins, build-release, publish-release]
     if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
@@ -182,6 +186,7 @@ jobs:
             const manifest = JSON.parse(fs.readFileSync("npm-dist/manifest.json", "utf8"));
             const sleep = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
             const useProvenance = process.env.REPO_IS_PRIVATE !== "true";
+            let publishedAnyPlatform = false;
             for (let idx = 0; idx < manifest.packages.length; idx++) {
               const file = manifest.packages[idx];
               const tgzPath = path.resolve("npm-dist", file);
@@ -189,6 +194,10 @@ jobs:
                 throw new Error(`Missing packed tarball: ${tgzPath}`);
               }
               const isMain = !file.includes("darwin-") && !file.includes("linux-");
+              if (isMain && publishedAnyPlatform) {
+                // Allow npm registry to index all 4 optionalDependencies before publishing main.
+                sleep(5000);
+              }
               let pkgName = "";
               if (file.startsWith("crewkit-playright-darwin-arm64")) pkgName = "@crewkit/playright-darwin-arm64";
               else if (file.startsWith("crewkit-playright-darwin-x64")) pkgName = "@crewkit/playright-darwin-x64";
@@ -221,8 +230,8 @@ jobs:
               if (!ok) {
                 throw new Error(`Failed to publish ${file} after 3 attempts`);
               }
-              if (!isMain && idx < manifest.packages.length - 1) {
-                sleep(5000);
+              if (!isMain) {
+                publishedAnyPlatform = true;
               }
             }
           '

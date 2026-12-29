@@ -6,7 +6,7 @@
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 
-use crate::common::{assert_all_passed_min as assert_all_passed, RunnerEnv, PROJECTS};
+use crate::common::{assert_all_passed_min as assert_all_passed, engines, RunnerEnv};
 
 fn sha1(input: &[u8]) -> [u8; 20] {
     let mut h0: u32 = 0x6745_2301;
@@ -503,5 +503,5 @@ test('context.routeWebSocket, page precedence, and unmatched passthrough', async
 
     env.write("tests/route_websocket.spec.ts", &spec);
     let report = env.test_json(&[]);
-    assert_all_passed(&report, 5 * PROJECTS.len());
+    assert_all_passed(&report, 5 * engines().len());
 }

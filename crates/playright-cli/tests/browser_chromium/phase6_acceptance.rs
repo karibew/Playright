@@ -14,10 +14,13 @@ static ENV_COUNTER: AtomicU64 = AtomicU64::new(1);
 struct Phase6Env {
     runtime_dir: PathBuf,
     project_dir: PathBuf,
+    shared_daemon: bool,
+    _shared_guard: crate::common::SharedTestGuard,
 }
 
 impl Phase6Env {
     fn new(name: &str) -> Self {
+        let guard = crate::common::shared_test_guard();
         let id = ENV_COUNTER.fetch_add(1, Ordering::Relaxed);
         let base = std::env::temp_dir().join(format!("pr6-{name}-{}-{id}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
@@ -28,7 +31,27 @@ impl Phase6Env {
         Self {
             runtime_dir,
             project_dir,
+            shared_daemon: false,
+            _shared_guard: guard,
         }
+    }
+
+    #[cfg(unix)]
+    fn with_shared_daemon(name: &str) -> Self {
+        let (runtime_dir, guard) = crate::common::acquire_shared_daemon_runtime_dir();
+        let project_dir = crate::common::unique_temp_dir("pr6", name);
+        std::fs::create_dir_all(project_dir.join("tests")).unwrap();
+        Self {
+            runtime_dir,
+            project_dir,
+            shared_daemon: true,
+            _shared_guard: guard,
+        }
+    }
+
+    #[cfg(not(unix))]
+    fn with_shared_daemon(name: &str) -> Self {
+        Self::new(name)
     }
 
     fn bin() -> &'static str {
@@ -74,9 +97,22 @@ impl Phase6Env {
 
 impl Drop for Phase6Env {
     fn drop(&mut self) {
-        let _ = self.run_in_dir(Path::new(Self::bin()), &self.project_dir, &["daemon", "stop"], &[]);
-        if let Some(parent) = self.runtime_dir.parent() {
-            let _ = std::fs::remove_dir_all(parent);
+        if self.shared_daemon {
+            let _ = std::fs::remove_dir_all(&self.project_dir);
+        } else {
+            if self.runtime_dir.join("playrightd.sock").exists()
+                || self.runtime_dir.join("playrightd.pid").exists()
+            {
+                let _ = self.run_in_dir(
+                    Path::new(Self::bin()),
+                    &self.project_dir,
+                    &["daemon", "stop"],
+                    &[],
+                );
+            }
+            if let Some(parent) = self.runtime_dir.parent() {
+                let _ = std::fs::remove_dir_all(parent);
+            }
         }
     }
 }
@@ -240,7 +276,7 @@ async fn handle_mock_release_conn(
                 .to_vec(),
         )
     } else if target_path == "/slow-img" {
-        tokio::time::sleep(std::time::Duration::from_secs(4)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
         ("200 OK", "image/gif", b"GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff!\xf9\x04\x01\x00\x00\x00\x00,\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02\x02D\x01\x00;".to_vec())
     } else {
         ("404 Not Found", "text/plain", b"not found".to_vec())
@@ -478,9 +514,18 @@ async fn p6_2_crewkit_npm_pack_soft_resolve_pure_node_and_vendor_bootstrap_e2e()
     std::fs::create_dir_all(rel_stage.join("sdk").join("test")).unwrap();
     std::fs::create_dir_all(rel_stage.join("skills").join("playright")).unwrap();
 
+    // Stage thin regular-file executable wrappers that exec the real compiled binaries so we
+    // exercise the exact compiled CLI end-to-end without 7x gzip/ungzip of the ~150 MB debug binary.
+    let sh_single_quote = |p: &Path| -> String {
+        format!("'{}'", p.to_string_lossy().replace('\'', "'\\''"))
+    };
     let bin_path = Path::new(Phase6Env::bin());
     let dst_cli = rel_stage.join("bin").join("playright");
-    std::fs::copy(bin_path, &dst_cli).unwrap();
+    std::fs::write(
+        &dst_cli,
+        format!("#!/bin/sh\nexec {} \"$@\"\n", sh_single_quote(bin_path)),
+    )
+    .unwrap();
     std::fs::set_permissions(&dst_cli, std::fs::Permissions::from_mode(0o755)).unwrap();
 
     if cfg!(target_os = "macos") {
@@ -492,7 +537,11 @@ async fn p6_2_crewkit_npm_pack_soft_resolve_pure_node_and_vendor_bootstrap_e2e()
         };
         if wk_src.is_file() {
             let dst_wk = rel_stage.join("bin").join("playright-webkit");
-            std::fs::copy(&wk_src, &dst_wk).unwrap();
+            std::fs::write(
+                &dst_wk,
+                format!("#!/bin/sh\nexec {} \"$@\"\n", sh_single_quote(&wk_src)),
+            )
+            .unwrap();
             std::fs::set_permissions(&dst_wk, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
     }
@@ -707,7 +756,27 @@ test('pure Node.js executes @crewkit/playright/test + extensionless helper + toT
     assert_eq!(soft_json["stats"]["failed"], 0, "{soft_raw}");
     let _ = env.run_ok_in(&soft_bin, &soft_consumer, &["daemon", "stop"], &[]);
 
-    // Also test `@crewkit/playright upgrade` refuses in-place mutation under node_modules
+    // Also test `@crewkit/playright upgrade` refuses in-place mutation under node_modules.
+    // Place the real binary at the installed optional package path (hard link when same FS,
+    // copy fallback) so `std::env::current_exe()` resolves inside `node_modules/`.
+    let plat_pkg_short = match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("macos", "aarch64") => "playright-darwin-arm64",
+        ("macos", "x86_64") => "playright-darwin-x64",
+        ("linux", "aarch64") => "playright-linux-arm64",
+        _ => "playright-linux-x64",
+    };
+    let installed_plat_bin = soft_consumer
+        .join("node_modules")
+        .join("@crewkit")
+        .join(plat_pkg_short)
+        .join("bin")
+        .join("playright");
+    let _ = std::fs::remove_file(&installed_plat_bin);
+    if std::fs::hard_link(bin_path, &installed_plat_bin).is_err() {
+        std::fs::copy(bin_path, &installed_plat_bin).unwrap();
+        std::fs::set_permissions(&installed_plat_bin, std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+    }
     let upg_refused = env.run_in_dir(&soft_bin, &soft_consumer, &["upgrade"], &[]);
     assert!(
         !upg_refused.status.success(),
@@ -832,7 +901,7 @@ test('pure Node.js executes @crewkit/playright/test + extensionless helper + toT
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn p6_3_codemod_full_playwright_project_migration_storage_state_and_relative_upload() {
-    let env = Phase6Env::new("codemod");
+    let env = Phase6Env::with_shared_daemon("codemod");
     let archive_name = format!("playright-{}.tar.gz", release_target());
     let (base_url, _srv) =
         start_mock_release_server(archive_name, "v0.0.0".into(), Vec::new(), Arc::new(AtomicBool::new(false))).await;

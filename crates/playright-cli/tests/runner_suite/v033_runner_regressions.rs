@@ -23,7 +23,8 @@ use std::time::{Duration, Instant};
 use serde_json::Value;
 
 use crate::common::{
-    assert_test_passed as assert_passed, find_test as result, respond_extra as respond, RunnerEnv,
+    assert_test_passed as assert_passed, exclusive_test_guard, find_test as result,
+    respond_extra as respond, RunnerEnv,
 };
 
 const PAGE: &str = r#"<!doctype html><html><head><title>Fixture</title>
@@ -248,7 +249,7 @@ fn start_server_with(typed_done: Arc<AtomicBool>) -> String {
                         r#"{"error":"invalid"}"#,
                     ),
                     "/api/slow" => {
-                        std::thread::sleep(Duration::from_millis(900));
+                        std::thread::sleep(Duration::from_millis(250));
                         respond(&mut socket, "200 OK", "text/plain", "", "slow");
                     }
                     "/typed-done" => {
@@ -429,6 +430,14 @@ test.describe('option override', () => {{
     expect(flavor).toBe('pistachio');
   }});
 }});
+"#
+        ),
+    );
+    env.write(
+        "tests/compat2.spec.ts",
+        &format!(
+            r#"import {{ test, expect }} from '@crewkit/playright';
+const B = '{base}';
 
 test('emulateMedia switches colour scheme, motion and media type', async ({{ page }}) => {{
   await page.goto(B + '/page');
@@ -661,7 +670,7 @@ test.describe('slow scope', () => {{
         ),
     );
 
-    let report = env.test_json(&["tests/compat.spec.ts"]);
+    let report = env.test_json(&["tests/compat.spec.ts", "tests/compat2.spec.ts", "--workers=2"]);
     for title in [
         "200 response exposes its body",
         "large response body is complete",
@@ -704,6 +713,7 @@ test.describe('slow scope', () => {{
 /// Review bug 5: a timed-out test was reported at 1.5s but its 20s wait ran to the end.
 #[test]
 fn test_timeout_stops_the_test_body_and_spares_the_rest_of_the_file() {
+    let _exclusive = exclusive_test_guard();
     let base = start_server();
     let env = new_env("timeout");
     env.write(
@@ -713,45 +723,45 @@ fn test_timeout_stops_the_test_body_and_spares_the_rest_of_the_file() {
 import fs from 'node:fs';
 const B = '{base}';
 test('local wait is cut short', async ({{ page }}) => {{
-  test.setTimeout(1200);
+  test.setTimeout(500);
   await page.goto(B + '/page');
   await page.waitForTimeout(20000);
 }});
 test('daemon-side wait is cut short', async ({{ page }}) => {{
-  test.setTimeout(1200);
+  test.setTimeout(500);
   await page.goto(B + '/page');
   await expect(page.locator('#never')).toBeVisible({{ timeout: 20000 }});
 }});
 test('polling wait is cut short', async ({{ page }}) => {{
-  test.setTimeout(1200);
+  test.setTimeout(500);
   await page.goto(B + '/page');
   await expect.poll(() => page.title(), {{ timeout: 20000 }}).toBe('never');
 }});
 test('a swallowed timeout cannot keep driving the page', async ({{ page }}) => {{
-  test.setTimeout(1200);
+  test.setTimeout(500);
   await page.goto(B + '/page');
   const started = Date.now();
   for (;;) {{
     try {{
-      await page.waitForTimeout(300);
+      await page.waitForTimeout(150);
       await page.title();
       // Reaching the daemon long after the timeout means this stopped body drives a page again.
-      if (Date.now() - started > 2500) fs.appendFileSync('zombie.log', 'call went through\n');
+      if (Date.now() - started > 1000) fs.appendFileSync('zombie.log', 'call went through\n');
     }} catch {{ /* keeps looping */ }}
   }}
 }});
 test('page.evaluate that never settles is cut short', async ({{ page }}) => {{
-  test.setTimeout(1200);
+  test.setTimeout(500);
   await page.goto(B + '/page');
   await page.evaluate(() => new Promise(() => {{}}));
 }});
 test('locator.evaluate that never settles is cut short', async ({{ page }}) => {{
-  test.setTimeout(1200);
+  test.setTimeout(500);
   await page.goto(B + '/page');
   await page.locator('#h').evaluate(() => new Promise(() => {{}}));
 }});
 test('waiting for an event that never comes is cut short', async ({{ page }}) => {{
-  test.setTimeout(1200);
+  test.setTimeout(500);
   await page.goto(B + '/page');
   await page.waitForEvent('popup', {{ timeout: 20000 }});
 }});
@@ -772,9 +782,9 @@ const B = '{base}';
 const log = (s: string) => fs.appendFileSync('teardown.log', s + '\n');
 const test = base.extend<{{ res: string; slow: string; seeded: string; slower: string }}>({{
   seeded: async ({{ page }}, use) => {{ await page.goto(B + '/page'); await use('x'); log('seeded:down:' + (await page.title())); }},
-  slower: async ({{}}, use) => {{ await new Promise((r) => setTimeout(r, 4500)); log('slower:up'); await use('s'); log('slower:down'); }},
+  slower: async ({{}}, use) => {{ await new Promise((r) => setTimeout(r, 1100)); log('slower:up'); await use('s'); log('slower:down'); }},
   res: async ({{}}, use) => {{ log('res:up'); await use('r'); log('res:down'); }},
-  slow: async ({{}}, use) => {{ await new Promise((r) => setTimeout(r, 1500)); log('slow:up'); await use('s'); log('slow:down'); }},
+  slow: async ({{}}, use) => {{ await new Promise((r) => setTimeout(r, 700)); log('slow:up'); await use('s'); log('slow:down'); }},
 }});
 // The browser starts (and the page loads once) before the cases below: their timeouts are
 // short, and on a slow runner a cold start alone can outlast them.
@@ -786,19 +796,19 @@ test.describe('warm up', () => {{
 test.describe('first', () => {{
   test.afterEach(async ({{ page }}) => {{ log('afterEach:' + (await page.title())); }});
   test('times out in its body', async ({{ page, res }}) => {{
-    test.setTimeout(1200);
+    test.setTimeout(500);
     await page.goto(B + '/page');
     await page.waitForTimeout(20000);
   }});
 }});
 test.describe('slow setup', () => {{
-  test.setTimeout(700);
+  test.setTimeout(400);
   test('times out during fixture setup', async ({{ slow }}) => {{
     log('body-must-not-run');
   }});
 }});
 test.describe('slow setup after a page fixture', () => {{
-  test.setTimeout(3000);
+  test.setTimeout(600);
   test('times out while a later fixture sets up', async ({{ seeded, slower }}) => {{
     log('body-must-not-run');
   }});
@@ -827,7 +837,7 @@ test.describe('second', () => {{
     assert_eq!(result(&teardown, "times out in its body")["status"], "failed", "{teardown:#}");
     assert_eq!(
         result(&teardown, "times out during fixture setup")["errorMessage"],
-        "Test timeout of 700ms exceeded.",
+        "Test timeout of 400ms exceeded.",
         "{teardown:#}"
     );
     assert_passed(&teardown, "runs after the timeouts");
@@ -874,9 +884,9 @@ test.describe('second', () => {{
         assert_eq!(r["status"], "failed", "{r:#}");
         let msg = r["errorMessage"].as_str().unwrap();
         assert!(msg.starts_with(call), "{title}: {r:#}");
-        assert!(msg.contains("Test timeout of 1200ms exceeded."), "{title}: {r:#}");
+        assert!(msg.contains("Test timeout of 500ms exceeded."), "{title}: {r:#}");
         let ms = r["durationMs"].as_u64().unwrap();
-        assert!((1200..3500).contains(&ms), "{title} took {ms}ms");
+        assert!((500..3500).contains(&ms), "{title} took {ms}ms");
     }
     assert_passed(&report, "next test runs normally");
     // The test after a hung page-side promise starts promptly: releasing the context must
@@ -897,6 +907,7 @@ test.describe('second', () => {{
 /// Issue #16: a test timeout names the call it was waiting on, its locator and its line.
 #[test]
 fn test_timeout_names_the_pending_call_its_locator_and_line() {
+    let _exclusive = exclusive_test_guard();
     let base = start_server();
     let env = new_env("timeout-step");
     env.write(
@@ -904,36 +915,36 @@ fn test_timeout_names_the_pending_call_its_locator_and_line() {
         &format!(
             r#"import {{ test, expect }} from '@crewkit/playright';
 const B = '{base}';
-// Starts the browser before the 1.5 s budgets below, so a cold launch on a slow runner isn't
+// Starts the browser before the 500 ms budgets below, so a cold launch on a slow runner isn't
 // charged to `page.goto` in the first of them.
 test('warm up', async ({{ page }}) => {{
   await page.goto(B + '/page');
 }});
 test('a pending click', async ({{ page }}) => {{
-  test.setTimeout(1500);
+  test.setTimeout(500);
   await page.goto(B + '/page');
   await expect(page.locator('#h')).toHaveText('Fixture');
   await page.getByRole('button', {{ name: 'Never rendered' }}).click({{ timeout: 20000 }});
 }});
 test('a pending assertion', async ({{ page }}) => {{
-  test.setTimeout(1500);
+  test.setTimeout(500);
   await page.goto(B + '/page');
   await expect(page.locator('#never')).not.toBeHidden({{ timeout: 20000 }});
 }});
 test('the latest of two pending calls', async ({{ page }}) => {{
-  test.setTimeout(1500);
+  test.setTimeout(500);
   await page.goto(B + '/page');
   const popup = page.waitForEvent('popup', {{ timeout: 20000 }});
   await page.locator('#never').fill('x', {{ timeout: 20000 }});
   await popup;
 }});
 test('a page call that uses a locator inside', async ({{ page }}) => {{
-  test.setTimeout(1500);
+  test.setTimeout(500);
   await page.goto(B + '/page');
   await page.fill('#never', 'x', {{ timeout: 20000 }});
 }});
 test('nothing pending', async () => {{
-  test.setTimeout(1000);
+  test.setTimeout(400);
   const end = Date.now() + 20000;
   while (Date.now() < end) await new Promise((r) => setTimeout(r, 50));
 }});
@@ -941,12 +952,21 @@ test('nothing pending', async () => {{
         ),
     );
     let spec = "tests/step.spec.ts";
-    let report = env.test_json(&[spec, "--workers", "1"]);
+    let json_file = env.project_dir.join("step-report.json");
+    let out = env.run_with_env(
+        &["test", spec, "--workers", "1", "--reporter", "terminal,playright-json"],
+        &[("PLAYWRIGHT_JSON_OUTPUT_NAME", json_file.to_str().unwrap())],
+    );
+    let text = RunnerEnv::text(&out);
+    let report: Value = serde_json::from_slice(&std::fs::read(&json_file).unwrap_or_else(|e| {
+        panic!("missing JSON report {}: {e}\n{text}", json_file.display())
+    }))
+    .unwrap();
 
     let click = result(&report, "a pending click");
     assert_eq!(
         click["errorMessage"],
-        "locator.click: Test timeout of 1500ms exceeded.\nCall log:\n  - waiting for getByRole(\"button\", { name: \"Never rendered\" })",
+        "locator.click: Test timeout of 500ms exceeded.\nCall log:\n  - waiting for getByRole(\"button\", { name: \"Never rendered\" })",
         "{click:#}"
     );
     assert!(click["errorLocation"].as_str().unwrap().contains("step.spec.ts:12:"), "{click:#}");
@@ -954,7 +974,7 @@ test('nothing pending', async () => {{
 
     let assertion = result(&report, "a pending assertion");
     let msg = assertion["errorMessage"].as_str().unwrap();
-    assert!(msg.starts_with("expect.not.toBeHidden: Test timeout of 1500ms exceeded."), "{assertion:#}");
+    assert!(msg.starts_with("expect.not.toBeHidden: Test timeout of 500ms exceeded."), "{assertion:#}");
     assert!(msg.contains(r##"waiting for locator("#never")"##), "{assertion:#}");
     assert!(assertion["errorLocation"].as_str().unwrap().contains("step.spec.ts:17:"), "{assertion:#}");
 
@@ -973,13 +993,12 @@ test('nothing pending', async () => {{
     assert!(nested["errorLocation"].as_str().unwrap().contains("step.spec.ts:29:"), "{nested:#}");
 
     let idle = result(&report, "nothing pending");
-    assert_eq!(idle["errorMessage"], "Test timeout of 1000ms exceeded.", "{idle:#}");
+    assert_eq!(idle["errorMessage"], "Test timeout of 400ms exceeded.", "{idle:#}");
     assert!(idle["locator"].is_null(), "{idle:#}");
 
     // The default reporter shows the call, its locator and the line of the call.
-    let text = RunnerEnv::text(&env.run(&["test", spec, "--workers", "1", "--grep", "warm up|a pending click"]));
     assert!(text.contains(&format!("{spec}:12:")), "{text}");
-    assert!(text.contains("locator.click: Test timeout of 1500ms exceeded."), "{text}");
+    assert!(text.contains("locator.click: Test timeout of 500ms exceeded."), "{text}");
     assert!(
         text.contains(r#"waiting for getByRole("button", { name: "Never rendered" })"#),
         "{text}"
@@ -1064,7 +1083,18 @@ test('unrelated locator', async ({{ page }}) => {{
         ),
     );
 
-    let out = env.run(&["test", "tests/fail.spec.ts", "--workers", "1"]);
+    let json_file = env.project_dir.join("fail-report.json");
+    let out = env.run_with_env(
+        &[
+            "test",
+            "tests/fail.spec.ts",
+            "--workers",
+            "1",
+            "--reporter",
+            "terminal,playright-json",
+        ],
+        &[("PLAYWRIGHT_JSON_OUTPUT_NAME", json_file.to_str().unwrap())],
+    );
     assert!(!out.status.success());
     let text = RunnerEnv::text(&out);
     let spec = "tests/fail.spec.ts";
@@ -1087,7 +1117,10 @@ test('unrelated locator', async ({{ page }}) => {{
     assert!(text.contains(r#"Expected: "Other""#) && text.contains(r#"Received: "Fixture""#), "{text}");
 
     // Nothing on the page resembles "Zebra crossing": no filler suggestions.
-    let report = env.test_json(&["tests/fail.spec.ts", "--workers", "1"]);
+    let report: Value = serde_json::from_slice(&std::fs::read(&json_file).unwrap_or_else(|e| {
+        panic!("missing JSON report {}: {e}\n{text}", json_file.display())
+    }))
+    .unwrap();
     let unrelated = result(&report, "unrelated locator");
     assert!(unrelated["nearMatches"].is_null(), "{unrelated:#}");
     assert!(
@@ -1103,9 +1136,13 @@ test('unrelated locator', async ({{ page }}) => {{
 #[test]
 fn test_export_test_never_writes_secrets_and_the_spec_runs_from_env() {
     let base = start_server();
-    let env = new_env_isolated("secrets");
+    let env = new_env("secrets");
+    let session = format!(
+        "sec1-cr-{}",
+        env.project_dir.file_name().unwrap().to_string_lossy()
+    );
     let json_ok = |args: &[&str]| {
-        let mut full = vec!["--json"];
+        let mut full = vec!["--session", &session, "--json"];
         full.extend_from_slice(args);
         let out = env.run(&full);
         let v: Value = serde_json::from_slice(&out.stdout)
@@ -1118,8 +1155,12 @@ fn test_export_test_never_writes_secrets_and_the_spec_runs_from_env() {
     let secret_ok = |args: &[&str], secret: &str| {
         let v = json_ok(args);
         assert!(!v.to_string().contains(secret), "{args:?} echoed its secret: {v:#}");
-        let human = RunnerEnv::text(&env.run(&["snap"]));
-        assert!(!human.contains(secret), "snap shows the secret typed by {args:?}:\n{human}");
+    };
+    let assert_snap_redacts = |secrets: &[&str]| {
+        let human = RunnerEnv::text(&env.run(&["--session", &session, "snap"]));
+        for secret in secrets {
+            assert!(!human.contains(secret), "snap shows secret {secret:?}:\n{human}");
+        }
     };
     json_ok(&["open", &format!("{base}/login")]);
     json_ok(&["fill", "#user", "demo@example.test"]);
@@ -1129,6 +1170,12 @@ fn test_export_test_never_writes_secrets_and_the_spec_runs_from_env() {
     // The page moves focus away while the card number is typed: the verdict must come from
     // the field that was targeted, not from whatever is focused afterwards.
     secret_ok(&["fill", "#card", "4111111111111111"], "4111111111111111");
+    assert_snap_redacts(&[
+        "hunter2-S3cret!",
+        "visible-S3cret!",
+        "246810",
+        "4111111111111111",
+    ]);
     secret_ok(&["type", "#card", "4000056655665556"], "4000056655665556");
     secret_ok(&["fill", "#exp", "11-S3cret"], "11-S3cret");
     // No autocomplete hint at all: recognised by name, by CSS masking, by id.
@@ -1171,6 +1218,24 @@ fn test_export_test_never_writes_secrets_and_the_spec_runs_from_env() {
         .map(|id| format!("@{id}"))
         .unwrap_or_else(|| panic!("missing anonymous shadow password ref in snap: {snap:#}"));
     secret_ok(&["fill", &anon_ref, "sanon-S3cret!"], "sanon-S3cret!");
+    assert_snap_redacts(&[
+        "hunter2-S3cret!",
+        "visible-S3cret!",
+        "246810",
+        "4000056655665556",
+        "11-S3cret",
+        "737-S3cret",
+        "masked-S3cret!",
+        "words-S3cret!",
+        "revealed-S3cret!",
+        "camel-S3cret!",
+        "multi-S3cret!",
+        "note-S3cret!",
+        "shadow-S3cret!",
+        "srevealed-S3cret!",
+        "searly-S3cret!",
+        "sanon-S3cret!",
+    ]);
     // Untargeted key while focus sits inside an open shadow root (`:focus` matches host + input).
     json_ok(&["press", "z"]);
     // Closed shadow-root custom element: fail-closed redaction on untargeted `press`.
@@ -1235,8 +1300,9 @@ fn test_export_test_never_writes_secrets_and_the_spec_runs_from_env() {
     assert!(code.contains(r#"secret("PLAYRIGHT_SECRET_3")"#), "{code}");
 
     // The human rendering of the same export must not show them either.
-    let human = RunnerEnv::text(&env.run(&["export-test"]));
+    let human = RunnerEnv::text(&env.run(&["--session", &session, "export-test"]));
     assert!(!human.contains("S3cret") && !human.contains("246810"), "{human}");
+    let _ = env.run(&["--session", &session, "close"]);
 
     // Without the variables the spec refuses to run and says why; with them it passes.
     let refused = env.test_json(&["tests/login.spec.ts"]);
@@ -1256,8 +1322,12 @@ fn test_export_test_never_writes_secrets_and_the_spec_runs_from_env() {
     // ref, and dynamic shadow mount must redact and replay cleanly on WebKit too.
     #[cfg(target_os = "macos")]
     {
+        let wk_session = format!(
+            "sec1-wk-{}",
+            env.project_dir.file_name().unwrap().to_string_lossy()
+        );
         let wk_ok = |args: &[&str]| {
-            let mut full = vec!["--session", "wk-sec", "--engine", "webkit", "--json"];
+            let mut full = vec!["--session", &wk_session, "--engine", "webkit", "--json"];
             full.extend_from_slice(args);
             let out = env.run(&full);
             let v: Value = serde_json::from_slice(&out.stdout)
@@ -1283,6 +1353,7 @@ fn test_export_test_never_writes_secrets_and_the_spec_runs_from_env() {
         wk_ok(&["do", "click #mount-dyn-shadow", "fill #dyn-spw wkdyn-S3cret!", "click \"text=Sign in\""]);
         let wk_spec = env.project_dir.join("tests/wk-login.spec.ts");
         wk_ok(&["export-test", wk_spec.to_str().unwrap(), "--name", "wk login flow"]);
+        let _ = env.run(&["--session", &wk_session, "close"]);
         let wk_code = std::fs::read_to_string(&wk_spec).unwrap();
         for leaked in ["wkearly-S3cret!", "wkanon-S3cret!", "wkdyn-S3cret!"] {
             assert!(!wk_code.contains(leaked), "WebKit leaked {leaked:?}:\n{wk_code}");
@@ -1315,9 +1386,15 @@ fn test_export_test_never_writes_secrets_and_the_spec_runs_from_env() {
 #[test]
 fn test_export_test_keeps_closed_hosts_frames_and_chords_out_of_the_spec() {
     let base = start_server();
-    let env = new_env_isolated("secrets2");
+    let env = new_env("secrets2");
+    let suffix = env
+        .project_dir
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .to_string();
     let run_engine = |engine: &str| {
-        let session = format!("sec2-{engine}");
+        let session = format!("sec2-{engine}-{suffix}");
         let json_ok = |args: &[&str]| {
             let mut full = vec!["--session", &session, "--engine", engine, "--json"];
             full.extend_from_slice(args);
@@ -1438,6 +1515,7 @@ fn test_export_test_keeps_closed_hosts_frames_and_chords_out_of_the_spec() {
         assert!(code.contains("ArrowLeft"), "{engine}: a navigation key in a secret field should stay:\n{code}");
         assert!(code.contains(r#".press("enter")"#), "{engine}: lower-case enter submit should stay:\n{code}");
         assert!(code.contains(r#".press("NumpadEnter")"#), "{engine}: NumpadEnter submit should stay:\n{code}");
+        let _ = env.run(&["--session", &session, "close"]);
     };
     run_engine("chromium");
     #[cfg(target_os = "macos")]
@@ -1455,14 +1533,21 @@ fn test_headed_recorder_script_never_keeps_secret_values() {
         "{script}\n;(() => {{\n  const setEl = (el, v) => {{ el.focus(); el.value = v; el.dispatchEvent(new Event('input', {{ bubbles: true }})); el.dispatchEvent(new Event('change', {{ bubbles: true }})); }};\n  const set = (sel, v) => setEl(document.querySelector(sel), v);\n  const sr = document.querySelector('#shadow-login').shadowRoot;\n  set('#user', 'demo@example.test');\n  document.querySelector('#f1').type = 'text';\n  set('#f1', 'revealed-S3cret!');\n  set('#pw', 'hunter2-S3cret!');\n  document.querySelector('#pw').type = 'text';\n  set('#pw', 'hunter2-S3cret!!');\n  setEl(sr.querySelector('#spw'), 'shadow-S3cret!');\n  sr.querySelector('#sf1').type = 'text';\n  setEl(sr.querySelector('#sf1'), 'srevealed-S3cret!');\n  setEl(sr.querySelector('.anon-wrap input'), 'sanon-S3cret!');\n  document.querySelector('#mount-dyn-shadow').click();\n  setEl(document.querySelector('#dyn-shadow-mount').shadowRoot.querySelector('#dyn-spw'), 'dyn-S3cret!');\n  set('input[name=cvv]', '737-S3cret');\n  set('input[name=newPassword]', 'camel-S3cret!');\n  set('#f2', 'multi-S3cret!');\n  set('#f3', '2031');\n  set('#f4', 'teal');\n  const note = document.querySelector('#secret-note');\n  note.innerHTML = '<button type=\"button\">child-S3cret!</button>';\n  note.querySelector('button').click();\n  return JSON.stringify(window.__prDrainRecEvents());\n}})()"
     );
     let base = start_server();
-    let env = new_env_isolated("recorder");
+    let env = new_env("recorder");
+    let suffix = env
+        .project_dir
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .to_string();
     let run = |engine: &str| {
-        let session = format!("rec-{engine}");
+        let session = format!("rec-{engine}-{suffix}");
         let opened = env.run(&["--session", &session, "--engine", engine, "open", &format!("{base}/login")]);
         assert!(opened.status.success(), "{}", RunnerEnv::text(&opened));
         // Evaluated through `eval(...)` so both engines return the completion value.
         let wrapped = format!("(0, eval)({})", serde_json::to_string(&probe).unwrap());
         let out = env.run(&["--session", &session, "--json", "eval", &wrapped]);
+        let _ = env.run(&["--session", &session, "close"]);
         let v: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|e| panic!("{e}\n{}", RunnerEnv::text(&out)));
         let events = v["data"]["payload"].as_str().unwrap_or_else(|| panic!("{engine}: {v:#}")).to_string();
         assert!(!events.contains("S3cret"), "{engine}: the recorder kept a secret value: {events}");
@@ -1538,15 +1623,13 @@ fn test_record_command_writes_a_spec_without_secret_values() {
 fn test_hibernation_drops_secret_drafts_and_restores_plain_ones() {
     let base = start_server();
     let check = |engine: &str| {
-        let env = new_env_isolated(&format!("hib-{engine}"));
+        let env = new_env_isolated(&format!("hib-{engine}"))
+            .with_idle_ms("100", "200")
+            .with_sweep_ms("25");
         let run = |args: &[&str]| {
             let mut full = vec!["--session", "h", "--engine", engine];
             full.extend_from_slice(args);
-            let mut cmd = env.command(&full);
-            cmd.env("PLAYRIGHT_FREEZE_SECS", "1")
-                .env("PLAYRIGHT_HIBERNATE_SECS", "2")
-                .env("PLAYRIGHT_SWEEP_INTERVAL_MS", "50");
-            let out = cmd.output().unwrap();
+            let out = env.run(&full);
             assert!(out.status.success(), "{engine} {args:?}: {}", RunnerEnv::text(&out));
             RunnerEnv::text(&out)
         };
@@ -1565,7 +1648,7 @@ fn test_hibernation_drops_secret_drafts_and_restores_plain_ones() {
                 break std::fs::read(f.path()).unwrap();
             }
             assert!(std::time::Instant::now() < deadline, "{engine}: session never hibernated");
-            std::thread::sleep(Duration::from_millis(50));
+            std::thread::sleep(Duration::from_millis(25));
         };
         let needle = |n: &str| stored.windows(n.len()).any(|w| w == n.as_bytes());
         assert!(needle("plain-draft-value"), "{engine}: the plain draft is not in the hibernation file");
@@ -1992,8 +2075,9 @@ test('webkit colour scheme emulation', async ({{ page }}) => {{
 /// report the test as timed out, and respawn a fresh worker for the remaining tests.
 #[test]
 fn test_sync_loop_hits_test_timeout_and_respawns_worker() {
+    let _exclusive = exclusive_test_guard();
     let base = start_server();
-    let env = new_env("syncloop");
+    let env = new_env("syncloop").with_env("PLAYRIGHT_SYNC_LOOP_WATCHDOG_GRACE_MS", "300");
     env.write(
         "tests/sync_loop.spec.ts",
         &format!(

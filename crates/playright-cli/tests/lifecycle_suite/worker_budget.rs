@@ -2,7 +2,17 @@
 use std::fs;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+static BUDGET_DIR_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+fn unique_budget_dir(tag: &str) -> PathBuf {
+    let seq = BUDGET_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let dir = PathBuf::from(format!("/tmp/pr-bdg-{tag}-{}-{seq}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    dir
+}
 
 struct Fixture(PathBuf, Vec<Child>);
 
@@ -60,11 +70,8 @@ impl Drop for Fixture {
 
 #[test]
 fn queued_runner_inherits_slot_after_sigkill() {
-    let id = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let mut env = Fixture(PathBuf::from(format!("/tmp/pr-budget-{id:x}")), vec![]);
+    let _shared = crate::common::shared_test_guard();
+    let mut env = Fixture(unique_budget_dir("sk"), vec![]);
     fs::create_dir_all(env.0.join("tests")).unwrap();
     fs::create_dir(env.0.join("rt")).unwrap();
     fs::write(env.0.join("rt/config.toml"), "[daemon]\nmax_workers = 2\n").unwrap();
@@ -161,11 +168,8 @@ test('lease', async ({ page, context }) => {
 
 #[test]
 fn queued_runner_honors_global_timeout_while_waiting_for_slots() {
-    let id = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let mut env = Fixture(PathBuf::from(format!("/tmp/pr-budget-gt-{id:x}")), vec![]);
+    let _shared = crate::common::shared_test_guard();
+    let mut env = Fixture(unique_budget_dir("gt"), vec![]);
     fs::create_dir_all(env.0.join("tests")).unwrap();
     fs::create_dir(env.0.join("rt")).unwrap();
     fs::write(
@@ -195,7 +199,7 @@ test('hold', async () => {
     let started = Instant::now();
     let out = env
         .command()
-        .args(["test", "--workers=1", "--global-timeout=1500", "--output", "second-results"])
+        .args(["test", "--workers=1", "--global-timeout=600", "--output", "second-results"])
         .env("RUN_NAME", "second")
         .output()
         .unwrap();
@@ -203,7 +207,7 @@ test('hold', async () => {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(1), "expected exit 1:\n{stderr}");
     assert!(
-        stderr.contains("Timed out waiting 1500ms for the entire test run"),
+        stderr.contains("Timed out waiting 600ms for the entire test run"),
         "missing global timeout message:\n{stderr}"
     );
     assert!(

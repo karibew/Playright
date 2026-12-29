@@ -12,7 +12,8 @@ use playright_protocol::ErrorCode;
 use serde_json::Value;
 
 use crate::common::{
-    self, assert_passed_on_engines_exact as assert_all_passed, respond, start_http_server, PROJECTS,
+    self, assert_passed_on_engines_exact as assert_all_passed, engines, respond, spec_workers,
+    start_http_server,
 };
 
 fn start_server() -> String {
@@ -48,6 +49,14 @@ impl RunnerEnv {
         )
     }
 
+    fn shared(name: &str, config_src: &str) -> Self {
+        Self(
+            common::RunnerEnv::with_shared_config("pr-launch56", name, config_src)
+                .without_env("PLAYRIGHT_CHROME_CHANNEL")
+                .without_env("PLAYRIGHT_LAUNCH_OPTIONS_JSON"),
+        )
+    }
+
     fn test_json(&self, args: &[&str]) -> (Value, String) {
         let mut full = vec!["test"];
         full.extend_from_slice(args);
@@ -60,13 +69,14 @@ impl RunnerEnv {
 }
 
 fn multi_engine_config(base: &str) -> String {
-    let projects: String = PROJECTS
+    let projects: String = engines()
         .iter()
         .map(|p| format!("    {{ name: '{p}', use: {{ engine: '{p}' }} }},\n"))
         .collect();
+    let workers = spec_workers();
     format!(
         "import {{ defineConfig }} from '@crewkit/playright';\n\
-         export default defineConfig({{\n  testDir: './tests',\n  workers: 1,\n  \
+         export default defineConfig({{\n  testDir: './tests',\n  fullyParallel: true,\n  workers: {workers},\n  \
          use: {{ baseURL: '{base}' }},\n  projects: [\n{projects}  ],\n}});\n"
     )
 }
@@ -142,7 +152,7 @@ test('browser.startTracing and stopTracing capture JSON trace and reject on WebK
 #[test]
 fn test_browser_cdp_session_and_tracing() {
     let base = start_server();
-    let env = RunnerEnv::new("cdp-trace", &multi_engine_config(&base));
+    let env = RunnerEnv::shared("cdp-trace", &multi_engine_config(&base));
     env.write("tests/browser_cdp.spec.ts", BROWSER_CDP_AND_TRACING_SPEC);
     let (report, _) = env.test_json(&["tests/browser_cdp.spec.ts"]);
     assert_all_passed(
@@ -151,7 +161,7 @@ fn test_browser_cdp_session_and_tracing() {
             "browser.newBrowserCDPSession supports Browser.getVersion and rejects on WebKit",
             "browser.startTracing and stopTracing capture JSON trace and reject on WebKit",
         ],
-        PROJECTS,
+        engines(),
     );
 }
 
@@ -163,7 +173,7 @@ fn test_use_launch_options_slow_mo() {
          export default defineConfig({{\n  testDir: './tests',\n  workers: 1,\n  \
          use: {{ baseURL: '{base}', engine: 'chromium', launchOptions: {{ slowMo: 120 }} }},\n}});\n"
     );
-    let env = RunnerEnv::new("slowmo", &cfg);
+    let env = RunnerEnv::shared("slowmo", &cfg);
     env.write(
         "tests/slowmo.spec.ts",
         r#"import { test, expect } from '@crewkit/playright';

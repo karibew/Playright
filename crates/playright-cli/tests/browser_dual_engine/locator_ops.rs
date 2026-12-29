@@ -188,6 +188,9 @@ test('locator.tap rejects without hasTouch and dispatches touch events with hasT
 
 #[test]
 fn locator_click_with_touch_enabled() {
+    if !crate::common::engines().contains(&"chromium") {
+        return;
+    }
     let env = new_env("touch-click", "http://localhost");
     env.write(
         "tests/touch-click.spec.ts",

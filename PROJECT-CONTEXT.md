@@ -58,7 +58,7 @@ All 14 original Product Brainstorm ideas (GitHub Discussion #98), Phases 1–3, 
 ## Key Verification & Build Commands
 
 - **SDK build:** `nice -n 19 node packages/test/scripts/build.mjs`
-- **SDK typecheck:** `bunx --package=typescript@5.8.2 tsc --noEmit --strict packages/test/dist/index.d.ts packages/test/test.d.ts`
+- **SDK typecheck:** `bunx --package=typescript@7.1.2 tsc --noEmit --strict packages/test/dist/index.d.ts packages/test/test.d.ts`
 - **Clippy (CI gate):** `nice -n 19 cargo clippy -j 2 --workspace --all-targets -- -D warnings` (use `-j 1` on thermally constrained laptops)
 - **Targeted Rust test:** `nice -n 19 cargo test -j 2 -p playright-cli --test <file> <name> -- --test-threads=1`
 - **Full Rust suite (final gate):** `nice -n 19 cargo test -j 2 --workspace -- --test-threads=1`

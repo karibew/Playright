@@ -297,7 +297,7 @@ console.log(markdown);
 
 if (opts.reap) {
   const left = afterStop ?? afterRun;
-  for (const entry of left) await reap(entry);
+  await Promise.all(left.map((entry) => reap(entry)));
 }
 process.exit(report.valid ? 0 : 1);
 

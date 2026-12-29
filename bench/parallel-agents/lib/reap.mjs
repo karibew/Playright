@@ -8,7 +8,10 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
  * with that pid still has the start time recorded in `entry.lstart` (pids are reused).
  * Returns what happened: 'gone', 'not-ours', 'stopped' or 'survived'.
  */
-export async function reap(entry, { snapshot = psSnapshot, kill = process.kill.bind(process), waitMs = 2000 } = {}) {
+export async function reap(
+  entry,
+  { snapshot = psSnapshot, kill = process.kill.bind(process), waitMs = 2000, pollMs = 50 } = {},
+) {
   const current = () => snapshot().find((p) => p.pid === entry.pid);
   let sent = false;
   for (const signal of ['SIGTERM', 'SIGKILL']) {
@@ -21,7 +24,14 @@ export async function reap(entry, { snapshot = psSnapshot, kill = process.kill.b
     } catch {
       return sent ? 'stopped' : 'gone';
     }
-    await sleep(waitMs);
+    const deadline = Date.now() + waitMs;
+    while (true) {
+      const after = current();
+      if (!after || after.lstart !== entry.lstart) return 'stopped';
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) break;
+      await sleep(Math.min(pollMs, remaining));
+    }
   }
   const proc = current();
   return proc && proc.lstart === entry.lstart ? 'survived' : 'stopped';

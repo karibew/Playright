@@ -26,7 +26,7 @@ use std::process::Command as StdCommand;
 
 use serde_json::Value;
 
-use crate::common::{RunnerEnv, PROJECTS};
+use crate::common::{engines, exclusive_test_guard, RunnerEnv};
 
 const ITEMS_PAGE: &str = r#"<!doctype html><title>items</title><p id="items">loading</p>
 <script>
@@ -165,7 +165,7 @@ fn start_server() -> String {
                     "/items-page" => respond(&mut socket, "200 OK", &[], html, ITEMS_PAGE),
                     "/api/items" => respond(&mut socket, "200 OK", &[], json, "[1,2]"),
                     "/api/slow" => {
-                        std::thread::sleep(std::time::Duration::from_millis(800));
+                        std::thread::sleep(std::time::Duration::from_millis(300));
                         respond(&mut socket, "200 OK", &[], json, r#"{"slow":true}"#);
                     }
                     "/api/hang" => {
@@ -201,10 +201,10 @@ fn init_v035_project(env: RunnerEnv, base: &str) -> RunnerEnv {
         "playright.config.ts",
         &format!(
             "import {{ defineConfig }} from '@crewkit/playright';\n\
-             export default defineConfig({{\n  testDir: './tests',\n  workers: 1,\n  \
+             export default defineConfig({{\n  testDir: './tests',\n  fullyParallel: true,\n  workers: 3,\n  \
              use: {{ baseURL: '{base}', storageState: 'state.json', extraHTTPHeaders: {{ 'x-ns': 'from-config' }} }},\n  \
              projects: [\n{projects}  ],\n}});\n",
-            projects = PROJECTS
+            projects = engines()
                 .iter()
                 .map(|p| format!("    {{ name: '{p}', use: {{ engine: '{p}' }} }},\n"))
                 .collect::<String>()
@@ -228,9 +228,10 @@ fn new_env_isolated(name: &str, base: &str) -> RunnerEnv {
 
 /// Each title has the given status on every engine, and nothing else ran.
 fn assert_statuses(report: &Value, expected: &[(&str, &str)]) {
+    let active = engines();
     let tests = report["tests"].as_array().expect("tests array");
     for (title, status) in expected {
-        for engine in PROJECTS {
+        for engine in active {
             let r = tests
                 .iter()
                 .find(|t| t["title"] == *title && t["engine"] == *engine)
@@ -238,7 +239,7 @@ fn assert_statuses(report: &Value, expected: &[(&str, &str)]) {
             assert_eq!(r["status"], *status, "{title} on {engine}: {r:#}");
         }
     }
-    assert_eq!(tests.len(), expected.len() * PROJECTS.len(), "unexpected test count in {report:#}");
+    assert_eq!(tests.len(), expected.len() * active.len(), "unexpected test count in {report:#}");
 }
 
 fn passed<'a>(titles: &[&'a str]) -> Vec<(&'a str, &'a str)> {
@@ -646,7 +647,7 @@ fn test_v035_runner_features() {
     let base = start_server();
     let env = new_env("runner", &base);
     env.write("tests/runner.spec.ts", RUNNER_SPEC);
-    let report = env.test_json(&["tests/runner.spec.ts"]);
+    let report = env.test_json(&["tests/runner.spec.ts", "--workers", "1"]);
     assert_statuses(
         &report,
         &[
@@ -763,13 +764,14 @@ test('records its worker indexes', async ({}, testInfo) => {
 #[test]
 fn test_v035_worker_indexes() {
     let base = start_server();
-    let env = new_env_isolated("indexes", &base);
+    let env = new_env("indexes", &base);
+    let active = engines();
     env.write("tests/a.spec.ts", INDEX_SPEC);
     env.write("tests/b.spec.ts", INDEX_SPEC);
     let report = env.test_json(&["--workers", "2"]);
-    assert_eq!(report["stats"]["passed"], 2 * PROJECTS.len(), "{report:#}");
+    assert_eq!(report["stats"]["passed"], 2 * active.len(), "{report:#}");
     let mut worker_indexes = std::collections::BTreeSet::new();
-    for project in PROJECTS {
+    for project in active {
         let mut parallel = std::collections::BTreeSet::new();
         for file in ["a.spec.ts", "b.spec.ts"] {
             let raw = std::fs::read_to_string(env.project_dir.join(format!("indexes/{project}-{file}.json")))
@@ -781,14 +783,14 @@ fn test_v035_worker_indexes() {
         }
         assert_eq!(parallel.into_iter().collect::<Vec<_>>(), vec![0, 1], "{project}");
     }
-    assert_eq!(worker_indexes.len(), 2 * PROJECTS.len(), "{worker_indexes:?}");
+    assert_eq!(worker_indexes.len(), 2 * active.len(), "{worker_indexes:?}");
 }
 
 const VISUAL_SPEC: &str = r#"import { test, expect } from '@crewkit/playright';
 
 test('matches the kept baseline', async ({ page }) => {
   await page.goto('/ns-page');
-  await expect(page.locator('#ns')).toHaveScreenshot('ns.png');
+  await expect(page.locator('#ns')).toHaveScreenshot('ns.png', { timeout: 250 });
 });
 "#;
 
@@ -798,6 +800,7 @@ test('matches the kept baseline', async ({ page }) => {
 fn test_v035_playwright_png_baselines() {
     let base = start_server();
     let env = new_env("pngbase", &base);
+    let active = engines();
     env.write("tests/visual.spec.ts", VISUAL_SPEC);
     let platform = match std::env::consts::OS {
         "macos" => "darwin",
@@ -805,11 +808,11 @@ fn test_v035_playwright_png_baselines() {
         other => other,
     };
     let created = env.test_json(&["--update-snapshots"]);
-    assert_eq!(created["stats"]["passed"], PROJECTS.len(), "{created:#}");
+    assert_eq!(created["stats"]["passed"], active.len(), "{created:#}");
     let ours = env.project_dir.join("tests/__screenshots__/visual.spec.ts");
     let theirs = env.project_dir.join("tests/visual.spec.ts-snapshots");
     std::fs::create_dir_all(&theirs).unwrap();
-    for project in PROJECTS {
+    for project in active {
         let webp = ours.join(format!("{project}-ns.webp"));
         let img = image::open(&webp).expect("baseline written by --update-snapshots");
         img.save(theirs.join(format!("ns-{project}-{platform}.png"))).unwrap();
@@ -817,11 +820,16 @@ fn test_v035_playwright_png_baselines() {
     }
 
     let report = env.test_json(&[]);
-    assert_eq!(report["stats"]["passed"], PROJECTS.len(), "{report:#}");
-    assert!(!ours.join("chromium-ns.webp").exists(), "a Playwright baseline must not trigger a PlayRight write");
+    assert_eq!(report["stats"]["passed"], active.len(), "{report:#}");
+    for project in active {
+        assert!(
+            !ours.join(format!("{project}-ns.webp")).exists(),
+            "a Playwright baseline must not trigger a PlayRight write ({project})"
+        );
+    }
 
     // A different Playwright baseline fails the comparison, still without writing ours.
-    for project in PROJECTS {
+    for project in active {
         let png = theirs.join(format!("ns-{project}-{platform}.png"));
         let mut img = image::open(&png).unwrap().to_rgba8();
         for p in img.pixels_mut() {
@@ -830,8 +838,10 @@ fn test_v035_playwright_png_baselines() {
         img.save(&png).unwrap();
     }
     let report = env.test_json(&[]);
-    assert_eq!(report["stats"]["failed"], PROJECTS.len(), "{report:#}");
-    assert!(!ours.join("chromium-ns.webp").exists());
+    assert_eq!(report["stats"]["failed"], active.len(), "{report:#}");
+    for project in active {
+        assert!(!ours.join(format!("{project}-ns.webp")).exists());
+    }
 }
 
 const SECRETS_SPEC: &str = r#"import { test, expect } from '@crewkit/playright';
@@ -840,10 +850,12 @@ test.use({ extraHTTPHeaders: { authorization: 'Bearer header-secret-55' } });
 
 test('a failed login', async ({ page }) => {
   await page.goto('/echo');
-  await page.evaluate(() =>
-    fetch('/login-fail', { method: 'POST', body: 'user=a&password=post-secret-33' }).then((r) => r.text())
-  );
-  await page.waitForTimeout(500);
+  await Promise.all([
+    page.waitForResponse('**/login-fail'),
+    page.evaluate(() =>
+      fetch('/login-fail', { method: 'POST', body: 'user=a&password=post-secret-33' }).then((r) => r.text())
+    ),
+  ]);
   expect(1).toBe(2);
 });
 "#;
@@ -855,17 +867,23 @@ test('a failed login', async ({ page }) => {
 fn test_v035_reports_hold_no_request_secrets() {
     let base = start_server();
     let env = new_env("secrets", &base);
-    env.write("tests/secrets.spec.ts", SECRETS_SPEC);
-    let json_out = env.run(&["test", "--project", "chromium", "--json"]);
-    let agent_out = env.run(&["test", "--project", "chromium", "--reporter", "agent"]);
-    let json_reporter_out = env.run(&["test", "--project", "chromium", "--reporter", "json"]);
-    let mut haystack = format!(
-        "{}\n{}\n{}",
-        RunnerEnv::text(&json_out),
-        RunnerEnv::text(&agent_out),
-        RunnerEnv::text(&json_reporter_out)
+    let proj = engines()[0];
+    env.write(
+        "secrets.config.ts",
+        &format!(
+            "import {{ defineConfig }} from '@crewkit/playright';\n\
+             export default defineConfig({{\n  testDir: './tests',\n  workers: 1,\n  \
+             reporter: [['agent'], ['playright-json', {{ outputFile: 'pr-secrets.json' }}], ['json', {{ outputFile: 'pw-secrets.json' }}]],\n  \
+             use: {{ baseURL: '{base}', storageState: 'state.json', extraHTTPHeaders: {{ 'x-ns': 'from-config' }} }},\n  \
+             projects: [{{ name: '{proj}', use: {{ engine: '{proj}' }} }}],\n}});\n"
+        ),
     );
-    assert!(haystack.contains("/login-fail"), "the failing request is still reported: {haystack}");
+    env.write("tests/secrets.spec.ts", SECRETS_SPEC);
+    let out = env.run(&["test", "--config", "secrets.config.ts", "tests/secrets.spec.ts"]);
+    assert!(!out.status.success(), "expected failure: {}", RunnerEnv::text(&out));
+    assert!(env.project_dir.join("pr-secrets.json").is_file(), "missing playright-json output");
+    assert!(env.project_dir.join("pw-secrets.json").is_file(), "missing playwright json output");
+    let mut haystack = RunnerEnv::text(&out);
     let mut stack = vec![env.project_dir.clone()];
     while let Some(dir) = stack.pop() {
         for entry in std::fs::read_dir(&dir).unwrap().flatten() {
@@ -881,6 +899,7 @@ fn test_v035_reports_hold_no_request_secrets() {
             }
         }
     }
+    assert!(haystack.contains("/login-fail"), "the failing request is still reported: {haystack}");
     for secret in ["post-secret-33", "cookie-secret-77", "header-secret-55"] {
         assert!(!haystack.contains(secret), "{secret} leaked into the run output or files");
     }
@@ -1009,7 +1028,7 @@ fn test_v035_github_reporter_annotations() {
 fn test_testid_attribute_config_and_selectors() {
     let base = start_server();
     let env = new_env("testid-attr", &base);
-    let projects: String = PROJECTS
+    let projects: String = engines()
         .iter()
         .map(|e| format!("    {{ name: '{e}', use: {{ engine: '{e}' }} }},\n"))
         .collect();
@@ -1017,7 +1036,7 @@ fn test_testid_attribute_config_and_selectors() {
         "playright.config.ts",
         &format!(
             "import {{ defineConfig }} from '@crewkit/playright';\n\
-             export default defineConfig({{\n  testDir: './tests',\n  use: {{ testIdAttribute: 'data-qa' }},\n  projects: [\n{projects}  ],\n}});\n"
+             export default defineConfig({{\n  testDir: './tests',\n  fullyParallel: true,\n  workers: 3,\n  use: {{ testIdAttribute: 'data-qa' }},\n  projects: [\n{projects}  ],\n}});\n"
         ),
     );
     env.write(
@@ -1054,22 +1073,24 @@ test.describe('scoped test.use override', () => {{
   }});
 }});
 
-test('selectors.setTestIdAttribute and playwright.selectors update dynamically and restore', async ({{ page, playwright }}) => {{
-  await load(page);
-  selectors.setTestIdAttribute('data-custom');
-  await expect(page.getByTestId('custom-btn')).toHaveText('Custom Button');
-  playwright.selectors.setTestIdAttribute('data-testid');
-  await expect(page.getByTestId('default-btn')).toHaveText('Default Button');
-}});
+test.describe.serial('dynamic setTestIdAttribute non-leak', () => {{
+  test('selectors.setTestIdAttribute and playwright.selectors update dynamically and restore', async ({{ page, playwright }}) => {{
+    await load(page);
+    selectors.setTestIdAttribute('data-custom');
+    await expect(page.getByTestId('custom-btn')).toHaveText('Custom Button');
+    playwright.selectors.setTestIdAttribute('data-testid');
+    await expect(page.getByTestId('default-btn')).toHaveText('Default Button');
+  }});
 
-test('previous test dynamic setTestIdAttribute does not leak', async ({{ page }}) => {{
-  await load(page);
-  await expect(page.getByTestId('qa-btn')).toHaveText('QA Button');
+  test('previous test dynamic setTestIdAttribute does not leak', async ({{ page }}) => {{
+    await load(page);
+    await expect(page.getByTestId('qa-btn')).toHaveText('QA Button');
+  }});
 }});
 "#
         ),
     );
-    let report = env.test_json(&["tests/testid.spec.ts", "--workers", "1"]);
+    let report = env.test_json(&["tests/testid.spec.ts"]);
     assert_statuses(
         &report,
         &passed(&[
@@ -1181,7 +1202,7 @@ test.describe('with ignoreHTTPSErrors', () => {
 "#,
     );
 
-    let report = env.test_json(&["tests/https.spec.ts", "--workers", "1"]);
+    let report = env.test_json(&["tests/https.spec.ts", "--workers", "2"]);
     assert_statuses(
         &report,
         &passed(&[
@@ -1211,6 +1232,7 @@ test('slow test hits cli timeout', async () => {
 #[test]
 fn test_v035_cli_timeout_output_and_headed_flags() {
     let env = new_env("cliflags", "http://127.0.0.1:9");
+    let proj = engines()[0];
     let help = env.run(&["test", "--help"]);
     assert!(help.status.success(), "{}", RunnerEnv::text(&help));
     let help_text = RunnerEnv::text(&help);
@@ -1221,7 +1243,7 @@ fn test_v035_cli_timeout_output_and_headed_flags() {
     env.write("tests/flags.spec.ts", CLI_FLAGS_SPEC);
     let report = env.test_json(&[
         "--project",
-        "chromium",
+        proj,
         "--timeout",
         "500",
         "--output",
@@ -1256,12 +1278,10 @@ test('fail 1', async () => {
 });
 
 test('fail 2', async () => {
-  await new Promise((r) => setTimeout(r, 400));
   expect(1).toBe(3);
 });
 
 test('fail 3', async () => {
-  await new Promise((r) => setTimeout(r, 400));
   expect(1).toBe(4);
 });
 "#;
@@ -1276,12 +1296,14 @@ test('very slow test', async () => {
 /// Issue #62: `--max-failures` / `-x`, `--global-timeout`, and their config counterparts.
 #[test]
 fn test_v035_max_failures_and_global_timeout() {
+    let _exclusive = exclusive_test_guard();
     let env = new_env("maxfail", "http://127.0.0.1:9");
+    let proj = engines()[0];
     env.write("tests/fail.spec.ts", MAX_FAILURES_SPEC);
     env.write("tests/slow.spec.ts", GLOBAL_TIMEOUT_SPEC);
 
     // 1. `-x` stops after 1 failure.
-    let out = env.run(&["test", "--project", "chromium", "-x", "--json", "tests/fail.spec.ts"]);
+    let out = env.run(&["test", "--project", proj, "--workers", "1", "-x", "--json", "tests/fail.spec.ts"]);
     assert_eq!(out.status.code(), Some(1), "{}", RunnerEnv::text(&out));
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
@@ -1324,14 +1346,14 @@ fn test_v035_max_failures_and_global_timeout() {
     let rep_zero: Value = serde_json::from_str(&s_zero[s_zero.find('{').unwrap()..]).unwrap();
     assert_eq!(rep_zero["stats"]["failed"], 3, "{rep_zero:#}");
 
-    // 3. `--global-timeout 800` aborts a 6s test quickly.
+    // 3. `--global-timeout 400` aborts a 6s test quickly.
     let t0 = std::time::Instant::now();
     let out_gt = env.run(&[
         "test",
         "--project",
-        "chromium",
+        proj,
         "--global-timeout",
-        "800",
+        "400",
         "tests/slow.spec.ts",
     ]);
     let elapsed = t0.elapsed();
@@ -1339,7 +1361,7 @@ fn test_v035_max_failures_and_global_timeout() {
     assert!(elapsed < std::time::Duration::from_secs(4), "global timeout took too long: {elapsed:?}");
     let gt_stderr = String::from_utf8_lossy(&out_gt.stderr);
     assert!(
-        gt_stderr.contains("Timed out waiting 800ms for the entire test run"),
+        gt_stderr.contains("Timed out waiting 400ms for the entire test run"),
         "expected global timeout notice on stderr:\n{gt_stderr}"
     );
 }
@@ -1373,10 +1395,11 @@ test('flaky once', async ({}, testInfo) => {
 #[test]
 fn test_v035_selection_and_lifecycle_flags() {
     let env = new_env("select", "http://127.0.0.1:9");
+    let proj = engines()[0];
     env.write("tests/sel.spec.ts", SELECTION_SPEC);
 
     // 1. `--grep-invert` excludes matching tests.
-    let rep = env.test_json(&["--project", "chromium", "--grep-invert", "@slow", "tests/sel.spec.ts"]);
+    let rep = env.test_json(&["--project", proj, "--grep-invert", "@slow", "tests/sel.spec.ts"]);
     assert_eq!(rep["stats"]["passed"], 1, "{rep:#}");
     assert_eq!(rep["tests"][0]["title"], "alpha @fast");
 
@@ -1394,7 +1417,7 @@ fn test_v035_selection_and_lifecycle_flags() {
     assert_eq!(rep_inv["tests"][0]["title"], "beta @slow");
 
     // 3. `--list` lists tests without running them (text and --json).
-    let out_list = env.run(&["test", "--project", "chromium", "--list", "tests/sel.spec.ts"]);
+    let out_list = env.run(&["test", "--project", proj, "--list", "tests/sel.spec.ts"]);
     assert!(out_list.status.success(), "{}", RunnerEnv::text(&out_list));
     let list_text = String::from_utf8_lossy(&out_list.stdout);
     assert!(list_text.contains("alpha @fast") && list_text.contains("beta @slow"), "{list_text}");
@@ -1403,7 +1426,7 @@ fn test_v035_selection_and_lifecycle_flags() {
     let out_list_json = env.run(&[
         "test",
         "--project",
-        "chromium",
+        proj,
         "--list",
         "--grep-invert",
         "@slow",
@@ -1417,21 +1440,21 @@ fn test_v035_selection_and_lifecycle_flags() {
 
     // 4. `--pass-with-no-tests` on an empty directory.
     std::fs::create_dir_all(env.project_dir.join("empty-specs")).unwrap();
-    let out_empty_fail = env.run(&["test", "--project", "chromium", "empty-specs"]);
+    let out_empty_fail = env.run(&["test", "--project", proj, "empty-specs"]);
     assert_eq!(out_empty_fail.status.code(), Some(1), "{}", RunnerEnv::text(&out_empty_fail));
-    let out_empty_ok = env.run(&["test", "--project", "chromium", "--pass-with-no-tests", "empty-specs"]);
+    let out_empty_ok = env.run(&["test", "--project", proj, "--pass-with-no-tests", "empty-specs"]);
     assert!(out_empty_ok.status.success(), "{}", RunnerEnv::text(&out_empty_ok));
 
     // 5. `--fail-on-flaky-tests` and `--last-failed`.
     env.write("tests/flaky.spec.ts", FLAKY_AND_LAST_FAILED_SPEC);
-    let out_fail = env.run(&["test", "--project", "chromium", "--json", "tests/flaky.spec.ts"]);
+    let out_fail = env.run(&["test", "--project", proj, "--json", "tests/flaky.spec.ts"]);
     assert_eq!(out_fail.status.code(), Some(1), "{}", RunnerEnv::text(&out_fail));
 
     // `--last-failed` re-runs only `flaky once`, not `stable pass`.
     let out_lf = env.run(&[
         "test",
         "--project",
-        "chromium",
+        proj,
         "--last-failed",
         "--retries",
         "1",
@@ -1447,7 +1470,7 @@ fn test_v035_selection_and_lifecycle_flags() {
     let out_flaky = env.run(&[
         "test",
         "--project",
-        "chromium",
+        proj,
         "--retries",
         "1",
         "--fail-on-flaky-tests",
@@ -1479,7 +1502,7 @@ fn test_v035_selection_and_lifecycle_flags() {
 
     // Modify only `tests/sel.spec.ts`.
     env.write("tests/sel.spec.ts", &format!("{SELECTION_SPEC}\n// touched\n"));
-    let out_oc = env.run(&["test", "--project", "chromium", "--only-changed", "--list", "--json"]);
+    let out_oc = env.run(&["test", "--project", proj, "--only-changed", "--list", "--json"]);
     assert!(out_oc.status.success(), "{}", RunnerEnv::text(&out_oc));
     let oc: Value = serde_json::from_slice(&out_oc.stdout).unwrap();
     assert_eq!(oc["total"], 2, "expected only sel.spec.ts (2 tests): {oc:#}");
@@ -1718,7 +1741,7 @@ test('request event fires on request-start before response arrives', async ({ pa
   expect(hangXhr.method()).toBe('POST');
   expect(hangXhr.postData()).toBe('ping');
 
-  // 3. Slow endpoint (800ms): request fires strictly before response arrives.
+  // 3. Slow endpoint (300ms): request fires strictly before response arrives.
   const order: string[] = [];
   let reqAt = 0;
   let resAt = 0;
@@ -1751,7 +1774,7 @@ test('request event fires on request-start before response arrives', async ({ pa
 
   await expect.poll(() => order.includes('requestfinished'), { timeout: 5000 }).toBe(true);
   expect(order).toEqual(['request', 'response', 'requestfinished']);
-  expect(resAt - reqAt).toBeGreaterThanOrEqual(400);
+  expect(resAt - reqAt).toBeGreaterThanOrEqual(150);
 });
 "#;
 

@@ -36,12 +36,18 @@ struct MockDaemonHandle {
     shutdown_calls: Arc<AtomicUsize>,
     auth_list_calls: Arc<AtomicUsize>,
     stopped: Arc<AtomicBool>,
+    socket_path: PathBuf,
     task: tokio::task::JoinHandle<()>,
 }
 
 impl MockDaemonHandle {
-    fn abort(self) {
+    async fn stop(self) {
+        let already_stopped = self.stopped.load(Ordering::SeqCst);
         self.task.abort();
+        let _ = self.task.await;
+        if !already_stopped {
+            let _ = fs::remove_file(&self.socket_path);
+        }
     }
 }
 
@@ -179,6 +185,7 @@ async fn start_mock_daemon(paths: &RuntimePaths, cfg: MockDaemonConfig) -> MockD
         shutdown_calls,
         auth_list_calls,
         stopped,
+        socket_path: paths.socket_path.clone(),
         task,
     }
 }
@@ -200,7 +207,9 @@ struct RuntimeCleanup(PathBuf);
 
 impl Drop for RuntimeCleanup {
     fn drop(&mut self) {
-        let _ = run_cli(&self.0, &["daemon", "stop"]);
+        if self.0.join("playrightd.sock").exists() || self.0.join("playrightd.pid").exists() {
+            let _ = run_cli(&self.0, &["daemon", "stop"]);
+        }
         if let Some(parent) = self.0.parent() {
             let _ = fs::remove_dir_all(parent);
         } else {
@@ -250,7 +259,7 @@ async fn t1_1_a_matching_marker_makes_zero_extra_status_rpcs() {
     );
     assert_eq!(mock.shutdown_calls.load(Ordering::SeqCst), 0);
 
-    mock.abort();
+    mock.stop().await;
 }
 
 /// Case (b): Stale idle daemon auto-restarts, PID changes, sanitized stderr notice is printed,
@@ -351,7 +360,7 @@ async fn t1_1_b_stale_idle_daemon_auto_restarts_with_sanitized_stderr() {
         "daemon.version must be removed on clean shutdown"
     );
 
-    mock.abort();
+    mock.stop().await;
 }
 
 /// Case (c): Stale busy daemon (`hot_tabs=1`, `active_worker_leases=1`, `active_web_server_leases=1`)
@@ -418,7 +427,7 @@ async fn t1_1_c_stale_busy_daemon_refused_for_tabs_and_leases() {
             "case {tag}: ANSI must be stripped: {stderr:?}"
         );
 
-        mock.abort();
+        mock.stop().await;
     }
 }
 
@@ -471,7 +480,7 @@ async fn t1_1_d_symlinked_and_oversized_marker_falls_back_to_status() {
             1,
             "stale idle daemon behind symlinked marker must be restarted"
         );
-        mock.abort();
+        mock.stop().await;
     }
 
     // 2. Oversized (> 64 bytes) marker on a current-version mock must fall back to
@@ -518,7 +527,7 @@ async fn t1_1_d_symlinked_and_oversized_marker_falls_back_to_status() {
             "current-version daemon must not be restarted after oversized marker fallback"
         );
         assert_eq!(mock.auth_list_calls.load(Ordering::SeqCst), 1);
-        mock.abort();
+        mock.stop().await;
     }
 }
 
@@ -575,7 +584,7 @@ async fn t1_1_e_auto_spawn_false_never_restarts() {
         "daemon stop must NOT respawn a new daemon"
     );
 
-    mock.abort();
+    mock.stop().await;
 }
 
 /// Case (f): Two concurrent `connect(paths, true)` callers hitting a stale idle daemon serialize
@@ -656,7 +665,7 @@ async fn t1_1_f_concurrent_callers_serialize_without_deadlock_or_double_restart(
         Some(env!("CARGO_PKG_VERSION"))
     );
 
-    mock.abort();
+    mock.stop().await;
 }
 
 /// `playright daemon start --listen` handles a stale idle daemon cleanly via the serialized
@@ -704,7 +713,7 @@ async fn t1_1_daemon_start_listen_restarts_stale_idle_and_refuses_stale_busy() {
             stderr.contains("remote TCP listening on tcp://127.0.0.1:"),
             "expected TCP listen confirmation in stderr: {stderr:?}"
         );
-        mock.abort();
+        mock.stop().await;
     }
 
     // 2. Stale busy daemon -> refused cleanly without stopping mock.
@@ -744,7 +753,7 @@ async fn t1_1_daemon_start_listen_restarts_stale_idle_and_refuses_stale_busy() {
             stderr.contains("hot_tabs=1") && stderr.contains("playright daemon stop"),
             "expected busy refusal message: {stderr:?}"
         );
-        mock.abort();
+        mock.stop().await;
     }
 }
 

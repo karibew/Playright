@@ -16,6 +16,8 @@ pub(super) struct CdpHandleRegistry {
 
 /// Most events a raw CDP session keeps for its reader; older ones are dropped first.
 pub(super) const RAW_CDP_QUEUE_CAP: usize = 10_000;
+/// Maximum events drained per lock acquisition so bursts never starve `poll()` callers.
+const MAX_POLL_BATCH: usize = 2048;
 /// Longest a raw CDP session poll waits for an event.
 pub(super) const RAW_CDP_POLL_MAX: Duration = Duration::from_secs(30);
 
@@ -34,28 +36,16 @@ pub(super) struct RawCdpQueue {
     pub(super) next_seq: u64,
 }
 
-/// A raw CDP session (`newCDPSession` or `newBrowserCDPSession`): its own per-session or
-/// browser-level unbounded receiver, split from `queue` / `detached` so an active event-driven
-/// `poll` never blocks concurrent `send` calls while waking in 0ms and batch-draining ready events.
-pub(super) struct RawCdpSession {
-    pub(super) rx: Mutex<mpsc::UnboundedReceiver<CdpEvent>>,
-    pub(super) state: Mutex<RawCdpQueue>,
-    pub(super) detached: AtomicBool,
+struct RawCdpInner {
+    state: std::sync::Mutex<RawCdpQueue>,
+    detached: AtomicBool,
+    notify: Notify,
 }
 
-impl RawCdpSession {
-    pub(super) fn new(rx: mpsc::UnboundedReceiver<CdpEvent>) -> Self {
-        Self {
-            rx: Mutex::new(rx),
-            state: Mutex::new(RawCdpQueue {
-                queue: VecDeque::new(),
-                next_seq: 1,
-            }),
-            detached: AtomicBool::new(false),
-        }
-    }
-
-    pub(super) fn ingest_event(&self, state: &mut RawCdpQueue, session_id: Option<&str>, ev: CdpEvent) {
+impl RawCdpInner {
+    /// Ingests a single event into `state` / `detached`. Returns `true` if a new event was queued
+    /// or the session transitioned to detached.
+    fn ingest_event(&self, state: &mut RawCdpQueue, session_id: Option<&str>, ev: CdpEvent) -> bool {
         match session_id {
             Some(id) => {
                 if ev.session_id.as_deref() == Some(id) {
@@ -68,10 +58,13 @@ impl RawCdpSession {
                         seq,
                         json!({ "seq": seq, "method": ev.method, "params": ev.params }),
                     ));
+                    true
                 } else if ev.method == "Target.detachedFromTarget"
                     && ev.params["sessionId"].as_str() == Some(id)
                 {
-                    self.detached.store(true, Ordering::Release);
+                    !self.detached.swap(true, Ordering::AcqRel)
+                } else {
+                    false
                 }
             }
             None => {
@@ -85,62 +78,140 @@ impl RawCdpSession {
                         seq,
                         json!({ "seq": seq, "method": ev.method, "params": ev.params }),
                     ));
+                    true
+                } else {
+                    false
                 }
             }
         }
     }
 
-    pub(super) fn drain_ready_locked(
+    fn drain_ready_locked(
         &self,
         rx: &mut mpsc::UnboundedReceiver<CdpEvent>,
         state: &mut RawCdpQueue,
         session_id: Option<&str>,
-    ) {
-        loop {
+        max_batch: usize,
+    ) -> (bool, bool) {
+        let mut changed = false;
+        let mut drained = 0usize;
+        while drained < max_batch {
             match rx.try_recv() {
-                Ok(ev) => self.ingest_event(state, session_id, ev),
-                Err(mpsc::error::TryRecvError::Empty) => break,
+                Ok(ev) => {
+                    drained += 1;
+                    if self.ingest_event(state, session_id, ev) {
+                        changed = true;
+                    }
+                }
+                Err(mpsc::error::TryRecvError::Empty) => return (changed, false),
                 Err(mpsc::error::TryRecvError::Disconnected) => {
-                    self.detached.store(true, Ordering::Release);
-                    break;
+                    if !self.detached.swap(true, Ordering::AcqRel) {
+                        changed = true;
+                    }
+                    return (changed, false);
                 }
             }
         }
+        (changed, true)
     }
+}
 
-    pub(super) async fn check_detached(&self, id: &str) -> bool {
-        if let Ok(mut rx) = self.rx.try_lock() {
-            let mut state = self.state.lock().await;
-            self.drain_ready_locked(&mut rx, &mut state, Some(id));
+/// A raw CDP session (`newCDPSession` or `newBrowserCDPSession`): a lightweight background
+/// forwarder drains the per-session or browser-level receiver into a bounded queue and wakes
+/// waiting pollers via `Notify`, so `poll()` never holds any lock across `.await` and concurrent
+/// `timeout_ms == 0` post-command drains complete in microseconds while a long-poll sleeps.
+pub(super) struct RawCdpSession {
+    inner: Arc<RawCdpInner>,
+    forwarder: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for RawCdpSession {
+    fn drop(&mut self) {
+        self.forwarder.abort();
+    }
+}
+
+impl RawCdpSession {
+    pub(super) fn new(
+        mut rx: mpsc::UnboundedReceiver<CdpEvent>,
+        session_id: Option<String>,
+    ) -> Self {
+        let inner = Arc::new(RawCdpInner {
+            state: std::sync::Mutex::new(RawCdpQueue {
+                queue: VecDeque::new(),
+                next_seq: 1,
+            }),
+            detached: AtomicBool::new(false),
+            notify: Notify::new(),
+        });
+
+        // Synchronously drain any early events already buffered on `rx` so they are visible
+        // immediately before the forwarder task is first polled. No `poll()` caller can contend
+        // on `inner.state` yet, so drain the full pre-buffered queue before spawning the forwarder.
+        {
+            let mut state = inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            let _ = inner.drain_ready_locked(&mut rx, &mut state, session_id.as_deref(), usize::MAX);
         }
-        self.detached.load(Ordering::Acquire)
+
+        let fwd_inner = Arc::clone(&inner);
+        let forwarder = tokio::spawn(async move {
+            while let Some(ev) = rx.recv().await {
+                let (changed, hit_cap) = {
+                    let mut state = fwd_inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                    let c1 = fwd_inner.ingest_event(&mut state, session_id.as_deref(), ev);
+                    let (c2, hit_cap) = fwd_inner.drain_ready_locked(
+                        &mut rx,
+                        &mut state,
+                        session_id.as_deref(),
+                        MAX_POLL_BATCH.saturating_sub(1),
+                    );
+                    (c1 || c2, hit_cap)
+                };
+                if changed {
+                    fwd_inner.notify.notify_waiters();
+                }
+                if hit_cap {
+                    tokio::task::yield_now().await;
+                }
+            }
+            {
+                let _state = fwd_inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                fwd_inner.detached.store(true, Ordering::Release);
+            }
+            fwd_inner.notify.notify_waiters();
+        });
+
+        Self { inner, forwarder }
     }
 
-    pub(super) async fn check_detached_browser(&self) -> bool {
-        if let Ok(mut rx) = self.rx.try_lock() {
-            let mut state = self.state.lock().await;
-            self.drain_ready_locked(&mut rx, &mut state, None);
+    pub(super) fn is_detached(&self) -> bool {
+        self.inner.detached.load(Ordering::Acquire)
+    }
+
+    pub(super) fn mark_detached(&self) {
+        {
+            let _state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+            self.inner.detached.store(true, Ordering::Release);
         }
-        self.detached.load(Ordering::Acquire)
+        self.inner.notify.notify_waiters();
     }
 
-    pub(super) async fn poll(
-        &self,
-        session_id: Option<&str>,
-        after_seq: u64,
-        timeout_ms: u64,
-    ) -> (Vec<Value>, bool) {
+    pub(super) async fn poll(&self, after_seq: u64, timeout_ms: u64) -> (Vec<Value>, bool) {
         let deadline =
             tokio::time::Instant::now() + Duration::from_millis(timeout_ms).min(RAW_CDP_POLL_MAX);
-        let mut rx = self.rx.lock().await;
         loop {
+            let notified = self.inner.notify.notified();
+            tokio::pin!(notified);
+            // Register before reading state so any notification emitted after releasing the lock
+            // wakes `notified` without lost wakeups.
+            notified.as_mut().enable();
+
             {
-                let mut state = self.state.lock().await;
-                self.drain_ready_locked(&mut rx, &mut state, session_id);
+                let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
                 while state.queue.front().is_some_and(|(seq, _)| *seq <= after_seq) {
                     state.queue.pop_front();
                 }
-                let is_detached = self.detached.load(Ordering::Acquire);
+                let is_detached = self.inner.detached.load(Ordering::Acquire);
                 if !state.queue.is_empty()
                     || is_detached
                     || timeout_ms == 0
@@ -150,24 +221,14 @@ impl RawCdpSession {
                     return (events, is_detached);
                 }
             }
-            match tokio::time::timeout_at(deadline, rx.recv()).await {
-                Ok(Some(ev)) => {
-                    let mut state = self.state.lock().await;
-                    self.ingest_event(&mut state, session_id, ev);
-                    self.drain_ready_locked(&mut rx, &mut state, session_id);
+
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                let mut state = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
+                while state.queue.front().is_some_and(|(seq, _)| *seq <= after_seq) {
+                    state.queue.pop_front();
                 }
-                Ok(None) => {
-                    self.detached.store(true, Ordering::Release);
-                }
-                Err(_) => {
-                    let mut state = self.state.lock().await;
-                    self.drain_ready_locked(&mut rx, &mut state, session_id);
-                    while state.queue.front().is_some_and(|(seq, _)| *seq <= after_seq) {
-                        state.queue.pop_front();
-                    }
-                    let events = state.queue.iter().map(|(_, ev)| ev.clone()).collect();
-                    return (events, self.detached.load(Ordering::Acquire));
-                }
+                let events = state.queue.iter().map(|(_, ev)| ev.clone()).collect();
+                return (events, self.inner.detached.load(Ordering::Acquire));
             }
         }
     }
@@ -353,5 +414,124 @@ pub(super) fn cdp_args_from_handle_args(args: &[HandleArg]) -> Vec<Value> {
             HandleArg::Undefined => json!({}),
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn make_event(session_id: Option<&str>, method: &str, params: Value) -> CdpEvent {
+        CdpEvent {
+            session_id: session_id.map(String::from),
+            method: method.to_string(),
+            params,
+        }
+    }
+
+    #[tokio::test]
+    async fn raw_cdp_session_zero_timeout_poll_does_not_block_behind_long_poll() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let session = Arc::new(RawCdpSession::new(rx, Some("sid-1".to_string())));
+
+        let long_session = Arc::clone(&session);
+        let long_poll = tokio::spawn(async move { long_session.poll(0, 500).await });
+
+        // Give the long-poll task a moment to park on `Notify::notified()`.
+        tokio::time::sleep(Duration::from_millis(15)).await;
+
+        let started = tokio::time::Instant::now();
+        let (events, detached) = session.poll(0, 0).await;
+        let elapsed = started.elapsed();
+
+        assert!(events.is_empty());
+        assert!(!detached);
+        assert!(
+            elapsed < Duration::from_millis(50),
+            "timeout_ms=0 poll stalled for {elapsed:?} behind 500ms long-poll"
+        );
+
+        // Sending an event mid-wait immediately wakes the long-poller.
+        let wake_start = tokio::time::Instant::now();
+        tx.send(make_event(
+            Some("sid-1"),
+            "Runtime.consoleAPICalled",
+            json!({ "type": "log" }),
+        ))
+        .unwrap();
+
+        let (long_events, long_detached) = long_poll.await.unwrap();
+        let wake_elapsed = wake_start.elapsed();
+        assert!(!long_detached);
+        assert_eq!(long_events.len(), 1);
+        assert_eq!(long_events[0]["seq"], 1);
+        assert_eq!(long_events[0]["method"], "Runtime.consoleAPICalled");
+        assert!(
+            wake_elapsed < Duration::from_millis(100),
+            "long-poll took {wake_elapsed:?} to wake on incoming event"
+        );
+    }
+
+    #[tokio::test]
+    async fn raw_cdp_session_channel_close_wakes_long_poller_and_reports_detached() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let session = Arc::new(RawCdpSession::new(rx, Some("sid-close".to_string())));
+
+        let waiter_session = Arc::clone(&session);
+        let waiter = tokio::spawn(async move { waiter_session.poll(0, 500).await });
+        tokio::time::sleep(Duration::from_millis(15)).await;
+
+        let close_start = tokio::time::Instant::now();
+        drop(tx);
+
+        let (events, detached) = waiter.await.unwrap();
+        let wake_elapsed = close_start.elapsed();
+        assert!(events.is_empty());
+        assert!(detached);
+        assert!(session.is_detached());
+        assert!(
+            wake_elapsed < Duration::from_millis(100),
+            "channel close took {wake_elapsed:?} to wake long-poller"
+        );
+    }
+
+    #[tokio::test]
+    async fn raw_cdp_session_detached_event_and_after_seq_and_overflow() {
+        let (tx, rx) = mpsc::unbounded_channel();
+        // Queue events before constructing RawCdpSession to verify synchronous initial drain.
+        for i in 0..(RAW_CDP_QUEUE_CAP + 5) {
+            tx.send(make_event(Some("sid-cap"), "Page.tick", json!({ "i": i })))
+                .unwrap();
+        }
+        // Unrelated session event should be ignored.
+        tx.send(make_event(Some("other-sid"), "Page.tick", json!({})))
+            .unwrap();
+
+        let session = Arc::new(RawCdpSession::new(rx, Some("sid-cap".to_string())));
+        let (events, detached) = session.poll(0, 0).await;
+        assert!(!detached);
+        assert_eq!(events.len(), RAW_CDP_QUEUE_CAP);
+        assert_eq!(events.first().unwrap()["seq"], 6);
+        assert_eq!(events.last().unwrap()["seq"], (RAW_CDP_QUEUE_CAP + 5) as u64);
+
+        let last_seq = (RAW_CDP_QUEUE_CAP + 5) as u64;
+        let (after_events, _) = session.poll(last_seq, 0).await;
+        assert!(after_events.is_empty());
+
+        let waiter_session = Arc::clone(&session);
+        let waiter = tokio::spawn(async move { waiter_session.poll(last_seq, 500).await });
+        tokio::time::sleep(Duration::from_millis(15)).await;
+
+        let detach_start = tokio::time::Instant::now();
+        tx.send(make_event(
+            None,
+            "Target.detachedFromTarget",
+            json!({ "sessionId": "sid-cap" }),
+        ))
+        .unwrap();
+        let (detach_events, is_detached) = waiter.await.unwrap();
+        assert!(detach_events.is_empty());
+        assert!(is_detached);
+        assert!(detach_start.elapsed() < Duration::from_millis(100));
+    }
 }
 

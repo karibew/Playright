@@ -12,7 +12,8 @@ use std::sync::Arc;
 use serde_json::Value;
 
 use crate::common::{
-    assert_passed_on_all_engines_exact as assert_passed_on_all_engines, engines, respond, RunnerEnv,
+    assert_passed_on_all_engines_exact as assert_passed_on_all_engines, engines, respond,
+    spec_workers, RunnerEnv,
 };
 
 const PAGE: &str = r##"<!doctype html>
@@ -705,11 +706,12 @@ fn record_har_via_new_context_and_use_option() {
             )
         })
         .collect();
+    let workers = spec_workers();
     use_env.write(
         "playright.config.ts",
         &format!(
             "import {{ defineConfig }} from '@crewkit/playright';\n\
-             export default defineConfig({{\n  testDir: './tests',\n  workers: 1,\n  projects: [\n{projects}  ],\n}});\n"
+             export default defineConfig({{\n  testDir: './tests',\n  fullyParallel: true,\n  workers: {workers},\n  projects: [\n{projects}  ],\n}});\n"
         ),
     );
     use_env.write("tests/use-record-har.spec.ts", USE_RECORD_HAR_SPEC);

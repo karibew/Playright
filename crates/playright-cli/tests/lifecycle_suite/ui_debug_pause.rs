@@ -11,11 +11,17 @@ use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
-use crate::common::{ChildGuard, RunnerEnv};
+use crate::common::{headed_test_guard, ChildGuard, RunnerEnv};
 
 fn new_env(name: &str) -> RunnerEnv {
     RunnerEnv::new("pr-uidebug", name)
         .with_max_hot_tabs("4")
+        .without_env("PWDEBUG")
+        .without_env("PLAYRIGHT_PAUSE_FILE")
+}
+
+fn shared_env(name: &str) -> RunnerEnv {
+    RunnerEnv::with_shared_daemon("pr-uidebug", name)
         .without_env("PWDEBUG")
         .without_env("PLAYRIGHT_PAUSE_FILE")
 }
@@ -44,7 +50,7 @@ fn http_get(port: u16, path: &str) -> (u16, String, String) {
 
 #[test]
 fn page_pause_non_interactive_headless_is_noop() {
-    let env = new_env("pause-noop");
+    let env = shared_env("pause-noop");
     env.write(
         "tests/pause.spec.ts",
         r#"
@@ -76,7 +82,7 @@ test('pause returns immediately in headless non-interactive mode', async ({ page
 
 #[test]
 fn page_pause_resumes_via_pause_file() {
-    let env = new_env("pause-file");
+    let env = shared_env("pause-file");
     let pause_file = env.project_dir.join("resume.signal");
     let marker_file = env.project_dir.join("after_pause.txt");
     let marker_json = serde_json::to_string(&marker_file.to_string_lossy().to_string()).unwrap();
@@ -159,6 +165,7 @@ test('pause waits for PLAYRIGHT_PAUSE_FILE', async ({{ page }}) => {{
 
 #[test]
 fn test_debug_flag_sets_pwdebug_single_worker_and_zero_timeout() {
+    let _headed = headed_test_guard();
     let env = new_env("debug-flag");
     env.write(
         "playright.config.ts",
@@ -200,7 +207,7 @@ test('debug mode propagates PWDEBUG, headed, worker=1, timeout=0', async ({}, te
 
 #[test]
 fn codegen_cli_help_and_validation() {
-    let env = new_env("codegen-cli");
+    let env = shared_env("codegen-cli");
 
     let help = env.run(&["codegen", "--help"]);
     let help_text = RunnerEnv::text(&help);

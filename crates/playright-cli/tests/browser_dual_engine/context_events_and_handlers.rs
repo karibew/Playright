@@ -228,12 +228,30 @@ test('context.on request response requestfinished and dialog forward across page
   await page2.goto('/');
   await page2.evaluate(() => fetch('/api/ping?from=p2').then((r) => r.text()));
 
-  expect(reqUrls.some((u) => u.includes('/api/ping?from=p1'))).toBe(true);
-  expect(reqUrls.some((u) => u.includes('/api/ping?from=p2'))).toBe(true);
-  expect(resEntries.some((r) => r.url.includes('/api/ping?from=p1') && r.status === 200)).toBe(true);
-  expect(resEntries.some((r) => r.url.includes('/api/ping?from=p2') && r.status === 200)).toBe(true);
-  expect(finishedUrls.some((u) => u.includes('/api/ping?from=p1'))).toBe(true);
-  expect(finishedUrls.some((u) => u.includes('/api/ping?from=p2'))).toBe(true);
+  await expect.poll(
+    () => reqUrls.some((u) => u.includes('/api/ping?from=p1')),
+    { timeout: 3000 }
+  ).toBe(true);
+  await expect.poll(
+    () => reqUrls.some((u) => u.includes('/api/ping?from=p2')),
+    { timeout: 3000 }
+  ).toBe(true);
+  await expect.poll(
+    () => resEntries.some((r) => r.url.includes('/api/ping?from=p1') && r.status === 200),
+    { timeout: 3000 }
+  ).toBe(true);
+  await expect.poll(
+    () => resEntries.some((r) => r.url.includes('/api/ping?from=p2') && r.status === 200),
+    { timeout: 3000 }
+  ).toBe(true);
+  await expect.poll(
+    () => finishedUrls.some((u) => u.includes('/api/ping?from=p1')),
+    { timeout: 3000 }
+  ).toBe(true);
+  await expect.poll(
+    () => finishedUrls.some((u) => u.includes('/api/ping?from=p2')),
+    { timeout: 3000 }
+  ).toBe(true);
 
   // context.waitForEvent('response', predicate)
   const waitRes = context.waitForEvent('response', (r) => r.url().includes('/api/ping?from=wait'));
