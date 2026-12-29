@@ -165,7 +165,11 @@ export class BrowserContextImpl implements BrowserContext {
   > = new Map();
   private clockImpl: ClockImpl | null = null;
   private tracingImpl: LazyTracing | null = null;
-  private readonly activeWaitForEventCancelers = new Set<{ event: string; cancel: (err: Error) => void }>();
+  private readonly activeWaitForEventCancelers = new Set<{
+    event: string;
+    cancel: (err: Error) => void;
+    inFlight?: () => boolean;
+  }>();
   private defaultTimeoutOverride?: number;
   private defaultNavigationTimeoutOverride?: number;
   private readonly initialActionTimeout?: number;
@@ -889,7 +893,12 @@ export class BrowserContextImpl implements BrowserContext {
     return await raceTestAbort(
       new Promise<unknown>((resolve, reject) => {
         let settled = false;
-        let cancelerEntry: { event: string; cancel: (err: Error) => void } | null = null;
+        let predicateInFlight = false;
+        let cancelerEntry: {
+          event: string;
+          cancel: (err: Error) => void;
+          inFlight?: () => boolean;
+        } | null = null;
         const finish = (val: unknown) => {
           if (settled) return;
           settled = true;
@@ -907,16 +916,34 @@ export class BrowserContextImpl implements BrowserContext {
           reject(err);
         };
         const handler = (...args: unknown[]) => {
+          if (settled) return;
           const val = args.length <= 1 ? args[0] : args;
           if (!predicate) {
             finish(val);
             return;
           }
-          Promise.resolve(predicate(val))
-            .then((matched) => {
-              if (matched) finish(val);
-            })
-            .catch((err) => fail(err));
+          try {
+            const res = predicate(val);
+            if (res && typeof (res as PromiseLike<unknown>).then === 'function') {
+              predicateInFlight = true;
+              Promise.resolve(res)
+                .then((matched) => {
+                  predicateInFlight = false;
+                  if (matched) finish(val);
+                  else if (event === 'close' && this.closed) {
+                    fail(new Error('Target page, context or browser has been closed'));
+                  }
+                })
+                .catch((err) => {
+                  predicateInFlight = false;
+                  fail(err);
+                });
+            } else if (res) {
+              finish(val);
+            }
+          } catch (err) {
+            fail(err);
+          }
         };
         const timer =
           timeout === 0
@@ -924,7 +951,7 @@ export class BrowserContextImpl implements BrowserContext {
             : setTimeout(() => {
                 fail(new TimeoutError(`context.waitForEvent('${event}') timed out after ${timeout}ms`));
               }, timeout);
-        cancelerEntry = { event, cancel: fail };
+        cancelerEntry = { event, cancel: fail, inFlight: () => predicateInFlight };
         this.activeWaitForEventCancelers.add(cancelerEntry);
         this.on(event, handler);
       })
@@ -1199,6 +1226,7 @@ export class BrowserContextImpl implements BrowserContext {
       const closedErr = new Error('Target page, context or browser has been closed');
       for (const entry of [...this.activeWaitForEventCancelers]) {
         if (!includeClose && entry.event === 'close') continue;
+        if (includeClose && entry.event === 'close' && entry.inFlight?.()) continue;
         this.activeWaitForEventCancelers.delete(entry);
         entry.cancel(closedErr);
       }

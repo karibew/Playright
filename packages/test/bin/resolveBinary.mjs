@@ -476,7 +476,7 @@ export async function resolveBinaryPath() {
     return overridePath;
   }
 
-  const cacheKey = `${process.env.PLAYRIGHT_DOWNLOAD_BASE_URL ?? ''}|${process.env.PLAYRIGHT_ALLOW_HTTP_DOWNLOAD ?? ''}`;
+  const cacheKey = `${process.env.PLAYRIGHT_RELEASE_BASE_URL ?? ''}|${process.env.PLAYRIGHT_RUNTIME_DIR ?? ''}|${process.env.PLAYRIGHT_FORCE_VENDOR_DOWNLOAD ?? ''}`;
   const existing = inFlightResolutions.get(cacheKey);
   if (existing) {
     return await existing;

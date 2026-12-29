@@ -3384,7 +3384,11 @@ ${rawExpr}
     }
   }
 
-  private readonly activeWaitForEventCancelers = new Set<{ event: string; cancel: (err: Error) => void }>();
+  private readonly activeWaitForEventCancelers = new Set<{
+    event: string;
+    cancel: (err: Error) => void;
+    inFlight?: () => boolean;
+  }>();
   private ownedByNewPageClose: (() => Promise<void>) | null = null;
 
   /**
@@ -3400,6 +3404,7 @@ ${rawExpr}
     const closedErr = new Error('Target page, context or browser has been closed');
     for (const entry of [...this.activeWaitForEventCancelers]) {
       if (!includeClose && entry.event === 'close') continue;
+      if (includeClose && entry.event === 'close' && entry.inFlight?.()) continue;
       this.activeWaitForEventCancelers.delete(entry);
       entry.cancel(closedErr);
     }
@@ -4164,7 +4169,12 @@ ${rawExpr}
 
     return await raceTestAbort(new Promise<unknown>((resolve, reject) => {
       let settled = false;
-      let entry: { event: string; cancel: (err: Error) => void } | null = null;
+      let predicateInFlight = false;
+      let entry: {
+        event: string;
+        cancel: (err: Error) => void;
+        inFlight?: () => boolean;
+      } | null = null;
       const finish = (val: unknown) => {
         if (settled) return;
         settled = true;
@@ -4188,11 +4198,28 @@ ${rawExpr}
           finish(val);
           return;
         }
-        Promise.resolve(predicate(val))
-          .then((matched) => {
-            if (matched) finish(val);
-          })
-          .catch((err) => fail(err));
+        try {
+          const res = predicate(val);
+          if (res && typeof (res as PromiseLike<unknown>).then === 'function') {
+            predicateInFlight = true;
+            Promise.resolve(res)
+              .then((matched) => {
+                predicateInFlight = false;
+                if (matched) finish(val);
+                else if (event === 'close' && this.closed) {
+                  fail(new Error('Target page, context or browser has been closed'));
+                }
+              })
+              .catch((err) => {
+                predicateInFlight = false;
+                fail(err);
+              });
+          } else if (res) {
+            finish(val);
+          }
+        } catch (err) {
+          fail(err);
+        }
       };
       const timer =
         timeout === 0
@@ -4200,7 +4227,7 @@ ${rawExpr}
           : setTimeout(() => {
               fail(new TimeoutError(`waitForEvent('${event}') timed out after ${timeout}ms`));
             }, timeout);
-      entry = { event, cancel: fail };
+      entry = { event, cancel: fail, inFlight: () => predicateInFlight };
       this.activeWaitForEventCancelers.add(entry);
       this.on(event, handler);
     }));

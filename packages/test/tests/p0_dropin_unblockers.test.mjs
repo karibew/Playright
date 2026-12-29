@@ -264,13 +264,23 @@ test('P0 regressions: waitForEvent("close") resolves, pauseAt(<pastDate>) works 
     const p2 = new PageImpl(fakeClient(), '/tmp/fake.sock', 's-close-2', {});
     const c2 = new BrowserContextImpl(p2);
     const p2Close = p2.waitForEvent('close');
+    const p2CloseSyncPred = p2.waitForEvent('close', () => true);
+    const p2CloseAsyncPred = p2.waitForEvent('close', async () => true);
     const c2Close = c2.waitForEvent('close');
+    const c2CloseSyncPred = c2.waitForEvent('close', () => true);
+    const c2CloseAsyncPred = c2.waitForEvent('close', async () => true);
     const c2Never = c2.waitForEvent('close', () => false);
+    const c2AsyncNever = c2.waitForEvent('close', async () => false);
     const c2Page = c2.waitForEvent('page');
     await c2.close();
     await p2Close;
+    await p2CloseSyncPred;
+    await p2CloseAsyncPred;
     assert.equal(await c2Close, c2);
+    assert.equal(await c2CloseSyncPred, c2);
+    assert.equal(await c2CloseAsyncPred, c2);
     await assert.rejects(() => c2Never, /Target page, context or browser has been closed/);
+    await assert.rejects(() => c2AsyncNever, /Target page, context or browser has been closed/);
     await assert.rejects(() => c2Page, /Target page, context or browser has been closed/);
   }
 
