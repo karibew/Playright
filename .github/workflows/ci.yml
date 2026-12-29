@@ -5,25 +5,33 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
 # Tests isolate their daemons (PLAYRIGHT_RUNTIME_DIR), which already turns the automatic
 # chrome-headless-shell download off; this keeps a test that forgets from downloading 110 MB.
+# line-tables-only speeds up linking and shrinks prebuilt test artifacts by ~55% while
+# preserving panic file:line backtraces.
 env:
   PLAYRIGHT_SKIP_BROWSER_DOWNLOAD: "1"
+  CARGO_PROFILE_TEST_DEBUG: line-tables-only
 
 jobs:
-  linux:
+  # =========================================================================
+  # Stage 1: JS/TS SDK + Build-Once Workspace Compilation (Parallel)
+  # =========================================================================
+
+  js-sdk-and-bench:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-      - uses: Swatinem/rust-cache@v2
       - uses: oven-sh/setup-bun@v2
       - uses: actions/setup-node@v4
         with:
@@ -40,11 +48,456 @@ jobs:
       - name: Typecheck @crewkit/playright dist/*.d.ts
         run: bunx --package=typescript@5.8.2 tsc --noEmit --strict packages/test/dist/index.d.ts packages/test/test.d.ts packages/test/dist/reporter.d.ts packages/test/reporter.d.ts
       - name: Run @crewkit/playright SDK unit tests
-        run: node --test packages/test/tests/*.test.ts packages/test/tests/sdk_audit_regressions.test.mjs packages/test/tests/api_parity_surface.test.mjs
+        # api_parity_surface.test.mjs runs in linux-upstream after bench/upstream npm ci (0 skips).
+        run: node --test packages/test/tests/*.test.ts packages/test/tests/sdk_audit_regressions.test.mjs
       - name: Benchmark harness tests (fake agents, no browser)
         run: node --test bench/parallel-agents/test/unit.test.mjs bench/parallel-agents/test/integration.test.mjs
+
+  linux-build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: false
+      - uses: oven-sh/setup-bun@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
       - name: Clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Build workspace and test binaries (single unified pass)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --workspace --all-targets --no-run --message-format=json-render-diagnostics \
+            > target/debug/cargo-test-artifacts.jsonl
+          python3 - <<'PY'
+          import json, os
+
+          root = os.getcwd()
+          expected_integration = [
+              "cli_offline",
+              "flight_recorder_e2e",
+              "browser_chromium",
+              "browser_dual_engine",
+              "hardening_acceptance",
+              "lifecycle_suite",
+              "phase1_acceptance",
+              "phase2_acceptance",
+              "phase3_acceptance",
+              "runner_suite",
+          ]
+          expected_unit_pkgs = {
+              "playright-protocol",
+              "playright-engine",
+              "playright-cdp",
+              "playright-vision",
+              "playright-daemon",
+              "playright-cli",
+              "playright-webkit",
+          }
+
+          bins = {}
+          integration = {}
+          unit_non_daemon = []
+          unit_daemon = []
+          seen_unit_paths = set()
+          seen_unit_pkgs = set()
+
+          with open("target/debug/cargo-test-artifacts.jsonl", encoding="utf-8") as fh:
+              for line in fh:
+                  line = line.strip()
+                  if not line:
+                      continue
+                  msg = json.loads(line)
+                  if msg.get("reason") != "compiler-artifact":
+                      continue
+                  exe = msg.get("executable")
+                  if not exe:
+                      continue
+                  rel = os.path.relpath(exe, root)
+                  target = msg.get("target", {})
+                  name = target.get("name", "")
+                  kinds = target.get("kind", [])
+                  is_test = bool(msg.get("profile", {}).get("test", False))
+                  manifest_path = msg.get("manifest_path", "")
+                  manifest_dir = os.path.relpath(os.path.dirname(manifest_path), root) if manifest_path else "."
+                  pkg_dir = os.path.basename(os.path.dirname(manifest_path))
+
+                  if not is_test and "bin" in kinds:
+                      bins[name] = rel
+                  elif is_test and "test" in kinds:
+                      integration[name] = {"path": rel, "manifest_dir": manifest_dir}
+                  elif is_test and ("lib" in kinds or "bin" in kinds):
+                      if rel not in seen_unit_paths:
+                          seen_unit_paths.add(rel)
+                          seen_unit_pkgs.add(pkg_dir)
+                          entry = {
+                              "name": name,
+                              "package": pkg_dir,
+                              "kinds": kinds,
+                              "path": rel,
+                              "manifest_dir": manifest_dir,
+                          }
+                          if pkg_dir == "playright-daemon" or name in ("playright-daemon", "playright_daemon"):
+                              unit_daemon.append(entry)
+                          else:
+                              unit_non_daemon.append(entry)
+
+          if "playright" not in bins or not os.path.isfile(bins["playright"]):
+              raise SystemExit(f"Missing required CLI binary 'playright' (bins={bins})")
+          missing_int = [
+              n for n in expected_integration
+              if n not in integration or not os.path.isfile(integration[n]["path"])
+          ]
+          if missing_int:
+              raise SystemExit(f"Missing expected integration test binaries: {missing_int} (found={sorted(integration)})")
+          missing_unit = sorted(expected_unit_pkgs - seen_unit_pkgs)
+          if missing_unit:
+              raise SystemExit(f"Missing expected unit test binaries for crates: {missing_unit} (found={sorted(seen_unit_pkgs)})")
+          if not unit_daemon:
+              raise SystemExit("Missing playright-daemon unit test binary")
+
+          manifest = {
+              "bins": bins,
+              "integration": integration,
+              "unit_non_daemon": sorted(unit_non_daemon, key=lambda e: (e["package"], e["name"])),
+              "unit_daemon": sorted(unit_daemon, key=lambda e: (e["package"], e["name"])),
+          }
+          with open("target/debug/test-bins.json", "w", encoding="utf-8") as out:
+              json.dump(manifest, out, indent=2, sort_keys=True)
+              out.write("\n")
+          print(json.dumps(manifest, indent=2, sort_keys=True))
+          PY
+          rm -f target/debug/cargo-test-artifacts.jsonl
+      - name: Run prebuilt unit tests and offline CLI suite (zero recompilation)
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, subprocess
+
+          root = os.getcwd()
+          manifest = json.load(open("target/debug/test-bins.json", encoding="utf-8"))
+
+          def run_bin(label, entry, threads):
+              bin_abs = os.path.join(root, entry["path"])
+              cwd = os.path.join(root, entry["manifest_dir"])
+              env = os.environ.copy()
+              env["CARGO_MANIFEST_DIR"] = cwd
+              print(f"::group::{label} ({entry['path']} --test-threads={threads})", flush=True)
+              res = subprocess.run([bin_abs, f"--test-threads={threads}"], cwd=cwd, env=env)
+              print("::endgroup::", flush=True)
+              if res.returncode != 0:
+                  raise SystemExit(f"{label} failed with exit code {res.returncode}")
+
+          for entry in manifest["unit_non_daemon"]:
+              run_bin(f"unit:{entry['package']}:{entry['name']}", entry, 2)
+          for entry in manifest["unit_daemon"]:
+              run_bin(f"unit:{entry['package']}:{entry['name']}", entry, 1)
+          run_bin("integration:cli_offline", manifest["integration"]["cli_offline"], 4)
+          PY
+      - name: Package prebuilt Linux test binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          mapfile -t FILES < <(python3 - <<'PY'
+          import json, os
+          manifest = json.load(open("target/debug/test-bins.json", encoding="utf-8"))
+          stage2 = [
+              "flight_recorder_e2e",
+              "browser_chromium",
+              "browser_dual_engine",
+              "hardening_acceptance",
+              "lifecycle_suite",
+              "phase1_acceptance",
+              "phase2_acceptance",
+              "phase3_acceptance",
+              "runner_suite",
+          ]
+          paths = [manifest["bins"]["playright"], "target/debug/test-bins.json"]
+          for name in stage2:
+              paths.append(manifest["integration"][name]["path"])
+          for p in paths:
+              if not os.path.isfile(p):
+                  raise SystemExit(f"Missing prebuilt file: {p}")
+              print(p)
+          PY
+          )
+          if command -v zstd >/dev/null 2>&1; then
+            tar -I 'zstd -3' -cf target/prebuilt-linux.tar.zst "${FILES[@]}"
+            ls -lh target/prebuilt-linux.tar.zst
+          else
+            tar -I 'gzip -1' -cf target/prebuilt-linux.tar.gz "${FILES[@]}"
+            ls -lh target/prebuilt-linux.tar.gz
+          fi
+      - name: Upload prebuilt Linux binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: prebuilt-linux
+          path: target/prebuilt-linux.tar.*
+          retention-days: 1
+          compression-level: 0
+
+  macos-build:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: false
+      - name: Cache compiled Swift playright-webkit helper
+        uses: actions/cache@v4
+        with:
+          path: target/swift-cache
+          key: swift-cache-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('swift/playright-webkit/**', 'crates/playright-webkit/build.rs') }}
+      - uses: oven-sh/setup-bun@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Clippy (including Swift playright-webkit)
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - name: Build workspace and test binaries (single unified pass)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --locked --workspace --all-targets --no-run --message-format=json-render-diagnostics \
+            > target/debug/cargo-test-artifacts.jsonl
+          python3 - <<'PY'
+          import json, os
+
+          root = os.getcwd()
+          expected_integration = [
+              "cli_offline",
+              "flight_recorder_e2e",
+              "browser_chromium",
+              "browser_dual_engine",
+              "hardening_acceptance",
+              "lifecycle_suite",
+              "phase1_acceptance",
+              "phase2_acceptance",
+              "phase3_acceptance",
+              "runner_suite",
+          ]
+          expected_unit_pkgs = {
+              "playright-protocol",
+              "playright-engine",
+              "playright-cdp",
+              "playright-vision",
+              "playright-daemon",
+              "playright-cli",
+              "playright-webkit",
+          }
+
+          bins = {}
+          integration = {}
+          unit_non_daemon = []
+          unit_daemon = []
+          seen_unit_paths = set()
+          seen_unit_pkgs = set()
+
+          with open("target/debug/cargo-test-artifacts.jsonl", encoding="utf-8") as fh:
+              for line in fh:
+                  line = line.strip()
+                  if not line:
+                      continue
+                  msg = json.loads(line)
+                  if msg.get("reason") != "compiler-artifact":
+                      continue
+                  exe = msg.get("executable")
+                  if not exe:
+                      continue
+                  rel = os.path.relpath(exe, root)
+                  target = msg.get("target", {})
+                  name = target.get("name", "")
+                  kinds = target.get("kind", [])
+                  is_test = bool(msg.get("profile", {}).get("test", False))
+                  manifest_path = msg.get("manifest_path", "")
+                  manifest_dir = os.path.relpath(os.path.dirname(manifest_path), root) if manifest_path else "."
+                  pkg_dir = os.path.basename(os.path.dirname(manifest_path))
+
+                  if not is_test and "bin" in kinds:
+                      bins[name] = rel
+                  elif is_test and "test" in kinds:
+                      integration[name] = {"path": rel, "manifest_dir": manifest_dir}
+                  elif is_test and ("lib" in kinds or "bin" in kinds):
+                      if rel not in seen_unit_paths:
+                          seen_unit_paths.add(rel)
+                          seen_unit_pkgs.add(pkg_dir)
+                          entry = {
+                              "name": name,
+                              "package": pkg_dir,
+                              "kinds": kinds,
+                              "path": rel,
+                              "manifest_dir": manifest_dir,
+                          }
+                          if pkg_dir == "playright-daemon" or name in ("playright-daemon", "playright_daemon"):
+                              unit_daemon.append(entry)
+                          else:
+                              unit_non_daemon.append(entry)
+
+          if "playright" not in bins or not os.path.isfile(bins["playright"]):
+              raise SystemExit(f"Missing required CLI binary 'playright' (bins={bins})")
+          webkit_rel = "target/debug/playright-webkit"
+          if not os.path.isfile(webkit_rel) or not os.access(webkit_rel, os.X_OK):
+              raise SystemExit(f"Missing required macOS helper binary '{webkit_rel}'")
+          bins["playright-webkit"] = webkit_rel
+
+          missing_int = [
+              n for n in expected_integration
+              if n not in integration or not os.path.isfile(integration[n]["path"])
+          ]
+          if missing_int:
+              raise SystemExit(f"Missing expected integration test binaries: {missing_int} (found={sorted(integration)})")
+          missing_unit = sorted(expected_unit_pkgs - seen_unit_pkgs)
+          if missing_unit:
+              raise SystemExit(f"Missing expected unit test binaries for crates: {missing_unit} (found={sorted(seen_unit_pkgs)})")
+          if not unit_daemon:
+              raise SystemExit("Missing playright-daemon unit test binary")
+
+          manifest = {
+              "bins": bins,
+              "integration": integration,
+              "unit_non_daemon": sorted(unit_non_daemon, key=lambda e: (e["package"], e["name"])),
+              "unit_daemon": sorted(unit_daemon, key=lambda e: (e["package"], e["name"])),
+          }
+          with open("target/debug/test-bins.json", "w", encoding="utf-8") as out:
+              json.dump(manifest, out, indent=2, sort_keys=True)
+              out.write("\n")
+          print(json.dumps(manifest, indent=2, sort_keys=True))
+          PY
+          rm -f target/debug/cargo-test-artifacts.jsonl
+      - name: Run prebuilt unit tests, offline CLI suite, and BSD ps harness tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          export TMPDIR="$(mktemp -d /tmp/pr.XXXXXX)"
+          trap 'rm -rf "$TMPDIR"' EXIT
+          python3 - <<'PY'
+          import json, os, subprocess
+
+          root = os.getcwd()
+          manifest = json.load(open("target/debug/test-bins.json", encoding="utf-8"))
+
+          def run_bin(label, entry, threads):
+              bin_abs = os.path.join(root, entry["path"])
+              cwd = os.path.join(root, entry["manifest_dir"])
+              env = os.environ.copy()
+              env["CARGO_MANIFEST_DIR"] = cwd
+              print(f"::group::{label} ({entry['path']} --test-threads={threads})", flush=True)
+              res = subprocess.run([bin_abs, f"--test-threads={threads}"], cwd=cwd, env=env)
+              print("::endgroup::", flush=True)
+              if res.returncode != 0:
+                  raise SystemExit(f"{label} failed with exit code {res.returncode}")
+
+          for entry in manifest["unit_non_daemon"]:
+              run_bin(f"unit:{entry['package']}:{entry['name']}", entry, 2)
+          for entry in manifest["unit_daemon"]:
+              run_bin(f"unit:{entry['package']}:{entry['name']}", entry, 1)
+          run_bin("integration:cli_offline", manifest["integration"]["cli_offline"], 4)
+          PY
+          node --test bench/parallel-agents/test/unit.test.mjs bench/parallel-agents/test/integration.test.mjs
+      - name: Package prebuilt macOS test binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          FILES=()
+          while IFS= read -r line; do
+            FILES+=("$line")
+          done < <(python3 - <<'PY'
+          import json, os
+          manifest = json.load(open("target/debug/test-bins.json", encoding="utf-8"))
+          stage2 = [
+              "flight_recorder_e2e",
+              "browser_chromium",
+              "browser_dual_engine",
+              "hardening_acceptance",
+              "lifecycle_suite",
+              "phase1_acceptance",
+              "phase2_acceptance",
+              "phase3_acceptance",
+              "runner_suite",
+          ]
+          paths = [
+              manifest["bins"]["playright"],
+              manifest["bins"]["playright-webkit"],
+              "target/debug/test-bins.json",
+          ]
+          for name in stage2:
+              paths.append(manifest["integration"][name]["path"])
+          for p in paths:
+              if not os.path.isfile(p):
+                  raise SystemExit(f"Missing prebuilt file: {p}")
+              print(p)
+          PY
+          )
+          COPYFILE_DISABLE=1 tar -czf target/prebuilt-macos.tar.gz "${FILES[@]}"
+          ls -lh target/prebuilt-macos.tar.gz
+      - name: Upload prebuilt macOS binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: prebuilt-macos
+          path: target/prebuilt-macos.tar.gz
+          retention-days: 1
+          compression-level: 0
+
+  # =========================================================================
+  # Stage 2: Linux Parallel Shards (ZERO Rust Toolchain, ZERO Compilation)
+  # =========================================================================
+
+  linux-e2e-runner:
+    needs: [linux-build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      PLAYRIGHT_TEST_DAEMON_SLOTS: "3"
+      PLAYRIGHT_TEST_SPEC_WORKERS: "3"
+      PLAYRIGHT_SOAK_WAVES: ${{ github.event_name == 'pull_request' && '4' || '10' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Cache Bun package install cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: bun-install-cache-${{ runner.os }}-${{ runner.arch }}-typescript-5.8.2
+      - name: Download prebuilt Linux binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: prebuilt-linux
+          path: .prebuilt
+      - name: Extract prebuilt Linux binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f .prebuilt/prebuilt-linux.tar.zst ]; then
+            tar -I zstd -xf .prebuilt/prebuilt-linux.tar.zst
+          elif [ -f .prebuilt/prebuilt-linux.tar.gz ]; then
+            tar -xzf .prebuilt/prebuilt-linux.tar.gz
+          else
+            echo "::error::Missing prebuilt-linux archive"
+            exit 1
+          fi
+          rm -rf .prebuilt
+          python3 - <<'PY'
+          import json, os
+          m = json.load(open("target/debug/test-bins.json", encoding="utf-8"))
+          for p in list(m["bins"].values()) + [e["path"] for e in m["integration"].values()]:
+              if os.path.isfile(p):
+                  os.chmod(p, os.stat(p).st_mode | 0o111)
+          PY
       - name: Read pinned chrome-headless-shell version
         id: browser-pin
         shell: bash
@@ -62,16 +515,14 @@ jobs:
         shell: bash
         env:
           PINNED_CHROME_VERSION: ${{ steps.browser-pin.outputs.version }}
-        # Always use the build pinned by this release (PINNED_CHROME_HEADLESS_SHELL_VERSION),
-        # even though the runner ships Google Chrome. On Linux the launcher prefers
-        # `chrome-headless-shell` on PATH over `google-chrome`.
         run: |
+          set -euo pipefail
           EXPECTED="chrome-headless-shell-$PINNED_CHROME_VERSION"
           ACTIVE="$(cat "$HOME/.playright/browsers/.active" 2>/dev/null || true)"
           SHELL_BIN="$HOME/.playright/browsers/$ACTIVE/chrome-headless-shell"
           VERIFIED_MARKER="$HOME/.playright/browsers/$ACTIVE/.verified-sha256"
           if [ "$ACTIVE" != "$EXPECTED" ] || [ ! -x "$SHELL_BIN" ] || [ ! -s "$VERIFIED_MARKER" ]; then
-            cargo run -p playright-cli -- install chromium
+            ./target/debug/playright install chromium
             ACTIVE="$(cat "$HOME/.playright/browsers/.active")"
             SHELL_BIN="$HOME/.playright/browsers/$ACTIVE/chrome-headless-shell"
             VERIFIED_MARKER="$HOME/.playright/browsers/$ACTIVE/.verified-sha256"
@@ -82,57 +533,34 @@ jobs:
           mkdir -p "$HOME/.local/bin"
           ln -sf "$SHELL_BIN" "$HOME/.local/bin/chrome-headless-shell"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
-      - name: Fast unit tests & offline CLI suite
+      - name: Run runner_suite
         shell: bash
         run: |
-          cargo test --lib --bins --workspace --exclude playright-daemon -- --test-threads=2
-          cargo test --lib --bins -p playright-daemon -- --test-threads=1
-          cargo test -p playright-cli --test cli_offline -- --test-threads=4
-      - name: Browser & E2E acceptance suite
-        # The --debug acceptance test launches headed Chromium even on CI.
-        shell: bash
-        run: |
-          xvfb-run -a cargo test -p playright-daemon --test flight_recorder_e2e --no-fail-fast -- --test-threads=1
-          CLI_TESTS=()
-          for f in crates/playright-cli/tests/*.rs; do
-            name="$(basename "$f" .rs)"
-            [ "$name" = "cli_offline" ] && continue
-            CLI_TESTS+=(--test "$name")
-          done
-          xvfb-run -a cargo test -p playright-cli "${CLI_TESTS[@]}" --no-fail-fast -- --test-threads=1
+          set -euo pipefail
+          REPO_ROOT="$PWD"
+          BIN_REL="$(python3 -c 'import json; print(json.load(open("target/debug/test-bins.json"))["integration"]["runner_suite"]["path"])')"
+          MANIFEST_DIR="$(python3 -c 'import json; print(json.load(open("target/debug/test-bins.json"))["integration"]["runner_suite"]["manifest_dir"])')"
+          BIN_ABS="$REPO_ROOT/$BIN_REL"
+          test -x "$BIN_ABS"
+          LIST_OUT="$(cd "$REPO_ROOT/$MANIFEST_DIR" && "$BIN_ABS" --list)"
+          MATCHED="$(printf '%s\n' "$LIST_OUT" | grep -c ': test$' || true)"
+          if [ "$MATCHED" -eq 0 ]; then
+            echo "::error::runner_suite matched 0 tests"
+            exit 1
+          fi
+          echo "Running $MATCHED test(s) in runner_suite (--test-threads=3, PLAYRIGHT_SOAK_WAVES=$PLAYRIGHT_SOAK_WAVES)"
+          cd "$REPO_ROOT/$MANIFEST_DIR"
+          CARGO_MANIFEST_DIR="$REPO_ROOT/$MANIFEST_DIR" xvfb-run -a "$BIN_ABS" --test-threads=3
 
-      - name: Compare upstream Playwright runner cases
-        working-directory: bench/upstream
-        run: |
-          npm ci --ignore-scripts --no-audit --no-fund
-          node --test --test-concurrency=1 report.test.mjs
-          nice -n 19 node run.mjs
-      - name: Check @crewkit/playright API parity against upstream Playwright types
-        run: node --test packages/test/tests/api_parity_surface.test.mjs
-      - name: Publish runner compatibility results
-        if: always() && hashFiles('bench/upstream/test-results/compatibility.json') != ''
-        uses: actions/upload-artifact@v4
-        with:
-          name: runner-compatibility
-          path: bench/upstream/test-results/compatibility.json
-      - name: Run upstream Playwright page conformance suite
-        run: nice -n 19 node bench/upstream/page/run-page.mjs
-      - name: Publish page conformance results
-        if: always() && hashFiles('bench/upstream/page/test-results/page-conformance.json') != ''
-        uses: actions/upload-artifact@v4
-        with:
-          name: page-conformance
-          path: bench/upstream/page/test-results/page-conformance.json
-
-  macos-apple-silicon:
-    runs-on: macos-15
-    timeout-minutes: 45
+  linux-e2e-browser:
+    needs: [linux-build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      PLAYRIGHT_TEST_DAEMON_SLOTS: "3"
+      PLAYRIGHT_TEST_SPEC_WORKERS: "3"
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: clippy
-      - uses: Swatinem/rust-cache@v2
       - uses: oven-sh/setup-bun@v2
       - uses: actions/setup-node@v4
         with:
@@ -142,18 +570,31 @@ jobs:
         with:
           path: ~/.bun/install/cache
           key: bun-install-cache-${{ runner.os }}-${{ runner.arch }}-typescript-5.8.2
-      - name: Test Node-only stripTypeScriptTypes SDK build fallback
-        run: BUN_BIN=/nonexistent node packages/test/scripts/build.mjs
-      - name: Build @crewkit/playright SDK dist
-        run: node packages/test/scripts/build.mjs
-      - name: Typecheck @crewkit/playright dist/*.d.ts
-        run: bunx --package=typescript@5.8.2 tsc --noEmit --strict packages/test/dist/index.d.ts packages/test/test.d.ts packages/test/dist/reporter.d.ts packages/test/reporter.d.ts
-      - name: Run @crewkit/playright SDK unit tests
-        run: node --test packages/test/tests/*.test.ts packages/test/tests/sdk_audit_regressions.test.mjs packages/test/tests/api_parity_surface.test.mjs
-      - name: Benchmark harness tests (fake agents, no browser)
-        run: node --test bench/parallel-agents/test/unit.test.mjs bench/parallel-agents/test/integration.test.mjs
-      - name: Clippy (including Swift playright-webkit)
-        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Download prebuilt Linux binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: prebuilt-linux
+          path: .prebuilt
+      - name: Extract prebuilt Linux binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f .prebuilt/prebuilt-linux.tar.zst ]; then
+            tar -I zstd -xf .prebuilt/prebuilt-linux.tar.zst
+          elif [ -f .prebuilt/prebuilt-linux.tar.gz ]; then
+            tar -xzf .prebuilt/prebuilt-linux.tar.gz
+          else
+            echo "::error::Missing prebuilt-linux archive"
+            exit 1
+          fi
+          rm -rf .prebuilt
+          python3 - <<'PY'
+          import json, os
+          m = json.load(open("target/debug/test-bins.json", encoding="utf-8"))
+          for p in list(m["bins"].values()) + [e["path"] for e in m["integration"].values()]:
+              if os.path.isfile(p):
+                  os.chmod(p, os.stat(p).st_mode | 0o111)
+          PY
       - name: Read pinned chrome-headless-shell version
         id: browser-pin
         shell: bash
@@ -167,19 +608,347 @@ jobs:
         with:
           path: ~/.playright/browsers
           key: playright-browsers-${{ runner.os }}-${{ runner.arch }}-${{ steps.browser-pin.outputs.version }}
-      # Use the pinned, isolated shell for headless tests on both platforms.
-      # The runner's installed Chrome is still available for headed tests.
       - name: Install the pinned chrome-headless-shell
         shell: bash
         env:
           PINNED_CHROME_VERSION: ${{ steps.browser-pin.outputs.version }}
         run: |
+          set -euo pipefail
           EXPECTED="chrome-headless-shell-$PINNED_CHROME_VERSION"
           ACTIVE="$(cat "$HOME/.playright/browsers/.active" 2>/dev/null || true)"
           SHELL_BIN="$HOME/.playright/browsers/$ACTIVE/chrome-headless-shell"
           VERIFIED_MARKER="$HOME/.playright/browsers/$ACTIVE/.verified-sha256"
           if [ "$ACTIVE" != "$EXPECTED" ] || [ ! -x "$SHELL_BIN" ] || [ ! -s "$VERIFIED_MARKER" ]; then
-            cargo run -p playright-cli -- install chromium
+            ./target/debug/playright install chromium
+            ACTIVE="$(cat "$HOME/.playright/browsers/.active")"
+            SHELL_BIN="$HOME/.playright/browsers/$ACTIVE/chrome-headless-shell"
+            VERIFIED_MARKER="$HOME/.playright/browsers/$ACTIVE/.verified-sha256"
+          fi
+          test -x "$SHELL_BIN"
+          test -s "$VERIFIED_MARKER"
+          "$SHELL_BIN" --version
+          mkdir -p "$HOME/.local/bin"
+          ln -sf "$SHELL_BIN" "$HOME/.local/bin/chrome-headless-shell"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Run browser_dual_engine, browser_chromium, and hardening_acceptance
+        shell: bash
+        run: |
+          set -euo pipefail
+          REPO_ROOT="$PWD"
+          FAILED=0
+          run_suite() {
+            local suite="$1"
+            local threads="$2"
+            local bin_rel manifest_dir bin_abs list_out matched
+            bin_rel="$(python3 -c 'import json,sys; print(json.load(open("target/debug/test-bins.json"))["integration"][sys.argv[1]]["path"])' "$suite")"
+            manifest_dir="$(python3 -c 'import json,sys; print(json.load(open("target/debug/test-bins.json"))["integration"][sys.argv[1]]["manifest_dir"])' "$suite")"
+            bin_abs="$REPO_ROOT/$bin_rel"
+            test -x "$bin_abs"
+            echo "::group::Integration suite: $suite (--test-threads=$threads)"
+            list_out="$(cd "$REPO_ROOT/$manifest_dir" && "$bin_abs" --list)"
+            matched="$(printf '%s\n' "$list_out" | grep -c ': test$' || true)"
+            if [ "$matched" -eq 0 ]; then
+              echo "::error::Suite matched 0 tests: $suite"
+              echo "::endgroup::"
+              FAILED=1
+              return 0
+            fi
+            echo "Running $matched test(s) in $suite"
+            if ! (cd "$REPO_ROOT/$manifest_dir" && CARGO_MANIFEST_DIR="$REPO_ROOT/$manifest_dir" xvfb-run -a "$bin_abs" "--test-threads=$threads"); then
+              echo "::error::Integration suite failed: $suite"
+              FAILED=1
+            fi
+            echo "::endgroup::"
+          }
+          run_suite browser_dual_engine 3
+          run_suite browser_chromium 3
+          run_suite hardening_acceptance 3
+          exit "$FAILED"
+
+  linux-e2e-lifecycle:
+    needs: [linux-build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Cache Bun package install cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: bun-install-cache-${{ runner.os }}-${{ runner.arch }}-typescript-5.8.2
+      - name: Download prebuilt Linux binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: prebuilt-linux
+          path: .prebuilt
+      - name: Extract prebuilt Linux binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f .prebuilt/prebuilt-linux.tar.zst ]; then
+            tar -I zstd -xf .prebuilt/prebuilt-linux.tar.zst
+          elif [ -f .prebuilt/prebuilt-linux.tar.gz ]; then
+            tar -xzf .prebuilt/prebuilt-linux.tar.gz
+          else
+            echo "::error::Missing prebuilt-linux archive"
+            exit 1
+          fi
+          rm -rf .prebuilt
+          python3 - <<'PY'
+          import json, os
+          m = json.load(open("target/debug/test-bins.json", encoding="utf-8"))
+          for p in list(m["bins"].values()) + [e["path"] for e in m["integration"].values()]:
+              if os.path.isfile(p):
+                  os.chmod(p, os.stat(p).st_mode | 0o111)
+          PY
+      - name: Read pinned chrome-headless-shell version
+        id: browser-pin
+        shell: bash
+        run: |
+          VER="$(sed -nE 's/^pub const PINNED_CHROME_HEADLESS_SHELL_VERSION: &str = "([^"]+)";/\1/p' crates/playright-cdp/src/launcher.rs)"
+          test -n "$VER"
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+      - name: Cache pinned chrome-headless-shell
+        id: browser-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.playright/browsers
+          key: playright-browsers-${{ runner.os }}-${{ runner.arch }}-${{ steps.browser-pin.outputs.version }}
+      - name: Install the pinned chrome-headless-shell
+        shell: bash
+        env:
+          PINNED_CHROME_VERSION: ${{ steps.browser-pin.outputs.version }}
+        run: |
+          set -euo pipefail
+          EXPECTED="chrome-headless-shell-$PINNED_CHROME_VERSION"
+          ACTIVE="$(cat "$HOME/.playright/browsers/.active" 2>/dev/null || true)"
+          SHELL_BIN="$HOME/.playright/browsers/$ACTIVE/chrome-headless-shell"
+          VERIFIED_MARKER="$HOME/.playright/browsers/$ACTIVE/.verified-sha256"
+          if [ "$ACTIVE" != "$EXPECTED" ] || [ ! -x "$SHELL_BIN" ] || [ ! -s "$VERIFIED_MARKER" ]; then
+            ./target/debug/playright install chromium
+            ACTIVE="$(cat "$HOME/.playright/browsers/.active")"
+            SHELL_BIN="$HOME/.playright/browsers/$ACTIVE/chrome-headless-shell"
+            VERIFIED_MARKER="$HOME/.playright/browsers/$ACTIVE/.verified-sha256"
+          fi
+          test -x "$SHELL_BIN"
+          test -s "$VERIFIED_MARKER"
+          "$SHELL_BIN" --version
+          mkdir -p "$HOME/.local/bin"
+          ln -sf "$SHELL_BIN" "$HOME/.local/bin/chrome-headless-shell"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Run lifecycle_suite and strict-RSS acceptance suites
+        shell: bash
+        run: |
+          set -euo pipefail
+          REPO_ROOT="$PWD"
+          FAILED=0
+          run_suite() {
+            local suite="$1"
+            local threads="$2"
+            local slots="$3"
+            local workers="$4"
+            local bin_rel manifest_dir bin_abs list_out matched
+            bin_rel="$(python3 -c 'import json,sys; print(json.load(open("target/debug/test-bins.json"))["integration"][sys.argv[1]]["path"])' "$suite")"
+            manifest_dir="$(python3 -c 'import json,sys; print(json.load(open("target/debug/test-bins.json"))["integration"][sys.argv[1]]["manifest_dir"])' "$suite")"
+            bin_abs="$REPO_ROOT/$bin_rel"
+            test -x "$bin_abs"
+            echo "::group::Integration suite: $suite (--test-threads=$threads, slots=$slots, workers=$workers)"
+            list_out="$(cd "$REPO_ROOT/$manifest_dir" && "$bin_abs" --list)"
+            matched="$(printf '%s\n' "$list_out" | grep -c ': test$' || true)"
+            if [ "$matched" -eq 0 ]; then
+              echo "::error::Suite matched 0 tests: $suite"
+              echo "::endgroup::"
+              FAILED=1
+              return 0
+            fi
+            echo "Running $matched test(s) in $suite"
+            if ! (
+              cd "$REPO_ROOT/$manifest_dir" && \
+              CARGO_MANIFEST_DIR="$REPO_ROOT/$manifest_dir" \
+              PLAYRIGHT_TEST_DAEMON_SLOTS="$slots" \
+              PLAYRIGHT_TEST_SPEC_WORKERS="$workers" \
+              xvfb-run -a "$bin_abs" "--test-threads=$threads"
+            ); then
+              echo "::error::Integration suite failed: $suite"
+              FAILED=1
+            fi
+            echo "::endgroup::"
+          }
+          run_suite lifecycle_suite 3 3 3
+          # Strict RSS budgets require single-threaded execution.
+          run_suite flight_recorder_e2e 1 1 1
+          run_suite phase1_acceptance 1 1 1
+          run_suite phase2_acceptance 1 1 1
+          run_suite phase3_acceptance 1 1 1
+          exit "$FAILED"
+
+  linux-upstream:
+    needs: [linux-build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Cache Bun package install cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: bun-install-cache-${{ runner.os }}-${{ runner.arch }}-typescript-5.8.2
+      - name: Download prebuilt Linux binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: prebuilt-linux
+          path: .prebuilt
+      - name: Extract prebuilt Linux binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f .prebuilt/prebuilt-linux.tar.zst ]; then
+            tar -I zstd -xf .prebuilt/prebuilt-linux.tar.zst
+          elif [ -f .prebuilt/prebuilt-linux.tar.gz ]; then
+            tar -xzf .prebuilt/prebuilt-linux.tar.gz
+          else
+            echo "::error::Missing prebuilt-linux archive"
+            exit 1
+          fi
+          rm -rf .prebuilt
+          chmod +x target/debug/playright
+      - name: Read pinned chrome-headless-shell version
+        id: browser-pin
+        shell: bash
+        run: |
+          VER="$(sed -nE 's/^pub const PINNED_CHROME_HEADLESS_SHELL_VERSION: &str = "([^"]+)";/\1/p' crates/playright-cdp/src/launcher.rs)"
+          test -n "$VER"
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+      - name: Cache pinned chrome-headless-shell
+        id: browser-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.playright/browsers
+          key: playright-browsers-${{ runner.os }}-${{ runner.arch }}-${{ steps.browser-pin.outputs.version }}
+      - name: Install the pinned chrome-headless-shell
+        shell: bash
+        env:
+          PINNED_CHROME_VERSION: ${{ steps.browser-pin.outputs.version }}
+        run: |
+          set -euo pipefail
+          EXPECTED="chrome-headless-shell-$PINNED_CHROME_VERSION"
+          ACTIVE="$(cat "$HOME/.playright/browsers/.active" 2>/dev/null || true)"
+          SHELL_BIN="$HOME/.playright/browsers/$ACTIVE/chrome-headless-shell"
+          VERIFIED_MARKER="$HOME/.playright/browsers/$ACTIVE/.verified-sha256"
+          if [ "$ACTIVE" != "$EXPECTED" ] || [ ! -x "$SHELL_BIN" ] || [ ! -s "$VERIFIED_MARKER" ]; then
+            ./target/debug/playright install chromium
+            ACTIVE="$(cat "$HOME/.playright/browsers/.active")"
+            SHELL_BIN="$HOME/.playright/browsers/$ACTIVE/chrome-headless-shell"
+            VERIFIED_MARKER="$HOME/.playright/browsers/$ACTIVE/.verified-sha256"
+          fi
+          test -x "$SHELL_BIN"
+          test -s "$VERIFIED_MARKER"
+          "$SHELL_BIN" --version
+          mkdir -p "$HOME/.local/bin"
+          ln -sf "$SHELL_BIN" "$HOME/.local/bin/chrome-headless-shell"
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Compare upstream Playwright runner cases
+        shell: bash
+        run: |
+          set -euo pipefail
+          REPO_ROOT="$PWD"
+          cd bench/upstream
+          npm ci --ignore-scripts --no-audit --no-fund
+          node --test --test-concurrency=1 report.test.mjs
+          PLAYRIGHT_BIN="$REPO_ROOT/target/debug/playright" UPSTREAM_CONCURRENCY=4 nice -n 19 node run.mjs
+      - name: Check @crewkit/playright API parity against upstream Playwright types
+        run: node --test packages/test/tests/api_parity_surface.test.mjs
+      - name: Publish runner compatibility results
+        if: always() && hashFiles('bench/upstream/test-results/compatibility.json') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: runner-compatibility
+          path: bench/upstream/test-results/compatibility.json
+      - name: Run upstream Playwright page conformance suite
+        run: PLAYRIGHT_BIN="$PWD/target/debug/playright" nice -n 19 node bench/upstream/page/run-page.mjs --workers=4
+      - name: Publish page conformance results
+        if: always() && hashFiles('bench/upstream/page/test-results/page-conformance.json') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: page-conformance
+          path: bench/upstream/page/test-results/page-conformance.json
+
+  # =========================================================================
+  # Stage 2: macOS Parallel Shards (ZERO Rust Toolchain, ZERO Compilation)
+  # PRs focus on WebKit + macOS Chromium smoke; main / manual runs full matrix.
+  # =========================================================================
+
+  macos-e2e-browser:
+    needs: [macos-build]
+    runs-on: macos-15
+    timeout-minutes: 20
+    env:
+      PLAYRIGHT_TEST_DAEMON_SLOTS: "2"
+      PLAYRIGHT_TEST_SPEC_WORKERS: "2"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Cache Bun package install cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: bun-install-cache-${{ runner.os }}-${{ runner.arch }}-typescript-5.8.2
+      - name: Download prebuilt macOS binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: prebuilt-macos
+          path: .prebuilt
+      - name: Extract prebuilt macOS binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          tar -xzf .prebuilt/prebuilt-macos.tar.gz
+          rm -rf .prebuilt
+          python3 - <<'PY'
+          import json, os
+          m = json.load(open("target/debug/test-bins.json", encoding="utf-8"))
+          for p in list(m["bins"].values()) + [e["path"] for e in m["integration"].values()]:
+              if os.path.isfile(p):
+                  os.chmod(p, os.stat(p).st_mode | 0o111)
+          PY
+          test -x target/debug/playright
+          test -x target/debug/playright-webkit
+      - name: Read pinned chrome-headless-shell version
+        id: browser-pin
+        shell: bash
+        run: |
+          VER="$(sed -nE 's/^pub const PINNED_CHROME_HEADLESS_SHELL_VERSION: &str = "([^"]+)";/\1/p' crates/playright-cdp/src/launcher.rs)"
+          test -n "$VER"
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+      - name: Cache pinned chrome-headless-shell
+        id: browser-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.playright/browsers
+          key: playright-browsers-${{ runner.os }}-${{ runner.arch }}-${{ steps.browser-pin.outputs.version }}
+      - name: Install the pinned chrome-headless-shell
+        shell: bash
+        env:
+          PINNED_CHROME_VERSION: ${{ steps.browser-pin.outputs.version }}
+        run: |
+          set -euo pipefail
+          EXPECTED="chrome-headless-shell-$PINNED_CHROME_VERSION"
+          ACTIVE="$(cat "$HOME/.playright/browsers/.active" 2>/dev/null || true)"
+          SHELL_BIN="$HOME/.playright/browsers/$ACTIVE/chrome-headless-shell"
+          VERIFIED_MARKER="$HOME/.playright/browsers/$ACTIVE/.verified-sha256"
+          if [ "$ACTIVE" != "$EXPECTED" ] || [ ! -x "$SHELL_BIN" ] || [ ! -s "$VERIFIED_MARKER" ]; then
+            ./target/debug/playright install chromium
             ACTIVE="$(cat "$HOME/.playright/browsers/.active")"
             SHELL_BIN="$HOME/.playright/browsers/$ACTIVE/chrome-headless-shell"
             VERIFIED_MARKER="$HOME/.playright/browsers/$ACTIVE/.verified-sha256"
@@ -191,25 +960,323 @@ jobs:
       # Bare loopback addresses bypass the proxy and cannot exercise interception.
       - name: Resolve the WebKit network fixture on loopback
         run: echo '127.0.0.1 playright-test.localhost' | sudo tee -a /etc/hosts
-      - name: Fast unit tests & offline CLI suite
+      - name: Run macOS browser suites
         shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
         run: |
+          set -euo pipefail
+          # Keep per-test daemon paths below the macOS Unix socket length limit.
           export TMPDIR="$(mktemp -d /tmp/pr.XXXXXX)"
           trap 'rm -rf "$TMPDIR"' EXIT
-          cargo test --lib --bins --workspace --exclude playright-daemon -- --test-threads=2
-          cargo test --lib --bins -p playright-daemon -- --test-threads=1
-          cargo test -p playright-cli --test cli_offline -- --test-threads=4
-      - name: Dual-engine browser & E2E acceptance suite (Chromium + WKWebView)
-        # Keep per-test daemon paths below the macOS Unix socket length limit.
+          REPO_ROOT="$PWD"
+          FAILED=0
+
+          run_suite() {
+            local suite="$1"
+            local threads="$2"
+            local projects="$3"
+            shift 3
+            local bin_rel manifest_dir bin_abs list_out matched
+            bin_rel="$(python3 -c 'import json,sys; print(json.load(open("target/debug/test-bins.json"))["integration"][sys.argv[1]]["path"])' "$suite")"
+            manifest_dir="$(python3 -c 'import json,sys; print(json.load(open("target/debug/test-bins.json"))["integration"][sys.argv[1]]["manifest_dir"])' "$suite")"
+            bin_abs="$REPO_ROOT/$bin_rel"
+            test -x "$bin_abs"
+            echo "::group::macOS suite: $suite (projects=${projects:-all}, --test-threads=$threads, args=$*)"
+            list_out="$(cd "$REPO_ROOT/$manifest_dir" && "$bin_abs" --list "$@")"
+            matched="$(printf '%s\n' "$list_out" | grep -c ': test$' || true)"
+            if [ "$matched" -eq 0 ]; then
+              echo "::error::Filter matched 0 tests in $suite: $*"
+              echo "::endgroup::"
+              FAILED=1
+              return 0
+            fi
+            echo "Running $matched test(s) in $suite"
+            if ! (
+              cd "$REPO_ROOT/$manifest_dir"
+              export CARGO_MANIFEST_DIR="$REPO_ROOT/$manifest_dir"
+              if [ -n "$projects" ]; then
+                export PLAYRIGHT_TEST_PROJECTS="$projects"
+              else
+                unset PLAYRIGHT_TEST_PROJECTS
+              fi
+              "$bin_abs" "$@" "--test-threads=$threads"
+            ); then
+              echo "::error::macOS suite failed: $suite ($*)"
+              FAILED=1
+            fi
+            echo "::endgroup::"
+          }
+
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            run_suite browser_dual_engine 2 webkit
+            run_suite browser_dual_engine 1 "" handles_and_selectors::test_handles_and_selectors_chromium --exact
+            run_suite browser_chromium 2 webkit p5_2 p5_3 p6_4
+          else
+            run_suite browser_dual_engine 2 ""
+            run_suite browser_chromium 2 ""
+          fi
+          exit "$FAILED"
+
+  macos-e2e-runner:
+    needs: [macos-build]
+    runs-on: macos-15
+    timeout-minutes: 20
+    env:
+      PLAYRIGHT_TEST_DAEMON_SLOTS: "2"
+      PLAYRIGHT_TEST_SPEC_WORKERS: "2"
+      PLAYRIGHT_SOAK_WAVES: ${{ github.event_name == 'pull_request' && '4' || '10' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Cache Bun package install cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: bun-install-cache-${{ runner.os }}-${{ runner.arch }}-typescript-5.8.2
+      - name: Download prebuilt macOS binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: prebuilt-macos
+          path: .prebuilt
+      - name: Extract prebuilt macOS binaries
         shell: bash
         run: |
+          set -euo pipefail
+          tar -xzf .prebuilt/prebuilt-macos.tar.gz
+          rm -rf .prebuilt
+          python3 - <<'PY'
+          import json, os
+          m = json.load(open("target/debug/test-bins.json", encoding="utf-8"))
+          for p in list(m["bins"].values()) + [e["path"] for e in m["integration"].values()]:
+              if os.path.isfile(p):
+                  os.chmod(p, os.stat(p).st_mode | 0o111)
+          PY
+          test -x target/debug/playright
+          test -x target/debug/playright-webkit
+      - name: Read pinned chrome-headless-shell version
+        id: browser-pin
+        shell: bash
+        run: |
+          VER="$(sed -nE 's/^pub const PINNED_CHROME_HEADLESS_SHELL_VERSION: &str = "([^"]+)";/\1/p' crates/playright-cdp/src/launcher.rs)"
+          test -n "$VER"
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+      - name: Cache pinned chrome-headless-shell
+        id: browser-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.playright/browsers
+          key: playright-browsers-${{ runner.os }}-${{ runner.arch }}-${{ steps.browser-pin.outputs.version }}
+      - name: Install the pinned chrome-headless-shell
+        shell: bash
+        env:
+          PINNED_CHROME_VERSION: ${{ steps.browser-pin.outputs.version }}
+        run: |
+          set -euo pipefail
+          EXPECTED="chrome-headless-shell-$PINNED_CHROME_VERSION"
+          ACTIVE="$(cat "$HOME/.playright/browsers/.active" 2>/dev/null || true)"
+          SHELL_BIN="$HOME/.playright/browsers/$ACTIVE/chrome-headless-shell"
+          VERIFIED_MARKER="$HOME/.playright/browsers/$ACTIVE/.verified-sha256"
+          if [ "$ACTIVE" != "$EXPECTED" ] || [ ! -x "$SHELL_BIN" ] || [ ! -s "$VERIFIED_MARKER" ]; then
+            ./target/debug/playright install chromium
+            ACTIVE="$(cat "$HOME/.playright/browsers/.active")"
+            SHELL_BIN="$HOME/.playright/browsers/$ACTIVE/chrome-headless-shell"
+            VERIFIED_MARKER="$HOME/.playright/browsers/$ACTIVE/.verified-sha256"
+          fi
+          test -x "$SHELL_BIN"
+          test -s "$VERIFIED_MARKER"
+          "$SHELL_BIN" --version
+      - name: Resolve the WebKit network fixture on loopback
+        run: echo '127.0.0.1 playright-test.localhost' | sudo tee -a /etc/hosts
+      - name: Run macOS runner_suite
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
           export TMPDIR="$(mktemp -d /tmp/pr.XXXXXX)"
           trap 'rm -rf "$TMPDIR"' EXIT
-          cargo test -p playright-daemon --test flight_recorder_e2e --no-fail-fast -- --test-threads=1
-          CLI_TESTS=()
-          for f in crates/playright-cli/tests/*.rs; do
-            name="$(basename "$f" .rs)"
-            [ "$name" = "cli_offline" ] && continue
-            CLI_TESTS+=(--test "$name")
-          done
-          cargo test -p playright-cli "${CLI_TESTS[@]}" --no-fail-fast -- --test-threads=1
+          REPO_ROOT="$PWD"
+          BIN_REL="$(python3 -c 'import json; print(json.load(open("target/debug/test-bins.json"))["integration"]["runner_suite"]["path"])')"
+          MANIFEST_DIR="$(python3 -c 'import json; print(json.load(open("target/debug/test-bins.json"))["integration"]["runner_suite"]["manifest_dir"])')"
+          BIN_ABS="$REPO_ROOT/$BIN_REL"
+          test -x "$BIN_ABS"
+
+          cd "$REPO_ROOT/$MANIFEST_DIR"
+          export CARGO_MANIFEST_DIR="$REPO_ROOT/$MANIFEST_DIR"
+
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            FILTERS=(
+              klarteq_parity_full_68_kit_passes_on_webkit
+              klarteq_batch2_webkit
+              t3a1_api_history_and_route_cookie_parity_webkit
+              v180_track3a2
+              v180_track3a3
+              v035_runtime
+              v033_runner_regressions
+              watch_and_live_ui
+              native_esm_loader
+              worker_crash_regressions
+            )
+            LIST_OUT="$("$BIN_ABS" --list "${FILTERS[@]}")"
+            MATCHED="$(printf '%s\n' "$LIST_OUT" | grep -c ': test$' || true)"
+            if [ "$MATCHED" -eq 0 ]; then
+              echo "::error::runner_suite PR filter matched 0 tests"
+              exit 1
+            fi
+            echo "Running $MATCHED WebKit/macOS-sensitive test(s) in runner_suite (--test-threads=2)"
+            PLAYRIGHT_TEST_PROJECTS=webkit "$BIN_ABS" "${FILTERS[@]}" --test-threads=2
+          else
+            LIST_OUT="$("$BIN_ABS" --list)"
+            MATCHED="$(printf '%s\n' "$LIST_OUT" | grep -c ': test$' || true)"
+            if [ "$MATCHED" -eq 0 ]; then
+              echo "::error::runner_suite matched 0 tests"
+              exit 1
+            fi
+            echo "Running FULL $MATCHED test(s) in runner_suite (--test-threads=2, PLAYRIGHT_SOAK_WAVES=$PLAYRIGHT_SOAK_WAVES)"
+            unset PLAYRIGHT_TEST_PROJECTS
+            "$BIN_ABS" --test-threads=2
+          fi
+
+  macos-e2e-lifecycle:
+    needs: [macos-build]
+    runs-on: macos-15
+    timeout-minutes: 20
+    env:
+      PLAYRIGHT_TEST_DAEMON_SLOTS: "2"
+      PLAYRIGHT_TEST_SPEC_WORKERS: "2"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Cache Bun package install cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: bun-install-cache-${{ runner.os }}-${{ runner.arch }}-typescript-5.8.2
+      - name: Download prebuilt macOS binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: prebuilt-macos
+          path: .prebuilt
+      - name: Extract prebuilt macOS binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          tar -xzf .prebuilt/prebuilt-macos.tar.gz
+          rm -rf .prebuilt
+          python3 - <<'PY'
+          import json, os
+          m = json.load(open("target/debug/test-bins.json", encoding="utf-8"))
+          for p in list(m["bins"].values()) + [e["path"] for e in m["integration"].values()]:
+              if os.path.isfile(p):
+                  os.chmod(p, os.stat(p).st_mode | 0o111)
+          PY
+          test -x target/debug/playright
+          test -x target/debug/playright-webkit
+      - name: Read pinned chrome-headless-shell version
+        id: browser-pin
+        shell: bash
+        run: |
+          VER="$(sed -nE 's/^pub const PINNED_CHROME_HEADLESS_SHELL_VERSION: &str = "([^"]+)";/\1/p' crates/playright-cdp/src/launcher.rs)"
+          test -n "$VER"
+          echo "version=$VER" >> "$GITHUB_OUTPUT"
+      - name: Cache pinned chrome-headless-shell
+        id: browser-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.playright/browsers
+          key: playright-browsers-${{ runner.os }}-${{ runner.arch }}-${{ steps.browser-pin.outputs.version }}
+      - name: Install the pinned chrome-headless-shell
+        shell: bash
+        env:
+          PINNED_CHROME_VERSION: ${{ steps.browser-pin.outputs.version }}
+        run: |
+          set -euo pipefail
+          EXPECTED="chrome-headless-shell-$PINNED_CHROME_VERSION"
+          ACTIVE="$(cat "$HOME/.playright/browsers/.active" 2>/dev/null || true)"
+          SHELL_BIN="$HOME/.playright/browsers/$ACTIVE/chrome-headless-shell"
+          VERIFIED_MARKER="$HOME/.playright/browsers/$ACTIVE/.verified-sha256"
+          if [ "$ACTIVE" != "$EXPECTED" ] || [ ! -x "$SHELL_BIN" ] || [ ! -s "$VERIFIED_MARKER" ]; then
+            ./target/debug/playright install chromium
+            ACTIVE="$(cat "$HOME/.playright/browsers/.active")"
+            SHELL_BIN="$HOME/.playright/browsers/$ACTIVE/chrome-headless-shell"
+            VERIFIED_MARKER="$HOME/.playright/browsers/$ACTIVE/.verified-sha256"
+          fi
+          test -x "$SHELL_BIN"
+          test -s "$VERIFIED_MARKER"
+          "$SHELL_BIN" --version
+      - name: Resolve the WebKit network fixture on loopback
+        run: echo '127.0.0.1 playright-test.localhost' | sudo tee -a /etc/hosts
+      - name: Run macOS lifecycle, hardening, and acceptance suites
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          export TMPDIR="$(mktemp -d /tmp/pr.XXXXXX)"
+          trap 'rm -rf "$TMPDIR"' EXIT
+          REPO_ROOT="$PWD"
+          FAILED=0
+
+          run_suite() {
+            local suite="$1"
+            local threads="$2"
+            local projects="$3"
+            shift 3
+            local bin_rel manifest_dir bin_abs list_out matched
+            bin_rel="$(python3 -c 'import json,sys; print(json.load(open("target/debug/test-bins.json"))["integration"][sys.argv[1]]["path"])' "$suite")"
+            manifest_dir="$(python3 -c 'import json,sys; print(json.load(open("target/debug/test-bins.json"))["integration"][sys.argv[1]]["manifest_dir"])' "$suite")"
+            bin_abs="$REPO_ROOT/$bin_rel"
+            test -x "$bin_abs"
+            echo "::group::macOS suite: $suite (projects=${projects:-all}, --test-threads=$threads, args=$*)"
+            list_out="$(cd "$REPO_ROOT/$manifest_dir" && "$bin_abs" --list "$@")"
+            matched="$(printf '%s\n' "$list_out" | grep -c ': test$' || true)"
+            if [ "$matched" -eq 0 ]; then
+              echo "::error::Filter matched 0 tests in $suite: $*"
+              echo "::endgroup::"
+              FAILED=1
+              return 0
+            fi
+            echo "Running $matched test(s) in $suite"
+            if ! (
+              cd "$REPO_ROOT/$manifest_dir"
+              export CARGO_MANIFEST_DIR="$REPO_ROOT/$manifest_dir"
+              if [ -n "$projects" ]; then
+                export PLAYRIGHT_TEST_PROJECTS="$projects"
+              else
+                unset PLAYRIGHT_TEST_PROJECTS
+              fi
+              "$bin_abs" "$@" "--test-threads=$threads"
+            ); then
+              echo "::error::macOS suite failed: $suite ($*)"
+              FAILED=1
+            fi
+            echo "::endgroup::"
+          }
+
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            run_suite lifecycle_suite 2 webkit \
+              hibernation_refs_81 \
+              tracing \
+              daemon_version_and_diff_redaction \
+              test_webkit_refs \
+              browser_launch_apis \
+              orphan_processes
+            run_suite hardening_acceptance 2 webkit
+            # Dual-engine Chromium+WebKit matrix & diff-engines smoke (PLAYRIGHT_TEST_PROJECTS unset).
+            run_suite phase3_acceptance 1 ""
+          else
+            run_suite lifecycle_suite 2 ""
+            run_suite hardening_acceptance 2 ""
+            run_suite phase1_acceptance 1 ""
+            run_suite phase2_acceptance 1 ""
+            run_suite phase3_acceptance 1 ""
+            run_suite flight_recorder_e2e 1 ""
+          fi
+          exit "$FAILED"
