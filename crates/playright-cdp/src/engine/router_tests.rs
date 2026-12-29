@@ -1177,6 +1177,7 @@ async fn event_driven_load_wait_and_about_blank_popup_settle_promptly_without_bu
         user_agent: None,
         http_credentials: Arc::new(Mutex::new(None)),
         proxy_credentials: None,
+        proxy_spec: None,
         javascript_enabled: true,
     };
 
@@ -2495,7 +2496,8 @@ async fn fetch_auth_required_strictly_isolates_proxy_and_server_credentials() {
         Arc::new(AtomicBool::new(false)),
     );
 
-    // 1. Same requestId gets BOTH a "Proxy" 407 challenge AND a "Server" 401 challenge.
+    // 1. Same requestId gets BOTH a "Proxy" 407 challenge AND a "Server" 401 Digest challenge
+    //    (Digest uses native ProvideCredentials; Basic unauthorized uses zero-HttpAuthCache 307 replay).
     msg_tx
         .send(json!({
             "sessionId": "main-s",
@@ -2520,7 +2522,7 @@ async fn fetch_auth_required_strictly_isolates_proxy_and_server_credentials() {
                 "authChallenge": {
                     "source": "Server",
                     "origin": "http://origin.test:9000",
-                    "scheme": "basic",
+                    "scheme": "digest",
                     "realm": "origin"
                 }
             }
@@ -2736,6 +2738,7 @@ async fn set_http_credentials_revokes_always_auth_headers_and_preserves_proxy_fe
             send: Some("always".into()),
         }))),
         proxy_credentials: Some(Arc::new(("pu".into(), "pp".into()))),
+        proxy_spec: None,
         javascript_enabled: true,
     };
 

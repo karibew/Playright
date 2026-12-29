@@ -31,6 +31,7 @@ pub struct ChromiumContext {
     pub(super) user_agent: Option<String>,
     pub(super) http_credentials: Arc<Mutex<Option<HttpCredentialsSpec>>>,
     pub(super) proxy_credentials: Option<Arc<(String, String)>>,
+    pub(super) proxy_spec: Option<Arc<ProxySpec>>,
     pub(super) javascript_enabled: bool,
 }
 
@@ -133,6 +134,7 @@ impl ChromiumContext {
         telemetry_state.browser_context_id = self.browser_context_id.clone();
         telemetry_state.http_credentials = cur_http_credentials.clone();
         telemetry_state.proxy_credentials = self.proxy_credentials.clone();
+        telemetry_state.proxy_spec = self.proxy_spec.clone();
         telemetry_state.active_fetch_params = initial_fetch_params.clone();
         telemetry_state.context_init_scripts = Some(Arc::clone(&self.init_scripts));
         telemetry_state.context_extra_headers = Some(Arc::clone(&self.extra_headers));
@@ -360,6 +362,7 @@ impl ChromiumContext {
             user_agent: self.user_agent.clone(),
             http_credentials: Arc::clone(&self.http_credentials),
             proxy_credentials: self.proxy_credentials.clone(),
+            proxy_spec: self.proxy_spec.clone(),
             javascript_enabled: self.javascript_enabled,
         };
         let _ = child.apply_viewport(&vp).await;
@@ -770,6 +773,9 @@ impl EngineContext for ChromiumContext {
                     .retain(|k| k.starts_with("proxy:"));
                 tel.attempted_auth_order
                     .retain(|k| k.starts_with("proxy:"));
+                tel.pending_basic_auth_response_retry.clear();
+                tel.auth_request_meta.clear();
+                tel.auth_request_meta_order.clear();
                 if http_credentials.is_none() {
                     tel.pending_auth_intercept_headers.clear();
                 }

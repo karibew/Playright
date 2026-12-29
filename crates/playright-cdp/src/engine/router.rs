@@ -2479,10 +2479,66 @@ pub(super) async fn cdp_session_event_router(
             }
             "Fetch.requestPaused" => {
                 let intercept_id = ev.params["requestId"].as_str().unwrap_or_default().to_string();
+                let is_response_stage = ev.params.get("responseStatusCode").is_some()
+                    || ev.params.get("responseErrorReason").is_some();
+                if is_response_stage {
+                    if !intercept_id.is_empty() {
+                        let replay_req = {
+                            let mut guard = state_arc.lock().await;
+                            guard.auth_request_meta.remove(&intercept_id);
+                            guard.pending_basic_auth_response_retry.remove(&intercept_id)
+                        };
+                        let conn_clone = Arc::clone(&conn);
+                        let sid_clone = sid.clone();
+                        if let Some(req) = replay_req {
+                            tokio::spawn(async move {
+                                if let Some(resp) =
+                                    basic_auth_replay::execute_http_basic_replay(&conn_clone, req)
+                                        .await
+                                {
+                                    let _ = conn_clone
+                                        .call(
+                                            Some(&sid_clone),
+                                            "Fetch.fulfillRequest",
+                                            Some(basic_auth_replay::response_to_fulfill_params(
+                                                intercept_id,
+                                                resp,
+                                            )),
+                                        )
+                                        .await;
+                                } else {
+                                    let _ = conn_clone
+                                        .call(
+                                            Some(&sid_clone),
+                                            "Fetch.continueResponse",
+                                            Some(json!({ "requestId": intercept_id })),
+                                        )
+                                        .await;
+                                }
+                            });
+                        } else {
+                            tokio::spawn(async move {
+                                let _ = conn_clone
+                                    .call(
+                                        Some(&sid_clone),
+                                        "Fetch.continueResponse",
+                                        Some(json!({ "requestId": intercept_id })),
+                                    )
+                                    .await;
+                            });
+                        }
+                    }
+                    continue;
+                }
+
                 let url = ev.params["request"]["url"].as_str().unwrap_or_default().to_string();
                 let method = ev.params["request"]["method"].as_str().unwrap_or("GET").to_string();
                 let resource_type = ev.params["resourceType"].as_str().unwrap_or("Other").to_string();
                 let post_data = ev.params["request"]["postData"].as_str().map(ToString::to_string);
+                let network_id = ev.params["networkId"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
                 let mut headers = BTreeMap::new();
                 if let Some(obj) = ev.params["request"]["headers"].as_object() {
                     for (k, v) in obj {
@@ -2493,6 +2549,38 @@ pub(super) async fn cdp_session_event_router(
                 }
                 if !intercept_id.is_empty() {
                     let mut guard = state_arc.lock().await;
+                    // Capture request metadata for zero-`HttpAuthCache` HTTP Basic auth replay
+                    // when `http_credentials` is active in default `send: 'unauthorized'` mode.
+                    if guard
+                        .http_credentials
+                        .as_ref()
+                        .is_some_and(|c| c.send.as_deref() != Some("always"))
+                    {
+                        while guard.auth_request_meta.len() >= EARLY_HEADERS_MAX {
+                            match guard.auth_request_meta_order.pop_front() {
+                                Some(old) => {
+                                    guard.auth_request_meta.remove(&old);
+                                }
+                                None => break,
+                            }
+                        }
+                        guard.auth_request_meta.insert(
+                            intercept_id.clone(),
+                            AuthRequestMeta {
+                                url: url.clone(),
+                                method: method.clone(),
+                                headers: headers.clone(),
+                                post_data: post_data.clone(),
+                            },
+                        );
+                        guard.auth_request_meta_order.push_back(intercept_id.clone());
+                        if guard.auth_request_meta_order.len() > EARLY_HEADERS_MAX * 4 {
+                            let st = &mut *guard;
+                            let live = &st.auth_request_meta;
+                            st.auth_request_meta_order.retain(|k| live.contains_key(k));
+                        }
+                    }
+
                     let mut injected_auth = false;
                     if let Some(ref creds) = guard.http_credentials {
                         if creds.send.as_deref() == Some("always")
@@ -2509,8 +2597,8 @@ pub(super) async fn cdp_session_event_router(
                             injected_auth = true;
                         }
                     }
-                    // Internal pause for origin-scoped `httpCredentials: { send: 'always' }`
-                    // when no user route handlers are active.
+                    // Internal pause for `httpCredentials` / `proxy` auth when no user route
+                    // handlers are active.
                     if !guard.has_user_routes {
                         drop(guard);
                         let mut params = json!({ "requestId": intercept_id });
@@ -2549,10 +2637,6 @@ pub(super) async fn cdp_session_event_router(
                         } else {
                             None
                         };
-                        let network_id = ev.params["networkId"]
-                            .as_str()
-                            .filter(|s| !s.is_empty())
-                            .map(ToString::to_string);
                         let req_frame_id = ev.params["frameId"]
                             .as_str()
                             .filter(|s| !s.is_empty())
@@ -2606,9 +2690,20 @@ pub(super) async fn cdp_session_event_router(
                 let request_id = ev.params["requestId"].as_str().unwrap_or_default().to_string();
                 if !request_id.is_empty() {
                     let source = ev.params["authChallenge"]["source"].as_str();
+                    let scheme = ev.params["authChallenge"]["scheme"]
+                        .as_str()
+                        .unwrap_or_default();
                     let challenge_origin = ev.params["authChallenge"]["origin"]
                         .as_str()
                         .unwrap_or_default();
+                    let req_url_param = ev.params["request"]["url"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string();
+                    let req_method_param = ev.params["request"]["method"]
+                        .as_str()
+                        .unwrap_or("GET")
+                        .to_string();
                     let response = {
                         let mut guard = state_arc.lock().await;
                         let st = &mut *guard;
@@ -2634,7 +2729,12 @@ pub(super) async fn cdp_session_event_router(
                         };
                         // STRICTLY gate on `authChallenge.source`:
                         // - "Proxy" uses ONLY per-context proxy.{username,password}
-                        // - "Server" uses ONLY http_credentials (matching origin)
+                        // - "Server" uses ONLY http_credentials (matching origin). For HTTP Basic
+                        //   auth under default `send: 'unauthorized'`, cancel native auth and
+                        //   replay the request once at `Response` stage via `Fetch.fulfillRequest`
+                        //   so Chromium's `net::HttpAuthCache` is NEVER populated and
+                        //   `setHTTPCredentials(null)` revokes access immediately without touching
+                        //   cookies.
                         // - Unknown/missing source fails closed with CancelAuth.
                         let creds_match = match source {
                             Some("Proxy") => {
@@ -2649,12 +2749,62 @@ pub(super) async fn cdp_session_event_router(
                             }
                             Some("Server") => {
                                 let creds = st.http_credentials.clone();
+                                let meta = st.auth_request_meta.remove(&request_id);
+                                let proxy_spec = st.proxy_spec.clone();
+                                let browser_context_id = st.browser_context_id.clone();
                                 creds.and_then(|c| {
                                     let origin_ok = match c.origin.as_deref() {
                                         None => true,
                                         Some(expected) => origins_match(expected, challenge_origin),
                                     };
-                                    if origin_ok && record_attempt(format!("server:{request_id}")) {
+                                    if !origin_ok {
+                                        return None;
+                                    }
+                                    let (req_url, req_method, req_headers, req_post) = match meta {
+                                        Some(m) => (m.url, m.method, m.headers, m.post_data),
+                                        None => (
+                                            req_url_param.clone(),
+                                            req_method_param.clone(),
+                                            BTreeMap::new(),
+                                            None,
+                                        ),
+                                    };
+                                    let use_http_basic_replay = scheme.eq_ignore_ascii_case("basic")
+                                        && c.send.as_deref() != Some("always")
+                                        && basic_auth_replay::can_replay_http_basic(
+                                            &req_url,
+                                            proxy_spec.as_deref(),
+                                        );
+                                    if use_http_basic_replay {
+                                        if record_attempt(format!("server:{request_id}")) {
+                                            if st.pending_basic_auth_response_retry.len()
+                                                >= EARLY_HEADERS_MAX
+                                            {
+                                                st.pending_basic_auth_response_retry.clear();
+                                            }
+                                            st.pending_basic_auth_response_retry.insert(
+                                                request_id.clone(),
+                                                basic_auth_replay::ReplayRequest {
+                                                    url: req_url,
+                                                    method: req_method,
+                                                    headers: req_headers,
+                                                    post_data: req_post,
+                                                    authorization_header: basic_auth_header(
+                                                        &c.username,
+                                                        &c.password,
+                                                    ),
+                                                    proxy: proxy_spec,
+                                                    browser_context_id,
+                                                },
+                                            );
+                                        }
+                                        // Return CancelAuth so Chromium NEVER populates
+                                        // `net::HttpAuthCache`; `Response`-stage `Fetch.requestPaused`
+                                        // replays the request once with `Authorization: Basic ...`
+                                        // and fulfills with the upstream response.
+                                        return None;
+                                    }
+                                    if record_attempt(format!("server:{request_id}")) {
                                         Some((c.username, c.password))
                                     } else {
                                         None

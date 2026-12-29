@@ -43,6 +43,7 @@ use crate::scripts::{
 use crate::transport::{CdpConnection, CdpEvent};
 
 
+mod basic_auth_replay;
 mod context;
 mod handles;
 mod page;
@@ -368,6 +369,7 @@ impl BrowserEngine for ChromiumEngine {
         let extra_headers = Arc::new(Mutex::new(opts.extra_headers.clone()));
         let offline = Arc::new(AtomicBool::new(false));
         let geolocation = Arc::new(Mutex::new(None));
+        let proxy_spec = opts.proxy.clone().map(Arc::new);
         let proxy_credentials = extract_proxy_credentials(opts.proxy.as_ref());
         let initial_fetch_params = compute_fetch_enable_params(
             &[],
@@ -379,6 +381,7 @@ impl BrowserEngine for ChromiumEngine {
             tel.origin_seeds = Some(Arc::clone(&origin_seeds));
             tel.http_credentials = opts.http_credentials.clone();
             tel.proxy_credentials = proxy_credentials.clone();
+            tel.proxy_spec = proxy_spec.clone();
             tel.active_fetch_params = initial_fetch_params.clone();
             tel.context_init_scripts = Some(Arc::clone(&init_scripts));
             tel.context_extra_headers = Some(Arc::clone(&extra_headers));
@@ -418,6 +421,7 @@ impl BrowserEngine for ChromiumEngine {
             user_agent: opts.user_agent.clone(),
             http_credentials: Arc::new(Mutex::new(opts.http_credentials.clone())),
             proxy_credentials,
+            proxy_spec,
             javascript_enabled: opts.javascript_enabled,
         };
 

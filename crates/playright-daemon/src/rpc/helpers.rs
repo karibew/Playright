@@ -609,6 +609,28 @@ pub(super) fn validate_geolocation(geo: &playright_protocol::GeolocationSpec) ->
 pub(super) fn validate_http_credentials(
     creds: &mut playright_protocol::HttpCredentialsSpec,
 ) -> Result<(), CodedAppError> {
+    if creds
+        .username
+        .bytes()
+        .any(|b| b == b'\r' || b == b'\n' || b == 0)
+    {
+        return Err(CodedAppError::from_engine(EngineError::coded(
+            ErrorCode::InvalidRequest,
+            "httpCredentials.username: must not contain CR, LF, or NUL characters".to_string(),
+            false,
+        )));
+    }
+    if creds
+        .password
+        .bytes()
+        .any(|b| b == b'\r' || b == b'\n' || b == 0)
+    {
+        return Err(CodedAppError::from_engine(EngineError::coded(
+            ErrorCode::InvalidRequest,
+            "httpCredentials.password: must not contain CR, LF, or NUL characters".to_string(),
+            false,
+        )));
+    }
     if let Some(ref send) = creds.send {
         if send != "unauthorized" && send != "always" {
             return Err(CodedAppError::from_engine(EngineError::coded(

@@ -357,7 +357,7 @@ const builtinNames = {
 const builtinKeys = new Set([
   ...Object.keys(builtinNames), 'trace', 'video', 'mock', 'screenshot',
   'defaultBrowserType', 'headless', 'channel', 'launchOptions', 'connectOptions',
-  'acceptDownloads', 'bypassCSP', 'permissions', 'proxy', 'clientCertificates',
+  'bypassCSP', 'clientCertificates',
   'actionTimeout', 'testIdAttribute', 'navigationTimeout', 'serviceWorkers', 'contextOptions',
 ]);
 const testResources = new Set(['page', 'context', 'request']);

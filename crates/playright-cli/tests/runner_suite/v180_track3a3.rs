@@ -430,6 +430,45 @@ test('(b) setHTTPCredentials(null) revokes credentials on live pages, popups, an
   }} finally {{
     await ctxProxyAndHttp.close();
   }}
+
+  // Default `send: 'unauthorized'` mode (401 challenge via Fetch.authRequired):
+  // `setHTTPCredentials(null)` MUST genuinely revoke credentials cached in Chromium's HttpAuthCache
+  // on both the live page and a newly opened popup, WITHOUT wiping unrelated context cookies!
+  const ctxChallenge = await browser.newContext();
+  try {{
+    await ctxChallenge.addCookies([
+      {{ name: 'sid', value: 'keep-me', url: ORIGIN_DIRECT, httpOnly: true }},
+    ]);
+    await ctxChallenge.setHTTPCredentials({{ username: 'originuser', password: 'originpass' }});
+    const page = await ctxChallenge.newPage();
+    const granted = await page.goto(`${{ORIGIN_DIRECT}}/origin-401`);
+    expect(granted?.status()).toBe(200);
+    await expect(page.locator('body')).toContainText('origin-authed');
+
+    // Revoke credentials: same origin/path MUST now return 401 on live page AND popup!
+    await ctxChallenge.setHTTPCredentials(null);
+    const revoked = await page.goto(`${{ORIGIN_DIRECT}}/origin-401`);
+    expect(revoked?.status()).toBe(401);
+    await expect(page.locator('body')).toContainText('origin-denied');
+
+    await page.goto(`${{ORIGIN_DIRECT}}/popup-host`);
+    const [popup] = await Promise.all([
+      page.waitForEvent('popup'),
+      page.click('#open-pop'),
+    ]);
+    await popup.waitForLoadState('domcontentloaded');
+    const popRevoked = await popup.goto(`${{ORIGIN_DIRECT}}/origin-401`);
+    expect(popRevoked?.status()).toBe(401);
+    await expect(popup.locator('body')).toContainText('origin-denied');
+
+    // Existing HttpOnly session cookie MUST survive auth revocation intact!
+    const cookies = await ctxChallenge.cookies([ORIGIN_DIRECT]);
+    const sid = cookies.find((c) => c.name === 'sid');
+    expect(sid?.value).toBe('keep-me');
+    expect(sid?.httpOnly).toBe(true);
+  }} finally {{
+    await ctxChallenge.close();
+  }}
 }});
 
 test('(c) acceptDownloads: false cancels downloads on Chromium', async ({{ browser }}) => {{
@@ -605,6 +644,17 @@ test('WebKit: setHTTPCredentials(null) revokes credentials on live context', asy
     await ctx.setHTTPCredentials(null);
     const r2 = await page.goto(`${{ORIGIN_WK_PROXY}}/origin-401`);
     expect(r2?.status()).toBe(401);
+    await expect(page.locator('body')).toContainText('origin-denied');
+
+    // Default omitted `send` (`unauthorized` 401 challenge-response) -> 200 -> revoke -> 401.
+    await ctx.setHTTPCredentials({{ username: 'originuser', password: 'originpass' }});
+    const r3 = await page.goto(`${{ORIGIN_WK_PROXY}}/origin-401`);
+    expect(r3?.status()).toBe(200);
+    await expect(page.locator('body')).toContainText('origin-authed');
+
+    await ctx.setHTTPCredentials(null);
+    const r4 = await page.goto(`${{ORIGIN_WK_PROXY}}/origin-401`);
+    expect(r4?.status()).toBe(401);
     await expect(page.locator('body')).toContainText('origin-denied');
   }} finally {{
     await ctx.close();
