@@ -203,7 +203,10 @@ pub(super) struct AuthRequestMeta {
     pub(super) url: String,
     pub(super) method: String,
     pub(super) headers: BTreeMap<String, String>,
-    pub(super) post_data: Option<String>,
+    pub(super) post_data: Option<Vec<u8>>,
+    pub(super) post_data_incomplete: bool,
+    pub(super) site_origin: Option<String>,
+    pub(super) is_navigation: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -449,6 +452,7 @@ pub(super) struct PageTelemetryState {
     /// `Fetch.authRequired` (`source == "Server"`, `scheme == "basic"`) to replay without
     /// populating Chromium's `net::HttpAuthCache`.
     pub(super) pending_basic_auth_response_retry: HashMap<String, basic_auth_replay::ReplayRequest>,
+    pub(super) pending_basic_auth_response_retry_order: VecDeque<String>,
     /// `Fetch.requestPaused` (`Request` stage) metadata captured when `http_credentials` is active
     /// in default `send: 'unauthorized'` mode.
     pub(super) auth_request_meta: HashMap<String, AuthRequestMeta>,
@@ -485,6 +489,7 @@ pub(super) struct PageTelemetryState {
     pub(super) context_init_scripts: Option<Arc<Mutex<Vec<String>>>>,
     pub(super) page_init_scripts: Vec<String>,
     pub(super) context_extra_headers: Option<Arc<Mutex<BTreeMap<String, String>>>>,
+    pub(super) page_extra_headers: BTreeMap<String, String>,
     pub(super) context_offline: Option<Arc<AtomicBool>>,
     pub(super) context_geolocation: Option<Arc<Mutex<Option<GeolocationSpec>>>>,
     pub(super) has_touch: bool,
@@ -809,6 +814,7 @@ impl PageTelemetryState {
             attempted_auth_requests: HashSet::new(),
             attempted_auth_order: VecDeque::new(),
             pending_basic_auth_response_retry: HashMap::new(),
+            pending_basic_auth_response_retry_order: VecDeque::new(),
             auth_request_meta: HashMap::new(),
             auth_request_meta_order: VecDeque::new(),
             has_user_routes: false,
@@ -828,6 +834,7 @@ impl PageTelemetryState {
             context_init_scripts: None,
             page_init_scripts: Vec::new(),
             context_extra_headers: None,
+            page_extra_headers: BTreeMap::new(),
             context_offline: None,
             context_geolocation: None,
             has_touch: false,
@@ -991,6 +998,70 @@ pub(super) fn merge_always_auth_headers(
     out
 }
 
+pub(super) fn merge_extra_headers(
+    context_headers: &BTreeMap<String, String>,
+    page_headers: &BTreeMap<String, String>,
+    http_credentials: Option<&HttpCredentialsSpec>,
+) -> BTreeMap<String, String> {
+    let mut merged = context_headers.clone();
+    for (k, v) in page_headers {
+        let existing_keys: Vec<String> = merged
+            .keys()
+            .filter(|ek| ek.eq_ignore_ascii_case(k))
+            .cloned()
+            .collect();
+        for ek in existing_keys {
+            merged.remove(&ek);
+        }
+        merged.insert(k.clone(), v.clone());
+    }
+    merge_always_auth_headers(&merged, http_credentials)
+}
+
+/// Linear-time matcher for CDP `Fetch.RequestPattern.urlPattern` (`*` matches any sequence of
+/// characters, `?` matches any single character, `\` escapes the next character; empty matches all).
+pub(super) fn cdp_url_pattern_matches(pattern: &str, url: &str) -> bool {
+    if pattern.is_empty() || pattern == "*" {
+        return true;
+    }
+    let p: Vec<char> = pattern.chars().collect();
+    let s: Vec<char> = url.chars().collect();
+    let (mut pi, mut si) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_si = 0usize;
+
+    while si < s.len() {
+        if pi < p.len() && p[pi] == '\\' && pi + 1 < p.len() {
+            if p[pi + 1] == s[si] {
+                pi += 2;
+                si += 1;
+                continue;
+            }
+        } else if pi < p.len() && p[pi] == '*' {
+            star_pi = Some(pi);
+            star_si = si;
+            pi += 1;
+            continue;
+        } else if pi < p.len() && (p[pi] == '?' || p[pi] == s[si]) {
+            pi += 1;
+            si += 1;
+            continue;
+        }
+
+        if let Some(sp) = star_pi {
+            star_si += 1;
+            si = star_si;
+            pi = sp + 1;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
 pub(super) fn auth_origin_url_pattern(creds: &HttpCredentialsSpec) -> Option<String> {
     if creds.send.as_deref() != Some("always") {
         return None;
@@ -1020,7 +1091,7 @@ pub(super) fn extract_proxy_credentials(
 
 pub(super) fn format_cdp_proxy_bypass_list(bypass: &str) -> String {
     bypass
-        .split(',')
+        .split([',', ';'])
         .map(str::trim)
         .filter(|t| !t.is_empty())
         .map(|t| {
@@ -1095,8 +1166,11 @@ pub(super) fn compute_fetch_enable_params(
         if !merged.iter().any(|p| p == "*") {
             merged.push("*".to_string());
         }
-    } else if let Some(auth_pattern) = http_credentials.and_then(auth_origin_url_pattern) {
-        if !merged.iter().any(|p| p == &auth_pattern) {
+    } else if let Some(auth_pattern) = http_credentials
+        .and_then(auth_origin_url_pattern)
+        .or_else(|| http_credentials.and_then(auth_challenge_response_url_pattern))
+    {
+        if !merged.iter().any(|p| p == &auth_pattern || p == "*") {
             merged.push(auth_pattern);
         }
     }

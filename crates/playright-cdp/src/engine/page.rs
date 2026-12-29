@@ -204,6 +204,7 @@ pub struct ChromiumPage {
     pub(super) raw_sessions: Mutex<HashMap<String, Arc<RawCdpSession>>>,
     pub(super) is_mobile: bool,
     pub(super) user_agent: Option<String>,
+    pub(super) context_extra_headers: Arc<Mutex<BTreeMap<String, String>>>,
     pub(super) http_credentials: Arc<Mutex<Option<HttpCredentialsSpec>>>,
     pub(super) proxy_credentials: Option<Arc<(String, String)>>,
     pub(super) javascript_enabled: bool,
@@ -1176,6 +1177,35 @@ impl EnginePage for ChromiumPage {
         Ok(())
     }
 
+    async fn set_extra_headers(&self, headers: BTreeMap<String, String>) -> Result<(), EngineError> {
+        let ctx_headers = self.context_extra_headers.lock().await.clone();
+        let cur_creds = self.http_credentials.lock().await.clone();
+        let oopif_sids = {
+            let mut guard = self.telemetry.lock().await;
+            guard.page_extra_headers = headers.clone();
+            guard.oopif_sessions.keys().cloned().collect::<Vec<_>>()
+        };
+        let effective = merge_extra_headers(&ctx_headers, &headers, cur_creds.as_ref());
+        self.conn
+            .call(
+                Some(&self.cdp_session_id),
+                "Network.setExtraHTTPHeaders",
+                Some(json!({ "headers": &effective })),
+            )
+            .await?;
+        for osid in oopif_sids {
+            let _ = self
+                .conn
+                .call(
+                    Some(&osid),
+                    "Network.setExtraHTTPHeaders",
+                    Some(json!({ "headers": &effective })),
+                )
+                .await;
+        }
+        Ok(())
+    }
+
     async fn set_viewport(&self, viewport: ViewportConfig) -> Result<(), EngineError> {
         *self.viewport.lock().await = viewport.clone();
         self.conn
@@ -1582,6 +1612,7 @@ impl EnginePage for ChromiumPage {
         click_count: u8,
         delay_ms: u64,
     ) -> Result<(), EngineError> {
+        let delay_ms = delay_ms.min(playright_engine::MAX_CLICK_DELAY_MS);
         let btn = match button {
             MouseButton::Left => "left",
             MouseButton::Right => "right",
@@ -1621,6 +1652,84 @@ impl EnginePage for ChromiumPage {
                     })),
                 )
                 .await?;
+        }
+        Ok(())
+    }
+
+    async fn mouse_click_with_delay_deadline(
+        &self,
+        x: f64,
+        y: f64,
+        button: MouseButton,
+        click_count: u8,
+        delay_ms: u64,
+        deadline: tokio::time::Instant,
+    ) -> Result<(), EngineError> {
+        let delay_ms = delay_ms.min(playright_engine::MAX_CLICK_DELAY_MS);
+        if delay_ms == 0 {
+            return self.mouse_click(x, y, button, click_count).await;
+        }
+        let btn = match button {
+            MouseButton::Left => "left",
+            MouseButton::Right => "right",
+            MouseButton::Middle => "middle",
+        };
+        self.mouse_move(x, y).await?;
+        let modifiers = self.mouse.lock().unwrap().modifiers;
+        for count in 1..=click_count.max(1) {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return Err(EngineError::coded(
+                    ErrorCode::SettleTimeout,
+                    format!("click timed out before press {count}"),
+                    true,
+                ));
+            }
+            self.conn
+                .call(
+                    Some(&self.cdp_session_id),
+                    "Input.dispatchMouseEvent",
+                    Some(json!({
+                        "type": "mousePressed",
+                        "x": x,
+                        "y": y,
+                        "button": btn,
+                        "modifiers": modifiers,
+                        "clickCount": count,
+                    })),
+                )
+                .await?;
+            let hold_end = now + Duration::from_millis(delay_ms);
+            let timed_out = if hold_end > deadline {
+                tokio::time::sleep_until(deadline).await;
+                true
+            } else {
+                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                false
+            };
+            let up_res = self
+                .conn
+                .call(
+                    Some(&self.cdp_session_id),
+                    "Input.dispatchMouseEvent",
+                    Some(json!({
+                        "type": "mouseReleased",
+                        "x": x,
+                        "y": y,
+                        "button": btn,
+                        "modifiers": modifiers,
+                        "clickCount": count,
+                    })),
+                )
+                .await;
+            if timed_out {
+                return Err(EngineError::coded(
+                    ErrorCode::SettleTimeout,
+                    format!("click timed out during {delay_ms}ms hold"),
+                    true,
+                ));
+            }
+            up_res?;
         }
         Ok(())
     }
@@ -3298,8 +3407,9 @@ impl EnginePage for ChromiumPage {
         intercept_id: &str,
         resolution: RouteResolution,
     ) -> Result<(), EngineError> {
+        let cur_creds = self.http_credentials.lock().await.clone();
         // Before the request goes on: its response may be reported as soon as it does.
-        let (pending_auth_headers, target_sid) = {
+        let (pending_auth_headers, target_sid, effective_continue_headers) = {
             let mut guard = self.telemetry.lock().await;
             let rewritten_url = match &resolution {
                 RouteResolution::Continue { url, .. } => url.as_deref(),
@@ -3320,8 +3430,70 @@ impl EnginePage for ChromiumPage {
                 .intercept_sessions
                 .remove(intercept_id)
                 .unwrap_or_else(|| self.cdp_session_id.clone());
-            (auth, sid)
+
+            let effective_hdrs = match &resolution {
+                RouteResolution::Fulfill { .. } | RouteResolution::Abort { .. } => {
+                    guard.auth_request_meta.remove(intercept_id);
+                    None
+                }
+                RouteResolution::Continue {
+                    url,
+                    method,
+                    headers,
+                    post_data_base64,
+                } => {
+                    let target_origin_matches = match (url.as_deref(), cur_creds.as_ref()) {
+                        (Some(rewritten), Some(creds)) => creds
+                            .origin
+                            .as_deref()
+                            .is_none_or(|o| origins_match(o, rewritten)),
+                        _ => true,
+                    };
+                    let effective = match (headers, &auth) {
+                        (Some(hdrs), Some(auth_hdrs)) => {
+                            let mut merged = hdrs.clone();
+                            if target_origin_matches
+                                && !merged.keys().any(|k| k.eq_ignore_ascii_case("authorization"))
+                            {
+                                if let Some(auth_val) = auth_hdrs.get("Authorization") {
+                                    merged.insert("Authorization".to_string(), auth_val.clone());
+                                }
+                            }
+                            Some(merged)
+                        }
+                        (Some(hdrs), None) => Some(hdrs.clone()),
+                        (None, Some(auth_hdrs)) if target_origin_matches => Some(auth_hdrs.clone()),
+                        (None, _) => None,
+                    };
+                    if let Some(meta) = guard.auth_request_meta.get_mut(intercept_id) {
+                        if let Some(u) = url {
+                            meta.url = u.clone();
+                        }
+                        if let Some(m) = method {
+                            meta.method = m.clone();
+                        }
+                        if let Some(ref hdrs) = effective {
+                            meta.headers = hdrs.clone();
+                        }
+                        if let Some(b64) = post_data_base64 {
+                            match base64::engine::general_purpose::STANDARD.decode(b64) {
+                                Ok(bytes) => {
+                                    meta.post_data = Some(bytes);
+                                    meta.post_data_incomplete = false;
+                                }
+                                Err(_) => {
+                                    meta.post_data = None;
+                                    meta.post_data_incomplete = true;
+                                }
+                            }
+                        }
+                    }
+                    effective
+                }
+            };
+            (auth, sid, effective_hdrs)
         };
+        let _ = pending_auth_headers;
         match resolution {
             RouteResolution::Fulfill {
                 status,
@@ -3362,40 +3534,17 @@ impl EnginePage for ChromiumPage {
             RouteResolution::Continue {
                 url,
                 method,
-                headers,
+                headers: _,
                 post_data_base64,
             } => {
                 let mut params = json!({ "requestId": intercept_id });
-                let cur_creds = self.http_credentials.lock().await.clone();
-                let target_origin_matches = match (url.as_deref(), cur_creds.as_ref()) {
-                    (Some(rewritten), Some(creds)) => creds
-                        .origin
-                        .as_deref()
-                        .is_none_or(|o| origins_match(o, rewritten)),
-                    _ => true,
-                };
                 if let Some(u) = url {
                     params["url"] = json!(u);
                 }
                 if let Some(m) = method {
                     params["method"] = json!(m);
                 }
-                let effective_headers = match (headers, pending_auth_headers) {
-                    (Some(mut hdrs), Some(auth_hdrs)) => {
-                        if target_origin_matches
-                            && !hdrs.keys().any(|k| k.eq_ignore_ascii_case("authorization"))
-                        {
-                            if let Some(auth_val) = auth_hdrs.get("Authorization") {
-                                hdrs.insert("Authorization".to_string(), auth_val.clone());
-                            }
-                        }
-                        Some(hdrs)
-                    }
-                    (Some(hdrs), None) => Some(hdrs),
-                    (None, Some(auth_hdrs)) if target_origin_matches => Some(auth_hdrs),
-                    (None, _) => None,
-                };
-                if let Some(hdrs) = effective_headers {
+                if let Some(hdrs) = effective_continue_headers {
                     let cdp_headers: Vec<Value> = hdrs
                         .into_iter()
                         .map(|(name, value)| json!({ "name": name, "value": value }))

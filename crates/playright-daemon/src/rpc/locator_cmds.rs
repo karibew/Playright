@@ -134,7 +134,7 @@ pub(super) async fn handle_locator_query(
                                 const s = document.createElement('style');
                                 s.id = '__pr_freeze_anim';
                                 s.textContent = '*, *::before, *::after { animation-duration: 0s !important; animation-delay: 0s !important; transition-duration: 0s !important; transition-delay: 0s !important; }';
-                                (document.head || document.documentElement).appendChild(s);
+                                (document.head || document.documentElement)?.appendChild(s);
                               }
                               window.__pr_paused_anims = [];
                               if (typeof document.getAnimations === 'function') {
@@ -158,7 +158,7 @@ pub(super) async fn handle_locator_query(
                                 const s = document.createElement('style');
                                 s.id = '__pr_hide_caret';
                                 s.textContent = '*, *::before, *::after { caret-color: transparent !important; }';
-                                (document.head || document.documentElement).appendChild(s);
+                                (document.head || document.documentElement)?.appendChild(s);
                               }
                             })()"#,
                             false,
@@ -391,6 +391,27 @@ pub(super) async fn dispatch_other(
                     message: entry.url.clone(),
                 });
             }
+            if let LocatorActionKind::Click { delay_ms, .. } = &action {
+                if *delay_ms > playright_engine::MAX_CLICK_DELAY_MS {
+                    return Err(CodedAppError::simple(
+                        ErrorCode::InvalidRequest,
+                        format!(
+                            "click delay_ms ({delay_ms}ms) exceeds maximum allowed ({}ms)",
+                            playright_engine::MAX_CLICK_DELAY_MS
+                        ),
+                        false,
+                    ));
+                }
+                if *delay_ms > 0 && *delay_ms > timeout {
+                    return Err(CodedAppError::simple(
+                        ErrorCode::InvalidRequest,
+                        format!(
+                            "click delay_ms ({delay_ms}ms) exceeds action timeout ({timeout}ms)"
+                        ),
+                        false,
+                    ));
+                }
+            }
             if matches!(action, LocatorActionKind::Tap { .. }) && !entry.has_touch {
                 return Err(CodedAppError::simple(
                     ErrorCode::InvalidRequest,
@@ -469,12 +490,13 @@ pub(super) async fn dispatch_other(
                                 let (page, modifiers) = (&live.page, &modifiers);
                                 async move {
                                     with_modifiers(page, modifiers, async {
-                                        page.mouse_click_with_delay(
+                                        page.mouse_click_with_delay_deadline(
                                             x,
                                             y,
                                             button,
                                             click_count,
                                             delay_ms,
+                                            action_deadline,
                                         )
                                         .await
                                     })

@@ -85,6 +85,14 @@ pub(super) async fn handle_lease_test_context(
             );
         }
     }
+    if !opts.extra_headers.is_empty() {
+        if let Err(msg) = playright_protocol::validate_extra_headers(&opts.extra_headers) {
+            return (
+                Err(CodedAppError::simple(ErrorCode::InvalidRequest, msg, false)),
+                None,
+            );
+        }
+    }
     let test_sid = match state.allocate_lease_session_id().await {
         Ok(id) => id,
         Err(e) => return (Err(e), None),

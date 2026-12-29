@@ -621,6 +621,7 @@ async fn dispatch_command(
             | Command::ContextSetGeolocation { .. }
             | Command::ContextSetHttpCredentials { .. }
             | Command::ContextSetExtraHeaders { .. }
+            | Command::PageSetExtraHeaders { .. }
             | Command::ContextAddInitScript { .. }
             | Command::ContextSeedStorageOrigins { .. }
             | Command::ContextStorageState { .. }) => {

@@ -545,6 +545,7 @@ impl EngineContext for ChromiumContext {
             raw_sessions: Mutex::new(HashMap::new()),
             is_mobile: self.is_mobile,
             user_agent: self.user_agent.clone(),
+            context_extra_headers: Arc::clone(&self.extra_headers),
             http_credentials: Arc::clone(&self.http_credentials),
             proxy_credentials: self.proxy_credentials.clone(),
             javascript_enabled: self.javascript_enabled,
@@ -698,51 +699,7 @@ impl EngineContext for ChromiumContext {
     async fn set_extra_headers(&self, headers: BTreeMap<String, String>) -> Result<(), EngineError> {
         *self.extra_headers.lock().await = headers.clone();
         let cur_creds = self.http_credentials.lock().await.clone();
-        let effective = merge_always_auth_headers(&headers, cur_creds.as_ref());
-        let sids = self.all_context_and_oopif_sessions().await;
-        for sid in sids {
-            let res = self
-                .conn
-                .call(
-                    Some(&sid),
-                    "Network.setExtraHTTPHeaders",
-                    Some(json!({ "headers": &effective })),
-                )
-                .await;
-            if sid == self.cdp_session_id {
-                res?;
-            }
-        }
-        Ok(())
-    }
 
-    async fn set_http_credentials(
-        &self,
-        http_credentials: Option<HttpCredentialsSpec>,
-    ) -> Result<(), EngineError> {
-        *self.http_credentials.lock().await = http_credentials.clone();
-
-        // Update `Network.setExtraHTTPHeaders` on all live sessions + OOPIFs so any
-        // `Authorization` header added by `merge_always_auth_headers` is added or stripped.
-        let base_headers = self.extra_headers.lock().await.clone();
-        let effective_headers = merge_always_auth_headers(&base_headers, http_credentials.as_ref());
-        let all_sids = self.all_context_and_oopif_sessions().await;
-        for sid in all_sids {
-            let res = self
-                .conn
-                .call(
-                    Some(&sid),
-                    "Network.setExtraHTTPHeaders",
-                    Some(json!({ "headers": &effective_headers })),
-                )
-                .await;
-            if sid == self.cdp_session_id {
-                res?;
-            }
-        }
-
-        // Update every live page's `PageTelemetryState` and reconcile `Fetch.enable`/`Fetch.disable`
-        // (keeping `Fetch.enable { handleAuthRequests: true }` active iff proxy auth is still configured).
         let mut page_sids: Vec<String> = self.context_sessions.lock().await.iter().cloned().collect();
         if !page_sids.contains(&self.cdp_session_id) {
             page_sids.push(self.cdp_session_id.clone());
@@ -766,7 +723,68 @@ impl EngineContext for ChromiumContext {
         }
 
         for (fallback_sid, st_arc) in page_states {
-            let (main_sid, oopif_sids, next_fetch) = {
+            let (main_sid, oopif_sids, page_headers) = {
+                let tel = st_arc.lock().await;
+                let main_sid = if tel.main_cdp_session_id.is_empty() {
+                    fallback_sid
+                } else {
+                    tel.main_cdp_session_id.clone()
+                };
+                let oopifs: Vec<String> = tel.oopif_sessions.keys().cloned().collect();
+                (main_sid, oopifs, tel.page_extra_headers.clone())
+            };
+            let effective = merge_extra_headers(&headers, &page_headers, cur_creds.as_ref());
+            for sid in std::iter::once(main_sid).chain(oopif_sids) {
+                let res = self
+                    .conn
+                    .call(
+                        Some(&sid),
+                        "Network.setExtraHTTPHeaders",
+                        Some(json!({ "headers": &effective })),
+                    )
+                    .await;
+                if sid == self.cdp_session_id {
+                    res?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn set_http_credentials(
+        &self,
+        http_credentials: Option<HttpCredentialsSpec>,
+    ) -> Result<(), EngineError> {
+        *self.http_credentials.lock().await = http_credentials.clone();
+        let base_headers = self.extra_headers.lock().await.clone();
+
+        // Update every live page's `Network.setExtraHTTPHeaders` (preserving per-page headers!),
+        // `PageTelemetryState`, and `Fetch.enable`/`Fetch.disable` (keeping
+        // `Fetch.enable { handleAuthRequests: true }` active iff proxy auth is still configured).
+        let mut page_sids: Vec<String> = self.context_sessions.lock().await.iter().cloned().collect();
+        if !page_sids.contains(&self.cdp_session_id) {
+            page_sids.push(self.cdp_session_id.clone());
+        }
+        let mut seen_ptrs: HashSet<usize> = HashSet::new();
+        let mut page_states: Vec<(String, Arc<Mutex<PageTelemetryState>>)> = Vec::new();
+        {
+            let disp = self.page_dispatchers.read().await;
+            for sid in page_sids {
+                if let Some(st) = disp.get(&sid) {
+                    let ptr = Arc::as_ptr(st) as usize;
+                    if seen_ptrs.insert(ptr) {
+                        page_states.push((sid, Arc::clone(st)));
+                    }
+                }
+            }
+        }
+        let self_ptr = Arc::as_ptr(&self.telemetry) as usize;
+        if seen_ptrs.insert(self_ptr) {
+            page_states.push((self.cdp_session_id.clone(), Arc::clone(&self.telemetry)));
+        }
+
+        for (fallback_sid, st_arc) in page_states {
+            let (main_sid, oopif_sids, page_headers, next_fetch) = {
                 let mut tel = st_arc.lock().await;
                 tel.http_credentials = http_credentials.clone();
                 tel.attempted_auth_requests
@@ -774,6 +792,7 @@ impl EngineContext for ChromiumContext {
                 tel.attempted_auth_order
                     .retain(|k| k.starts_with("proxy:"));
                 tel.pending_basic_auth_response_retry.clear();
+                tel.pending_basic_auth_response_retry_order.clear();
                 tel.auth_request_meta.clear();
                 tel.auth_request_meta_order.clear();
                 if http_credentials.is_none() {
@@ -791,10 +810,25 @@ impl EngineContext for ChromiumContext {
                     tel.main_cdp_session_id.clone()
                 };
                 let oopifs: Vec<String> = tel.oopif_sessions.keys().cloned().collect();
-                (main_sid, oopifs, next_fetch)
+                (main_sid, oopifs, tel.page_extra_headers.clone(), next_fetch)
             };
 
-            let target_sids = std::iter::once(main_sid).chain(oopif_sids);
+            let effective_headers =
+                merge_extra_headers(&base_headers, &page_headers, http_credentials.as_ref());
+            let target_sids: Vec<String> = std::iter::once(main_sid).chain(oopif_sids).collect();
+            for sid in &target_sids {
+                let res = self
+                    .conn
+                    .call(
+                        Some(sid),
+                        "Network.setExtraHTTPHeaders",
+                        Some(json!({ "headers": &effective_headers })),
+                    )
+                    .await;
+                if sid == &self.cdp_session_id {
+                    res?;
+                }
+            }
             for sid in target_sids {
                 let res = match &next_fetch {
                     Some(params) => {

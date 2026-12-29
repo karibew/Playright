@@ -532,7 +532,10 @@ fn expand_project_runs_for_matrix(
     let mut cell_map: HashMap<String, MatrixCellMeta> = HashMap::new();
 
     for run in runs {
-        if run.is_teardown || run.name.as_ref().is_some_and(|n| dep_targets.contains(n)) {
+        if run.is_teardown
+            || run.teardown.as_deref().is_some_and(|t| !t.is_empty())
+            || run.name.as_ref().is_some_and(|n| dep_targets.contains(n))
+        {
             expanded.push(run);
             continue;
         }
@@ -1033,7 +1036,16 @@ async fn ensure_daemon_with_launch_options(
     }
 
     let already_running = UnixStream::connect(&paths.socket_path).await.is_ok();
-    if !already_running && requested.has_launch_time_options() {
+    let pre_pid = if already_running {
+        std::fs::read_to_string(&paths.pid_path)
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+    } else {
+        None
+    };
+    // Always export launch-time env vars before `connect(paths, true)` so both cold starts AND
+    // transparent auto-restarts of a stale idle daemon inherit the configured launch options.
+    if requested.has_launch_time_options() {
         let json_val = requested.to_env_json(resolved_channel_path.as_deref());
         std::env::set_var("PLAYRIGHT_LAUNCH_OPTIONS_JSON", json_val.to_string());
         if let Some(ref ch) = requested.channel {
@@ -1056,16 +1068,19 @@ async fn ensure_daemon_with_launch_options(
     if already_running && requested.has_launch_time_options() {
         if let Ok(resp) = send_command_no_retry(paths, "default", Command::Status, false).await {
             if let Some(ResponsePayload::Status(st)) = resp.data {
-                let info = st.launch_info.unwrap_or(DaemonLaunchInfo {
-                    headless: !st.headed,
-                    ..DaemonLaunchInfo::default()
-                });
-                let diffs = requested.diff_against_running(&info);
-                if !diffs.is_empty() {
-                    eprintln!(
-                        "[playright] warning: shared playrightd is already running with different launch options ({}); restart with `playright daemon stop` to apply them (slowMo is still applied per-context)",
-                        diffs.join(", ")
-                    );
+                let daemon_was_reused = pre_pid.is_none_or(|old| old == st.daemon_pid);
+                if daemon_was_reused {
+                    let info = st.launch_info.unwrap_or(DaemonLaunchInfo {
+                        headless: !st.headed,
+                        ..DaemonLaunchInfo::default()
+                    });
+                    let diffs = requested.diff_against_running(&info);
+                    if !diffs.is_empty() {
+                        eprintln!(
+                            "[playright] warning: shared playrightd is already running with different launch options ({}); restart with `playright daemon stop` to apply them (slowMo is still applied per-context)",
+                            diffs.join(", ")
+                        );
+                    }
                 }
             }
         }
@@ -4912,10 +4927,15 @@ async fn resolve_dependency_closure(
     has_text_or_line_filter: bool,
     last_failed: bool,
 ) -> HashSet<String> {
+    let needs_collect = |p: &ProjectRun| {
+        !p.is_teardown
+            && (!p.dependencies.is_empty()
+                || p.teardown.as_deref().is_some_and(|t| !t.is_empty()))
+    };
     let selected_files = if has_project_grep || (last_failed && has_text_or_line_filter) {
         let mut per_project = HashMap::new();
         for (index, p) in project_runs.iter().enumerate() {
-            if p.dependencies.is_empty() {
+            if !needs_collect(p) {
                 continue;
             }
             let Some(name) = p.name.as_ref() else { continue };
@@ -4941,7 +4961,7 @@ async fn resolve_dependency_closure(
     } else if has_text_or_line_filter {
         let files: Vec<String> = project_runs
             .iter()
-            .filter(|p| !p.dependencies.is_empty())
+            .filter(|p| needs_collect(p))
             .flat_map(|p| p.files.iter().cloned())
             .collect::<HashSet<String>>()
             .into_iter()
@@ -4972,7 +4992,7 @@ async fn resolve_dependency_closure(
         if run.name.as_ref().is_some_and(|n| needed.contains(n)) {
             run.files = std::mem::take(&mut run.all_files);
             run.unfiltered = true;
-        } else if !run.dependencies.is_empty() && !run.is_teardown {
+        } else if needs_collect(run) {
             if let Some(selected) = selected_files.for_project(index) {
                 // The collect pass loaded these files: a file the filters leave no test in
                 // would only start workers (once per repetition) that run nothing.
@@ -10350,6 +10370,63 @@ mod tests {
             cell_map["app-mobile-dark-chromium"].base_project.as_deref(),
             Some("app")
         );
+    }
+
+    #[test]
+    fn expand_project_runs_for_matrix_preserves_standalone_teardown_pair() {
+        let cells = parse_matrix_spec("desktop,mobile x light x chromium", None, true)
+            .expect("2-cell matrix")
+            .cells;
+        let runs = vec![
+            ProjectRun {
+                project_index: None,
+                repeat_each: None,
+                name: Some("standalone-setup".to_string()),
+                r#use: None,
+                dependencies: Vec::new(),
+                teardown: Some("cleanup".to_string()),
+                teardown_for: Vec::new(),
+                is_teardown: false,
+                retries: None,
+                timeout: None,
+                test_dir: None,
+                output_dir: None,
+                files: vec!["setup.spec.ts".to_string()],
+                all_files: vec!["setup.spec.ts".to_string()],
+                unfiltered: false,
+                fully_parallel: false,
+                matrix_cell: None,
+                engine_override: None,
+            },
+            ProjectRun {
+                project_index: None,
+                repeat_each: None,
+                name: Some("cleanup".to_string()),
+                r#use: None,
+                dependencies: Vec::new(),
+                teardown: None,
+                teardown_for: vec!["standalone-setup".to_string()],
+                is_teardown: true,
+                retries: None,
+                timeout: None,
+                test_dir: None,
+                output_dir: None,
+                files: vec!["cleanup.spec.ts".to_string()],
+                all_files: vec!["cleanup.spec.ts".to_string()],
+                unfiltered: true,
+                fully_parallel: false,
+                matrix_cell: None,
+                engine_override: None,
+            },
+        ];
+
+        let (expanded, cell_map) = expand_project_runs_for_matrix(runs, &cells);
+        assert_eq!(expanded.len(), 2);
+        assert_eq!(expanded[0].name.as_deref(), Some("standalone-setup"));
+        assert!(expanded[0].matrix_cell.is_none());
+        assert_eq!(expanded[1].name.as_deref(), Some("cleanup"));
+        assert_eq!(expanded[1].teardown_for, vec!["standalone-setup".to_string()]);
+        assert!(cell_map.is_empty());
     }
 
     #[cfg(unix)]

@@ -20,10 +20,12 @@ pub(super) struct ReplayRequest {
     pub(super) url: String,
     pub(super) method: String,
     pub(super) headers: BTreeMap<String, String>,
-    pub(super) post_data: Option<String>,
+    pub(super) post_data: Option<Vec<u8>>,
     pub(super) authorization_header: String,
     pub(super) proxy: Option<Arc<ProxySpec>>,
     pub(super) browser_context_id: String,
+    pub(super) site_origin: Option<String>,
+    pub(super) is_navigation: bool,
 }
 
 impl std::fmt::Debug for ReplayRequest {
@@ -34,6 +36,7 @@ impl std::fmt::Debug for ReplayRequest {
             .field("authorization_header", &"[REDACTED]")
             .field("proxy", &self.proxy)
             .field("browser_context_id", &self.browser_context_id)
+            .field("is_navigation", &self.is_navigation)
             .finish()
     }
 }
@@ -55,7 +58,9 @@ struct ParsedHttpUrl {
 
 /// Returns true iff we can execute a zero-`HttpAuthCache` HTTP Basic auth replay for `url`
 /// (plain `http://` target, direct or through an HTTP proxy). HTTPS targets and SOCKS5 proxies
-/// fall back to Chromium's native `Fetch.continueWithAuth(ProvideCredentials)`.
+/// fall back to Chromium's native `Fetch.continueWithAuth(ProvideCredentials)` (noting that
+/// `https://` Basic auth credentials remain cached in Chromium's `net::HttpAuthCache` for that
+/// context's lifetime).
 pub(super) fn can_replay_http_basic(url: &str, proxy: Option<&ProxySpec>) -> bool {
     let Some(rest) = strip_http_scheme(url) else {
         return false;
@@ -82,7 +87,7 @@ fn strip_http_scheme(url: &str) -> Option<&str> {
 }
 
 fn parse_http_url(raw: &str) -> Option<ParsedHttpUrl> {
-    if raw.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+    if raw.bytes().any(|b| b <= 0x20 || b == 0x7f) {
         return None;
     }
     let without_frag = raw.split('#').next().unwrap_or(raw);
@@ -153,6 +158,21 @@ fn is_loopback_host(host: &str) -> bool {
     false
 }
 
+fn extract_bypass_rule_host(rule: &str) -> String {
+    let without_scheme = rule.split("://").last().unwrap_or(rule).trim();
+    if let Some(rest) = without_scheme.strip_prefix('[') {
+        if let Some((host, _)) = rest.split_once(']') {
+            return host.to_ascii_lowercase();
+        }
+    }
+    if without_scheme.matches(':').count() == 1 {
+        if let Some((host, _)) = without_scheme.split_once(':') {
+            return host.to_ascii_lowercase();
+        }
+    }
+    without_scheme.to_ascii_lowercase()
+}
+
 fn should_use_proxy(proxy: &ProxySpec, target_host: &str) -> bool {
     let target_lower = target_host
         .trim_matches(|c| c == '[' || c == ']')
@@ -171,14 +191,7 @@ fn should_use_proxy(proxy: &ProxySpec, target_host: &str) -> bool {
             if rule.eq_ignore_ascii_case("<local>") && !target_lower.contains('.') {
                 return false;
             }
-            let rule_host = rule
-                .split("://")
-                .last()
-                .unwrap_or(rule)
-                .split(':')
-                .next()
-                .unwrap_or(rule)
-                .to_ascii_lowercase();
+            let rule_host = extract_bypass_rule_host(rule);
             if rule_host == "*" || rule_host == target_lower {
                 return false;
             }
@@ -237,10 +250,82 @@ fn cookie_path_matches(cookie_path: &str, req_path: &str) -> bool {
     false
 }
 
+fn extract_scheme_and_host(url: &str) -> Option<(String, String)> {
+    let (scheme, rest) = url.trim().split_once("://")?;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    if authority.is_empty() {
+        return None;
+    }
+    let host_port = authority.rsplit('@').next().unwrap_or(authority);
+    let host = if let Some(v6) = host_port.strip_prefix('[') {
+        v6.split_once(']')?.0.to_ascii_lowercase()
+    } else if host_port.matches(':').count() == 1 {
+        host_port.split_once(':')?.0.to_ascii_lowercase()
+    } else {
+        host_port.to_ascii_lowercase()
+    };
+    if host.is_empty() {
+        return None;
+    }
+    Some((scheme.to_ascii_lowercase(), host))
+}
+
+fn registrable_site(host: &str) -> String {
+    let bare = host.trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase();
+    if bare.contains(':')
+        || bare.parse::<std::net::Ipv4Addr>().is_ok()
+        || bare == "localhost"
+        || bare.ends_with(".localhost")
+    {
+        return bare;
+    }
+    let parts: Vec<&str> = bare.split('.').filter(|s| !s.is_empty()).collect();
+    if parts.len() <= 2 {
+        bare
+    } else {
+        format!("{}.{}", parts[parts.len() - 2], parts[parts.len() - 1])
+    }
+}
+
+fn is_same_site_url(site_origin: &str, target_url: &str) -> bool {
+    let (Some((s1, h1)), Some((s2, h2))) = (
+        extract_scheme_and_host(site_origin),
+        extract_scheme_and_host(target_url),
+    ) else {
+        return false;
+    };
+    s1 == s2 && registrable_site(&h1) == registrable_site(&h2)
+}
+
+fn cookie_samesite_allows(
+    same_site: Option<&str>,
+    req_method: &str,
+    is_navigation: bool,
+    is_same_site: bool,
+) -> bool {
+    if is_same_site {
+        return true;
+    }
+    let is_safe_method = matches!(
+        req_method.to_ascii_uppercase().as_str(),
+        "GET" | "HEAD" | "OPTIONS" | "TRACE"
+    );
+    match same_site.map(str::trim) {
+        Some(s) if s.eq_ignore_ascii_case("none") => true,
+        Some(s) if s.eq_ignore_ascii_case("strict") => false,
+        None | Some("") => is_navigation && is_safe_method,
+        Some(s) if s.eq_ignore_ascii_case("lax") => is_navigation && is_safe_method,
+        _ => false,
+    }
+}
+
 async fn collect_cookie_header(
     conn: &Arc<CdpConnection>,
     browser_context_id: &str,
     parsed: &ParsedHttpUrl,
+    req_method: &str,
+    site_origin: Option<&str>,
+    is_navigation: bool,
 ) -> Option<String> {
     if browser_context_id.is_empty() {
         return None;
@@ -262,6 +347,11 @@ async fn collect_cookie_header(
         .map(|d| d.as_secs_f64())
         .unwrap_or(0.0);
     let allow_secure_http = is_loopback_host(&parsed.host);
+    let is_same_site = match site_origin {
+        Some(site) => is_same_site_url(site, &parsed.full_url),
+        // Direct user/page.goto navigation from about:blank is same-site; unknown subresource fails closed.
+        None => is_navigation,
+    };
     let mut pairs = Vec::new();
     for c in cookies {
         let name = c["name"].as_str().unwrap_or_default();
@@ -280,6 +370,14 @@ async fn collect_cookie_header(
                 continue;
             }
         }
+        if !cookie_samesite_allows(
+            c["sameSite"].as_str(),
+            req_method,
+            is_navigation,
+            is_same_site,
+        ) {
+            continue;
+        }
         let domain = c["domain"].as_str().unwrap_or_default();
         let path = c["path"].as_str().unwrap_or("/");
         if cookie_domain_matches(domain, &parsed.host)
@@ -293,35 +391,151 @@ async fn collect_cookie_header(
 
 fn is_valid_header_token(name: &str) -> bool {
     !name.is_empty()
-        && name
-            .bytes()
-            .all(|b| b > 32 && b < 127 && !matches!(b, b':' | b'(' | b')' | b'<' | b'>' | b'@' | b',' | b';' | b'\\' | b'"' | b'/' | b'[' | b']' | b'?' | b'=' | b'{' | b'}'))
+        && name.bytes().all(|b| {
+            b > 32
+                && b < 127
+                && !matches!(
+                    b,
+                    b':' | b'('
+                        | b')'
+                        | b'<'
+                        | b'>'
+                        | b'@'
+                        | b','
+                        | b';'
+                        | b'\\'
+                        | b'"'
+                        | b'/'
+                        | b'['
+                        | b']'
+                        | b'?'
+                        | b'='
+                        | b'{'
+                        | b'}'
+                )
+        })
 }
 
-fn decode_chunked_body(mut raw: &[u8]) -> Option<Vec<u8>> {
-    let mut out = Vec::new();
-    loop {
-        let crlf = raw.windows(2).position(|w| w == b"\r\n")?;
-        let size_line = std::str::from_utf8(&raw[..crlf]).ok()?;
-        let size_hex = size_line.split(';').next()?.trim();
-        let size = usize::from_str_radix(size_hex, 16).ok()?;
-        raw = &raw[crlf + 2..];
-        if size == 0 {
-            break;
+enum ChunkedState {
+    ReadSize,
+    ReadData(usize),
+    ReadDataCrlf,
+    ReadTrailers,
+    Done,
+}
+
+struct ChunkedDecoder {
+    state: ChunkedState,
+    out: Vec<u8>,
+    trailer_bytes: usize,
+}
+
+impl ChunkedDecoder {
+    fn new() -> Self {
+        Self {
+            state: ChunkedState::ReadSize,
+            out: Vec::new(),
+            trailer_bytes: 0,
         }
-        if out.len().saturating_add(size) > MAX_REPLAY_RESPONSE_BYTES {
-            return None;
-        }
-        if raw.len() < size + 2 {
-            return None;
-        }
-        out.extend_from_slice(&raw[..size]);
-        if &raw[size..size + 2] != b"\r\n" {
-            return None;
-        }
-        raw = &raw[size + 2..];
     }
-    Some(out)
+
+    /// Incrementally advances chunked decoding in O(consumed bytes).
+    /// Returns `Ok(true)` once the terminating `0\r\n[trailers]\r\n` has been fully verified,
+    /// `Ok(false)` when more bytes are needed, or `Err(())` on invalid framing or size limit breach.
+    fn feed(&mut self, buf: &mut Vec<u8>) -> Result<bool, ()> {
+        let mut cursor = 0usize;
+        let res = loop {
+            match self.state {
+                ChunkedState::ReadSize => {
+                    let rem = &buf[cursor..];
+                    let Some(pos) = rem.windows(2).position(|w| w == b"\r\n") else {
+                        if rem.len() > MAX_REPLAY_HEADER_BYTES {
+                            break Err(());
+                        }
+                        break Ok(false);
+                    };
+                    let size_line = std::str::from_utf8(&rem[..pos]).map_err(|_| ())?;
+                    let size_hex = size_line.split(';').next().ok_or(())?.trim();
+                    if size_hex.is_empty() {
+                        break Err(());
+                    }
+                    let size = usize::from_str_radix(size_hex, 16).map_err(|_| ())?;
+                    cursor += pos + 2;
+                    if size == 0 {
+                        self.state = ChunkedState::ReadTrailers;
+                    } else {
+                        if self.out.len().saturating_add(size) > MAX_REPLAY_RESPONSE_BYTES {
+                            break Err(());
+                        }
+                        self.state = ChunkedState::ReadData(size);
+                    }
+                }
+                ChunkedState::ReadData(remaining) => {
+                    let avail = buf.len() - cursor;
+                    if avail == 0 {
+                        break Ok(false);
+                    }
+                    let take = remaining.min(avail);
+                    self.out.extend_from_slice(&buf[cursor..cursor + take]);
+                    cursor += take;
+                    if take == remaining {
+                        self.state = ChunkedState::ReadDataCrlf;
+                    } else {
+                        self.state = ChunkedState::ReadData(remaining - take);
+                        break Ok(false);
+                    }
+                }
+                ChunkedState::ReadDataCrlf => {
+                    let rem = &buf[cursor..];
+                    if rem.len() < 2 {
+                        break Ok(false);
+                    }
+                    if &rem[..2] != b"\r\n" {
+                        break Err(());
+                    }
+                    cursor += 2;
+                    self.state = ChunkedState::ReadSize;
+                }
+                ChunkedState::ReadTrailers => {
+                    let rem = &buf[cursor..];
+                    let Some(pos) = rem.windows(2).position(|w| w == b"\r\n") else {
+                        if self.trailer_bytes.saturating_add(rem.len()) > MAX_REPLAY_HEADER_BYTES {
+                            break Err(());
+                        }
+                        break Ok(false);
+                    };
+                    self.trailer_bytes = self.trailer_bytes.saturating_add(pos + 2);
+                    if self.trailer_bytes > MAX_REPLAY_HEADER_BYTES {
+                        break Err(());
+                    }
+                    cursor += pos + 2;
+                    if pos == 0 {
+                        self.state = ChunkedState::Done;
+                        break Ok(true);
+                    }
+                }
+                ChunkedState::Done => break Ok(true),
+            }
+        };
+        if cursor > 0 {
+            buf.drain(..cursor);
+        }
+        res
+    }
+
+    fn into_body(self) -> Vec<u8> {
+        self.out
+    }
+}
+
+#[cfg(test)]
+fn decode_chunked_body(raw: &[u8]) -> Option<Vec<u8>> {
+    let mut dec = ChunkedDecoder::new();
+    let mut buf = raw.to_vec();
+    match dec.feed(&mut buf) {
+        Ok(true) => Some(dec.into_body()),
+        _ => None,
+    }
 }
 
 async fn read_http_response(
@@ -355,18 +569,36 @@ async fn read_http_response(
         if let Some((k, v)) = line.split_once(':') {
             let name = k.trim();
             let val = v.trim();
-            if name.eq_ignore_ascii_case("transfer-encoding")
-                && val.to_ascii_lowercase().contains("chunked")
-            {
-                is_chunked = true;
+            if name.eq_ignore_ascii_case("transfer-encoding") {
+                if val.to_ascii_lowercase().contains("chunked") {
+                    is_chunked = true;
+                } else {
+                    return None;
+                }
             }
             if name.eq_ignore_ascii_case("content-length") {
-                if let Ok(len) = val.parse::<usize>() {
-                    content_length = Some(len);
+                let mut saw_value = false;
+                for part in val.split(',') {
+                    saw_value = true;
+                    let len = part.trim().parse::<usize>().ok()?;
+                    if let Some(prev) = content_length {
+                        if prev != len {
+                            return None;
+                        }
+                    } else {
+                        content_length = Some(len);
+                    }
+                }
+                if !saw_value {
+                    return None;
                 }
             }
             headers.push((name.to_string(), val.to_string()));
         }
+    }
+
+    if is_chunked && content_length.is_some() {
+        return None;
     }
 
     let mut body_raw = buf[header_end + 4..].to_vec();
@@ -374,16 +606,16 @@ async fn read_http_response(
     let body = if no_body {
         Vec::new()
     } else if is_chunked {
+        let mut decoder = ChunkedDecoder::new();
         loop {
-            if let Some(decoded) = decode_chunked_body(&body_raw) {
-                break decoded;
-            }
-            if body_raw.len() >= MAX_REPLAY_RESPONSE_BYTES {
-                return None;
+            match decoder.feed(&mut body_raw) {
+                Ok(true) => break decoder.into_body(),
+                Ok(false) => {}
+                Err(()) => return None,
             }
             let n = stream.read(&mut tmp).await.ok()?;
             if n == 0 {
-                break decode_chunked_body(&body_raw)?;
+                return None;
             }
             body_raw.extend_from_slice(&tmp[..n]);
         }
@@ -394,7 +626,7 @@ async fn read_http_response(
         while body_raw.len() < expected_len {
             let n = stream.read(&mut tmp).await.ok()?;
             if n == 0 {
-                break;
+                return None;
             }
             body_raw.extend_from_slice(&tmp[..n]);
         }
@@ -474,7 +706,15 @@ pub(super) async fn execute_http_basic_replay(
 
     let has_cookie = req.headers.keys().any(|k| k.eq_ignore_ascii_case("cookie"));
     let cookie_header = if !has_cookie {
-        collect_cookie_header(conn, &req.browser_context_id, &parsed).await
+        collect_cookie_header(
+            conn,
+            &req.browser_context_id,
+            &parsed,
+            &req.method,
+            req.site_origin.as_deref(),
+            req.is_navigation,
+        )
+        .await
     } else {
         None
     };
@@ -509,8 +749,13 @@ pub(super) async fn execute_http_basic_replay(
         }
         wire.push_str(&format!("{k}: {v}\r\n"));
     }
-    let body_bytes = req.post_data.as_deref().map(str::as_bytes).unwrap_or(&[]);
-    if !body_bytes.is_empty() {
+    let body_bytes = req.post_data.as_deref().unwrap_or(&[]);
+    let needs_content_length = !body_bytes.is_empty()
+        || matches!(
+            req.method.to_ascii_uppercase().as_str(),
+            "POST" | "PUT" | "PATCH"
+        );
+    if needs_content_length {
         wire.push_str(&format!("Content-Length: {}\r\n", body_bytes.len()));
     }
     wire.push_str("\r\n");
@@ -552,6 +797,7 @@ pub(super) fn response_to_fulfill_params(request_id: String, resp: ReplayRespons
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::net::TcpListener;
 
     #[test]
     fn parses_http_urls_and_checks_replay_eligibility() {
@@ -561,6 +807,12 @@ mod tests {
         assert_eq!(parsed.host_header, "origin.test:9000");
         assert_eq!(parsed.path_and_query, "/auth/page?step=1");
         assert_eq!(parsed.full_url, "http://origin.test:9000/auth/page?step=1");
+
+        // Spaces and control bytes must be rejected to preserve HTTP/1.1 request-line integrity.
+        assert!(parse_http_url("http://origin.test/a b").is_none());
+        assert!(parse_http_url("http://origin.test/a\tb").is_none());
+        assert!(parse_http_url("http://origin.test/a\x7fb").is_none());
+        assert!(parse_http_url("http://origin.test/a\x01b").is_none());
 
         assert!(can_replay_http_basic("http://127.0.0.1:8080/a", None));
         assert!(!can_replay_http_basic("https://example.com/a", None));
@@ -581,10 +833,10 @@ mod tests {
     }
 
     #[test]
-    fn proxy_bypass_and_cookie_matching_and_chunked_decoding() {
+    fn proxy_bypass_ipv6_samesite_and_chunked_decoding() {
         let p = ProxySpec {
             server: "http://127.0.0.1:8888".into(),
-            bypass: Some(".internal.test, skip.example".into()),
+            bypass: Some(".internal.test, skip.example; [::1]:8080; [2001:db8::1]".into()),
             username: None,
             password: None,
         };
@@ -592,14 +844,18 @@ mod tests {
         assert!(!should_use_proxy(&p, "127.0.0.1"));
         assert!(!should_use_proxy(&p, "api.internal.test"));
         assert!(!should_use_proxy(&p, "skip.example"));
+        assert!(!should_use_proxy(&p, "[2001:db8::1]"));
+        assert!(!should_use_proxy(&p, "2001:db8::1"));
 
         let p_loopback = ProxySpec {
             server: "http://127.0.0.1:8888".into(),
-            bypass: Some("<-loopback>".into()),
+            bypass: Some("<-loopback>, [::1]".into()),
             username: None,
             password: None,
         };
         assert!(should_use_proxy(&p_loopback, "127.0.0.1"));
+        assert!(!should_use_proxy(&p_loopback, "[::1]"));
+        assert!(!should_use_proxy(&p_loopback, "::1"));
 
         assert!(cookie_domain_matches("127.0.0.1", "127.0.0.1"));
         assert!(cookie_domain_matches(".example.com", "a.example.com"));
@@ -607,7 +863,65 @@ mod tests {
         assert!(cookie_path_matches("/auth", "/auth/page?x=1"));
         assert!(!cookie_path_matches("/auth", "/authorize"));
 
+        // SameSite enforcement
+        assert!(is_same_site_url("http://a.example.com:8080", "http://b.example.com/api"));
+        assert!(!is_same_site_url("http://evil.test", "http://victim.test/api"));
+        assert!(cookie_samesite_allows(Some("Strict"), "POST", false, true));
+        assert!(!cookie_samesite_allows(Some("Strict"), "GET", true, false));
+        assert!(cookie_samesite_allows(Some("Lax"), "GET", true, false));
+        assert!(!cookie_samesite_allows(Some("Lax"), "POST", true, false));
+        assert!(!cookie_samesite_allows(Some("Lax"), "GET", false, false));
+        assert!(cookie_samesite_allows(Some("None"), "POST", false, false));
+
+        // Chunked decoding requires final terminating CRLF and supports trailers incrementally.
         let decoded = decode_chunked_body(b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n").unwrap();
         assert_eq!(decoded, b"hello world");
+        let with_trailer =
+            decode_chunked_body(b"2\r\nok\r\n0\r\nX-Trailer: 1\r\n\r\n").unwrap();
+        assert_eq!(with_trailer, b"ok");
+        assert!(
+            decode_chunked_body(b"5\r\nhello\r\n0\r\n").is_none(),
+            "missing terminating CRLF after 0-chunk must fail"
+        );
+    }
+
+    #[tokio::test]
+    async fn read_http_response_rejects_premature_eof_and_conflicting_content_length() {
+        async fn run_raw(raw_resp: &'static [u8]) -> Option<ReplayResponse> {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let srv = tokio::spawn(async move {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let _ = sock.write_all(raw_resp).await;
+                let _ = sock.shutdown().await;
+            });
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            let out = read_http_response(&mut client, false).await;
+            let _ = srv.await;
+            out
+        }
+
+        // Premature EOF on Content-Length must fail closed (None).
+        assert!(run_raw(b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nshort").await.is_none());
+
+        // Conflicting duplicate Content-Length must fail closed (None).
+        assert!(
+            run_raw(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 6\r\n\r\nhello")
+                .await
+                .is_none()
+        );
+
+        // Identical duplicate Content-Length is accepted if full body arrives.
+        let ok = run_raw(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 5\r\n\r\nhello")
+            .await
+            .expect("matching duplicate Content-Length");
+        assert_eq!(ok.body, b"hello");
+
+        // Premature EOF on chunked missing final CRLF must fail closed (None).
+        assert!(
+            run_raw(b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n")
+                .await
+                .is_none()
+        );
     }
 }

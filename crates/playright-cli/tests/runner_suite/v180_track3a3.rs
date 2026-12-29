@@ -596,7 +596,7 @@ test('(d) permissions at context lease and invalid proxy.server rejection on Chr
     // setHTTPCredentials(null), and explicit UnsupportedByEngine for per-context proxy.
     #[cfg(target_os = "macos")]
     {
-        let origin_wk_proxy = format!("http://prtest.localhost:{origin_port}");
+        let origin_wk_proxy = format!("http://playright-test.localhost:{origin_port}");
         let wk_spec = format!(
             r#"
 import {{ test, expect }} from '@playwright/test';

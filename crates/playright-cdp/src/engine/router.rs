@@ -644,6 +644,7 @@ pub(super) struct OopifInitSnapshot {
     pub(super) page_init_scripts: Vec<String>,
     pub(super) context_init_scripts: Option<Arc<Mutex<Vec<String>>>>,
     pub(super) context_extra_headers: Option<Arc<Mutex<BTreeMap<String, String>>>>,
+    pub(super) page_extra_headers: BTreeMap<String, String>,
     pub(super) context_offline: Option<Arc<AtomicBool>>,
     pub(super) context_geolocation: Option<Arc<Mutex<Option<GeolocationSpec>>>>,
     pub(super) origin_seeds: Option<OriginSeedMap>,
@@ -763,8 +764,11 @@ pub(super) async fn initialize_oopif_session(
         Some(arc) => arc.lock().await.clone(),
         None => BTreeMap::new(),
     };
-    let effective_headers =
-        merge_always_auth_headers(&raw_headers, snap.http_credentials.as_ref());
+    let effective_headers = merge_extra_headers(
+        &raw_headers,
+        &snap.page_extra_headers,
+        snap.http_credentials.as_ref(),
+    );
     if !effective_headers.is_empty() {
         let _ = conn_f
             .call_with_timeout(
@@ -2220,6 +2224,7 @@ pub(super) async fn cdp_session_event_router(
                             page_init_scripts: guard.page_init_scripts.clone(),
                             context_init_scripts: guard.context_init_scripts.clone(),
                             context_extra_headers: guard.context_extra_headers.clone(),
+                            page_extra_headers: guard.page_extra_headers.clone(),
                             context_offline: guard.context_offline.clone(),
                             context_geolocation: guard.context_geolocation.clone(),
                             origin_seeds: guard.origin_seeds.clone(),
@@ -2534,7 +2539,42 @@ pub(super) async fn cdp_session_event_router(
                 let url = ev.params["request"]["url"].as_str().unwrap_or_default().to_string();
                 let method = ev.params["request"]["method"].as_str().unwrap_or("GET").to_string();
                 let resource_type = ev.params["resourceType"].as_str().unwrap_or("Other").to_string();
+                let has_post_data = ev.params["request"]["hasPostData"]
+                    .as_bool()
+                    .unwrap_or(false);
                 let post_data = ev.params["request"]["postData"].as_str().map(ToString::to_string);
+                let (post_data_bytes, post_data_incomplete) = if let Some(ref s) = post_data {
+                    (Some(s.as_bytes().to_vec()), false)
+                } else if let Some(entries) = ev.params["request"]["postDataEntries"].as_array() {
+                    if entries.is_empty() {
+                        (None, has_post_data)
+                    } else {
+                        let mut decoded = Vec::new();
+                        let mut complete = true;
+                        for entry in entries {
+                            if let Some(b64) = entry["bytes"].as_str() {
+                                if let Ok(chunk) =
+                                    base64::engine::general_purpose::STANDARD.decode(b64)
+                                {
+                                    decoded.extend_from_slice(&chunk);
+                                } else {
+                                    complete = false;
+                                    break;
+                                }
+                            } else {
+                                complete = false;
+                                break;
+                            }
+                        }
+                        if complete {
+                            (Some(decoded), false)
+                        } else {
+                            (None, true)
+                        }
+                    }
+                } else {
+                    (None, has_post_data)
+                };
                 let network_id = ev.params["networkId"]
                     .as_str()
                     .filter(|s| !s.is_empty())
@@ -2556,6 +2596,25 @@ pub(super) async fn cdp_session_event_router(
                         .as_ref()
                         .is_some_and(|c| c.send.as_deref() != Some("always"))
                     {
+                        let is_navigation = resource_type.eq_ignore_ascii_case("Document");
+                        let site_origin = guard
+                            .frame_tree
+                            .get(&guard.main_frame_id)
+                            .map(|f| f.url.as_str())
+                            .filter(|u| !u.is_empty() && *u != "about:blank")
+                            .and_then(extract_url_origin)
+                            .or_else(|| {
+                                headers
+                                    .iter()
+                                    .find(|(k, _)| k.eq_ignore_ascii_case("origin"))
+                                    .and_then(|(_, v)| extract_url_origin(v))
+                            })
+                            .or_else(|| {
+                                headers
+                                    .iter()
+                                    .find(|(k, _)| k.eq_ignore_ascii_case("referer"))
+                                    .and_then(|(_, v)| extract_url_origin(v))
+                            });
                         while guard.auth_request_meta.len() >= EARLY_HEADERS_MAX {
                             match guard.auth_request_meta_order.pop_front() {
                                 Some(old) => {
@@ -2570,7 +2629,10 @@ pub(super) async fn cdp_session_event_router(
                                 url: url.clone(),
                                 method: method.clone(),
                                 headers: headers.clone(),
-                                post_data: post_data.clone(),
+                                post_data: post_data_bytes,
+                                post_data_incomplete,
+                                site_origin,
+                                is_navigation,
                             },
                         );
                         guard.auth_request_meta_order.push_back(intercept_id.clone());
@@ -2597,9 +2659,14 @@ pub(super) async fn cdp_session_event_router(
                             injected_auth = true;
                         }
                     }
-                    // Internal pause for `httpCredentials` / `proxy` auth when no user route
-                    // handlers are active.
-                    if !guard.has_user_routes {
+                    // Internal pause for `httpCredentials` / `proxy` auth when either no user
+                    // route handlers are active or the paused URL does not match any user pattern.
+                    let matches_user_route = guard.has_user_routes
+                        && guard
+                            .user_route_patterns
+                            .iter()
+                            .any(|p| cdp_url_pattern_matches(p, &url));
+                    if !matches_user_route {
                         drop(guard);
                         let mut params = json!({ "requestId": intercept_id });
                         if injected_auth {
@@ -2753,55 +2820,104 @@ pub(super) async fn cdp_session_event_router(
                                 let proxy_spec = st.proxy_spec.clone();
                                 let browser_context_id = st.browser_context_id.clone();
                                 creds.and_then(|c| {
+                                    let req_url = if !req_url_param.is_empty() {
+                                        req_url_param.clone()
+                                    } else {
+                                        meta.as_ref().map(|m| m.url.clone()).unwrap_or_default()
+                                    };
+                                    let req_method = if !req_method_param.is_empty() {
+                                        req_method_param.clone()
+                                    } else {
+                                        meta.as_ref()
+                                            .map(|m| m.method.clone())
+                                            .unwrap_or_else(|| "GET".to_string())
+                                    };
+                                    // Fail closed on any origin mismatch between the auth challenge,
+                                    // the actual request URL, and `creds.origin`.
+                                    let challenge_matches_req = !req_url.is_empty()
+                                        && !challenge_origin.is_empty()
+                                        && origins_match(challenge_origin, &req_url);
                                     let origin_ok = match c.origin.as_deref() {
                                         None => true,
-                                        Some(expected) => origins_match(expected, challenge_origin),
+                                        Some(expected) => {
+                                            origins_match(expected, challenge_origin)
+                                                && (req_url.is_empty()
+                                                    || origins_match(expected, &req_url))
+                                        }
                                     };
                                     if !origin_ok {
                                         return None;
                                     }
-                                    let (req_url, req_method, req_headers, req_post) = match meta {
-                                        Some(m) => (m.url, m.method, m.headers, m.post_data),
-                                        None => (
-                                            req_url_param.clone(),
-                                            req_method_param.clone(),
-                                            BTreeMap::new(),
-                                            None,
-                                        ),
+                                    let can_use_meta_for_replay = match &meta {
+                                        Some(m) => {
+                                            !m.post_data_incomplete
+                                                && (m.url.is_empty()
+                                                    || origins_match(&m.url, &req_url))
+                                        }
+                                        None => false,
                                     };
                                     let use_http_basic_replay = scheme.eq_ignore_ascii_case("basic")
                                         && c.send.as_deref() != Some("always")
+                                        && challenge_matches_req
+                                        && can_use_meta_for_replay
                                         && basic_auth_replay::can_replay_http_basic(
                                             &req_url,
                                             proxy_spec.as_deref(),
                                         );
                                     if use_http_basic_replay {
+                                        let m = meta.expect("verified Some above");
                                         if record_attempt(format!("server:{request_id}")) {
-                                            if st.pending_basic_auth_response_retry.len()
+                                            while st.pending_basic_auth_response_retry.len()
                                                 >= EARLY_HEADERS_MAX
                                             {
-                                                st.pending_basic_auth_response_retry.clear();
+                                                match st
+                                                    .pending_basic_auth_response_retry_order
+                                                    .pop_front()
+                                                {
+                                                    Some(old) => {
+                                                        st.pending_basic_auth_response_retry
+                                                            .remove(&old);
+                                                    }
+                                                    None => break,
+                                                }
                                             }
                                             st.pending_basic_auth_response_retry.insert(
                                                 request_id.clone(),
                                                 basic_auth_replay::ReplayRequest {
                                                     url: req_url,
                                                     method: req_method,
-                                                    headers: req_headers,
-                                                    post_data: req_post,
+                                                    headers: m.headers,
+                                                    post_data: m.post_data,
                                                     authorization_header: basic_auth_header(
                                                         &c.username,
                                                         &c.password,
                                                     ),
                                                     proxy: proxy_spec,
                                                     browser_context_id,
+                                                    site_origin: m.site_origin,
+                                                    is_navigation: m.is_navigation,
                                                 },
                                             );
+                                            st.pending_basic_auth_response_retry_order
+                                                .push_back(request_id.clone());
+                                            if st.pending_basic_auth_response_retry_order.len()
+                                                > EARLY_HEADERS_MAX * 4
+                                            {
+                                                let live = &st.pending_basic_auth_response_retry;
+                                                st.pending_basic_auth_response_retry_order
+                                                    .retain(|k| live.contains_key(k));
+                                            }
                                         }
                                         // Return CancelAuth so Chromium NEVER populates
                                         // `net::HttpAuthCache`; `Response`-stage `Fetch.requestPaused`
                                         // replays the request once with `Authorization: Basic ...`
                                         // and fulfills with the upstream response.
+                                        return None;
+                                    }
+                                    if !challenge_origin.is_empty()
+                                        && !req_url.is_empty()
+                                        && !origins_match(challenge_origin, &req_url)
+                                    {
                                         return None;
                                     }
                                     if record_attempt(format!("server:{request_id}")) {

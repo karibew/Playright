@@ -152,7 +152,11 @@ pub(super) async fn dispatch(
 
             let _ = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
             let live = entry.live.as_ref().unwrap();
-            let _ = live.page.eval_json("document.fonts.ready", true).await;
+            let _ = tokio::time::timeout(
+                std::time::Duration::from_millis(1_500),
+                live.page.eval_json("document.fonts.ready", true),
+            )
+            .await;
 
             let hide_caret = caret == ScreenshotCaret::Hide;
             let custom_style_id = style
@@ -296,8 +300,7 @@ pub(super) async fn dispatch(
 
             let (crop, masks, raw_frame) = capture_result?;
             let css_scale = scale == ScreenshotScale::Css;
-            let use_png =
-                baseline_path.to_ascii_lowercase().ends_with(".png") || omit_background;
+            let use_png = baseline_path.to_ascii_lowercase().ends_with(".png");
             let encoding = if use_png {
                 ScreenshotEncoding::Png
             } else {

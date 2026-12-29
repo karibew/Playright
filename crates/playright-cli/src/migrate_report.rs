@@ -1992,6 +1992,88 @@ fn find_matching_brace(src: &str, open_idx: usize) -> Option<usize> {
     find_matching_delim(src, open_idx, b'{', b'}')
 }
 
+/// Returns the byte index immediately past a JS regex literal `/pattern/flags` starting at `start`
+/// if `/` is in a regex-start position (after an operator, delimiter, or statement keyword) and
+/// closes on the same line. Returns `None` for division operators or unterminated slashes.
+fn skip_js_regex(src: &str, start: usize) -> Option<usize> {
+    let bytes = src.as_bytes();
+    if start >= bytes.len() || bytes[start] != b'/' {
+        return None;
+    }
+    if bytes.get(start + 1).is_some_and(|&n| n == b'/' || n == b'*') {
+        return None;
+    }
+    // Check previous non-whitespace token to distinguish regex literal from division `/`.
+    let mut prev = start;
+    while prev > 0 && bytes[prev - 1].is_ascii_whitespace() {
+        prev -= 1;
+    }
+    let can_start_regex = if prev == 0 {
+        true
+    } else {
+        let pb = bytes[prev - 1];
+        if matches!(
+            pb,
+            b'(' | b'[' | b'{' | b',' | b';' | b':' | b'=' | b'!' | b'&' | b'|' | b'?'
+                | b'+' | b'-' | b'*' | b'%' | b'^' | b'~' | b'<' | b'>'
+        ) {
+            true
+        } else if is_ident_char(pb as char) {
+            let mut kw_start = prev - 1;
+            while kw_start > 0 && is_ident_char(bytes[kw_start - 1] as char) {
+                kw_start -= 1;
+            }
+            matches!(
+                &src[kw_start..prev],
+                "return"
+                    | "case"
+                    | "throw"
+                    | "in"
+                    | "of"
+                    | "typeof"
+                    | "void"
+                    | "delete"
+                    | "await"
+                    | "yield"
+                    | "new"
+                    | "else"
+                    | "do"
+            )
+        } else {
+            false
+        }
+    };
+    if !can_start_regex {
+        return None;
+    }
+
+    let mut i = start + 1;
+    let mut in_class = false;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\n' || b == b'\r' {
+            return None;
+        }
+        if b == b'\\' {
+            i += 2;
+            continue;
+        }
+        if b == b'[' {
+            in_class = true;
+        } else if b == b']' && in_class {
+            in_class = false;
+        } else if b == b'/' && !in_class {
+            i += 1;
+            while i < bytes.len() && (bytes[i] as char).is_ascii_alphabetic() {
+                i += 1;
+            }
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
 /// Splits top-level call arguments inside `(...)` (exclusive of outer parens), returning `(start, end)` byte slices.
 fn split_call_args(src: &str, open_paren: usize, close_paren: usize) -> Vec<(usize, usize)> {
     let bytes = src.as_bytes();
@@ -2006,6 +2088,12 @@ fn split_call_args(src: &str, open_paren: usize, close_paren: usize) -> Vec<(usi
         if b == b'\'' || b == b'"' || b == b'`' {
             i = skip_js_string(src, i).min(close_paren);
             continue;
+        }
+        if b == b'/' {
+            if let Some(end_re) = skip_js_regex(src, i) {
+                i = end_re.min(close_paren);
+                continue;
+            }
         }
         match b {
             b'(' => paren += 1,
@@ -2101,6 +2189,12 @@ fn advance_to_next_top_level_comma(src: &str, mut i: usize, limit: usize) -> usi
             i = skip_js_string(src, i).min(limit);
             continue;
         }
+        if b == b'/' {
+            if let Some(end_re) = skip_js_regex(src, i) {
+                i = end_re.min(limit);
+                continue;
+            }
+        }
         match b {
             b'(' => paren += 1,
             b')' => paren = paren.saturating_sub(1),
@@ -2125,9 +2219,52 @@ fn supported_options_for(method: &str) -> Option<&'static [&'static str]> {
         .map(|(_, opts)| *opts)
 }
 
+fn is_page_like_receiver(receiver: &str) -> bool {
+    if receiver == "page" || receiver == "popup" {
+        return true;
+    }
+    let lower = receiver.to_ascii_lowercase();
+    receiver.ends_with("Page")
+        || lower.ends_with("_page")
+        || (lower.starts_with("page")
+            && receiver.len() > 4
+            && receiver.as_bytes()[4].is_ascii_digit())
+        || (lower.starts_with("popup")
+            && (receiver.len() == 5
+                || receiver.as_bytes()[5].is_ascii_digit()
+                || receiver[5..].starts_with("Page")))
+}
+
+fn is_frame_like_receiver(receiver: &str) -> bool {
+    if receiver == "frame" {
+        return true;
+    }
+    let lower = receiver.to_ascii_lowercase();
+    receiver.ends_with("Frame")
+        || lower.ends_with("_frame")
+        || (lower.starts_with("frame")
+            && receiver.len() > 5
+            && receiver.as_bytes()[5].is_ascii_digit())
+}
+
+fn is_locator_like_receiver(receiver: &str) -> bool {
+    if receiver.is_empty() || receiver == "loc" || receiver == "locator" {
+        return true;
+    }
+    let lower = receiver.to_ascii_lowercase();
+    lower.contains("locator") || receiver.ends_with("Loc") || lower.ends_with("_loc")
+}
+
 /// Resolves `(canonical_method_name, min_options_arg_index)` for a `.method(` call site.
 fn classify_method_call(receiver: &str, method: &str) -> Option<(&'static str, usize)> {
-    match (receiver, method) {
+    let norm_receiver = if is_page_like_receiver(receiver) {
+        "page"
+    } else if is_frame_like_receiver(receiver) {
+        "frame"
+    } else {
+        receiver
+    };
+    match (norm_receiver, method) {
         ("browser", "newContext") => Some(("browser.newContext", 0)),
         ("context", "clearCookies") => Some(("context.clearCookies", 0)),
         ("context", "grantPermissions") => Some(("context.grantPermissions", 1)),
@@ -2248,6 +2385,12 @@ fn build_delimiter_match_table(src: &str) -> (BTreeMap<usize, usize>, BTreeMap<u
             i = skip_js_string(src, i);
             continue;
         }
+        if b == b'/' {
+            if let Some(end_re) = skip_js_regex(src, i) {
+                i = end_re;
+                continue;
+            }
+        }
         match b {
             b'(' | b'{' | b'[' => stack.push((b, i)),
             b')' | b'}' | b']' => {
@@ -2282,6 +2425,12 @@ fn scan_unsupported_options(rel_path: &str, src: &str, builder: &mut ReportBuild
         if b == b'\'' || b == b'"' || b == b'`' {
             i = skip_js_string(src, i);
             continue;
+        }
+        if b == b'/' {
+            if let Some(end_re) = skip_js_regex(src, i) {
+                i = end_re;
+                continue;
+            }
         }
         if b != b'.' {
             i += 1;
@@ -2362,27 +2511,50 @@ fn scan_unsupported_options(rel_path: &str, src: &str, builder: &mut ReportBuild
                 && delim_matches.get(&trimmed_start).copied() == Some(trimmed_end - 1)
             {
                 let keys = extract_object_literal_keys(src, trimmed_start, trimmed_end - 1);
-                for (key, key_offset) in keys {
-                    if !allowed.contains(&key.as_str()) {
-                        let line_no = line_number_at(src, key_offset);
-                        let method_slug = canonical_method.replace('.', "_");
-                        let id = format!("unsupported_option_{method_slug}_{key}");
-                        let feature =
-                            format!("Unsupported option `{key}` in `{canonical_method}()`");
-                        let msg = format!(
-                            "Option `{key}` is not supported by `{canonical_method}()` (supported: {}).",
-                            allowed.join(", ")
-                        );
-                        builder.record(
-                            &id,
-                            &feature,
-                            FindingCategory::Api,
-                            SupportStatus::Unsupported,
-                            &msg,
-                            None,
-                            rel_path,
-                            line_no,
-                        );
+                // Avoid false positives on non-Playwright `.filter({...})` calls (e.g., `store.filter({ status: 'active' })`)
+                // unless the receiver is chained/locator-like OR at least one Playwright filter option key is present.
+                let skip_non_playwright_filter = canonical_method == "locator.filter"
+                    && !is_locator_like_receiver(receiver)
+                    && !keys.iter().any(|(k, _)| allowed.contains(&k.as_str()));
+                // On unknown receivers (e.g., `tab.selectOption('#s', { label: 'US' })` or
+                // `tab.setInputFiles('#u', { name, mimeType, buffer })`), do not misclassify
+                // Playwright data-object arguments as unsupported options.
+                let is_known_data_arg_on_unknown_receiver = !is_page_like_receiver(receiver)
+                    && !is_frame_like_receiver(receiver)
+                    && args.len() == 2
+                    && !keys.is_empty()
+                    && match canonical_method {
+                        "locator.selectOption" => keys
+                            .iter()
+                            .all(|(k, _)| matches!(k.as_str(), "value" | "label" | "index")),
+                        "locator.setInputFiles" => keys
+                            .iter()
+                            .all(|(k, _)| matches!(k.as_str(), "name" | "mimeType" | "buffer")),
+                        _ => false,
+                    };
+                if !skip_non_playwright_filter && !is_known_data_arg_on_unknown_receiver {
+                    for (key, key_offset) in keys {
+                        if !allowed.contains(&key.as_str()) {
+                            let line_no = line_number_at(src, key_offset);
+                            let method_slug = canonical_method.replace('.', "_");
+                            let id = format!("unsupported_option_{method_slug}_{key}");
+                            let feature =
+                                format!("Unsupported option `{key}` in `{canonical_method}()`");
+                            let msg = format!(
+                                "Option `{key}` is not supported by `{canonical_method}()` (supported: {}).",
+                                allowed.join(", ")
+                            );
+                            builder.record(
+                                &id,
+                                &feature,
+                                FindingCategory::Api,
+                                SupportStatus::Unsupported,
+                                &msg,
+                                None,
+                                rel_path,
+                                line_no,
+                            );
+                        }
                     }
                 }
             }
@@ -2889,5 +3061,43 @@ test('loads dashboard', async ({ page }) => {
         let uncapped = discover_files_with_cap(&dir.0, 100);
         assert_eq!(uncapped.len(), 1);
         assert_eq!(uncapped[0].rel_path, "tests/z.spec.ts");
+    }
+
+    #[test]
+    fn unsupported_options_handles_page_frame_aliases_unknown_data_args_and_regex_literals() {
+        let src = r#"
+import { test, expect } from '@playwright/test';
+test('aliases and regexes', async ({ page }) => {
+  const popup = await page.waitForEvent('popup');
+  const adminPage = page;
+  const childFrame = page.mainFrame();
+  await popup.selectOption('#country', { label: 'US' });
+  await popup.setInputFiles('#up', { name: 'a.txt', mimeType: 'text/plain', buffer: Buffer.from('hi') });
+  await adminPage.selectOption('#s', { value: '1' });
+  await childFrame.setInputFiles('#f', { name: 'b.txt', mimeType: 'text/plain', buffer: Buffer.from('x') });
+  await customTab.selectOption('#s', { label: 'FR' });
+  await customTab.setInputFiles('#u', { name: 'c.txt', mimeType: 'text/plain', buffer: Buffer.from('y') });
+  const active = store.filter({ status: 'active' });
+  await expect(page).toHaveURL(/\/api\(/, { timeout: 5000 });
+  await expect(page).toHaveURL(/\/api\(/, { bogusUrlOpt: true });
+  await page.locator('div').filter({ bogusFilterOpt: true }).click();
+});
+"#;
+        let mut builder = ReportBuilder::new();
+        scan_unsupported_options("tests/m2.spec.ts", src, &mut builder);
+        let ids: Vec<String> = builder.findings.keys().cloned().collect();
+        assert!(
+            ids.contains(&"unsupported_option_expect_toHaveURL_bogusUrlOpt".to_string()),
+            "expected bogusUrlOpt after regex with unbalanced paren, got {ids:?}"
+        );
+        assert!(
+            ids.contains(&"unsupported_option_locator_filter_bogusFilterOpt".to_string()),
+            "expected bogusFilterOpt on chained locator.filter, got {ids:?}"
+        );
+        assert_eq!(
+            ids.len(),
+            2,
+            "unexpected false-positive unsupported options: {ids:?}"
+        );
     }
 }

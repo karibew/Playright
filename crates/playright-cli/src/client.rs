@@ -38,7 +38,7 @@ pub(crate) fn read_daemon_version_marker(path: &Path) -> Option<String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(libc::O_NOFOLLOW);
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     let file = opts.open(path).ok()?;
     let meta = file.metadata().ok()?;
@@ -762,7 +762,21 @@ async fn verify_or_restart_under_lock(
                             st.active_web_server_leases,
                         );
                     }
-                    let _ = crate::stop_daemon_under_lock(paths).await;
+                    let stopped = crate::stop_daemon_under_lock(paths).await;
+                    if crate::is_daemon_instance_locked(paths)
+                        || UnixStream::connect(&paths.socket_path).await.is_ok()
+                    {
+                        let detail = if stopped {
+                            ""
+                        } else {
+                            " (stop did not confirm shutdown)"
+                        };
+                        anyhow::bail!(
+                            "stale playrightd version {old_ver} did not exit after stop request{detail}; \
+                             refusing to unlink live socket {}. Stop the process manually and retry.",
+                            paths.socket_path.display()
+                        );
+                    }
                     return Ok(VersionCheckOutcome::StoppedForRestart {
                         old_version: old_ver,
                     });
@@ -1205,6 +1219,13 @@ mod tests {
 
         // Missing file returns None.
         assert_eq!(read_daemon_version_marker(&dir.join("missing")), None);
+
+        // FIFO (named pipe) must return None immediately without blocking (O_NONBLOCK).
+        let fifo = dir.join("fifo.version");
+        let fifo_c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        let rc = unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) };
+        assert_eq!(rc, 0, "mkfifo failed");
+        assert_eq!(read_daemon_version_marker(&fifo), None);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

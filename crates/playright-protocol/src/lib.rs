@@ -29,6 +29,26 @@ pub fn validate_referer_header(referer: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Validates HTTP extra header names and values against CRLF/NUL/control injection.
+pub fn validate_extra_headers(
+    headers: &std::collections::BTreeMap<String, String>,
+) -> Result<(), String> {
+    for (k, v) in headers {
+        if k.is_empty() || k.bytes().any(|b| b <= 0x20 || b == 0x7f || b == b':') {
+            return Err(
+                "invalid extra HTTP header name: must be non-empty and must not contain CR, LF, NUL, whitespace, colons, or control characters"
+                    .to_string(),
+            );
+        }
+        if v.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+            return Err(format!(
+                "invalid extra HTTP header value for '{k}': must not contain CR, LF, or NUL characters"
+            ));
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum EngineKind {
@@ -587,6 +607,9 @@ pub enum Command {
         http_credentials: Option<HttpCredentialsSpec>,
     },
     ContextSetExtraHeaders {
+        headers: std::collections::BTreeMap<String, String>,
+    },
+    PageSetExtraHeaders {
         headers: std::collections::BTreeMap<String, String>,
     },
     ContextAddInitScript {
@@ -2229,6 +2252,44 @@ mod frame_origin_tests {
         assert!(validate_referer_header("https://example.com/\nX-Evil: 1").is_err());
         assert!(validate_referer_header("https://example.com/\r").is_err());
         assert!(validate_referer_header("https://example.com/\0bad").is_err());
+    }
+
+    #[test]
+    fn validate_extra_headers_and_page_set_extra_headers_wire_roundtrip() {
+        let mut ok = std::collections::BTreeMap::new();
+        ok.insert("X-Custom-Header".to_string(), "value with spaces".to_string());
+        ok.insert("Accept-Language".to_string(), "en-US,en;q=0.9".to_string());
+        assert!(validate_extra_headers(&ok).is_ok());
+
+        for (k, v) in [
+            ("", "v"),
+            ("X-Bad\r\nInject", "v"),
+            ("X-Bad\nName", "v"),
+            ("X-Bad\0Name", "v"),
+            ("X-Bad Name", "v"),
+            ("X-Bad:Name", "v"),
+            ("X-Ok", "val\r\nEvil: 1"),
+            ("X-Ok", "val\nEvil: 1"),
+            ("X-Ok", "val\r"),
+            ("X-Ok", "val\0nul"),
+        ] {
+            let mut bad = std::collections::BTreeMap::new();
+            bad.insert(k.to_string(), v.to_string());
+            assert!(
+                validate_extra_headers(&bad).is_err(),
+                "expected error for header ({k:?}, {v:?})"
+            );
+        }
+
+        let cmd = Command::PageSetExtraHeaders { headers: ok.clone() };
+        let json_val = serde_json::to_value(&cmd).unwrap();
+        assert_eq!(json_val["type"], "page_set_extra_headers");
+        assert_eq!(json_val["args"]["headers"]["X-Custom-Header"], "value with spaces");
+        let back: Command = serde_json::from_value(json_val).unwrap();
+        match back {
+            Command::PageSetExtraHeaders { headers } => assert_eq!(headers, ok),
+            other => panic!("unexpected command: {other:?}"),
+        }
     }
 
     #[test]

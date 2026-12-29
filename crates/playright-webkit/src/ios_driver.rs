@@ -439,6 +439,7 @@ mod macos {
                 fn eval_internal_json(&self, script: &str, await_promise: bool) -> Result<serde_json::Value, EngineError>;
                 fn set_allow_popups(&self, enabled: bool) -> Result<(), EngineError>;
                 fn add_page_init_script(&self, script: &str) -> Result<(), EngineError>;
+                fn set_extra_headers(&self, headers: BTreeMap<String, String>) -> Result<(), EngineError>;
                 fn extract_interactive(&self, full_page: bool, max_badges: usize) -> Result<Vec<InteractiveElementRaw>, EngineError>;
                 fn check_actionability(&self, backend_node_id: Option<i64>, fallback_css: Option<&str>, role_name: Option<(&str, &str)>, text_query: Option<&str>, force: bool, timeout_ms: u64) -> Result<ActionPointResult, EngineError>;
                 fn mouse_move(&self, x: f64, y: f64) -> Result<(), EngineError>;
@@ -451,6 +452,7 @@ mod macos {
                 fn mouse_wheel(&self, delta_x: f64, delta_y: f64) -> Result<(), EngineError>;
                 fn mouse_click(&self, x: f64, y: f64, button: MouseButton, click_count: u8) -> Result<(), EngineError>;
                 fn mouse_click_with_delay(&self, x: f64, y: f64, button: MouseButton, click_count: u8, delay_ms: u64) -> Result<(), EngineError>;
+                fn mouse_click_with_delay_deadline(&self, x: f64, y: f64, button: MouseButton, click_count: u8, delay_ms: u64, deadline: tokio::time::Instant) -> Result<(), EngineError>;
                 fn fill_target(&self, x: f64, y: f64, backend_node_id: Option<i64>, fallback_css: Option<&str>, value: &str, clear: bool) -> Result<(), EngineError>;
                 fn fill_target_with_force(&self, x: f64, y: f64, backend_node_id: Option<i64>, fallback_css: Option<&str>, value: &str, clear: bool, force: bool) -> Result<(), EngineError>;
                 fn type_text(&self, text: &str, delay_ms: u64) -> Result<(), EngineError>;

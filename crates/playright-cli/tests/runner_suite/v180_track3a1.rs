@@ -9,12 +9,11 @@ use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
 
-use crate::common::{playright_bin, RunnerEnv};
+use crate::common::RunnerEnv;
 
 fn spawn_t3a1_server() -> (u16, Arc<AtomicBool>, Arc<AtomicUsize>) {
     let listener = TcpListener::bind("127.0.0.1:0").expect("bind t3a1 server");
@@ -140,19 +139,6 @@ fn spawn_t3a1_server() -> (u16, Arc<AtomicBool>, Arc<AtomicUsize>) {
         }
     });
     (port, stop, page1_hits)
-}
-
-fn repo_root() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap()
-        .to_path_buf()
-}
-
-fn sdk_dir() -> PathBuf {
-    repo_root().join("packages/test")
 }
 
 fn write_t3a1_spec(dir: &Path, port: u16) -> PathBuf {
@@ -388,11 +374,8 @@ fn t3a1_api_history_and_route_cookie_parity_chromium() {
     let (port, stop, page1_hits) = spawn_t3a1_server();
     let spec = write_t3a1_spec(&env.project_dir, port);
 
-    let out = Command::new(playright_bin())
-        .current_dir(&env.project_dir)
-        .env("PLAYRIGHT_RUNTIME_DIR", &env.runtime_dir)
-        .env("PLAYRIGHT_TEST_PKG_DIR", sdk_dir())
-        .args(["test", "--workers=1", "--browser=chromium", spec.to_str().unwrap()])
+    let out = env
+        .command(&["test", "--workers=1", "--browser=chromium", spec.to_str().unwrap()])
         .output()
         .expect("run t3a1 spec on chromium");
 
@@ -421,11 +404,8 @@ fn t3a1_api_history_and_route_cookie_parity_webkit() {
     let (port, stop, page1_hits) = spawn_t3a1_server();
     let spec = write_t3a1_spec(&env.project_dir, port);
 
-    let out = Command::new(playright_bin())
-        .current_dir(&env.project_dir)
-        .env("PLAYRIGHT_RUNTIME_DIR", &env.runtime_dir)
-        .env("PLAYRIGHT_TEST_PKG_DIR", sdk_dir())
-        .args(["test", "--workers=1", "--browser=webkit", spec.to_str().unwrap()])
+    let out = env
+        .command(&["test", "--workers=1", "--browser=webkit", spec.to_str().unwrap()])
         .output()
         .expect("run t3a1 spec on webkit");
 

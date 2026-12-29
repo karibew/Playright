@@ -13,6 +13,9 @@ use std::path::PathBuf;
 
 use async_trait::async_trait;
 
+/// Maximum allowed hold duration (`delay_ms`) for click/dblclick actions: 60 seconds.
+pub const MAX_CLICK_DELAY_MS: u64 = 60_000;
+
 /// Private scratch root shared by the engines of this process, if managed.
 pub static DOWNLOAD_ROOT: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
@@ -702,6 +705,18 @@ pub trait EnginePage: Send + Sync {
         Ok(())
     }
     async fn add_page_init_script(&self, script: &str) -> Result<(), EngineError>;
+    /// `page.setExtraHTTPHeaders(headers)`: sets page-scoped extra HTTP headers overlaid on top
+    /// of context-level extra headers for this page (and its OOPIFs) without affecting sibling tabs.
+    async fn set_extra_headers(
+        &self,
+        _headers: BTreeMap<String, String>,
+    ) -> Result<(), EngineError> {
+        Err(EngineError::coded(
+            ErrorCode::UnsupportedByEngine,
+            "page.setExtraHTTPHeaders() is not supported by this engine".to_string(),
+            false,
+        ))
+    }
 
     async fn extract_interactive(
         &self,
@@ -755,7 +770,7 @@ pub trait EnginePage: Send + Sync {
         click_count: u8,
     ) -> Result<(), EngineError>;
     /// Dispatches `click_count` click(s) at `(x, y)`, holding `delay_ms` between each `mousedown`
-    /// and `mouseup`.
+    /// and `mouseup` (clamped to [`MAX_CLICK_DELAY_MS`]).
     async fn mouse_click_with_delay(
         &self,
         x: f64,
@@ -764,6 +779,7 @@ pub trait EnginePage: Send + Sync {
         click_count: u8,
         delay_ms: u64,
     ) -> Result<(), EngineError> {
+        let delay_ms = delay_ms.min(MAX_CLICK_DELAY_MS);
         if delay_ms == 0 {
             return self.mouse_click(x, y, button, click_count).await;
         }
@@ -772,6 +788,53 @@ pub trait EnginePage: Send + Sync {
             self.mouse_down(button, count).await?;
             tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
             self.mouse_up(button, count).await?;
+        }
+        Ok(())
+    }
+    /// Dispatches `click_count` click(s) at `(x, y)`, holding `delay_ms` between each `mousedown`
+    /// and `mouseup`, bounded by `deadline` and guaranteeing `mouse_up` runs even if `deadline`
+    /// expires mid-hold.
+    async fn mouse_click_with_delay_deadline(
+        &self,
+        x: f64,
+        y: f64,
+        button: MouseButton,
+        click_count: u8,
+        delay_ms: u64,
+        deadline: tokio::time::Instant,
+    ) -> Result<(), EngineError> {
+        let delay_ms = delay_ms.min(MAX_CLICK_DELAY_MS);
+        if delay_ms == 0 {
+            return self.mouse_click(x, y, button, click_count).await;
+        }
+        self.mouse_move(x, y).await?;
+        for count in 1..=click_count.max(1) {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                return Err(EngineError::coded(
+                    ErrorCode::SettleTimeout,
+                    format!("click timed out before press {count}"),
+                    true,
+                ));
+            }
+            self.mouse_down(button, count).await?;
+            let hold_end = now + std::time::Duration::from_millis(delay_ms);
+            let timed_out = if hold_end > deadline {
+                tokio::time::sleep_until(deadline).await;
+                true
+            } else {
+                tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                false
+            };
+            let up_res = self.mouse_up(button, count).await;
+            if timed_out {
+                return Err(EngineError::coded(
+                    ErrorCode::SettleTimeout,
+                    format!("click timed out during {delay_ms}ms hold"),
+                    true,
+                ));
+            }
+            up_res?;
         }
         Ok(())
     }

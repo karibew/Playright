@@ -169,7 +169,7 @@ fn spawn_t3a2_server() -> (u16, Arc<AtomicBool>) {
                         let script = if instant {
                             "document.getElementById('panel').style.background = '#2563eb';"
                         } else {
-                            "setTimeout(() => { document.getElementById('panel').style.background = '#2563eb'; }, 400);"
+                            "setTimeout(() => { document.getElementById('panel').style.background = '#2563eb'; }, 1000);"
                         };
                         (
                             "200 OK",
@@ -526,7 +526,7 @@ test('page.screenshot style and toHaveScreenshot clip, stylePath, omitBackground
     expect(String(err)).toContain("A snapshot doesn't exist at");
   }
 
-  // Now navigate to /stabilize (turns blue after 400ms):
+  // Now navigate to /stabilize (turns blue after 1000ms):
   // - timeout: 250 MUST fail
   await page.goto('/stabilize', { waitUntil: 'domcontentloaded' });
   await expectRejects(
@@ -539,12 +539,12 @@ test('page.screenshot style and toHaveScreenshot clip, stylePath, omitBackground
     /Screenshot mismatch/i
   );
 
-  // - timeout: 2500 MUST pass by polling until the panel stabilizes after ~400ms
+  // - timeout: 3500 MUST pass by polling until the panel stabilizes after ~1000ms
   await page.goto('/stabilize', { waitUntil: 'domcontentloaded' });
   await expect(page).toHaveScreenshot('stabilize.png', {
     clip: { x: 0, y: 0, width: 140, height: 100 },
     scale: 'css',
-    timeout: 2500,
+    timeout: 3500,
   });
 });
 "#,

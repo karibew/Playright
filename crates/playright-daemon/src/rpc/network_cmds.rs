@@ -1000,6 +1000,12 @@ pub(super) async fn dispatch(
         (res, None)
     }
     Command::ContextSetExtraHeaders { headers } => {
+        if let Err(msg) = playright_protocol::validate_extra_headers(&headers) {
+            return (
+                Err(CodedAppError::simple(ErrorCode::InvalidRequest, msg, false)),
+                None,
+            );
+        }
         let arc = state.get_or_create_session(&session_id).await;
         let mut entry = arc.lock().await;
         let res = async {
@@ -1011,6 +1017,29 @@ pub(super) async fn dispatch(
                 .map_err(CodedAppError::from_engine)?;
             Ok(ResponsePayload::Ack {
                 message: "extra headers updated".to_string(),
+            })
+        }
+        .await;
+        (res, None)
+    }
+    Command::PageSetExtraHeaders { headers } => {
+        if let Err(msg) = playright_protocol::validate_extra_headers(&headers) {
+            return (
+                Err(CodedAppError::simple(ErrorCode::InvalidRequest, msg, false)),
+                None,
+            );
+        }
+        let arc = state.get_or_create_session(&session_id).await;
+        let mut entry = arc.lock().await;
+        let res = async {
+            let _ = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
+            let live = entry.live.as_ref().unwrap();
+            live.page
+                .set_extra_headers(headers)
+                .await
+                .map_err(CodedAppError::from_engine)?;
+            Ok(ResponsePayload::Ack {
+                message: "page extra headers updated".to_string(),
             })
         }
         .await;

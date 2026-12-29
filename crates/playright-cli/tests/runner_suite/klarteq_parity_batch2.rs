@@ -188,12 +188,8 @@ fn klarteq_parity_full_68_kit_passes_on_webkit() {
     // Run the entire unmodified 68-test parity kit on WebKit (`--browser webkit` overrides
     // `channel: "chrome"` in `bench/parity-kit/playwright.config.ts`).
     let json_wk = work.join("out-webkit-68.json");
-    let out_wk = Command::new(playright_bin())
-        .current_dir(work)
-        .env("PLAYRIGHT_RUNTIME_DIR", &env.runtime_dir)
-        .env("PLAYRIGHT_TEST_PKG_DIR", sdk_dir())
-        .env("JSON_OUT", &json_wk)
-        .args([
+    let out_wk = env
+        .command(&[
             "test",
             "--browser",
             "webkit",
@@ -204,6 +200,7 @@ fn klarteq_parity_full_68_kit_passes_on_webkit() {
             "context.spec.ts",
             "scope.spec.ts",
         ])
+        .env("JSON_OUT", &json_wk)
         .output()
         .expect("run 68-test kit under webkit");
     let wk_text = format!(
@@ -253,7 +250,7 @@ test('strict unsupported-option rejection never ignores unknown options silently
   await page.setContent('<button>Go</button>');
   await expect(page.locator('button').click({ bogusClickOpt: true } as any)).rejects.toThrow(/bogusClickOpt/);
   await expect(page.locator('button').waitFor({ state: 'visible', bogusWaitOpt: true } as any)).rejects.toThrow(/bogusWaitOpt/);
-  await expect(page.screenshot({ style: 'body{}' } as any)).rejects.toThrow(/style/);
+  await expect(page.screenshot({ bogusShotOpt: true } as any)).rejects.toThrow(/bogusShotOpt/);
   await expect(expect(page.locator('button')).toBeVisible({ bogusAssertOpt: true } as any)).rejects.toThrow(/bogusAssertOpt/);
   await expect(expect(page).toHaveURL('/', { bogusUrlOpt: true } as any)).rejects.toThrow(/bogusUrlOpt/);
   expect(() => expect.configure({ bogusConfigureOpt: 1 } as any)).toThrow(/bogusConfigureOpt/);

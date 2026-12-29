@@ -201,7 +201,11 @@ struct RuntimeCleanup(PathBuf);
 impl Drop for RuntimeCleanup {
     fn drop(&mut self) {
         let _ = run_cli(&self.0, &["daemon", "stop"]);
-        let _ = fs::remove_dir_all(&self.0);
+        if let Some(parent) = self.0.parent() {
+            let _ = fs::remove_dir_all(parent);
+        } else {
+            let _ = fs::remove_dir_all(&self.0);
+        }
     }
 }
 

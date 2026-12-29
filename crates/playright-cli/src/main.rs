@@ -1396,7 +1396,8 @@ async fn real_main(cli: Cli, paths: RuntimePaths, effective_headed: bool) -> any
             }
             | Subcommands::Daemon {
                 action:
-                    DaemonSubcommand::Stop
+                    DaemonSubcommand::Status
+                    | DaemonSubcommand::Stop
                     | DaemonSubcommand::Logs
                     | DaemonSubcommand::Run { .. }
                     | DaemonSubcommand::Connect { .. }
