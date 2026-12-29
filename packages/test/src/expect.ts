@@ -2264,10 +2264,12 @@ class LocatorAssertionsImpl extends BaseValueAssertions implements LocatorAssert
     }
   }
 
-  toMatchScreenshot(
+  async toMatchScreenshot(
     nameOrOpts?: string | VisualDiffOptions,
     opts?: VisualDiffOptions
   ): Promise<void> {
+    const resolvedOpts = typeof nameOrOpts === 'string' ? opts : nameOrOpts;
+    assertSupportedOptions('expect.toHaveScreenshot', resolvedOpts);
     return runMatchScreenshot(
       this.loc.client,
       this.loc.sessionId,
@@ -2470,10 +2472,12 @@ class PageAssertionsImpl extends BaseValueAssertions implements PageAssertions {
     );
   }
 
-  toMatchScreenshot(
+  async toMatchScreenshot(
     nameOrOpts?: string | VisualDiffOptions,
     opts?: VisualDiffOptions
   ): Promise<void> {
+    const resolvedOpts = typeof nameOrOpts === 'string' ? opts : nameOrOpts;
+    assertSupportedOptions('expect.toHaveScreenshot', resolvedOpts);
     return runMatchScreenshot(
       this.page.client,
       this.page.sessionId,
@@ -2570,7 +2574,8 @@ function resolveStylePathCss(stylePath: string | string[]): string {
   if (entries.length === 0) return '';
   const chunks: string[] = [];
   let totalBytes = 0;
-  const openFlags = fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0);
+  const openFlags =
+    fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0);
   for (let idx = 0; idx < entries.length; idx++) {
     const raw = entries[idx];
     if (typeof raw !== 'string' || raw.length === 0 || raw.includes('\0')) {
@@ -2638,6 +2643,13 @@ function resolveStylePathCss(stylePath: string | string[]): string {
   return chunks.join('\n');
 }
 
+function isMissingBaselineError(err: { message: string }): boolean {
+  return (
+    err.message.includes("A snapshot doesn't exist at") ||
+    err.message.includes('no snapshot exists at')
+  );
+}
+
 function isRetryableScreenshotError(err: unknown): boolean {
   if (!isPlayRightRpcError(err)) return false;
   if (
@@ -2649,10 +2661,7 @@ function isRetryableScreenshotError(err: unknown): boolean {
   }
   // Never retry a first-run missing baseline that was just written (otherwise the retry would
   // compare against the freshly written file and falsely pass).
-  if (
-    err.message.includes("A snapshot doesn't exist at") ||
-    err.message.includes('no snapshot exists at')
-  ) {
+  if (isMissingBaselineError(err)) {
     return false;
   }
   return true;
@@ -2754,42 +2763,44 @@ async function runMatchScreenshot(
   const intervals = [50, 100, 100, 200, 250];
   let attempt = 0;
 
+  const sendMatchScreenshot = (saveArtifacts: boolean) =>
+    client.send(sessionId, 'match_screenshot', {
+      locator: locator?.chain,
+      baseline_path: baselinePath,
+      playwright_baseline_path: playwrightBaselinePath,
+      artifact_dir: artifactDir,
+      update_snapshots: !!ctx?.updateSnapshots,
+      threshold: opts?.threshold ?? ctx?.defaultVisualOpts?.threshold ?? 0.1,
+      max_diff_pixels:
+        opts?.maxDiffPixels ?? ctx?.defaultVisualOpts?.maxDiffPixels,
+      max_diff_pixel_ratio:
+        opts?.maxDiffPixelRatio ?? ctx?.defaultVisualOpts?.maxDiffPixelRatio,
+      mask: maskChains,
+      disable_animations: opts?.animations !== 'allow',
+      full_page: !!opts?.fullPage,
+      negate,
+      ...(opts?.clip !== undefined
+        ? {
+            clip: {
+              x: opts.clip.x,
+              y: opts.clip.y,
+              width: opts.clip.width,
+              height: opts.clip.height,
+            },
+          }
+        : {}),
+      ...(resolvedStyle !== undefined ? { style: resolvedStyle } : {}),
+      omit_background: omitBackground,
+      ...(opts?.maskColor !== undefined ? { mask_color: opts.maskColor } : {}),
+      ...(opts?.caret !== undefined ? { caret: opts.caret } : {}),
+      ...(opts?.scale !== undefined ? { scale: opts.scale } : {}),
+      save_artifacts: saveArtifacts,
+    });
+
   while (true) {
-    const remaining = deadline - Date.now();
-    const saveArtifacts = timeout <= 0 || remaining <= 250;
+    const saveArtifacts = timeout <= 0;
     try {
-      await client.send(sessionId, 'match_screenshot', {
-        locator: locator?.chain,
-        baseline_path: baselinePath,
-        playwright_baseline_path: playwrightBaselinePath,
-        artifact_dir: artifactDir,
-        update_snapshots: !!ctx?.updateSnapshots,
-        threshold: opts?.threshold ?? ctx?.defaultVisualOpts?.threshold ?? 0.1,
-        max_diff_pixels:
-          opts?.maxDiffPixels ?? ctx?.defaultVisualOpts?.maxDiffPixels,
-        max_diff_pixel_ratio:
-          opts?.maxDiffPixelRatio ?? ctx?.defaultVisualOpts?.maxDiffPixelRatio,
-        mask: maskChains,
-        disable_animations: opts?.animations !== 'allow',
-        full_page: !!opts?.fullPage,
-        negate,
-        ...(opts?.clip !== undefined
-          ? {
-              clip: {
-                x: opts.clip.x,
-                y: opts.clip.y,
-                width: opts.clip.width,
-                height: opts.clip.height,
-              },
-            }
-          : {}),
-        ...(resolvedStyle !== undefined ? { style: resolvedStyle } : {}),
-        omit_background: omitBackground,
-        ...(opts?.maskColor !== undefined ? { mask_color: opts.maskColor } : {}),
-        ...(opts?.caret !== undefined ? { caret: opts.caret } : {}),
-        ...(opts?.scale !== undefined ? { scale: opts.scale } : {}),
-        save_artifacts: saveArtifacts,
-      });
+      await sendMatchScreenshot(saveArtifacts);
       if (!soft) {
         clearTransientErrorMeta(ctx);
       }
@@ -2806,8 +2817,31 @@ async function runMatchScreenshot(
         await abortableDelay(delayMs);
         continue;
       }
+      let finalErr: unknown = err;
+      if (
+        !saveArtifacts &&
+        !negate &&
+        isPlayRightRpcError(err) &&
+        err.code === 'VISUAL_DIFF_FAILED' &&
+        !isMissingBaselineError(err)
+      ) {
+        try {
+          await sendMatchScreenshot(true);
+          if (!soft) {
+            clearTransientErrorMeta(ctx);
+          }
+          return;
+        } catch (artifactErr) {
+          if (isTestAbortedError(artifactErr)) throw artifactErr;
+          finalErr = artifactErr;
+        }
+      }
       try {
-        recordErrorMeta(err, locator ? locator._describe() : 'page.toMatchScreenshot', locator);
+        recordErrorMeta(
+          finalErr,
+          locator ? locator._describe() : 'page.toMatchScreenshot',
+          locator
+        );
       } catch (recorded) {
         handleSoftOrThrow(recorded, soft);
       }

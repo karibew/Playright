@@ -30,6 +30,13 @@ nice -n 19 node bench/upstream/page/run-page.mjs navigation.spec.ts
 nice -n 19 node bench/upstream/page/run-page.mjs --workers=1 --browser=webkit
 ```
 
+> **macOS / WebKit notes:** `playwright.config.ts` sets `deviceScaleFactor: 1` (and
+> `screenshots-expect.spec.ts` passes `scale: 'css'`) so exact pixel-dimension assertions pass on
+> 2x Retina macOS displays. `run-page.mjs` binds `http://127.0.0.1:<port>` by default; on macOS
+> WKWebView, bare loopback addresses bypass the local HTTP proxy, so `network.spec.ts`
+> `page.route()` interception cases require a non-loopback hostname (such as
+> `playright-test.localhost` mapped to `127.0.0.1` in `/etc/hosts`) rather than `127.0.0.1`.
+
 ## Baseline contract
 
 `baseline-page.json` pins the reference Playwright version (`1.56.1`) and maps

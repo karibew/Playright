@@ -68,6 +68,35 @@ export function headerRecord(raw: unknown): Record<string, string> {
   );
 }
 
+/**
+ * Validates and copies a user-supplied extra HTTP headers map, rejecting non-plain objects,
+ * empty header names, and any CR/LF/NUL control characters in header names or values.
+ */
+export function normalizeExtraHTTPHeaders(
+  caller: string,
+  headers: Record<string, string>
+): Record<string, string> {
+  if (!headers || typeof headers !== 'object' || Array.isArray(headers)) {
+    throw new TypeError(`${caller}: headers must be a plain object`);
+  }
+  const copy: Record<string, string> = {};
+  for (const [k, v] of Object.entries(headers)) {
+    if (k.length === 0 || /[\r\n\0]/.test(k)) {
+      throw new Error(
+        `${caller}: invalid header name ${JSON.stringify(k)}: must be non-empty and must not contain CR, LF, or NUL characters`
+      );
+    }
+    const val = String(v);
+    if (/[\r\n\0]/.test(val)) {
+      throw new Error(
+        `${caller}: invalid header value for ${JSON.stringify(k)}: must not contain CR, LF, or NUL characters`
+      );
+    }
+    copy[k] = val;
+  }
+  return copy;
+}
+
 const DEFAULT_TIMING: RequestTiming = {
   startTime: -1,
   domainLookupStart: -1,

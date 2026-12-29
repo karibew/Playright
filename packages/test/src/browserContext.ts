@@ -9,6 +9,7 @@ import type { HarRecorder } from './har.ts';
 import { DaemonSocketClient, raceTestAbort, TimeoutError } from './ipc.ts';
 import {
   DEFAULT_ACTION_TIMEOUT_MS,
+  normalizeExtraHTTPHeaders,
   resolveInitScriptSource,
   sameUrlMatcher,
   toCdpFetchPattern,
@@ -1030,7 +1031,7 @@ export class BrowserContextImpl implements BrowserContext {
   }
 
   async setExtraHTTPHeaders(headers: Record<string, string>): Promise<void> {
-    const copy: Record<string, string> = { ...headers };
+    const copy = normalizeExtraHTTPHeaders('browserContext.setExtraHTTPHeaders', headers);
     await this.primaryPage.client.send(this.primaryPage.sessionId, 'context_set_extra_headers', {
       headers: copy,
     });

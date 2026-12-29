@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -179,6 +180,183 @@ test('T3A-2 toHaveScreenshot stylePath validation (regular file, symlink, >1 MiB
       /A snapshot doesn't exist at/
     );
     assert.equal(calls, 1, 'first-run missing baseline must not retry');
+  } finally {
+    setActiveExpectContext(null);
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('S1 resolveStylePathCss rejects FIFO non-blockingly and M2 toMatchScreenshot validates options', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pr-s1-m2-'));
+  try {
+    let calls = 0;
+    const fakeClient = {
+      async send() {
+        calls++;
+        return { data: { payload: { message: 'matched' } } };
+      },
+    };
+    const fakePage: any = {
+      [PAGE_BRAND]: true,
+      client: fakeClient,
+      sessionId: 'sess-s1',
+    };
+    const loc = new LocatorImpl(fakeClient as any, 'sess-s1', [{ kind: 'css', selector: '#box' }]);
+
+    setActiveExpectContext({
+      testInfo: { file: path.join(tmpDir, 'spec.ts'), titlePath: ['s1'], outputDir: tmpDir } as any,
+      engine: 'chromium',
+      updateSnapshots: false,
+      defaultExpectTimeout: 500,
+      snapshotDir: '__screenshots__',
+    });
+
+    // M2: toMatchScreenshot validates options on both page and locator
+    await assert.rejects(
+      () => expect(fakePage).toMatchScreenshot('a.png', { bogusOpt: 1 } as any),
+      /unsupported option "bogusOpt" in expect\.toHaveScreenshot\(\)/
+    );
+    await assert.rejects(
+      () => expect(loc).toMatchScreenshot('a.png', { bogusOpt: 1 } as any),
+      /unsupported option "bogusOpt" in expect\.toHaveScreenshot\(\)/
+    );
+    assert.equal(calls, 0, 'toMatchScreenshot must reject unsupported options before RPC');
+
+    // S1: FIFO rejection must fail fast without blocking on open(2)
+    if (process.platform !== 'win32') {
+      const fifoPath = path.join(tmpDir, 'trap.css');
+      const mk = spawnSync('mkfifo', [fifoPath], { encoding: 'utf8' });
+      assert.equal(mk.status, 0, `mkfifo failed: ${mk.stderr}`);
+
+      const t0 = Date.now();
+      await assert.rejects(
+        () => expect(fakePage).toHaveScreenshot('fifo.png', { stylePath: fifoPath }),
+        /must be a regular file/
+      );
+      const elapsed = Date.now() - t0;
+      assert.ok(elapsed < 1000, `Expected fast non-blocking FIFO rejection, took ${elapsed}ms`);
+      assert.equal(calls, 0, 'FIFO stylePath must fail before RPC');
+
+      // Also verify O_NONBLOCK opens the FIFO without hanging and fstat identifies it as non-file.
+      const fd = fs.openSync(
+        fifoPath,
+        fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0) | (fs.constants.O_NONBLOCK ?? 0)
+      );
+      try {
+        assert.equal(fs.fstatSync(fd).isFile(), false);
+      } finally {
+        fs.closeSync(fd);
+      }
+    }
+  } finally {
+    setActiveExpectContext(null);
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('S2 runMatchScreenshot sends save_artifacts: false on retries and captures artifacts once on failure', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pr-s2-'));
+  try {
+    const saveFlags: boolean[] = [];
+    let mode: 'pass-on-2' | 'slow-fail' | 'always-fail' = 'pass-on-2';
+    let attempt = 0;
+
+    const fakeClient = {
+      async send(_sid: string, _cmd: string, args: Record<string, unknown>) {
+        attempt++;
+        saveFlags.push(Boolean(args.save_artifacts));
+        if (mode === 'pass-on-2') {
+          if (attempt === 1) {
+            const err: any = new Error('Screenshot mismatch: 10 pixels differ from baseline');
+            err.name = 'PlayRightRpcError';
+            err.code = 'VISUAL_DIFF_FAILED';
+            err.retryable = false;
+            throw err;
+          }
+          return { data: { payload: { message: 'matched' } } };
+        }
+        if (mode === 'slow-fail') {
+          if (attempt === 1) {
+            // Exceed the 60ms timeout during the first capture while save_artifacts is false.
+            await new Promise((r) => setTimeout(r, 80));
+          }
+          const err: any = new Error(
+            args.save_artifacts
+              ? 'Screenshot mismatch: 42 pixels differ (artifacts saved)'
+              : 'Screenshot mismatch: 42 pixels differ (no artifacts)'
+          );
+          err.name = 'PlayRightRpcError';
+          err.code = 'VISUAL_DIFF_FAILED';
+          err.retryable = false;
+          if (args.save_artifacts) {
+            err.snapshotPath = path.join(tmpDir, 'diff.webp');
+            err.expected = path.join(tmpDir, 'expected.webp');
+            err.actual = path.join(tmpDir, 'actual.webp');
+          }
+          throw err;
+        }
+        const err: any = new Error('Screenshot mismatch: 5 pixels differ');
+        err.name = 'PlayRightRpcError';
+        err.code = 'VISUAL_DIFF_FAILED';
+        err.retryable = false;
+        throw err;
+      },
+    };
+    const fakePage: any = {
+      [PAGE_BRAND]: true,
+      client: fakeClient,
+      sessionId: 'sess-s2',
+    };
+
+    const ctx: any = {
+      testInfo: { file: path.join(tmpDir, 'spec.ts'), titlePath: ['s2'], outputDir: tmpDir },
+      engine: 'chromium',
+      updateSnapshots: false,
+      defaultExpectTimeout: 200,
+      snapshotDir: '__screenshots__',
+    };
+    setActiveExpectContext(ctx);
+
+    // 1. Passing retry (even with timeout <= 250ms!) must NEVER save diff artifacts.
+    mode = 'pass-on-2';
+    attempt = 0;
+    saveFlags.length = 0;
+    await expect(fakePage).toHaveScreenshot('retry-pass.png', { timeout: 200 });
+    assert.deepEqual(saveFlags, [false, false], 'passing retries must never set save_artifacts: true');
+
+    // 2. Slow failure past deadline must issue one final match_screenshot with save_artifacts: true.
+    mode = 'slow-fail';
+    attempt = 0;
+    saveFlags.length = 0;
+    await assert.rejects(
+      () => expect(fakePage).toHaveScreenshot('slow-fail.png', { timeout: 60 }),
+      /artifacts saved/
+    );
+    assert.deepEqual(saveFlags, [false, true], 'deadline failure must perform final save_artifacts: true capture');
+    assert.equal(ctx.lastDiffPaths?.diff, path.join(tmpDir, 'diff.webp'));
+
+    // 3. timeout: 0 saves artifacts immediately on the single attempt (no duplicate capture).
+    mode = 'always-fail';
+    attempt = 0;
+    saveFlags.length = 0;
+    await assert.rejects(
+      () => expect(fakePage).toHaveScreenshot('zero-timeout.png', { timeout: 0 }),
+      /Screenshot mismatch/
+    );
+    assert.deepEqual(saveFlags, [true], 'timeout: 0 should save artifacts on single capture');
+
+    // 4. Negated failure does not issue a save_artifacts: true capture.
+    mode = 'always-fail';
+    attempt = 0;
+    saveFlags.length = 0;
+    await assert.rejects(
+      () => expect(fakePage).not.toHaveScreenshot('negated.png', { timeout: 30 }),
+      /Screenshot mismatch/
+    );
+    assert.ok(
+      saveFlags.every((f) => f === false),
+      `negated failure must not set save_artifacts: true, got ${JSON.stringify(saveFlags)}`
+    );
   } finally {
     setActiveExpectContext(null);
     fs.rmSync(tmpDir, { recursive: true, force: true });

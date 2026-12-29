@@ -159,14 +159,53 @@ describe('T3A-1 Page, BrowserContext, and Browser public API surface', () => {
     });
     const page = new PageImpl(client, '/tmp/unused.sock', 'sess-page', { isPrimary: true });
 
-    // setExtraHTTPHeaders
+    // setExtraHTTPHeaders (page-scoped RPC + CRLF/NUL injection validation)
     await page.setExtraHTTPHeaders({ 'X-Trace': 'abc', 'X-Num': '42' });
-    assert.equal(calls.at(-1)?.cmd, 'context_set_extra_headers');
+    assert.equal(calls.at(-1)?.cmd, 'page_set_extra_headers');
     assert.deepEqual(calls.at(-1)?.args, { headers: { 'X-Trace': 'abc', 'X-Num': '42' } });
     await assert.rejects(
       () => page.setExtraHTTPHeaders(null as unknown as Record<string, string>),
       TypeError
     );
+    const callsBeforeInvalidPageHeaders = calls.length;
+    for (const bad of [
+      { 'X-Bad\r\nInjected': '1' },
+      { 'X-Bad\nName': '1' },
+      { 'X-Bad\0Name': '1' },
+      { '': 'empty-name' },
+      { 'X-Ok': 'val\r\nX-Injected: evil' },
+      { 'X-Ok': 'val\nline2' },
+      { 'X-Ok': 'val\0nul' },
+    ]) {
+      await assert.rejects(
+        () => page.setExtraHTTPHeaders(bad),
+        /invalid header (name|value)/
+      );
+    }
+    assert.equal(calls.length, callsBeforeInvalidPageHeaders, 'invalid page headers must fail before RPC');
+
+    // context.setExtraHTTPHeaders also validates CR/LF/NUL before sending context_set_extra_headers
+    const ctxForHeaders = new BrowserContextImpl(page);
+    await ctxForHeaders.setExtraHTTPHeaders({ 'X-Ctx': 'tenant-1' });
+    assert.equal(calls.at(-1)?.cmd, 'context_set_extra_headers');
+    assert.deepEqual(calls.at(-1)?.args, { headers: { 'X-Ctx': 'tenant-1' } });
+    const callsBeforeInvalidCtxHeaders = calls.length;
+    await assert.rejects(
+      () => ctxForHeaders.setExtraHTTPHeaders(null as unknown as Record<string, string>),
+      TypeError
+    );
+    for (const bad of [
+      { 'X-Bad\r\n': '1' },
+      { 'X-Bad\0': '1' },
+      { 'X-Ok': 'bad\r\nvalue' },
+      { 'X-Ok': 'bad\0value' },
+    ]) {
+      await assert.rejects(
+        () => ctxForHeaders.setExtraHTTPHeaders(bad),
+        /invalid header (name|value)/
+      );
+    }
+    assert.equal(calls.length, callsBeforeInvalidCtxHeaders, 'invalid context headers must fail before RPC');
 
     // dispatchEvent (non-strict defaults to .first(); strict: true omits .first() and strips strict before optionGuard)
     await page.dispatchEvent('#btn', 'click', { detail: 7 }, { strict: true, timeout: 1234 });
@@ -370,6 +409,7 @@ describe('T3A-1 page.goBack() and page.goForward() returning Response | null', (
               seq: 11,
               kind: {
                 type: 'http_request',
+                resource_type: 'Document',
                 url: nextNavPayload.url,
                 method: 'GET',
                 status: nextNavPayload.http_status ?? 200,
@@ -546,5 +586,154 @@ describe('T3A-1 route.continue({ headers }) cookie preservation & header deletio
     const second = await req.allHeaders();
     assert.deepEqual(second, { accept: '*/*', 'x-new': '1' });
     assert.equal(refreshPolls, 1);
+  });
+});
+
+describe('S3 hydrateNavigationNetwork & M3 mouse.click({ delay }) regressions', () => {
+  it('stops polling immediately (< 50ms) on SPA replaceState document terminal event and preserves === Response identity', async () => {
+    let hydrationPolls = 0;
+    const { client } = createFakeClient(({ cmd, args }) => {
+      if (cmd === 'get_network') {
+        if (args.since_seq === undefined) {
+          return [{ seq: 20, kind: { type: 'http_request', url: 'http://127.0.0.1:9999/prev' } }];
+        }
+        hydrationPolls += 1;
+        return [
+          {
+            seq: 21,
+            kind: {
+              type: 'request_started',
+              request_id: 'spa-doc-1',
+              resource_type: 'Document',
+              url: 'http://127.0.0.1:9999/initial',
+              method: 'GET',
+              request_headers: { accept: 'text/html' },
+            },
+          },
+          {
+            seq: 22,
+            kind: {
+              type: 'http_request',
+              request_id: 'spa-doc-1',
+              resource_type: 'Document',
+              url: 'http://127.0.0.1:9999/initial',
+              method: 'GET',
+              status: 200,
+              response_headers: { 'content-type': 'text/html' },
+            },
+          },
+        ];
+      }
+      if (cmd === 'open') {
+        // SPA called history.replaceState(null, '', '/spa-rewritten') during load.
+        return { url: 'http://127.0.0.1:9999/spa-rewritten', http_status: 200 };
+      }
+      if (cmd === 'list_frames') return [];
+      return {};
+    });
+
+    const page = new PageImpl(client, '/tmp/unused.sock', 'sess-spa', { isPrimary: true });
+    const t0 = Date.now();
+    await page.goto('http://127.0.0.1:9999/initial');
+    const elapsedMs = Date.now() - t0;
+
+    assert.equal(hydrationPolls, 1, 'SPA replaceState must stop after a single hydration poll');
+    assert.ok(elapsedMs < 50, `Expected < 50ms hydration on SPA replaceState, got ${elapsedMs}ms`);
+
+    // Verify === Response identity when deliverNetwork processes the same http_request event,
+    // AND when hydrateNavigationNetwork re-encounters a request that already has existingResponse().
+    const hydratedReq = (page as any).requestsById.get('spa-doc-1') as ManagedRequest | undefined;
+    assert.ok(hydratedReq, 'expected spa-doc-1 in requestsById');
+    const firstResp = hydratedReq.existingResponse();
+    assert.ok(firstResp, 'expected existingResponse() after hydration');
+
+    // Simulate deliverNetwork emitting the same terminal event after hydration.
+    let emittedResp: unknown = null;
+    (page as any).emitter.addEventListener('response', (r: unknown) => {
+      emittedResp = r;
+    }, false);
+    const sameResp = (page as any).makeNetworkResponse('http://127.0.0.1:9999/initial', 200, {
+      type: 'http_request',
+      request_id: 'spa-doc-1',
+      resource_type: 'Document',
+      url: 'http://127.0.0.1:9999/initial',
+      method: 'GET',
+      status: 200,
+      response_headers: { 'content-type': 'text/html' },
+    });
+    assert.strictEqual(sameResp, firstResp, 'makeNetworkResponse must preserve === Response identity');
+    assert.strictEqual(hydratedReq.existingResponse(), firstResp);
+    assert.equal(emittedResp, null);
+
+    // Calling hydrateNavigationNetwork again with the same epoch must NOT replace existingResponse().
+    const currentEpoch = (page as any).navEpoch as number;
+    await (page as any).hydrateNavigationNetwork(20, currentEpoch);
+    assert.strictEqual(
+      hydratedReq.existingResponse(),
+      firstResp,
+      'hydrateNavigationNetwork must not replace existingResponse()'
+    );
+  });
+
+  it('bails immediately when navEpoch advances and does not clobber newer requestNavEpochById', async () => {
+    let releaseFirstRead!: () => void;
+    const firstReadGate = new Promise<void>((resolve) => {
+      releaseFirstRead = resolve;
+    });
+    const { client } = createFakeClient(async ({ cmd }) => {
+      if (cmd === 'get_network') {
+        await firstReadGate;
+        return [
+          {
+            seq: 50,
+            kind: {
+              type: 'http_request',
+              request_id: 'newer-doc',
+              resource_type: 'Document',
+              url: 'http://127.0.0.1:9999/newer',
+              method: 'GET',
+              status: 200,
+            },
+          },
+        ];
+      }
+      return {};
+    });
+
+    const page = new PageImpl(client, '/tmp/unused.sock', 'sess-epoch', { isPrimary: true });
+    page.setKnownUrl('http://127.0.0.1:9999/older');
+    (page as any).navEpoch = 1;
+
+    // Start hydration for epoch 1 (stalls on get_network).
+    const staleHydration = (page as any).hydrateNavigationNetwork(40, 1);
+
+    // A newer navigation (epoch 2) starts and records 'newer-doc' under epoch 2.
+    (page as any).navEpoch = 2;
+    (page as any).requestNavEpochById.set('newer-doc', 2);
+
+    releaseFirstRead();
+    await staleHydration;
+
+    assert.equal(
+      (page as any).requestNavEpochById.get('newer-doc'),
+      2,
+      'stale epoch-1 hydration must not clobber epoch-2 requestNavEpochById'
+    );
+  });
+
+  it('page.mouse.click({ delay }) syncs page.url() from mouse_up ack message', async () => {
+    const { client, calls } = createFakeClient(({ cmd }) => {
+      if (cmd === 'mouse_up') {
+        return { message: 'http://127.0.0.1:9999/navigated-via-delayed-click' };
+      }
+      return {};
+    });
+    const page = new PageImpl(client, '/tmp/unused.sock', 'sess-mouse', { isPrimary: true });
+    await page.mouse.click(12, 34, { delay: 5 });
+    assert.equal(page.url(), 'http://127.0.0.1:9999/navigated-via-delayed-click');
+    assert.deepEqual(
+      calls.map((c) => c.cmd),
+      ['mouse_move', 'mouse_down', 'mouse_up']
+    );
   });
 });

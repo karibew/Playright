@@ -59,6 +59,7 @@ test.describe('screenshots-expect', () => {
     await page.goto('/screenshot-page');
     const png = await page.screenshot({
       clip: { x: 0, y: 0, width: 100, height: 60 },
+      scale: 'css',
     });
     const meta = parsePngMeta(png);
     expect(meta.width).toBe(100);
@@ -70,6 +71,7 @@ test.describe('screenshots-expect', () => {
     const png = await page.screenshot({
       omitBackground: true,
       clip: { x: 0, y: 0, width: 100, height: 100 },
+      scale: 'css',
     });
     const meta = parsePngMeta(png);
     expect(meta.width).toBe(100);

@@ -38,6 +38,7 @@ import {
   isNavInterruptedError,
   makeRequest,
   matchesUrlPattern,
+  normalizeExtraHTTPHeaders,
   pageErrorFrom,
   resolveInitScriptSource,
   sameUrlMatcher,
@@ -421,10 +422,14 @@ export class PageImpl implements Page {
       },
       up: async (opts?: { button?: 'left' | 'right' | 'middle'; clickCount?: number }) => {
         await this.waitDialogReady();
-        await this.client.send(this.sessionId, 'mouse_up', {
+        const resp = await this.client.send(this.sessionId, 'mouse_up', {
           button: opts?.button ?? 'left',
           click_count: opts?.clickCount ?? 1,
         });
+        const ack = resp.data?.payload as { message?: string } | undefined;
+        if (ack?.message && /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(ack.message)) {
+          this.currentUrl = ack.message;
+        }
       },
       wheel: async (deltaX: number, deltaY: number) => {
         await this.waitDialogReady();
@@ -1512,14 +1517,8 @@ export class PageImpl implements Page {
   }
 
   async setExtraHTTPHeaders(headers: Record<string, string>): Promise<void> {
-    if (!headers || typeof headers !== 'object' || Array.isArray(headers)) {
-      throw new TypeError('page.setExtraHTTPHeaders: headers must be a plain object');
-    }
-    const copy: Record<string, string> = {};
-    for (const [k, v] of Object.entries(headers)) {
-      copy[k] = String(v);
-    }
-    await this.client.send(this.sessionId, 'context_set_extra_headers', {
+    const copy = normalizeExtraHTTPHeaders('page.setExtraHTTPHeaders', headers);
+    await this.client.send(this.sessionId, 'page_set_extra_headers', {
       headers: copy,
     });
   }
@@ -2744,6 +2743,10 @@ ${rawExpr}
   /** Response whose body is fetched from the browser on demand. */
   private makeNetworkResponse(reqUrl: string, status: number, kind: Record<string, unknown>): Response {
     const req = this.getOrCreateNetworkRequest(reqUrl, kind);
+    const existingResp = req.existingResponse();
+    if (existingResp && existingResp.status() === status && existingResp.url() === reqUrl) {
+      return existingResp;
+    }
     const frameId = typeof kind.frame_id === 'string' ? kind.frame_id : undefined;
     const frameUrl = typeof kind.frame_url === 'string' ? kind.frame_url : undefined;
     return buildNetworkResponse(
@@ -2851,7 +2854,13 @@ ${rawExpr}
     sinceSeq: number,
     expectedNavEpoch: number
   ): Promise<void> {
-    if (this.closed || !/^https?:/i.test(this.currentUrl)) return;
+    if (
+      this.closed ||
+      this.navEpoch !== expectedNavEpoch ||
+      !/^https?:/i.test(this.currentUrl)
+    ) {
+      return;
+    }
     const docUrlNoHash = this.stripUrlHash(this.currentUrl);
     const hasHydratedDoc = (): boolean => {
       for (const [rid, req] of this.requestsById.entries()) {
@@ -2866,29 +2875,62 @@ ${rawExpr}
       return false;
     };
     if (hasHydratedDoc()) return;
+    let cursor = sinceSeq;
+    let seenDocTerminal = false;
     const deadline = Date.now() + 150;
-    while (!this.closed) {
+    while (!this.closed && this.navEpoch === expectedNavEpoch) {
       try {
-        const list = await this.readNetwork(this.client, sinceSeq);
+        const list = await this.readNetwork(this.client, cursor);
+        if (this.closed || this.navEpoch !== expectedNavEpoch) return;
         for (const ev of list) {
+          if (typeof ev.seq === 'number') {
+            if (ev.seq <= cursor) continue;
+            cursor = ev.seq;
+          }
           const k = ev.kind;
           const reqUrl = String(k.url ?? '');
           const rt = typeof k.resource_type === 'string' ? k.resource_type : undefined;
           if (!reqUrl || this.isIgnoredNetworkUrl(reqUrl, rt)) continue;
           const rid =
             typeof k.request_id === 'string' && k.request_id ? k.request_id : undefined;
+          const isDoc =
+            (rt ?? '').toLowerCase() === 'document' ||
+            (rid !== undefined &&
+              this.requestsById.get(rid)?.resourceType().toLowerCase() === 'document');
           if (k.type === 'request_started') {
             this.makeStartedRequest(reqUrl, ev.seq, k);
-            if (rid) this.requestNavEpochById.set(rid, expectedNavEpoch);
+            if (rid && !this.requestNavEpochById.has(rid)) {
+              this.requestNavEpochById.set(rid, expectedNavEpoch);
+            }
           } else if (k.type === 'http_request' || k.type === 'http_failure') {
-            this.makeNetworkResponse(reqUrl, Number(k.status ?? 0), k);
-            if (rid) this.requestNavEpochById.set(rid, expectedNavEpoch);
+            const status = Number(k.status ?? 0);
+            const existing = rid ? this.requestsById.get(rid) : undefined;
+            if (!existing || existing.existingResponse() === null) {
+              this.makeNetworkResponse(reqUrl, status, k);
+            }
+            if (rid && !this.requestNavEpochById.has(rid)) {
+              this.requestNavEpochById.set(rid, expectedNavEpoch);
+            }
+            const isRedirectHop =
+              (status === 301 ||
+                status === 302 ||
+                status === 303 ||
+                status === 307 ||
+                status === 308) &&
+              this.stripUrlHash(reqUrl) !== docUrlNoHash;
+            if (isDoc && !isRedirectHop) {
+              seenDocTerminal = true;
+            }
+          } else if (k.type === 'request_failed') {
+            if (isDoc) {
+              seenDocTerminal = true;
+            }
           }
         }
       } catch {
         return;
       }
-      if (hasHydratedDoc() || Date.now() >= deadline) return;
+      if (seenDocTerminal || hasHydratedDoc() || Date.now() >= deadline) return;
       await abortableDelay(Math.min(15, Math.max(1, deadline - Date.now())));
     }
   }

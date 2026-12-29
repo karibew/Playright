@@ -12,6 +12,7 @@ export default defineConfig({
   snapshotPathTemplate: '{snapshotDir}/{testFileName}/{arg}{ext}',
   use: {
     baseURL: process.env.PAGE_CONFORMANCE_BASE_URL || 'http://127.0.0.1:0',
+    deviceScaleFactor: 1,
     actionTimeout: 5_000,
     navigationTimeout: 10_000,
   },
