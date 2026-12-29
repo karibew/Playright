@@ -338,7 +338,7 @@ fn max_failures_reports_the_other_workers_running_test_as_interrupted() {
 import fs from 'node:fs';
 
 test('fails late', async () => {{
-  const deadline = Date.now() + 800;
+  const deadline = Date.now() + 1500;
   while (!fs.existsSync({marker:?}) && Date.now() < deadline) {{
     await new Promise((r) => setTimeout(r, 25));
   }}

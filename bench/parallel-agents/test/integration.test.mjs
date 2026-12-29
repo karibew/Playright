@@ -154,18 +154,18 @@ describe('parallel-agents integration', { concurrency: true }, () => {
   for (const [label, withSlowAgent] of [['while other agents still run', true], ['after every agent finished', false]]) {
     test(`a bad exit planned after its agent finished makes the run invalid (${label})`, async () => {
       const agents = (dir) => [
-        { name: 'quick', cwd: dir, command: ['sh', '-c', 'sleep 0.3'] },
-        ...(withSlowAgent ? [{ name: 'slow', cwd: dir, command: ['sh', '-c', 'sleep 1.2'] }] : []),
+        { name: 'quick', cwd: dir, command: ['sh', '-c', 'sleep 0.2'] },
+        ...(withSlowAgent ? [{ name: 'slow', cwd: dir, command: ['sh', '-c', 'sleep 1.5'] }] : []),
       ];
       const { status, report } = await runHarness((dir) => ({
         name: 'missed bad exit',
         tool: 'fake',
         agents: agents(dir),
-        badExits: [{ agent: 'quick-0', afterMs: 800, signal: 'SIGKILL' }],
+        badExits: [{ agent: 'quick-0', afterMs: 1200, signal: 'SIGKILL' }],
       }));
       assert.equal(status, 1);
       assert.equal(report.valid, false);
-      assert.match(report.problems.join('\n'), /quick-0 exited at .* before its bad exit at 0\.8 s/);
+      assert.match(report.problems.join('\n'), /quick-0 exited at .* before its bad exit at 1\.2 s/);
     });
   }
 

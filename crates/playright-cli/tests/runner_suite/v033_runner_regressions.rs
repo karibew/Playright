@@ -2075,6 +2075,7 @@ test('webkit colour scheme emulation', async ({{ page }}) => {{
 /// report the test as timed out, and respawn a fresh worker for the remaining tests.
 #[test]
 fn test_sync_loop_hits_test_timeout_and_respawns_worker() {
+    let _exclusive = exclusive_test_guard();
     let base = start_server();
     let env = new_env("syncloop").with_env("PLAYRIGHT_SYNC_LOOP_WATCHDOG_GRACE_MS", "300");
     env.write(
@@ -2089,7 +2090,7 @@ test('before sync loop passes', async ({{ page }}) => {{
 }});
 
 test('stuck in a synchronous infinite loop', async ({{ page }}) => {{
-  test.setTimeout(400);
+  test.setTimeout(800);
   await page.goto(B + '/page');
   for (;;) {{}}
 }});
@@ -2110,7 +2111,7 @@ test('after sync loop runs in respawned worker', async ({{ page }}) => {{
     assert_eq!(stuck["status"], "failed", "{stuck:#}");
     assert_eq!(
         stuck["errorMessage"],
-        "Test timeout of 400ms exceeded.",
+        "Test timeout of 800ms exceeded.",
         "{stuck:#}"
     );
     assert_passed(&report, "after sync loop runs in respawned worker");

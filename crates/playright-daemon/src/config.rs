@@ -464,7 +464,7 @@ fn apply_ms_idle_overrides(
         }
     }
     if let Some(f_ms) = cfg.memory.freeze_after_ms.filter(|&ms| ms > 0) {
-        let hib_ms = cfg.memory.hibernate_after().as_millis() as u64;
+        let hib_ms = u64::try_from(cfg.memory.hibernate_after().as_millis()).unwrap_or(u64::MAX);
         if hib_ms > 0 && hib_ms < f_ms {
             cfg.memory.hibernate_after_ms = Some(f_ms);
         }
@@ -527,6 +527,13 @@ mod tests {
         assert_eq!(invalid.memory.freeze_after(), Duration::from_secs(30));
         assert_eq!(invalid.memory.hibernate_after(), Duration::from_secs(600));
         assert_eq!(invalid.daemon.retention_idle(), Duration::from_millis(2_000));
+
+        // Extreme hibernate_after_secs does not truncate/wrap when freeze_ms is set.
+        let mut extreme = PlayRightConfig::default();
+        extreme.memory.hibernate_after_secs = u64::MAX;
+        apply_ms_idle_overrides(&mut extreme, Some("500"), None, None, false);
+        assert_eq!(extreme.memory.freeze_after(), Duration::from_millis(500));
+        assert_eq!(extreme.memory.hibernate_after(), Duration::from_secs(u64::MAX));
     }
 
     #[test]

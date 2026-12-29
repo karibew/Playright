@@ -16,6 +16,8 @@ pub(super) struct CdpHandleRegistry {
 
 /// Most events a raw CDP session keeps for its reader; older ones are dropped first.
 pub(super) const RAW_CDP_QUEUE_CAP: usize = 10_000;
+/// Maximum events drained per lock acquisition so bursts never starve `poll()` callers.
+const MAX_POLL_BATCH: usize = 2048;
 /// Longest a raw CDP session poll waits for an event.
 pub(super) const RAW_CDP_POLL_MAX: Duration = Duration::from_secs(30);
 
@@ -89,25 +91,28 @@ impl RawCdpInner {
         rx: &mut mpsc::UnboundedReceiver<CdpEvent>,
         state: &mut RawCdpQueue,
         session_id: Option<&str>,
-    ) -> bool {
+        max_batch: usize,
+    ) -> (bool, bool) {
         let mut changed = false;
-        loop {
+        let mut drained = 0usize;
+        while drained < max_batch {
             match rx.try_recv() {
                 Ok(ev) => {
+                    drained += 1;
                     if self.ingest_event(state, session_id, ev) {
                         changed = true;
                     }
                 }
-                Err(mpsc::error::TryRecvError::Empty) => break,
+                Err(mpsc::error::TryRecvError::Empty) => return (changed, false),
                 Err(mpsc::error::TryRecvError::Disconnected) => {
                     if !self.detached.swap(true, Ordering::AcqRel) {
                         changed = true;
                     }
-                    break;
+                    return (changed, false);
                 }
             }
         }
-        changed
+        (changed, true)
     }
 }
 
@@ -141,23 +146,32 @@ impl RawCdpSession {
         });
 
         // Synchronously drain any early events already buffered on `rx` so they are visible
-        // immediately before the forwarder task is first polled.
+        // immediately before the forwarder task is first polled. No `poll()` caller can contend
+        // on `inner.state` yet, so drain the full pre-buffered queue before spawning the forwarder.
         {
             let mut state = inner.state.lock().unwrap_or_else(|e| e.into_inner());
-            inner.drain_ready_locked(&mut rx, &mut state, session_id.as_deref());
+            let _ = inner.drain_ready_locked(&mut rx, &mut state, session_id.as_deref(), usize::MAX);
         }
 
         let fwd_inner = Arc::clone(&inner);
         let forwarder = tokio::spawn(async move {
             while let Some(ev) = rx.recv().await {
-                let changed = {
+                let (changed, hit_cap) = {
                     let mut state = fwd_inner.state.lock().unwrap_or_else(|e| e.into_inner());
                     let c1 = fwd_inner.ingest_event(&mut state, session_id.as_deref(), ev);
-                    let c2 = fwd_inner.drain_ready_locked(&mut rx, &mut state, session_id.as_deref());
-                    c1 || c2
+                    let (c2, hit_cap) = fwd_inner.drain_ready_locked(
+                        &mut rx,
+                        &mut state,
+                        session_id.as_deref(),
+                        MAX_POLL_BATCH.saturating_sub(1),
+                    );
+                    (c1 || c2, hit_cap)
                 };
                 if changed {
                     fwd_inner.notify.notify_waiters();
+                }
+                if hit_cap {
+                    tokio::task::yield_now().await;
                 }
             }
             {

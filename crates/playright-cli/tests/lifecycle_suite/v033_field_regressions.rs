@@ -292,9 +292,20 @@ fn test_click_on_frozen_session_wakes_and_completes() {
 
 #[test]
 fn test_multi_tab_background_click_and_continuous_animation() {
+    struct CloseSessionsGuard<'a>(&'a crate::common::RunnerEnv, &'static [&'static str]);
+    impl Drop for CloseSessionsGuard<'_> {
+        fn drop(&mut self) {
+            for sid in self.1 {
+                let _ = self.0.run(&["sessions", "close", sid]);
+            }
+        }
+    }
+
     let _exclusive = exclusive_test_guard();
     let base = start_server();
     let env = FieldEnv::shared("multitab");
+    let _close_sessions =
+        CloseSessionsGuard(&env, &["v033-a", "v033-b", "v033-n", "v033-h", "v033-w"]);
 
     // Overlap the independent session groups (`a`+`b`, `n`+`h`, and wedged `w`) against the
     // shared daemon so the wedged renderer's bounded failure-capture timeout overlaps with the
@@ -393,10 +404,6 @@ fn test_multi_tab_background_click_and_continuous_animation() {
         g_nh.join().unwrap();
         g_w.join().unwrap();
     });
-
-    for sid in ["v033-a", "v033-b", "v033-n", "v033-h", "v033-w"] {
-        let _ = env.run(&["sessions", "close", sid]);
-    }
 }
 
 // Rows whose controls share one name, plus an unnamed icon button and a uniquely named one.

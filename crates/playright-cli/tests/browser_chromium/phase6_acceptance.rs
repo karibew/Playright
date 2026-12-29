@@ -516,11 +516,14 @@ async fn p6_2_crewkit_npm_pack_soft_resolve_pure_node_and_vendor_bootstrap_e2e()
 
     // Stage thin regular-file executable wrappers that exec the real compiled binaries so we
     // exercise the exact compiled CLI end-to-end without 7x gzip/ungzip of the ~150 MB debug binary.
+    let sh_single_quote = |p: &Path| -> String {
+        format!("'{}'", p.to_string_lossy().replace('\'', "'\\''"))
+    };
     let bin_path = Path::new(Phase6Env::bin());
     let dst_cli = rel_stage.join("bin").join("playright");
     std::fs::write(
         &dst_cli,
-        format!("#!/bin/sh\nexec \"{}\" \"$@\"\n", bin_path.display()),
+        format!("#!/bin/sh\nexec {} \"$@\"\n", sh_single_quote(bin_path)),
     )
     .unwrap();
     std::fs::set_permissions(&dst_cli, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -536,7 +539,7 @@ async fn p6_2_crewkit_npm_pack_soft_resolve_pure_node_and_vendor_bootstrap_e2e()
             let dst_wk = rel_stage.join("bin").join("playright-webkit");
             std::fs::write(
                 &dst_wk,
-                format!("#!/bin/sh\nexec \"{}\" \"$@\"\n", wk_src.display()),
+                format!("#!/bin/sh\nexec {} \"$@\"\n", sh_single_quote(&wk_src)),
             )
             .unwrap();
             std::fs::set_permissions(&dst_wk, std::fs::Permissions::from_mode(0o755)).unwrap();

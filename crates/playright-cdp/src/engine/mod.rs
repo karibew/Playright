@@ -614,7 +614,8 @@ impl BrowserEngine for ChromiumEngine {
     }
 
     async fn browser_cdp_session_detach(&self, cdp_session_id: &str) -> Result<(), EngineError> {
-        if let Some(session) = self.browser_raw_sessions.lock().await.remove(cdp_session_id) {
+        let session = self.browser_raw_sessions.lock().await.remove(cdp_session_id);
+        if let Some(session) = session {
             session.mark_detached();
         }
         Ok(())

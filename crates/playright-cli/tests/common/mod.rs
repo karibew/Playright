@@ -1,7 +1,7 @@
 #![allow(dead_code)]
 
 use std::cell::Cell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::ops::{Deref, DerefMut};
@@ -116,8 +116,13 @@ impl MutexGate {
 static TEST_CONCURRENCY_GATE: RwGate = RwGate::new();
 static HEADED_TEST_GATE: MutexGate = MutexGate::new();
 
+thread_local! {
+    static THREAD_READER_DEPTH: Cell<usize> = const { Cell::new(0) };
+}
+
 /// Shared-mode concurrency guard. Acquired automatically by `RunnerEnv` so normal parallel
-/// tests run concurrently while yielding cleanly to `exclusive_test_guard()`.
+/// tests run concurrently while yielding cleanly to `exclusive_test_guard()`. Re-entrant on
+/// the owning thread so nested guards never deadlock when a writer starts waiting.
 pub struct SharedTestGuard {
     active: bool,
 }
@@ -125,6 +130,16 @@ pub struct SharedTestGuard {
 impl Drop for SharedTestGuard {
     fn drop(&mut self) {
         if !self.active {
+            return;
+        }
+        let release = THREAD_READER_DEPTH.with(|depth| {
+            let prev = depth.get();
+            debug_assert!(prev > 0, "SharedTestGuard reader depth underflow");
+            let next = prev.saturating_sub(1);
+            depth.set(next);
+            next == 0
+        });
+        if !release {
             return;
         }
         let mut st = TEST_CONCURRENCY_GATE
@@ -179,6 +194,19 @@ impl Drop for HeadedTestGuard {
 }
 
 pub fn shared_test_guard() -> SharedTestGuard {
+    let already_reader = THREAD_READER_DEPTH.with(|depth| {
+        let cur = depth.get();
+        if cur > 0 {
+            depth.set(cur + 1);
+            true
+        } else {
+            false
+        }
+    });
+    if already_reader {
+        return SharedTestGuard { active: true };
+    }
+
     let tid = std::thread::current().id();
     let mut st = TEST_CONCURRENCY_GATE
         .state
@@ -194,10 +222,17 @@ pub fn shared_test_guard() -> SharedTestGuard {
             .unwrap_or_else(|e| e.into_inner());
     }
     st.readers += 1;
+    drop(st);
+    THREAD_READER_DEPTH.with(|depth| depth.set(1));
     SharedTestGuard { active: true }
 }
 
 pub fn exclusive_test_guard() -> ExclusiveTestGuard {
+    let reader_depth = THREAD_READER_DEPTH.with(Cell::get);
+    assert_eq!(
+        reader_depth, 0,
+        "exclusive_test_guard() cannot be acquired while holding shared_test_guard() on the same thread"
+    );
     let tid = std::thread::current().id();
     let mut st = TEST_CONCURRENCY_GATE
         .state
@@ -446,7 +481,7 @@ thread_local! {
 #[cfg(unix)]
 struct SharedDaemonSlot {
     runtime_dir: PathBuf,
-    warmed: Mutex<bool>,
+    warmed_engines: Mutex<BTreeSet<&'static str>>,
 }
 
 #[cfg(unix)]
@@ -532,7 +567,12 @@ impl SharedDaemonPool {
             };
             let _ = std::fs::remove_dir_all(&root);
             let runtime_dir = root.join("rt");
-            std::fs::create_dir_all(&runtime_dir).unwrap();
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                let mut builder = std::fs::DirBuilder::new();
+                builder.recursive(true).mode(0o700);
+                builder.create(&runtime_dir).unwrap();
+            }
 
             // Register cleanup BEFORE starting the daemon so process exit always stops
             // playrightd and removes the isolated runtime dir.
@@ -576,7 +616,7 @@ impl SharedDaemonPool {
 
             SharedDaemonSlot {
                 runtime_dir,
-                warmed: Mutex::new(false),
+                warmed_engines: Mutex::new(BTreeSet::new()),
             }
         })
     }
@@ -1001,8 +1041,22 @@ impl RunnerEnv {
     pub fn warm_engine(&self) {
         #[cfg(unix)]
         if let Some(slot) = self.shared_slot {
-            let mut warmed = slot.warmed.lock().unwrap_or_else(|e| e.into_inner());
-            if *warmed && self.runtime_dir.join("playrightd.sock").exists() {
+            let warm_key = std::fs::read_to_string(self.project_dir.join("playright.config.ts"))
+                .ok()
+                .map(|cfg| {
+                    let has_wk = cfg.contains("webkit");
+                    let has_cr = cfg.contains("chromium") || !has_wk;
+                    match (has_cr, has_wk) {
+                        (true, true) => "chromium+webkit",
+                        (false, true) => "webkit",
+                        _ => "chromium",
+                    }
+                })
+                .unwrap_or("chromium");
+            let mut warmed = slot.warmed_engines.lock().unwrap_or_else(|e| e.into_inner());
+            if !self.runtime_dir.join("playrightd.sock").exists() {
+                warmed.clear();
+            } else if warmed.contains(warm_key) || warmed.contains("chromium+webkit") {
                 return;
             }
             self.write(
@@ -1015,7 +1069,7 @@ impl RunnerEnv {
                 "warm-up run failed: {}",
                 Self::text(&out)
             );
-            *warmed = true;
+            warmed.insert(warm_key);
             return;
         }
         self.write(

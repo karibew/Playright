@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import zlib from 'node:zlib';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const pkgRoot = path.resolve(__dirname, '..');
@@ -71,43 +72,303 @@ const PLATFORMS = [
   },
 ];
 
-// Match GNU tar (`mode owner/group size YYYY-MM-DD HH:MM[:SS] <path>`) and
-// BSD/macOS tar (`mode nlink user group size Mon DD (HH:MM|YYYY) <path>`).
-// Both emit a single space right before `<path>`, preserving paths with spaces.
-const GNU_TAR_LINE_RE = /^[-d]\S+\s+\S+\s+\d+\s+\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)? (.*)$/;
-const BSD_TAR_LINE_RE = /^[-d]\S+\s+\d+\s+\S+\s+\S+\s+\d+\s+(?:[A-Z][a-z]{2}\s+\d{1,2}|\d{1,2}\s+[A-Z][a-z]{2})\s+(?:\d{2}:\d{2}|\d{4}) (.*)$/;
+const TAR_BLOCK_SIZE = 512;
+const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
 
-export function parseTarVerboseEntry(rawLine, tarballPath = '<tarball>') {
-  const line = rawLine.trimStart();
-  if (!line) return null;
-  const typeChar = line[0];
-  if (typeChar !== '-' && typeChar !== 'd') {
-    throw new Error(`Unsafe tar member type rejected in ${tarballPath}: ${line}`);
+function isZeroBlock(buf, offset) {
+  for (let i = 0; i < TAR_BLOCK_SIZE; i++) {
+    if (buf[offset + i] !== 0) return false;
   }
-  const match = line.match(GNU_TAR_LINE_RE) || line.match(BSD_TAR_LINE_RE);
-  if (!match) {
-    throw new Error(`Unparseable tar -tvzf entry in ${tarballPath}: ${line}`);
+  return true;
+}
+
+function readCStringField(header, start, length) {
+  let end = start;
+  const limit = start + length;
+  while (end < limit && header[end] !== 0) end++;
+  return header.subarray(start, end).toString('utf8');
+}
+
+function parseTarOctal(header, start, length, fieldName, tarballPath) {
+  const raw = header
+    .subarray(start, start + length)
+    .toString('ascii')
+    .replace(/\0.*$/, '')
+    .trim();
+  if (!raw) return 0;
+  if (!/^[0-7]+$/.test(raw)) {
+    throw new Error(`Invalid tar ${fieldName} field in ${tarballPath}: ${JSON.stringify(raw)}`);
   }
-  return match[1];
+  const value = Number.parseInt(raw, 8);
+  if (!Number.isSafeInteger(value) || value < 0) {
+    throw new Error(`Out-of-range tar ${fieldName} field in ${tarballPath}: ${raw}`);
+  }
+  return value;
+}
+
+function parseTarSize(header, tarballPath) {
+  const first = header[124];
+  // GNU / POSIX base-256 binary size encoding (high bit set).
+  if ((first & 0x80) !== 0) {
+    if ((first & 0x40) !== 0) {
+      throw new Error(`Negative base-256 tar member size rejected in ${tarballPath}`);
+    }
+    let val = BigInt(first & 0x7f);
+    for (let i = 125; i < 136; i++) {
+      val = (val << 8n) | BigInt(header[i]);
+    }
+    if (val > BigInt(Number.MAX_SAFE_INTEGER)) {
+      throw new Error(`Oversized base-256 tar member size rejected in ${tarballPath}`);
+    }
+    return Number(val);
+  }
+  return parseTarOctal(header, 124, 12, 'size', tarballPath);
+}
+
+function verifyTarChecksum(header, tarballPath) {
+  const rawChecksum = header
+    .subarray(148, 156)
+    .toString('ascii')
+    .replace(/\0.*$/, '')
+    .trim();
+  if (!rawChecksum || !/^[0-7]+$/.test(rawChecksum)) {
+    throw new Error(`Invalid tar header checksum field in ${tarballPath}`);
+  }
+  const expected = Number.parseInt(rawChecksum, 8);
+  let unsignedSum = 0;
+  for (let i = 0; i < TAR_BLOCK_SIZE; i++) {
+    unsignedSum += i >= 148 && i < 156 ? 0x20 : header[i];
+  }
+  if (unsignedSum !== expected) {
+    throw new Error(
+      `Invalid tar header checksum in ${tarballPath}: expected ${expected}, got ${unsignedSum}`
+    );
+  }
+}
+
+function parsePaxRecords(payload, tarballPath) {
+  const records = new Map();
+  let pos = 0;
+  while (pos < payload.length) {
+    const spaceIdx = payload.indexOf(0x20, pos);
+    if (spaceIdx === -1 || spaceIdx === pos) {
+      throw new Error(`Malformed PAX header record (missing length delimiter) in ${tarballPath}`);
+    }
+    const lenStr = payload.subarray(pos, spaceIdx).toString('ascii');
+    if (!/^[1-9]\d*$/.test(lenStr)) {
+      throw new Error(`Malformed PAX record length in ${tarballPath}: ${JSON.stringify(lenStr)}`);
+    }
+    const recLen = Number.parseInt(lenStr, 10);
+    const recEnd = pos + recLen;
+    if (recLen <= spaceIdx - pos + 1 || recEnd > payload.length || payload[recEnd - 1] !== 0x0a) {
+      throw new Error(`Truncated or unterminated PAX record in ${tarballPath}`);
+    }
+    const body = payload.subarray(spaceIdx + 1, recEnd - 1);
+    const eqIdx = body.indexOf(0x3d);
+    if (eqIdx <= 0) {
+      throw new Error(`Malformed PAX key=value record in ${tarballPath}`);
+    }
+    const keyBuf = body.subarray(0, eqIdx);
+    if (keyBuf.includes(0)) {
+      throw new Error(`Unsafe NUL byte in PAX header key in ${tarballPath}`);
+    }
+    const key = keyBuf.toString('utf8');
+    const valBuf = body.subarray(eqIdx + 1);
+    // Binary extended attributes (e.g. macOS SCHILY.xattr.com.apple.provenance) may carry raw bytes;
+    // security-relevant path/linkpath/size metadata must never contain NUL bytes.
+    if ((key === 'path' || key === 'linkpath' || key === 'size') && valBuf.includes(0)) {
+      throw new Error(`Unsafe NUL byte in PAX '${key}' header in ${tarballPath}`);
+    }
+    if (key === 'path' || key === 'linkpath' || key === 'size') {
+      records.set(key, valBuf.toString('utf8'));
+    }
+    pos = recEnd;
+  }
+  return records;
+}
+
+function formatTypeFlag(byte) {
+  if (byte >= 0x20 && byte <= 0x7e) {
+    return `'${String.fromCharCode(byte)}' (0x${byte.toString(16)})`;
+  }
+  return `0x${byte.toString(16)}`;
+}
+
+function assertSafeEntryPath(rawPath, isDirectory, tarballPath) {
+  if (CONTROL_CHAR_RE.test(rawPath)) {
+    throw new Error(`Unsafe control character in tar entry path in ${tarballPath}`);
+  }
+  if (rawPath.startsWith('/')) {
+    throw new Error(`Unsafe absolute tar entry path rejected in ${tarballPath}: ${rawPath}`);
+  }
+  const normalized = rawPath.replace(/^(\.\/)+/, '');
+  if (normalized.startsWith('/')) {
+    throw new Error(`Unsafe absolute tar entry path rejected in ${tarballPath}: ${rawPath}`);
+  }
+  const segments = normalized.split('/');
+  if (segments.includes('..')) {
+    throw new Error(`Unsafe tar entry path traversal rejected in ${tarballPath}: ${rawPath}`);
+  }
+  if (!normalized || normalized === '.') {
+    if (!isDirectory) {
+      throw new Error(`Unsafe empty/dot regular file path rejected in ${tarballPath}: ${rawPath}`);
+    }
+  }
+}
+
+/**
+ * Validates an uncompressed USTAR/PAX/GNU tar buffer directly from 512-byte binary headers
+ * without invoking any external `tar` process or parsing human-readable text output.
+ * Allows only regular files ('0' / '\0'), directories ('5'), PAX metadata ('x' / 'g'),
+ * and GNU longname ('L'). Rejects symlinks, hardlinks, devices, FIFOs, unknown types,
+ * NUL/control characters, absolute paths, `..` traversal segments, and truncated archives.
+ */
+export function validateTarBufferSafe(tarBuf, tarballPath = '<tarball>') {
+  if (!Buffer.isBuffer(tarBuf) || tarBuf.length === 0) {
+    throw new Error(`Empty tar archive rejected: ${tarballPath}`);
+  }
+  if (tarBuf.length % TAR_BLOCK_SIZE !== 0) {
+    throw new Error(
+      `Truncated or misaligned tar archive in ${tarballPath} (${tarBuf.length} bytes)`
+    );
+  }
+
+  let offset = 0;
+  let sawEntry = false;
+  let sawEndOfArchive = false;
+  let globalPaxPath = null;
+  let globalPaxSize = null;
+  let nextPaxPath = null;
+  let nextPaxSize = null;
+  let nextGnuLongName = null;
+
+  while (offset < tarBuf.length) {
+    if (isZeroBlock(tarBuf, offset)) {
+      // Standard tar terminates with two 512-byte zero blocks (plus optional zero padding).
+      // Reject any non-zero trailing data after an EOF marker to prevent archive smuggling.
+      for (let tail = offset + TAR_BLOCK_SIZE; tail < tarBuf.length; tail += TAR_BLOCK_SIZE) {
+        if (!isZeroBlock(tarBuf, tail)) {
+          throw new Error(`Unexpected non-zero tar block after EOF marker in ${tarballPath}`);
+        }
+      }
+      sawEndOfArchive = true;
+      break;
+    }
+
+    const header = tarBuf.subarray(offset, offset + TAR_BLOCK_SIZE);
+    verifyTarChecksum(header, tarballPath);
+
+    const headerSize = parseTarSize(header, tarballPath);
+    const typeflag = header[156];
+
+    const isPaxLocal = typeflag === 0x78; // 'x'
+    const isPaxGlobal = typeflag === 0x67; // 'g'
+    const isGnuLongName = typeflag === 0x4c; // 'L'
+    const isRegularFile = typeflag === 0x30 || typeflag === 0x00; // '0' or '\0'
+    const isDirectory = typeflag === 0x35; // '5'
+
+    if (!isPaxLocal && !isPaxGlobal && !isGnuLongName && !isRegularFile && !isDirectory) {
+      throw new Error(
+        `Unsafe tar member type ${formatTypeFlag(typeflag)} rejected in ${tarballPath}`
+      );
+    }
+
+    const effectiveSize =
+      !isPaxLocal && !isPaxGlobal && !isGnuLongName
+        ? (nextPaxSize ?? globalPaxSize ?? headerSize)
+        : headerSize;
+    const dataStart = offset + TAR_BLOCK_SIZE;
+    const paddedSize = Math.ceil(effectiveSize / TAR_BLOCK_SIZE) * TAR_BLOCK_SIZE;
+    const nextOffset = dataStart + paddedSize;
+    if (nextOffset > tarBuf.length) {
+      throw new Error(`Truncated tar member data in ${tarballPath}`);
+    }
+
+    if (isPaxLocal || isPaxGlobal) {
+      const records = parsePaxRecords(
+        tarBuf.subarray(dataStart, dataStart + effectiveSize),
+        tarballPath
+      );
+      if (records.has('linkpath')) {
+        throw new Error(`Unsafe PAX linkpath attribute rejected in ${tarballPath}`);
+      }
+      if (records.has('size')) {
+        const rawSize = records.get('size');
+        if (!/^\d+$/.test(rawSize)) {
+          throw new Error(`Invalid PAX size attribute in ${tarballPath}: ${rawSize}`);
+        }
+        const parsedSize = Number(rawSize);
+        if (!Number.isSafeInteger(parsedSize) || parsedSize < 0) {
+          throw new Error(`Out-of-range PAX size attribute in ${tarballPath}: ${rawSize}`);
+        }
+        if (isPaxLocal) nextPaxSize = parsedSize;
+        else globalPaxSize = parsedSize;
+      }
+      if (records.has('path')) {
+        if (isPaxLocal) nextPaxPath = records.get('path');
+        else globalPaxPath = records.get('path');
+      }
+      offset = nextOffset;
+      continue;
+    }
+
+    if (isGnuLongName) {
+      const rawLong = tarBuf.subarray(dataStart, dataStart + effectiveSize);
+      // GNU tar terminates longname data with a trailing NUL byte (and optional padding NULs).
+      let trimmedEnd = rawLong.length;
+      while (trimmedEnd > 0 && rawLong[trimmedEnd - 1] === 0) {
+        trimmedEnd--;
+      }
+      const nameSlice = rawLong.subarray(0, trimmedEnd);
+      if (nameSlice.includes(0)) {
+        throw new Error(`Unsafe embedded NUL in GNU longname in ${tarballPath}`);
+      }
+      nextGnuLongName = nameSlice.toString('utf8');
+      offset = nextOffset;
+      continue;
+    }
+
+    const ustarName = readCStringField(header, 0, 100);
+    const magic = header.subarray(257, 263).toString('ascii');
+    const ustarPrefix =
+      magic === 'ustar\0' || magic === 'ustar ' ? readCStringField(header, 345, 155) : '';
+    const ustarPath = ustarPrefix ? `${ustarPrefix}/${ustarName}` : ustarName;
+
+    const effectivePath = nextPaxPath ?? nextGnuLongName ?? globalPaxPath ?? ustarPath;
+    assertSafeEntryPath(effectivePath, isDirectory, tarballPath);
+
+    // Also validate raw USTAR header path when an extended header overrode it so legacy
+    // extractors that ignore PAX/GNU extensions cannot be tricked by a malicious fallback path.
+    if ((nextPaxPath !== null || nextGnuLongName !== null) && ustarPath && ustarPath !== effectivePath) {
+      assertSafeEntryPath(ustarPath, isDirectory, tarballPath);
+    }
+
+    nextPaxPath = null;
+    nextPaxSize = null;
+    nextGnuLongName = null;
+    sawEntry = true;
+    offset = nextOffset;
+  }
+
+  if (nextPaxPath !== null || nextPaxSize !== null || nextGnuLongName !== null) {
+    throw new Error(`Truncated tar archive (dangling extended header) in ${tarballPath}`);
+  }
+  if (!sawEntry) {
+    throw new Error(`Empty tar archive (no file or directory entries) in ${tarballPath}`);
+  }
+  if (!sawEndOfArchive) {
+    throw new Error(`Truncated tar archive (missing EOF zero block) in ${tarballPath}`);
+  }
 }
 
 export function validateTarArchiveSafe(tarballPath) {
-  const listRes = spawnSync('tar', ['-tvzf', tarballPath], {
-    encoding: 'utf8',
-    env: { ...process.env, LC_ALL: 'C', TZ: 'UTC' },
-  });
-  if (listRes.status !== 0) {
-    throw new Error(`tar -tvzf failed for ${tarballPath}: ${listRes.stderr}`);
+  let tarBuf;
+  try {
+    tarBuf = zlib.gunzipSync(fs.readFileSync(tarballPath));
+  } catch (err) {
+    throw new Error(`Failed to gunzip ${tarballPath}: ${err.message}`);
   }
-  for (const rawLine of listRes.stdout.split(/\r?\n/)) {
-    const rawEntry = parseTarVerboseEntry(rawLine, tarballPath);
-    if (rawEntry === null) continue;
-    const entryName = rawEntry.replace(/^(\.\/)+/, '');
-    if (!entryName || entryName === '.') continue;
-    if (entryName.startsWith('/') || entryName.split('/').includes('..')) {
-      throw new Error(`Unsafe tar entry path rejected in ${tarballPath}: ${entryName}`);
-    }
-  }
+  validateTarBufferSafe(tarBuf, tarballPath);
 }
 
 function isRegularFile(filePath) {

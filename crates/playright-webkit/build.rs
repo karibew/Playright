@@ -160,7 +160,7 @@ fn compute_cache_key(
 }
 
 fn is_valid_cached_binary(path: &Path) -> bool {
-    let Ok(meta) = std::fs::metadata(path) else {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
         return false;
     };
     if !meta.is_file() || meta.len() == 0 {

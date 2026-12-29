@@ -316,23 +316,26 @@ async function main() {
   delete env.NO_COLOR;
   delete env.PLAYWRIGHT_JSON_OUTPUT_FILE;
 
-  const srv = await startServer({ host: '127.0.0.1', port: 0 });
-  env.PAGE_CONFORMANCE_BASE_URL = srv.url;
-
-  let child;
   try {
-    const args = ['test', `--workers=${workers}`, '--reporter=json', ...extraArgs];
-    child = await spawnAsync(cli, args, {
-      cwd: pageDir,
-      env,
-      timeout: RUN_TIMEOUT_MS,
-    });
-  } finally {
-    await srv.close();
-    spawnSync(cli, ['daemon', 'stop'], { env, cwd: work, timeout: 10_000 });
-  }
+    const srv = await startServer({ host: '127.0.0.1', port: 0 });
+    env.PAGE_CONFORMANCE_BASE_URL = srv.url;
 
-  try {
+    let child;
+    try {
+      const args = ['test', `--workers=${workers}`, '--reporter=json', ...extraArgs];
+      child = await spawnAsync(cli, args, {
+        cwd: pageDir,
+        env,
+        timeout: RUN_TIMEOUT_MS,
+      });
+    } finally {
+      try {
+        await srv.close();
+      } finally {
+        spawnSync(cli, ['daemon', 'stop'], { env, cwd: work, timeout: 10_000 });
+      }
+    }
+
     if (child.error) throw child.error;
 
     const combinedOutput = stripVTControlCharacters(`${child.stdout || ''}\n${child.stderr || ''}`).trim();

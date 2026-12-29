@@ -2,7 +2,17 @@
 use std::fs;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+static BUDGET_DIR_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+fn unique_budget_dir(tag: &str) -> PathBuf {
+    let seq = BUDGET_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let dir = PathBuf::from(format!("/tmp/pr-bdg-{tag}-{}-{seq}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    dir
+}
 
 struct Fixture(PathBuf, Vec<Child>);
 
@@ -61,11 +71,7 @@ impl Drop for Fixture {
 #[test]
 fn queued_runner_inherits_slot_after_sigkill() {
     let _shared = crate::common::shared_test_guard();
-    let id = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let mut env = Fixture(PathBuf::from(format!("/tmp/pr-budget-{id:x}")), vec![]);
+    let mut env = Fixture(unique_budget_dir("sk"), vec![]);
     fs::create_dir_all(env.0.join("tests")).unwrap();
     fs::create_dir(env.0.join("rt")).unwrap();
     fs::write(env.0.join("rt/config.toml"), "[daemon]\nmax_workers = 2\n").unwrap();
@@ -163,11 +169,7 @@ test('lease', async ({ page, context }) => {
 #[test]
 fn queued_runner_honors_global_timeout_while_waiting_for_slots() {
     let _shared = crate::common::shared_test_guard();
-    let id = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let mut env = Fixture(PathBuf::from(format!("/tmp/pr-budget-gt-{id:x}")), vec![]);
+    let mut env = Fixture(unique_budget_dir("gt"), vec![]);
     fs::create_dir_all(env.0.join("tests")).unwrap();
     fs::create_dir(env.0.join("rt")).unwrap();
     fs::write(

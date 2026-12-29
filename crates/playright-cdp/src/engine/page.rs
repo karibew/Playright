@@ -2779,7 +2779,8 @@ impl EnginePage for ChromiumPage {
     }
 
     async fn cdp_session_detach(&self, cdp_session_id: &str) -> Result<(), EngineError> {
-        if let Some(session) = self.raw_sessions.lock().await.remove(cdp_session_id) {
+        let session = self.raw_sessions.lock().await.remove(cdp_session_id);
+        if let Some(session) = session {
             session.mark_detached();
             self.conn.remove_session(cdp_session_id);
             // Already gone when the page closed: nothing left to detach.

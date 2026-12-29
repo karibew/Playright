@@ -3,18 +3,19 @@ use std::fs;
 use std::net::{Ipv4Addr, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+static WS_DIR_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 struct Env(PathBuf, #[allow(dead_code)] crate::common::SharedTestGuard);
 
 impl Env {
     fn new(idle_secs: u64, base_path: &str) -> Self {
         let guard = crate::common::shared_test_guard();
-        let id = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let root = PathBuf::from(format!("/tmp/pr-ws-{}-{id:x}", std::process::id()));
+        let seq = WS_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let root = PathBuf::from(format!("/tmp/pr-ws-{}-{seq}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
         fs::create_dir(&root).unwrap();
         fs::create_dir(root.join("rt")).unwrap();
         fs::create_dir(root.join("tests")).unwrap();
