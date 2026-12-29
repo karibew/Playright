@@ -7,62 +7,98 @@ export interface ClockHost {
   browserName(): string;
 }
 
+type InitialClockMode =
+  | { kind: 'install'; time: number }
+  | { kind: 'pauseAt'; time: number }
+  | { kind: 'setFixedTime'; time: number }
+  | { kind: 'setSystemTime'; time: number };
+
 /**
  * `page.clock` / `context.clock`, as Playwright drives it: every call is recorded as an init
  * script (so documents loaded later replay it) and run concurrently in the main world of every
  * open page and attached frame (including already-loaded same-origin and cross-origin iframes).
  */
 export class ClockImpl {
+  private scriptInjected = false;
   private installed = false;
-  private installPromise: Promise<void> | null = null;
+  private queue: Promise<void> = Promise.resolve();
   private readonly host: ClockHost;
 
   constructor(host: ClockHost) {
     this.host = host;
   }
 
+  private enqueue<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.queue.then(fn, fn);
+    this.queue = run.then(
+      () => undefined,
+      () => undefined
+    );
+    return run;
+  }
+
   async install(options: { time?: number | string | Date } = {}): Promise<void> {
     assertSupportedOptions('clock.install', options);
     const time = options.time !== undefined ? parseTime(options.time) : Date.now();
-    const didInitialInstall = await this.installIfNeeded(time);
-    if (!didInitialInstall) {
-      await this.record('install', time);
-    }
+    return this.enqueue(async () => {
+      const didInitial = await this.installIfNeeded({ kind: 'install', time });
+      if (!didInitial) {
+        await this.record('install', time);
+      }
+    });
   }
 
   async fastForward(ticks: number | string): Promise<void> {
     const ms = parseTicks(ticks);
-    await this.installIfNeeded();
-    await this.record('fastForward', ms);
+    return this.enqueue(async () => {
+      await this.installIfNeeded();
+      await this.record('fastForward', ms);
+    });
   }
 
   async pauseAt(time: number | string | Date): Promise<void> {
     const ms = parseTime(time);
-    await this.installIfNeeded();
-    await this.record('pauseAt', ms);
+    return this.enqueue(async () => {
+      const didInitial = await this.installIfNeeded({ kind: 'pauseAt', time: ms });
+      if (!didInitial) {
+        await this.record('pauseAt', ms);
+      }
+    });
   }
 
   async resume(): Promise<void> {
-    await this.installIfNeeded();
-    await this.record('resume');
+    return this.enqueue(async () => {
+      await this.installIfNeeded();
+      await this.record('resume');
+    });
   }
 
   async runFor(ticks: number | string): Promise<void> {
     const ms = parseTicks(ticks);
-    await this.installIfNeeded();
-    await this.record('runFor', ms);
+    return this.enqueue(async () => {
+      await this.installIfNeeded();
+      await this.record('runFor', ms);
+    });
   }
 
   async setFixedTime(time: number | string | Date): Promise<void> {
     const ms = parseTime(time);
-    await this.installIfNeeded();
-    await this.record('setFixedTime', ms);
+    return this.enqueue(async () => {
+      const didInitial = await this.installIfNeeded({ kind: 'setFixedTime', time: ms });
+      if (!didInitial) {
+        await this.record('setFixedTime', ms);
+      }
+    });
   }
 
   async setSystemTime(time: number | string | Date): Promise<void> {
     const ms = parseTime(time);
-    await this.installIfNeeded();
-    await this.record('setSystemTime', ms);
+    return this.enqueue(async () => {
+      const didInitial = await this.installIfNeeded({ kind: 'setSystemTime', time: ms });
+      if (!didInitial) {
+        await this.record('setSystemTime', ms);
+      }
+    });
   }
 
   private async record(method: string, param?: number): Promise<void> {
@@ -80,34 +116,42 @@ export class ClockImpl {
     );
   }
 
-  private async installIfNeeded(initialTime?: number): Promise<boolean> {
+  private async installIfNeeded(initial?: InitialClockMode): Promise<boolean> {
     if (this.installed) return false;
-    let startedHere = false;
-    if (!this.installPromise) {
-      startedHere = true;
-      const startTime = initialTime ?? Date.now();
-      this.installPromise = (async () => {
-        const { CLOCK_SOURCE } = await import('./clockSource.ts');
-        // No trailing semicolon: WebKit wraps expressions as `return await (${script});`.
-        const script = `(() => {
+    const { CLOCK_SOURCE } = await import('./clockSource.ts');
+    // No trailing semicolon: WebKit wraps expressions as `return await (${script});`.
+    const script = `(() => {
       const module = {};
       ${CLOCK_SOURCE}
       if (!globalThis.__prClock)
         globalThis.__prClock = module.exports.inject(globalThis, ${JSON.stringify(this.host.browserName())});
     })()`;
-        await this.host.addInitScript(script);
-        await this.host.evaluateInAllFrames(script, false);
-        // Initialize ClockController's wall-clock time to real Date.now() (or explicit install time)
-        // so calling fastForward/runFor/pauseAt/resume without prior install() never jumps to 1970.
-        await this.record('install', startTime);
-        this.installed = true;
-      })().catch((err) => {
-        this.installPromise = null;
-        throw err;
-      });
+    if (!this.scriptInjected) {
+      await this.host.addInitScript(script);
+      this.scriptInjected = true;
     }
-    await this.installPromise;
-    return startedHere;
+    await this.host.evaluateInAllFrames(script, false);
+    if (!initial) {
+      // Initialize ClockController's wall-clock time to real Date.now() so calling
+      // fastForward/runFor/resume without prior install() never jumps to 1970.
+      await this.record('install', Date.now());
+    } else if (initial.kind === 'pauseAt') {
+      // Atomically install at `initial.time` and pause with zero real-time tick gap so
+      // `page.clock.pauseAt(<pastDate>)` without prior `install()` never throws
+      // "Cannot fast-forward to the past".
+      const logNow = Date.now();
+      await this.host.addInitScript(
+        `globalThis.__prClock && (globalThis.__prClock.controller.log("install", ${logNow}, ${initial.time}), globalThis.__prClock.controller.log("pauseAt", ${logNow}, ${initial.time}))`
+      );
+      await this.host.evaluateInAllFrames(
+        `(async () => { if (!globalThis.__prClock) return; globalThis.__prClock.controller.install(${initial.time}); await globalThis.__prClock.controller.pauseAt(${initial.time}); })()`,
+        true
+      );
+    } else {
+      await this.record(initial.kind, initial.time);
+    }
+    this.installed = true;
+    return true;
   }
 }
 

@@ -2406,6 +2406,13 @@ fn parse_wait_regex(
         }));
     }
     if let Some(obj) = v.as_object() {
+        for key in obj.keys() {
+            if key != "source" && key != "flags" {
+                anyhow::bail!(
+                    "unsupported key '{key}' in webServer.wait.{field} regex object"
+                );
+            }
+        }
         let source = obj
             .get("source")
             .and_then(|s| s.as_str())
@@ -2415,11 +2422,11 @@ fn parse_wait_regex(
                 )
             })?
             .to_string();
-        let flags = obj
-            .get("flags")
-            .and_then(|s| s.as_str())
-            .unwrap_or("")
-            .to_string();
+        let flags = match obj.get("flags") {
+            None | Some(serde_json::Value::Null) => String::new(),
+            Some(serde_json::Value::String(s)) => s.clone(),
+            Some(_) => anyhow::bail!("webServer.wait.{field} flags must be a string"),
+        };
         return Ok(Some(web_server::RegexSpec { source, flags }));
     }
     anyhow::bail!("webServer.wait.{field} must be a RegExp or string");
@@ -7532,8 +7539,8 @@ for (const hook of ['beforeAll', 'afterAll', 'beforeEach', 'afterEach']) {{
     throw new Error('Playwright Test did not expect test.' + hook + '() to be called here. Register hooks in a test file, outside configuration imports.');
 }}
 const cfg = {{ ...(m.default ?? m) }};
-const normWaitRe = (v) => v instanceof RegExp ? {{ source: v.source, flags: v.flags }} : v;
-const normWs = (ws) => ws && typeof ws === 'object' && ws.wait && typeof ws.wait === 'object'
+const normWaitRe = (v) => (v instanceof RegExp || Object.prototype.toString.call(v) === '[object RegExp]') ? {{ source: v.source, flags: v.flags }} : v;
+const normWs = (ws) => ws && typeof ws === 'object' && ws.wait && typeof ws.wait === 'object' && !Array.isArray(ws.wait)
   ? {{ ...ws, wait: {{ ...ws.wait, ...(ws.wait.stdout !== undefined ? {{ stdout: normWaitRe(ws.wait.stdout) }} : {{}}), ...(ws.wait.stderr !== undefined ? {{ stderr: normWaitRe(ws.wait.stderr) }} : {{}}) }} }}
   : ws;
 if (Array.isArray(cfg.webServer)) cfg.webServer = cfg.webServer.map(normWs);
@@ -7733,8 +7740,8 @@ async fn load_config_metadata(
              throw new Error('Playwright Test did not expect test.' + hook + '() to be called here. Register hooks in a test file, outside configuration imports.'); \
          }} \
          const cfg = {{ ...(m.default ?? m) }}; \
-         const normWaitRe = (v) => v instanceof RegExp ? {{ source: v.source, flags: v.flags }} : v; \
-         const normWs = (ws) => ws && typeof ws === 'object' && ws.wait && typeof ws.wait === 'object' \
+         const normWaitRe = (v) => (v instanceof RegExp || Object.prototype.toString.call(v) === '[object RegExp]') ? {{ source: v.source, flags: v.flags }} : v; \
+         const normWs = (ws) => ws && typeof ws === 'object' && ws.wait && typeof ws.wait === 'object' && !Array.isArray(ws.wait) \
            ? {{ ...ws, wait: {{ ...ws.wait, ...(ws.wait.stdout !== undefined ? {{ stdout: normWaitRe(ws.wait.stdout) }} : {{}}), ...(ws.wait.stderr !== undefined ? {{ stderr: normWaitRe(ws.wait.stderr) }} : {{}}) }} }} \
            : ws; \
          if (Array.isArray(cfg.webServer)) cfg.webServer = cfg.webServer.map(normWs); \

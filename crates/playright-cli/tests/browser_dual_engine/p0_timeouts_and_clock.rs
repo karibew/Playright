@@ -74,6 +74,7 @@ test.describe('with actionTimeout 200ms', () => {
     }
     const elapsed = Date.now() - t0;
     expect(clickErr).not.toBeNull();
+    expect(String(clickErr)).toMatch(/timeout|timed out/i);
     expect(elapsed).toBeLessThan(1800);
   });
 });
@@ -89,6 +90,7 @@ test.describe('with navigationTimeout 200ms', () => {
       navErr = e;
     }
     expect(navErr).not.toBeNull();
+    expect(String(navErr)).toMatch(/timeout|timed out/i);
   });
 });
 "#,
@@ -191,9 +193,9 @@ test('clock applies to already-loaded same-origin and cross-origin iframes and s
   // Strict option guard rejects unknown options in clock.install().
   await expect(page.clock.install({ bogusClockOpt: 1 } as any)).rejects.toThrow(/bogusClockOpt/);
 
-  // Install & pause at a fixed historic timestamp AFTER the iframes are already loaded!
+  // Pause directly at a fixed historic timestamp WITHOUT prior install() AFTER iframes loaded!
+  // Proves both historic pauseAt without prior install() and zero 100ms real-time tick race.
   const targetMs = Date.parse('2020-03-04T05:06:07.000Z');
-  await page.clock.install({ time: targetMs });
   await page.clock.pauseAt(targetMs);
 
   expect(await page.evaluate(() => Date.now())).toBe(targetMs);

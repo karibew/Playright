@@ -572,7 +572,7 @@ export class PageImpl implements Page {
               this.sessionId,
               'eval_in_frame',
               {
-                frame_id: (frame as FrameImpl).frameId,
+                frame_id: (frame as { frameId?: string }).frameId,
                 expression: script,
                 await_promise: awaitPromise,
                 timeout_ms: timeoutMs,
@@ -1478,8 +1478,8 @@ export class PageImpl implements Page {
   /**
    * Resolves the navigation timeout following Playwright's exact precedence:
    * per-call option > page.setDefaultNavigationTimeout > page.setDefaultTimeout
-   * > context.setDefaultNavigationTimeout > context.setDefaultTimeout
-   * > use.navigationTimeout > fallback.
+   * > context.setDefaultNavigationTimeout > use.navigationTimeout
+   * > context.setDefaultTimeout > fallback.
    * Note: config/use `actionTimeout` NEVER caps navigations (Playwright #20549).
    */
   private resolveNavigationTimeoutRaw(override?: number): number {
@@ -1493,10 +1493,10 @@ export class PageImpl implements Page {
     if (this.browserContext) {
       const ctxNav = this.browserContext.getDefaultNavigationTimeoutOverride();
       if (ctxNav !== undefined) return ctxNav;
-      const ctxDefault = this.browserContext.getDefaultTimeoutOverride();
-      if (ctxDefault !== undefined) return ctxDefault;
       const ctxInitialNav = this.browserContext.getInitialNavigationTimeout();
       if (ctxInitialNav !== undefined) return ctxInitialNav;
+      const ctxDefault = this.browserContext.getDefaultTimeoutOverride();
+      if (ctxDefault !== undefined) return ctxDefault;
     }
     if (this.initialNavigationTimeout !== undefined) {
       return this.initialNavigationTimeout;
@@ -3384,7 +3384,26 @@ ${rawExpr}
     }
   }
 
-  private readonly activeWaitForEventCancelers = new Set<(err: Error) => void>();
+  private readonly activeWaitForEventCancelers = new Set<{ event: string; cancel: (err: Error) => void }>();
+  private ownedByNewPageClose: (() => Promise<void>) | null = null;
+
+  /**
+   * Internal: marks a page created via `browser.newPage()` so `page.close()` closes its
+   * implicit owning `BrowserContext` (matching Playwright's `browser.newPage()` contract).
+   */
+  setOwnedByNewPageClose(fn: () => Promise<void>): void {
+    this.ownedByNewPageClose = fn;
+  }
+
+  private cancelWaitForEventWaiters(includeClose: boolean): void {
+    if (this.activeWaitForEventCancelers.size === 0) return;
+    const closedErr = new Error('Target page, context or browser has been closed');
+    for (const entry of [...this.activeWaitForEventCancelers]) {
+      if (!includeClose && entry.event === 'close') continue;
+      this.activeWaitForEventCancelers.delete(entry);
+      entry.cancel(closedErr);
+    }
+  }
 
   private raceWithTimeout<T>(promise: Promise<T>, ms: number, fallback: T): Promise<T> {
     let timer: ReturnType<typeof setTimeout> | null = null;
@@ -3408,13 +3427,7 @@ ${rawExpr}
     this.fileChooserEnablePromise = null;
     this.fileChooserWaiters = [];
     this.popupWaiters = [];
-    if (this.activeWaitForEventCancelers.size > 0) {
-      const closedErr = new Error('Target page, context or browser has been closed');
-      for (const cancel of [...this.activeWaitForEventCancelers]) {
-        cancel(closedErr);
-      }
-      this.activeWaitForEventCancelers.clear();
-    }
+    this.cancelWaitForEventWaiters(false);
     this.locatorHandlers = [];
     this.activeLocatorHandlerEntry = null;
     const rc = this.routeClient;
@@ -3572,12 +3585,20 @@ ${rawExpr}
     this.stopNetworkFeed();
     this.stopFrameFeed();
     this.stopDownloadFeed();
+    this.ownedByNewPageClose = null;
     this.browserContext?.unregisterPage(this);
     this.emit('close');
+    this.cancelWaitForEventWaiters(true);
   }
 
   async close(): Promise<void> {
     if (this.closed) return;
+    if (this.ownedByNewPageClose) {
+      const closeOwner = this.ownedByNewPageClose;
+      this.ownedByNewPageClose = null;
+      await closeOwner();
+      return;
+    }
     await this.flushNetworkNow().catch(() => undefined);
     await this.flushHarRecorders();
     this.closed = true;
@@ -3587,13 +3608,16 @@ ${rawExpr}
     if (!this.isPrimary) {
       const closeClient = new DaemonSocketClient(this.socketPath);
       try {
-        await Promise.race([
-          closeClient.send('default', 'close_session', {
-            target_session: this.sessionId,
-            all: false,
-          }),
-          new Promise<void>((resolve) => setTimeout(resolve, 500)),
-        ]);
+        await this.raceWithTimeout(
+          closeClient
+            .send('default', 'close_session', {
+              target_session: this.sessionId,
+              all: false,
+            })
+            .then(() => undefined),
+          500,
+          undefined
+        );
       } catch {
         // Best-effort close of child tab session
       } finally {
@@ -3601,6 +3625,7 @@ ${rawExpr}
       }
     }
     this.emit('close');
+    this.cancelWaitForEventWaiters(true);
   }
 
   async screenshot(options?: ScreenshotOptions): Promise<Uint8Array> {
@@ -4030,11 +4055,12 @@ ${rawExpr}
       return await raceTestAbort(
         new Promise<FileChooser>((resolve, reject) => {
           let settled = false;
+          let entry: { event: string; cancel: (err: Error) => void } | null = null;
           const finish = (fc: FileChooser) => {
             if (settled) return;
             settled = true;
             if (timer) clearTimeout(timer);
-            this.activeWaitForEventCancelers.delete(fail);
+            if (entry) this.activeWaitForEventCancelers.delete(entry);
             this.fileChooserWaiters = this.fileChooserWaiters.filter((w) => w !== waiter);
             resolve(fc);
           };
@@ -4042,7 +4068,7 @@ ${rawExpr}
             if (settled) return;
             settled = true;
             if (timer) clearTimeout(timer);
-            this.activeWaitForEventCancelers.delete(fail);
+            if (entry) this.activeWaitForEventCancelers.delete(entry);
             this.fileChooserWaiters = this.fileChooserWaiters.filter((w) => w !== waiter);
             reject(err);
           };
@@ -4052,7 +4078,8 @@ ${rawExpr}
               : setTimeout(() => {
                   fail(new TimeoutError(`waitForEvent('filechooser') timed out after ${timeout}ms`));
                 }, timeout);
-          this.activeWaitForEventCancelers.add(fail);
+          entry = { event: 'filechooser', cancel: fail };
+          this.activeWaitForEventCancelers.add(entry);
           const waiter = async (fc: FileChooser) => {
             if (settled) return;
             if (!predicate) {
@@ -4075,11 +4102,12 @@ ${rawExpr}
       await this.ensureDialogLoop();
       return await raceTestAbort(new Promise<Dialog>((resolve, reject) => {
         let settled = false;
+        let entry: { event: string; cancel: (err: Error) => void } | null = null;
         const fail = (err: unknown) => {
           if (settled) return;
           settled = true;
           if (timer) clearTimeout(timer);
-          this.activeWaitForEventCancelers.delete(fail);
+          if (entry) this.activeWaitForEventCancelers.delete(entry);
           this.dialogWaiters = this.dialogWaiters.filter((w) => w !== waiter);
           reject(err);
         };
@@ -4089,12 +4117,13 @@ ${rawExpr}
             : setTimeout(() => {
                 fail(new TimeoutError(`waitForEvent('dialog') timed out after ${timeout}ms`));
               }, timeout);
-        this.activeWaitForEventCancelers.add(fail);
+        entry = { event: 'dialog', cancel: fail };
+        this.activeWaitForEventCancelers.add(entry);
         const waiter = (dialog: Dialog) => {
           if (settled) return;
           settled = true;
           if (timer) clearTimeout(timer);
-          this.activeWaitForEventCancelers.delete(fail);
+          if (entry) this.activeWaitForEventCancelers.delete(entry);
           resolve(dialog);
         };
         this.dialogWaiters.push(waiter);
@@ -4105,11 +4134,12 @@ ${rawExpr}
       this.ensurePopupLoop();
       return await raceTestAbort(new Promise<Page>((resolve, reject) => {
         let settled = false;
+        let entry: { event: string; cancel: (err: Error) => void } | null = null;
         const fail = (err: unknown) => {
           if (settled) return;
           settled = true;
           if (timer) clearTimeout(timer);
-          this.activeWaitForEventCancelers.delete(fail);
+          if (entry) this.activeWaitForEventCancelers.delete(entry);
           this.popupWaiters = this.popupWaiters.filter((w) => w !== waiter);
           reject(err);
         };
@@ -4119,12 +4149,13 @@ ${rawExpr}
             : setTimeout(() => {
                 fail(new TimeoutError(`waitForEvent('popup') timed out after ${timeout}ms`));
               }, timeout);
-        this.activeWaitForEventCancelers.add(fail);
+        entry = { event: 'popup', cancel: fail };
+        this.activeWaitForEventCancelers.add(entry);
         const waiter = (popupPage: Page) => {
           if (settled) return;
           settled = true;
           if (timer) clearTimeout(timer);
-          this.activeWaitForEventCancelers.delete(fail);
+          if (entry) this.activeWaitForEventCancelers.delete(entry);
           resolve(popupPage);
         };
         this.popupWaiters.push(waiter);
@@ -4133,11 +4164,12 @@ ${rawExpr}
 
     return await raceTestAbort(new Promise<unknown>((resolve, reject) => {
       let settled = false;
+      let entry: { event: string; cancel: (err: Error) => void } | null = null;
       const finish = (val: unknown) => {
         if (settled) return;
         settled = true;
         if (timer) clearTimeout(timer);
-        this.activeWaitForEventCancelers.delete(fail);
+        if (entry) this.activeWaitForEventCancelers.delete(entry);
         this.off(event, handler);
         resolve(val);
       };
@@ -4145,7 +4177,7 @@ ${rawExpr}
         if (settled) return;
         settled = true;
         if (timer) clearTimeout(timer);
-        this.activeWaitForEventCancelers.delete(fail);
+        if (entry) this.activeWaitForEventCancelers.delete(entry);
         this.off(event, handler);
         reject(err);
       };
@@ -4168,7 +4200,8 @@ ${rawExpr}
           : setTimeout(() => {
               fail(new TimeoutError(`waitForEvent('${event}') timed out after ${timeout}ms`));
             }, timeout);
-      this.activeWaitForEventCancelers.add(fail);
+      entry = { event, cancel: fail };
+      this.activeWaitForEventCancelers.add(entry);
       this.on(event, handler);
     }));
   }

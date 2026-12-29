@@ -4868,10 +4868,15 @@ impl ChromiumPage {
             )
         })?;
 
+        let total_budget = Duration::from_millis(timeout_ms.unwrap_or(30_000));
+        let eval_start = tokio::time::Instant::now();
+
         // For an in-process subframe whose executionContextCreated hasn't arrived yet, wait briefly.
+        // Cap wait by both a bounded 500ms ceiling (so scriptless sandboxed iframes never stall
+        // every clock.* tick for seconds) and the caller's total `timeout_ms`.
         if ctx_id.is_none() && !is_session_root {
-            let wait_ms = if main_world_only { 2000 } else { 500 };
-            let wait_deadline = tokio::time::Instant::now() + Duration::from_millis(wait_ms);
+            let wait_budget = Duration::from_millis(500).min(total_budget);
+            let wait_deadline = eval_start + wait_budget;
             while tokio::time::Instant::now() < wait_deadline {
                 tokio::time::sleep(Duration::from_millis(25)).await;
                 let guard = self.telemetry.lock().await;
@@ -4907,12 +4912,21 @@ impl ChromiumPage {
                         "worldName": "playright_frame_eval",
                         "grantUniveralAccess": false,
                     })),
-                    Duration::from_secs(2),
+                    Duration::from_secs(2).min(total_budget.saturating_sub(eval_start.elapsed()).max(Duration::from_millis(1))),
                 )
                 .await
             {
                 ctx_id = world_res["executionContextId"].as_i64();
             }
+        }
+
+        let remaining = total_budget.saturating_sub(eval_start.elapsed());
+        if remaining.is_zero() {
+            return Err(EngineError::coded(
+                ErrorCode::SettleTimeout,
+                format!("eval_in_frame timed out after {}ms", total_budget.as_millis()),
+                false,
+            ));
         }
 
         let mut params = json!({
@@ -4924,10 +4938,9 @@ impl ChromiumPage {
             params["contextId"] = json!(cid);
         }
 
-        let timeout = Duration::from_millis(timeout_ms.unwrap_or(30_000));
         let res = self
             .conn
-            .call_with_timeout(Some(&cdp_sid), "Runtime.evaluate", Some(params), timeout)
+            .call_with_timeout(Some(&cdp_sid), "Runtime.evaluate", Some(params), remaining)
             .await?;
 
         if let Some(exc) = res.get("exceptionDetails") {

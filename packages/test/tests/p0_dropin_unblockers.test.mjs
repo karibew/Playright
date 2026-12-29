@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
+import vm from 'node:vm';
 
 import {
   chromium,
@@ -11,19 +12,21 @@ import {
   firefox,
   request,
   selectors,
+  errors,
 } from '../src/index.ts';
 import { getTestIdAttribute } from '../src/selectors.ts';
 import { ClockImpl } from '../src/clock.ts';
 import { BrowserContextImpl } from '../src/browserContext.ts';
 import { PageImpl } from '../src/page.ts';
-import { warnWarmDaemonLaunchMismatch } from '../src/browser.ts';
-import { testAbortState } from '../src/ipc.ts';
+import { buildColdStartEnv, makeBrowser, warnWarmDaemonLaunchMismatch } from '../src/browser.ts';
+import { DaemonSocketClient, testAbortState } from '../src/ipc.ts';
 import { DEFAULT_ACTION_TIMEOUT_MS, DEFAULT_NAVIGATION_TIMEOUT_MS } from '../src/networkTypes.ts';
 
 function fakeClient() {
   return {
     send: async () => ({ status: 'ok', data: { payload: null } }),
     setSessionSlowMo: () => {},
+    setSessionHook: () => {},
     close: () => {},
   };
 }
@@ -242,5 +245,229 @@ test('P0-E: programmatic browserType.launch & request.newContext enforce strict 
     if (prevRemote === undefined) delete process.env.PLAYRIGHT_REMOTE;
     else process.env.PLAYRIGHT_REMOTE = prevRemote;
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('P0 regressions: waitForEvent("close") resolves, pauseAt(<pastDate>) works without install, browser.newPage closes implicit context, and shared connect timeout does not nuke siblings', async () => {
+  // 1. SDK B1: waitForEvent('close') resolves cleanly on page.close() and context.close(),
+  //    while non-'close' waiters reject on close and unmatched 'close' predicates clean up.
+  {
+    const p1 = new PageImpl(fakeClient(), '/tmp/fake.sock', 's-close-1', {});
+    const c1 = new BrowserContextImpl(p1);
+    const p1Close = p1.waitForEvent('close');
+    const p1Req = p1.waitForEvent('request');
+    await p1.close();
+    await p1Close;
+    await assert.rejects(() => p1Req, /Target page, context or browser has been closed/);
+    await c1.close();
+
+    const p2 = new PageImpl(fakeClient(), '/tmp/fake.sock', 's-close-2', {});
+    const c2 = new BrowserContextImpl(p2);
+    const p2Close = p2.waitForEvent('close');
+    const c2Close = c2.waitForEvent('close');
+    const c2Never = c2.waitForEvent('close', () => false);
+    const c2Page = c2.waitForEvent('page');
+    await c2.close();
+    await p2Close;
+    assert.equal(await c2Close, c2);
+    await assert.rejects(() => c2Never, /Target page, context or browser has been closed/);
+    await assert.rejects(() => c2Page, /Target page, context or browser has been closed/);
+  }
+
+  // 2. SDK B2 / Edge B1: page.clock.pauseAt(<pastDate>) without prior install() succeeds in real CLOCK_SOURCE VM.
+  {
+    const sandbox = {
+      Date,
+      Math,
+      Number,
+      Object,
+      Array,
+      Map,
+      Set,
+      Symbol,
+      Reflect,
+      Error,
+      TypeError,
+      DOMException,
+      AbortController,
+      MessageChannel,
+      Intl,
+      Event: class Event {},
+      performance,
+      setTimeout,
+      clearTimeout,
+      setInterval,
+      clearInterval,
+      console,
+    };
+    sandbox.globalThis = sandbox;
+    const ctx = vm.createContext(sandbox);
+    const clock = new ClockImpl({
+      addInitScript: async () => {},
+      evaluateInAllFrames: async (script) => {
+        const res = vm.runInContext(script, ctx);
+        await res;
+      },
+      browserName: () => 'chromium',
+    });
+    const pastMs = Date.parse('2024-02-02T10:00:00.000Z');
+    await clock.pauseAt(new Date(pastMs));
+    assert.equal(vm.runInContext('Date.now()', ctx), pastMs);
+    await clock.fastForward(5_000);
+    assert.equal(vm.runInContext('Date.now()', ctx), pastMs + 5_000);
+  }
+
+  // 3. SDK B3 & S5: browser.newPage() closes implicit context & releases daemon lease on page.close(),
+  //    concurrent browser.close() awaits teardown, and post-close CDP/tracing reject.
+  {
+    let released = 0;
+    let leaseSeq = 0;
+    const client = {
+      send: async (sid, cmd) => {
+        if (cmd === 'lease_test_context') {
+          leaseSeq++;
+          return { status: 'ok', data: { payload: { session_id: `sess-${leaseSeq}`, browser_version: '130.0' } } };
+        }
+        if (cmd === 'release_test_context') {
+          released++;
+          return { status: 'ok', data: { payload: [] } };
+        }
+        return { status: 'ok', data: { payload: null } };
+      },
+      setSessionSlowMo: () => {},
+      setSessionHook: () => {},
+      close: () => {},
+    };
+    const extraContexts = [];
+    const browser = makeBrowser({
+      client,
+      socketPath: '/tmp/fake.sock',
+      engine: 'chromium',
+      configDir: process.cwd(),
+      baseUse: () => ({}),
+      mainContext: () => null,
+      extraContexts,
+      browserCdpSessions: [],
+      browserTracingState: { active: false },
+      ownClient: false,
+      initialVersion: '130.0',
+    });
+    const page = await browser.newPage();
+    assert.equal(browser.contexts().length, 1);
+    assert.equal(extraContexts.length, 1);
+    await page.close();
+    assert.equal(browser.contexts().length, 0);
+    assert.equal(extraContexts.length, 0);
+    assert.equal(released, 1, 'closing browser.newPage() must release its implicit daemon context');
+
+    let disconnectedCount = 0;
+    browser.on('disconnected', () => { disconnectedCount++; });
+    await Promise.all([browser.close(), browser.close()]);
+    assert.equal(disconnectedCount, 1);
+    await assert.rejects(() => browser.newBrowserCDPSession(), /closed/i);
+    await assert.rejects(() => browser.startTracing(), /closed/i);
+    await assert.rejects(() => browser.stopTracing(), /closed/i);
+  }
+
+  // 4. SDK S6: buildColdStartEnv({ headless: true }) clears inherited PLAYRIGHT_HEADED=1 & stale JSON.
+  {
+    const prevHeaded = process.env.PLAYRIGHT_HEADED;
+    const prevJson = process.env.PLAYRIGHT_LAUNCH_OPTIONS_JSON;
+    process.env.PLAYRIGHT_HEADED = '1';
+    process.env.PLAYRIGHT_LAUNCH_OPTIONS_JSON = '{"stale":true}';
+    try {
+      const env = buildColdStartEnv({ headless: true });
+      assert.equal(env.PLAYRIGHT_HEADED, undefined);
+      assert.equal(JSON.parse(env.PLAYRIGHT_LAUNCH_OPTIONS_JSON).headless, true);
+    } finally {
+      if (prevHeaded === undefined) delete process.env.PLAYRIGHT_HEADED;
+      else process.env.PLAYRIGHT_HEADED = prevHeaded;
+      if (prevJson === undefined) delete process.env.PLAYRIGHT_LAUNCH_OPTIONS_JSON;
+      else process.env.PLAYRIGHT_LAUNCH_OPTIONS_JSON = prevJson;
+    }
+  }
+
+  // 5. SDK M2: use.navigationTimeout beats imperative context.setDefaultTimeout() for navigations.
+  {
+    const pNav = new PageImpl(fakeClient(), '/tmp/fake.sock', 's-nav-prec', {
+      navigationTimeout: 60_000,
+    });
+    const cNav = new BrowserContextImpl(pNav);
+    cNav.setDefaultTimeout(5_000);
+    assert.equal(pNav.defaultTimeout, 5_000);
+    assert.equal(pNav.navigationTimeout, 60_000);
+  }
+
+  // 6. SDK S1: DaemonSocketClient.connectWithTimeout() does NOT destroy a shared connecting socket
+  //    when a fast caller times out while a slower sibling caller is still waiting.
+  {
+    const server = net.createServer((sock) => {
+      let buf = Buffer.alloc(0);
+      let authed = false;
+      sock.on('data', (chunk) => {
+        buf = Buffer.concat([buf, chunk]);
+        if (!authed) {
+          if (buf.length >= 5) {
+            const len = buf.readUInt32LE(1);
+            if (buf.length >= 5 + len) {
+              buf = buf.subarray(5 + len);
+              authed = true;
+              // Delay auth reply by 120ms so caller A (40ms) times out while caller B (2000ms) succeeds!
+              setTimeout(() => {
+                if (sock.destroyed) return;
+                const resp = JSON.stringify({ ok: true });
+                const b = Buffer.allocUnsafe(4 + Buffer.byteLength(resp));
+                b.writeUInt32LE(Buffer.byteLength(resp), 0);
+                b.write(resp, 4);
+                sock.write(b);
+              }, 120);
+            }
+          }
+          return;
+        }
+        while (buf.length >= 4) {
+          const len = buf.readUInt32LE(0);
+          if (buf.length < 4 + len) break;
+          const req = JSON.parse(buf.subarray(4, 4 + len).toString('utf8'));
+          buf = buf.subarray(4 + len);
+          const env = JSON.stringify({
+            protocol_version: 1,
+            request_id: req.request_id,
+            session_id: req.session_id,
+            status: 'ok',
+            elapsed_ms: 1,
+            data: { kind: 'ok', payload: { pong: true } },
+          });
+          const frame = Buffer.allocUnsafe(4 + Buffer.byteLength(env));
+          frame.writeUInt32LE(Buffer.byteLength(env), 0);
+          frame.write(env, 4);
+          sock.write(frame);
+        }
+      });
+    });
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const addr = server.address();
+    const prevRemote = process.env.PLAYRIGHT_REMOTE;
+    const prevToken = process.env.PLAYRIGHT_REMOTE_TOKEN;
+    process.env.PLAYRIGHT_REMOTE = `tcp://127.0.0.1:${addr.port}`;
+    process.env.PLAYRIGHT_REMOTE_TOKEN = 'test-token';
+    const client = new DaemonSocketClient('');
+    try {
+      const [resA, resB] = await Promise.allSettled([
+        client.send('default', 'status', undefined, { timeoutMs: 40 }),
+        client.send('default', 'status', undefined, { timeoutMs: 2000 }),
+      ]);
+      assert.equal(resA.status, 'rejected');
+      assert.ok(resA.reason instanceof errors.TimeoutError, `expected TimeoutError, got ${resA.reason}`);
+      assert.equal(resB.status, 'fulfilled', `sibling caller must succeed, got ${resB.status === 'rejected' ? resB.reason : ''}`);
+      assert.equal(resB.value.status, 'ok');
+    } finally {
+      client.close();
+      server.close();
+      if (prevRemote === undefined) delete process.env.PLAYRIGHT_REMOTE;
+      else process.env.PLAYRIGHT_REMOTE = prevRemote;
+      if (prevToken === undefined) delete process.env.PLAYRIGHT_REMOTE_TOKEN;
+      else process.env.PLAYRIGHT_REMOTE_TOKEN = prevToken;
+    }
   }
 });

@@ -108,9 +108,40 @@ enum WaitState {
     Failed(String),
 }
 
+struct CompiledStreamRegex {
+    re: meta::Regex,
+    cross_line: bool,
+}
+
 struct CompiledWait {
-    stdout: Option<meta::Regex>,
-    stderr: Option<meta::Regex>,
+    stdout: Option<CompiledStreamRegex>,
+    stderr: Option<CompiledStreamRegex>,
+}
+
+struct AbortOnDrop(Arc<std::sync::Mutex<Vec<JoinHandle<()>>>>);
+
+impl AbortOnDrop {
+    fn new() -> Self {
+        Self(Arc::new(std::sync::Mutex::new(Vec::new())))
+    }
+
+    fn handle_list(&self) -> Arc<std::sync::Mutex<Vec<JoinHandle<()>>>> {
+        Arc::clone(&self.0)
+    }
+
+    fn abort_all(&self) {
+        if let Ok(mut list) = self.0.lock() {
+            for handle in list.drain(..) {
+                handle.abort();
+            }
+        }
+    }
+}
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.abort_all();
+    }
 }
 
 fn is_blocked_captured_env(upper: &str) -> bool {
@@ -119,6 +150,7 @@ fn is_blocked_captured_env(upper: &str) -> bool {
         "PATH"
             | "NODE_OPTIONS"
             | "NODE_PATH"
+            | "NODE_REPL_EXTERNAL_MODULE"
             | "NODE_TLS_REJECT_UNAUTHORIZED"
             | "IFS"
             | "BASH_ENV"
@@ -128,6 +160,8 @@ fn is_blocked_captured_env(upper: &str) -> bool {
             | "SHELL"
             | "USER"
             | "TMPDIR"
+            | "TMP"
+            | "TEMP"
             | "SSL_CERT_FILE"
             | "SSL_CERT_DIR"
             | "CURL_CA_BUNDLE"
@@ -140,18 +174,27 @@ fn is_blocked_captured_env(upper: &str) -> bool {
             | "HTTPS_PROXY"
             | "ALL_PROXY"
             | "NO_PROXY"
+            | "GIT_CONFIG"
+            | "GIT_SSH"
             | "GIT_SSH_COMMAND"
+            | "GIT_ASKPASS"
+            | "GIT_EXTERNAL_DIFF"
+            | "GIT_PROXY_COMMAND"
             | "GIT_EXEC_PATH"
             | "GIT_TEMPLATE_DIR"
             | "SSH_AUTH_SOCK"
             | "PYTHONSTARTUP"
             | "PYTHONPATH"
+            | "PYTHONHOME"
             | "PERL5OPT"
             | "PERL5LIB"
             | "RUBYOPT"
             | "RUBYLIB"
             | "GCONV_PATH"
+            | "JAVA_TOOL_OPTIONS"
             | "XDG_CONFIG_HOME"
+            | "XDG_DATA_HOME"
+            | "XDG_CACHE_HOME"
             | "PWDEBUG"
     ) || upper.starts_with("LD_")
         || upper.starts_with("DYLD_")
@@ -171,7 +214,7 @@ fn is_valid_env_ident(upper: &str) -> bool {
         && chars.all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
 }
 
-fn compile_js_regex(stream_name: &str, spec: &RegexSpec) -> anyhow::Result<meta::Regex> {
+fn compile_js_regex(stream_name: &str, spec: &RegexSpec) -> anyhow::Result<CompiledStreamRegex> {
     anyhow::ensure!(
         spec.source.len() <= MAX_WAIT_PATTERN_BYTES,
         "webServer.wait.{stream_name} regex exceeds {MAX_WAIT_PATTERN_BYTES} bytes"
@@ -184,7 +227,7 @@ fn compile_js_regex(stream_name: &str, spec: &RegexSpec) -> anyhow::Result<meta:
             'i' => case_insensitive = true,
             'm' => multi_line = true,
             's' => dot_matches_new_line = true,
-            'g' | 'y' | 'u' | 'v' | 'd' => {}
+            'g' | 'u' | 'v' | 'd' => {}
             other => {
                 anyhow::bail!("unsupported RegExp flag '{other}' in webServer.wait.{stream_name}");
             }
@@ -218,7 +261,12 @@ fn compile_js_regex(stream_name: &str, spec: &RegexSpec) -> anyhow::Result<meta:
             "webServer.wait.{stream_name} cannot capture protected environment variable '{upper}'"
         );
     }
-    Ok(re)
+    let cross_line = dot_matches_new_line
+        || spec.source.contains("\\n")
+        || spec.source.contains("\\r")
+        || spec.source.contains("\\x0a")
+        || spec.source.contains('\n');
+    Ok(CompiledStreamRegex { re, cross_line })
 }
 
 fn compile_wait_spec(spec: &WaitSpec) -> anyhow::Result<CompiledWait> {
@@ -308,7 +356,6 @@ fn append_normalized_chunk(
             }
         }
     }
-    trim_front_utf8(buf, MAX_WAIT_BUFFER_BYTES);
 }
 
 fn extract_named_captures(
@@ -350,33 +397,39 @@ fn extract_named_captures(
 
 async fn match_and_drain_stream<R: AsyncRead + Unpin + Send + 'static>(
     mut reader: R,
-    re: meta::Regex,
+    compiled: CompiledStreamRegex,
     stream_name: &'static str,
+    drain_handles: Arc<std::sync::Mutex<Vec<JoinHandle<()>>>>,
 ) -> Result<BTreeMap<String, String>, String> {
     let mut buf = String::new();
     let mut pending_cr = false;
     let mut pending_utf8 = Vec::new();
     let mut chunk = [0u8; 8192];
-    let mut caps = re.create_captures();
+    let mut caps = compiled.re.create_captures();
+    let spawn_drain = |mut r: R| {
+        let h = tokio::spawn(async move {
+            let _ = tokio::io::copy(&mut r, &mut tokio::io::sink()).await;
+        });
+        if let Ok(mut list) = drain_handles.lock() {
+            list.push(h);
+        }
+    };
     loop {
         match reader.read(&mut chunk).await {
             Ok(0) => {
-                let mut flushed = false;
                 if !pending_utf8.is_empty() {
                     let rem = std::mem::take(&mut pending_utf8);
                     let tail = String::from_utf8_lossy(&rem);
                     push_normalized_str(&mut buf, &mut pending_cr, &tail);
-                    flushed = true;
                 }
                 if pending_cr {
                     buf.push('\r');
-                    flushed = true;
                 }
-                if flushed {
+                if !buf.is_empty() {
                     trim_front_utf8(&mut buf, MAX_WAIT_BUFFER_BYTES);
-                    re.captures(&buf, &mut caps);
+                    compiled.re.captures(&buf, &mut caps);
                     if caps.is_match() {
-                        return extract_named_captures(&re, &buf, &caps);
+                        return extract_named_captures(&compiled.re, &buf, &caps);
                     }
                 }
                 return Err(format!(
@@ -384,15 +437,47 @@ async fn match_and_drain_stream<R: AsyncRead + Unpin + Send + 'static>(
                 ));
             }
             Ok(n) => {
+                let prev_len = buf.len();
                 append_normalized_chunk(&mut buf, &mut pending_cr, &mut pending_utf8, &chunk[..n]);
-                re.captures(&buf, &mut caps);
-                if caps.is_match() {
-                    let captured = extract_named_captures(&re, &buf, &caps)?;
-                    // Keep draining asynchronously so chatty servers never block or hit SIGPIPE.
-                    tokio::spawn(async move {
-                        let _ = tokio::io::copy(&mut reader, &mut tokio::io::sink()).await;
-                    });
-                    return Ok(captured);
+                if !compiled.cross_line {
+                    // Line-oriented O(N) scanning: match only complete `\n`-terminated lines so
+                    // greedy captures (`\d+`, `\S+`, `(?m)^...$`) are never truncated mid-write
+                    // and noisy startup logs never trigger quadratic 256 KiB rescans/memmoves.
+                    let mut offset = 0;
+                    while let Some(rel_nl) = buf[offset..].find('\n') {
+                        let line = &buf[offset..offset + rel_nl];
+                        compiled.re.captures(line, &mut caps);
+                        if caps.is_match() {
+                            let captured = extract_named_captures(&compiled.re, line, &caps)?;
+                            spawn_drain(reader);
+                            return Ok(captured);
+                        }
+                        offset += rel_nl + 1;
+                    }
+                    if offset > 0 {
+                        buf.drain(..offset);
+                    }
+                    if buf.len() > MAX_WAIT_BUFFER_BYTES {
+                        trim_front_utf8(&mut buf, MAX_WAIT_BUFFER_BYTES);
+                    }
+                } else {
+                    // Cross-line regex (`/s` or explicit `\n`): scan only up to the last complete
+                    // `\n` when at least one new line arrived, with amortized O(1) compaction.
+                    if buf[prev_len..].contains('\n') {
+                        if let Some(last_nl) = buf.rfind('\n') {
+                            let complete = &buf[..=last_nl];
+                            compiled.re.captures(complete, &mut caps);
+                            if caps.is_match() {
+                                let captured =
+                                    extract_named_captures(&compiled.re, complete, &caps)?;
+                                spawn_drain(reader);
+                                return Ok(captured);
+                            }
+                        }
+                    }
+                    if buf.len() >= MAX_WAIT_BUFFER_BYTES * 2 {
+                        trim_front_utf8(&mut buf, MAX_WAIT_BUFFER_BYTES);
+                    }
                 }
             }
             Err(_) => {
@@ -532,9 +617,15 @@ struct Server {
     idle_since: Option<Instant>,
     wait_rx: Option<watch::Receiver<WaitState>>,
     wait_task: Option<JoinHandle<()>>,
+    wait_drains: AbortOnDrop,
 }
 
 impl Server {
+    fn wait_failed(&self) -> bool {
+        self.wait_rx
+            .as_ref()
+            .is_some_and(|rx| matches!(&*rx.borrow(), WaitState::Failed(_)))
+    }
     fn spawn(
         dir: &std::path::Path,
         id: u64,
@@ -592,21 +683,29 @@ impl Server {
         let pgid = child.id().expect("just spawned") as i32;
         reaper::track(reaper::Target::Group(pgid));
 
+        let wait_drains = AbortOnDrop::new();
         let (wait_rx, wait_task) = if let Some(cw) = compiled_wait {
             let (tx, rx) = watch::channel(WaitState::Pending);
             let stdout_pipe = child.stdout.take();
             let stderr_pipe = child.stderr.take();
+            let drain_list = wait_drains.handle_list();
             let handle = tokio::spawn(async move {
+                let out_drains = Arc::clone(&drain_list);
                 let stdout_fut = async {
                     match (cw.stdout, stdout_pipe) {
-                        (Some(re), Some(pipe)) => match_and_drain_stream(pipe, re, "stdout").await,
+                        (Some(re), Some(pipe)) => {
+                            match_and_drain_stream(pipe, re, "stdout", out_drains).await
+                        }
                         (Some(_), None) => Err("webServer stdout pipe unavailable".to_string()),
                         (None, _) => Ok(BTreeMap::new()),
                     }
                 };
+                let err_drains = Arc::clone(&drain_list);
                 let stderr_fut = async {
                     match (cw.stderr, stderr_pipe) {
-                        (Some(re), Some(pipe)) => match_and_drain_stream(pipe, re, "stderr").await,
+                        (Some(re), Some(pipe)) => {
+                            match_and_drain_stream(pipe, re, "stderr", err_drains).await
+                        }
                         (Some(_), None) => Err("webServer stderr pipe unavailable".to_string()),
                         (None, _) => Ok(BTreeMap::new()),
                     }
@@ -616,7 +715,14 @@ impl Server {
                         merged.extend(err_caps);
                         WaitState::Ready(merged)
                     }
-                    Err(msg) => WaitState::Failed(msg),
+                    Err(msg) => {
+                        if let Ok(mut list) = drain_list.lock() {
+                            for h in list.drain(..) {
+                                h.abort();
+                            }
+                        }
+                        WaitState::Failed(msg)
+                    }
                 };
                 let _ = tx.send(final_state);
             });
@@ -636,6 +742,7 @@ impl Server {
             idle_since: None,
             wait_rx,
             wait_task,
+            wait_drains,
         })
     }
 
@@ -643,6 +750,7 @@ impl Server {
         if let Some(handle) = self.wait_task.take() {
             handle.abort();
         }
+        self.wait_drains.abort_all();
         if self.pgid > 1 {
             unsafe {
                 libc::kill(-self.pgid, libc::SIGKILL);
@@ -743,6 +851,7 @@ impl Pool {
         for i in (0..self.servers.len()).rev() {
             let server = &mut self.servers[i];
             if server.idle_since.is_some_and(|t| t.elapsed() >= self.idle)
+                || (server.leases == 0 && server.wait_failed())
                 || matches!(server.child.try_wait(), Ok(Some(_)))
             {
                 self.remove(i).await;
@@ -811,7 +920,11 @@ impl Pool {
                 },
             }
         };
-        if let Some(server) = self.servers.iter_mut().find(|s| s.key == key) {
+        if let Some(server) = self
+            .servers
+            .iter_mut()
+            .find(|s| s.key == key && !s.wait_failed())
+        {
             let reused_idle = server.idle_since.is_some();
             server.leases += 1;
             server.idle_since = None;
@@ -1105,7 +1218,12 @@ async fn wait_ready(
         }
 
         if let Some(rx) = wait_rx.as_mut() {
-            let _ = timeout(Duration::from_millis(50), rx.changed()).await;
+            match timeout(Duration::from_millis(50), rx.changed()).await {
+                Ok(Ok(())) | Err(_) => {}
+                Ok(Err(_)) => {
+                    anyhow::bail!("webServer wait monitor terminated unexpectedly");
+                }
+            }
         } else {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
@@ -1149,6 +1267,7 @@ pub(crate) async fn serve(mut stream: UnixStream, state: Arc<DaemonState>) {
             .saturating_sub(started.elapsed().as_millis() as u64);
         let dynamic = address.dynamic;
         let wait_only = endpoint.is_none();
+        let has_wait = req.wait.is_some();
         let port = address.port;
         let ready = tokio::select! {
             _ = stream.read(&mut byte) => None,
@@ -1162,6 +1281,8 @@ pub(crate) async fn serve(mut stream: UnixStream, state: Arc<DaemonState>) {
                     Err(_) => {
                         if wait_only {
                             Reply::Failed(format!("webServer.wait regex did not match within {ms}ms"))
+                        } else if has_wait {
+                            Reply::Failed(format!("webServer did not become reachable at {} and match webServer.wait within {ms}ms", address.origin))
                         } else {
                             Reply::Failed(format!("webServer did not become reachable at {} within {ms}ms", address.origin))
                         }
@@ -1198,7 +1319,7 @@ pub(crate) async fn serve(mut stream: UnixStream, state: Arc<DaemonState>) {
             if write_frame(&mut stream, MsgPack, &reply).await.is_ok()
                 && matches!(reply, Reply::Ready(_))
             {
-                keep_warm = dynamic || wait_only;
+                keep_warm = dynamic || (wait_only && req.reuse_existing);
                 let _ = stream.read(&mut byte).await;
             }
         }
@@ -1288,10 +1409,29 @@ mod tests {
         };
         assert!(compile_wait_spec(&bad_flag).is_err());
 
-        // Valid named captures with JS flags (i, m, s, g) compile cleanly
+        // Sticky 'y' flag and > 4 KiB patterns fail closed
+        let sticky_flag = WaitSpec {
+            stdout: Some(RegexSpec {
+                source: "ok".to_string(),
+                flags: "y".to_string(),
+            }),
+            stderr: None,
+        };
+        assert!(compile_wait_spec(&sticky_flag).is_err());
+
+        let too_big = WaitSpec {
+            stdout: Some(RegexSpec {
+                source: "a".repeat(MAX_WAIT_PATTERN_BYTES + 1),
+                flags: String::new(),
+            }),
+            stderr: None,
+        };
+        assert!(compile_wait_spec(&too_big).is_err());
+
+        // Valid named captures with JS flags (i, m, s, g) and Unicode word boundaries (\b/\B) compile cleanly
         let ok = WaitSpec {
             stdout: Some(RegexSpec {
-                source: r"^ready port=(?<dyn_port>\d+) tag=(?<server_tag>\w+)$".to_string(),
+                source: r"\bListening on port (?<dyn_port>\d+)\b tag=(?<server_tag>\w+)\b".to_string(),
                 flags: "img".to_string(),
             }),
             stderr: None,
@@ -1312,16 +1452,26 @@ mod tests {
         let re = compile_js_regex(
             "stdout",
             &RegexSpec {
-                source: r"^READY port=(?<dyn_port>\d+) tag=(?<server_tag>[^\r\n]+)$".to_string(),
+                source: r"\bREADY port=(?<dyn_port>\d+) tag=(?<server_tag>[^\r\n]+)$".to_string(),
                 flags: "mi".to_string(),
             },
         )
         .unwrap();
+        let drains = AbortOnDrop::new();
         let (mut writer, reader) = tokio::io::duplex(4096);
-        let matcher = tokio::spawn(match_and_drain_stream(reader, re, "stdout"));
-        // Split `\r\n` AND a 2-byte UTF-8 character (`é` = [0xC3, 0xA9]) across chunks.
+        let matcher = tokio::spawn(match_and_drain_stream(
+            reader,
+            re,
+            "stdout",
+            drains.handle_list(),
+        ));
+        // Split `\r\n`, greedy `\d+` ("4" + "3210"), AND 2-byte UTF-8 (`é` = [0xC3, 0xA9])
+        // across separate flushed writes to prove mid-chunk captures are NEVER truncated!
         writer.write_all(b"booting...\r").await.unwrap();
-        writer.write_all(b"\nready port=43210 tag=caf\xc3").await.unwrap();
+        writer.write_all(b"\nready port=4").await.unwrap();
+        tokio::task::yield_now().await;
+        writer.write_all(b"3210 tag=caf\xc3").await.unwrap();
+        tokio::task::yield_now().await;
         writer.write_all(b"\xa9-1\r\n").await.unwrap();
         // Write >300 KiB after match to verify continuous background draining never stalls!
         let big = vec![b'x'; 300 * 1024];
@@ -1331,5 +1481,82 @@ mod tests {
         let caps = matcher.await.unwrap().expect("expected regex match");
         assert_eq!(caps.get("DYN_PORT").map(String::as_str), Some("43210"));
         assert_eq!(caps.get("SERVER_TAG").map(String::as_str), Some("café-1"));
+    }
+
+    #[tokio::test]
+    async fn match_and_drain_stream_handles_eof_nul_and_oversized_captures() {
+        // 1. EOF without match fails cleanly.
+        let re1 = compile_js_regex(
+            "stdout",
+            &RegexSpec {
+                source: r"READY (?<tok>\w+)".to_string(),
+                flags: String::new(),
+            },
+        )
+        .unwrap();
+        let drains1 = AbortOnDrop::new();
+        let (mut w1, r1) = tokio::io::duplex(256);
+        w1.write_all(b"starting...\n").await.unwrap();
+        drop(w1);
+        let err1 = match_and_drain_stream(r1, re1, "stdout", drains1.handle_list())
+            .await
+            .unwrap_err();
+        assert!(err1.contains("closed before"), "unexpected error: {err1}");
+
+        // 2. Unterminated trailing line matches cleanly at EOF.
+        let re2 = compile_js_regex(
+            "stdout",
+            &RegexSpec {
+                source: r"READY (?<tok>\w+)".to_string(),
+                flags: String::new(),
+            },
+        )
+        .unwrap();
+        let drains2 = AbortOnDrop::new();
+        let (mut w2, r2) = tokio::io::duplex(256);
+        w2.write_all(b"READY eof_ok").await.unwrap();
+        drop(w2);
+        let caps2 = match_and_drain_stream(r2, re2, "stdout", drains2.handle_list())
+            .await
+            .unwrap();
+        assert_eq!(caps2.get("TOK").map(String::as_str), Some("eof_ok"));
+
+        // 3. NUL byte in captured value fails closed without leaking the value.
+        let re3 = compile_js_regex(
+            "stdout",
+            &RegexSpec {
+                source: r"SECRET=(?<my_val>[^\n]+)".to_string(),
+                flags: String::new(),
+            },
+        )
+        .unwrap();
+        let drains3 = AbortOnDrop::new();
+        let (mut w3, r3) = tokio::io::duplex(256);
+        w3.write_all(b"SECRET=super\0secret\n").await.unwrap();
+        drop(w3);
+        let err3 = match_and_drain_stream(r3, re3, "stdout", drains3.handle_list())
+            .await
+            .unwrap_err();
+        assert!(err3.contains("NUL byte"), "unexpected error: {err3}");
+        assert!(!err3.contains("super"), "error must not leak captured secret: {err3}");
+
+        // 4. Captured value > 64 KiB fails closed.
+        let re4 = compile_js_regex(
+            "stdout",
+            &RegexSpec {
+                source: r"BIG=(?<my_big>[a-z]+)".to_string(),
+                flags: String::new(),
+            },
+        )
+        .unwrap();
+        let drains4 = AbortOnDrop::new();
+        let (mut w4, r4) = tokio::io::duplex(128 * 1024);
+        let payload = format!("BIG={}\n", "a".repeat(MAX_CAPTURED_VALUE_BYTES + 10));
+        w4.write_all(payload.as_bytes()).await.unwrap();
+        drop(w4);
+        let err4 = match_and_drain_stream(r4, re4, "stdout", drains4.handle_list())
+            .await
+            .unwrap_err();
+        assert!(err4.contains("exceeds"), "unexpected error: {err4}");
     }
 }

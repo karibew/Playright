@@ -93,12 +93,28 @@ test('beforeAll setTestIdAttribute is NOT clobbered by config.use.testIdAttribut
   await expect(page.getByTestId('wrong')).toHaveCount(0);
 });
 
-test.describe('nested test.use overrides beforeAll', () => {
+test.describe('nested test.use overrides beforeAll and applies to nested beforeAll/afterAll', () => {
   test.use({ testIdAttribute: 'data-nested' });
 
+  let beforeAllAttr = '';
+  test.beforeAll(() => {
+    beforeAllAttr = 'ran';
+  });
+
   test('uses nested data-nested attribute', async ({ page }) => {
+    expect(beforeAllAttr).toBe('ran');
     await page.setContent('<div data-custom="no">NO</div><div data-nested="ok">NESTED</div>');
     await expect(page.getByTestId('ok')).toHaveText('NESTED');
+  });
+
+  test.afterAll(async ({ browser }) => {
+    const p = await browser.newPage();
+    try {
+      await p.setContent('<div data-nested="after-ok">AFTER</div><div data-custom="wrong">NO</div>');
+      await expect(p.getByTestId('after-ok')).toHaveText('AFTER');
+    } finally {
+      await p.close();
+    }
   });
 });
 
@@ -123,11 +139,8 @@ test('next file cleanly resets to config.use.testIdAttribute (data-qa)', async (
     )
     .unwrap();
 
-    let out = Command::new(playright_bin())
-        .current_dir(work)
-        .env("PLAYRIGHT_RUNTIME_DIR", &env.runtime_dir)
-        .env("PLAYRIGHT_TEST_PKG_DIR", sdk_dir())
-        .args(["test", "--workers=1"])
+    let out = env
+        .command(&["test", "--workers=1"])
         .output()
         .expect("run Track B tests");
     let text = format!(
@@ -138,7 +151,8 @@ test('next file cleanly resets to config.use.testIdAttribute (data-qa)', async (
     assert!(out.status.success(), "Track B tests failed:\n{text}");
 
     // Empty / whitespace test.use({ testIdAttribute: '   ' }) MUST fail only that test without
-    // aborting sibling tests in the same spec file (H-B2 Step 5).
+    // aborting sibling tests in the same spec file (H-B2 Step 5). Verify via --json so a failed
+    // sibling test can never false-pass.
     std::fs::write(
         work.join("tests/03-empty.spec.ts"),
         r#"import { test, expect } from '@playwright/test';
@@ -155,23 +169,29 @@ test('sibling test still runs and passes after invalid describe', async ({ page 
 "#,
     )
     .unwrap();
-    let bad = Command::new(playright_bin())
-        .current_dir(work)
-        .env("PLAYRIGHT_RUNTIME_DIR", &env.runtime_dir)
-        .env("PLAYRIGHT_TEST_PKG_DIR", sdk_dir())
-        .args(["test", "--workers=1", "tests/03-empty.spec.ts"])
-        .output()
-        .expect("run whitespace testIdAttribute test");
-    let bad_text = format!(
-        "{}\n{}",
-        String::from_utf8_lossy(&bad.stdout),
-        String::from_utf8_lossy(&bad.stderr)
-    );
+    let (ok, report, bad_text) = env.test_json_status(&["--workers=1", "tests/03-empty.spec.ts"]);
     assert!(
-        !bad.status.success()
-            && bad_text.contains("non-empty string")
-            && bad_text.contains("sibling test still runs and passes"),
-        "expected whitespace testIdAttribute to fail only its own test while sibling passes:\n{bad_text}"
+        !ok && bad_text.contains("non-empty string"),
+        "expected whitespace testIdAttribute to fail loudly:\n{bad_text}"
+    );
+    let tests = report["tests"].as_array().expect("json tests array");
+    let invalid_test = tests
+        .iter()
+        .find(|t| t["title"].as_str() == Some("rejects whitespace testIdAttribute"))
+        .expect("invalid test present in json report");
+    let sibling_test = tests
+        .iter()
+        .find(|t| t["title"].as_str() == Some("sibling test still runs and passes after invalid describe"))
+        .expect("sibling test present in json report");
+    assert_eq!(
+        invalid_test["status"].as_str(),
+        Some("failed"),
+        "invalid test must fail:\n{bad_text}"
+    );
+    assert_eq!(
+        sibling_test["status"].as_str(),
+        Some("passed"),
+        "sibling test must pass after invalid describe:\n{bad_text}"
     );
 }
 
@@ -237,6 +257,7 @@ export default defineConfig({
   ],
   webServer: {
     command: 'node wait-server.mjs',
+    reuseExistingServer: true,
     wait: {
       stdout: /^ready port=(?<dyn_port>\d+) tag=(?<server_tag>[a-z0-9-]+)$/mi,
       stderr: /STDERR_TOKEN=(?<err_tok>\w+)/,
@@ -274,11 +295,8 @@ test('wait-only webServer captures stdout+stderr env vars for globalSetup, proje
     )
     .unwrap();
 
-    let out = Command::new(playright_bin())
-        .current_dir(work)
-        .env("PLAYRIGHT_RUNTIME_DIR", &env.runtime_dir)
-        .env("PLAYRIGHT_TEST_PKG_DIR", sdk_dir())
-        .args(["test", "--workers=1"])
+    let out = env
+        .command(&["test", "--workers=1"])
         .output()
         .expect("run webServer.wait test");
     let text = format!(
@@ -288,13 +306,10 @@ test('wait-only webServer captures stdout+stderr env vars for globalSetup, proje
     );
     assert!(out.status.success(), "webServer.wait E2E failed:\n{text}");
 
-    // Second run reusing warm wait-only server MUST still receive cached captured_env!
+    // Second run reusing warm wait-only server (`reuseExistingServer: true`) MUST still receive cached captured_env!
     let _ = std::fs::remove_file(work.join("global-setup-env.json"));
-    let out2 = Command::new(playright_bin())
-        .current_dir(work)
-        .env("PLAYRIGHT_RUNTIME_DIR", &env.runtime_dir)
-        .env("PLAYRIGHT_TEST_PKG_DIR", sdk_dir())
-        .args(["test", "--workers=1"])
+    let out2 = env
+        .command(&["test", "--workers=1"])
         .output()
         .expect("run second warm webServer.wait test");
     let text2 = format!(
@@ -319,11 +334,8 @@ export default defineConfig({
 "#,
     )
     .unwrap();
-    let blocked = Command::new(playright_bin())
-        .current_dir(work)
-        .env("PLAYRIGHT_RUNTIME_DIR", &env.runtime_dir)
-        .env("PLAYRIGHT_TEST_PKG_DIR", sdk_dir())
-        .args(["test", "--config", "blocked.config.ts", "--workers=1"])
+    let blocked = env
+        .command(&["test", "--config", "blocked.config.ts", "--workers=1"])
         .output()
         .expect("run blocked capture group test");
     let blocked_text = format!(
@@ -335,10 +347,76 @@ export default defineConfig({
         !blocked.status.success() && blocked_text.contains("protected environment variable"),
         "expected blocked capture group PATH to fail closed:\n{blocked_text}"
     );
+
+    // Unknown key in `webServer.wait` MUST survive JS config loader and fail closed!
+    std::fs::write(
+        work.join("unknown-wait.config.ts"),
+        r#"import { defineConfig } from '@playwright/test';
+export default defineConfig({
+  testDir: './tests',
+  webServer: {
+    command: 'echo ok && sleep 5',
+    wait: { stdout: /ok/, bogusWaitKey: true } as any,
+    timeout: 5000,
+  },
+});
+"#,
+    )
+    .unwrap();
+    let unknown_wait = env
+        .command(&["test", "--config", "unknown-wait.config.ts", "--workers=1"])
+        .output()
+        .expect("run unknown webServer.wait key test");
+    let unknown_text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&unknown_wait.stdout),
+        String::from_utf8_lossy(&unknown_wait.stderr)
+    );
+    assert!(
+        !unknown_wait.status.success() && unknown_text.contains("bogusWaitKey"),
+        "expected unknown webServer.wait key to fail closed:\n{unknown_text}"
+    );
+
+    // Dual-stream `webServer.wait`: if stderr closes without matching while stdout stays open,
+    // `try_join!` MUST fail fast instead of stalling for the full 15s timeout.
+    std::fs::write(
+        work.join("failfast-dual.config.ts"),
+        r#"import { defineConfig } from '@playwright/test';
+export default defineConfig({
+  testDir: './tests',
+  webServer: {
+    command: 'exec 2>&-; sleep 15',
+    wait: { stdout: /NEVER_OUT/, stderr: /NEVER_ERR/ },
+    timeout: 15000,
+  },
+});
+"#,
+    )
+    .unwrap();
+    let t_ff = std::time::Instant::now();
+    let ff = env
+        .command(&["test", "--config", "failfast-dual.config.ts", "--workers=1"])
+        .output()
+        .expect("run dual-stream fail-fast test");
+    let ff_elapsed = t_ff.elapsed();
+    let ff_text = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&ff.stdout),
+        String::from_utf8_lossy(&ff.stderr)
+    );
+    assert!(
+        !ff.status.success() && ff_text.contains("stderr closed before"),
+        "expected dual-stream stderr EOF to fail fast:\n{ff_text}"
+    );
+    assert!(
+        ff_elapsed.as_secs() < 8,
+        "dual-stream fail-fast took {ff_elapsed:?} instead of failing immediately"
+    );
 }
 
 #[test]
 fn p0_track_e_programmatic_launch_standalone_node_bun_and_global_setup() {
+    let _shared_guard = crate::common::shared_test_guard();
     let (port, stop) = spawn_simple_http_server();
     let base_url = format!("http://127.0.0.1:{port}");
 
@@ -352,6 +430,25 @@ fn p0_track_e_programmatic_launch_standalone_node_bun_and_global_setup() {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&fresh_rt, std::fs::Permissions::from_mode(0o700)).unwrap();
     }
+
+    struct TrackECleanup {
+        rt_dir: std::path::PathBuf,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+    impl Drop for TrackECleanup {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Relaxed);
+            let _ = Command::new(playright_bin())
+                .args(["daemon", "stop"])
+                .env("PLAYRIGHT_RUNTIME_DIR", &self.rt_dir)
+                .output();
+            let _ = std::fs::remove_dir_all(&self.rt_dir);
+        }
+    }
+    let _cleanup = TrackECleanup {
+        rt_dir: fresh_rt.clone(),
+        stop: std::sync::Arc::clone(&stop),
+    };
 
     let dist_index = sdk_dir().join("dist/index.js");
     let standalone_script = format!(
@@ -374,9 +471,15 @@ assert.ok(b1.version().length > 0, 'browser.version() must be populated at launc
 let disconnected = false;
 b1.on('disconnected', () => {{ disconnected = true; }});
 
+// Verify browser.newPage() closes its implicit context on page.close() AND waitForEvent('close') resolves.
 const p1 = await b1.newPage();
+assert.equal(b1.contexts().length, 1);
 await p1.goto(base);
 assert.equal(await p1.title(), 'P0-OK');
+const p1Closed = p1.waitForEvent('close');
+await p1.close();
+await p1Closed;
+assert.equal(b1.contexts().length, 0, 'closing browser.newPage() must close its implicit context');
 
 // Second concurrent browser in same process
 const b2 = await chromium.launch();
@@ -394,7 +497,7 @@ assert.equal(await p2.title(), 'P0-OK');
 await b2.close();
 assert.equal(b2.isConnected(), false);
 
-// macOS: verify webkit.launch() standalone works too
+// macOS: verify webkit.launch() standalone works; Linux: verify fail-fast UnsupportedByEngine.
 if (process.platform === 'darwin') {{
   const wb = await webkit.launch();
   assert.equal(wb.browserType().name(), 'webkit');
@@ -402,6 +505,8 @@ if (process.platform === 'darwin') {{
   await wp.goto(base);
   assert.equal(await wp.title(), 'P0-OK');
   await wb.close();
+}} else {{
+  await assert.rejects(() => webkit.launch(), /UnsupportedByEngine/);
 }}
 
 console.log('STANDALONE_P0E_OK');
@@ -418,6 +523,7 @@ console.log('STANDALONE_P0E_OK');
         .env("PLAYRIGHT_BINARY_PATH", playright_bin())
         .env_remove("PLAYRIGHT_REMOTE")
         .env_remove("PLAYRIGHT_SOCKET")
+        .env_remove("PLAYRIGHT_HEADED")
         .output()
         .expect("run standalone node chromium.launch()");
     let node_text = format!(
@@ -450,6 +556,7 @@ console.log('STANDALONE_P0E_OK');
             .env("PLAYRIGHT_BINARY_PATH", playright_bin())
             .env_remove("PLAYRIGHT_REMOTE")
             .env_remove("PLAYRIGHT_SOCKET")
+            .env_remove("PLAYRIGHT_HEADED")
             .output()
             .expect("run standalone bun chromium.launch()");
         let bun_text = format!(
@@ -463,12 +570,19 @@ console.log('STANDALONE_P0E_OK');
         );
     }
 
-    // Stop the temporary standalone daemon cleanly.
-    let _ = Command::new(playright_bin())
-        .args(["daemon", "stop"])
-        .env("PLAYRIGHT_RUNTIME_DIR", &fresh_rt)
-        .output();
-    let _ = std::fs::remove_dir_all(&fresh_rt);
+    // Release temporary standalone daemon before starting Part 2.
+    drop(_cleanup);
+
+    // Re-start HTTP server only if needed — keep simple: bind a fresh guard for Part 2.
+    let (port2, stop2) = spawn_simple_http_server();
+    let base_url2 = format!("http://127.0.0.1:{port2}");
+    struct StopGuard(std::sync::Arc<std::sync::atomic::AtomicBool>);
+    impl Drop for StopGuard {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+    let _stop2_guard = StopGuard(stop2);
 
     // 2. `globalSetup` calling `chromium.launch()` to create `storageState` consumed by tests,
     //    plus `playwright.chromium` & `playwright.request.newContext` option guard inside tests!
@@ -484,9 +598,9 @@ import path from 'node:path';
 export default async function globalSetup() {{
   const browser = await chromium.launch();
   const ctx = await browser.newContext();
-  await ctx.addCookies([{{ name: 'auth_tok', value: 'from-global-setup', url: {base_url:?} }}]);
+  await ctx.addCookies([{{ name: 'auth_tok', value: 'from-global-setup', url: {base_url2:?} }}]);
   const page = await ctx.newPage();
-  await page.goto({base_url:?});
+  await page.goto({base_url2:?});
   await ctx.storageState({{ path: path.join(process.cwd(), 'auth-state.json') }});
   await browser.close();
 }}
@@ -504,7 +618,7 @@ export default defineConfig({{
   workers: 1,
   globalSetup: './global-setup.ts',
   use: {{
-    baseURL: {base_url:?},
+    baseURL: {base_url2:?},
     storageState: './auth-state.json',
     screenshot: 'off',
   }},
@@ -532,12 +646,9 @@ test('globalSetup chromium.launch() produced storageState and playwright fixture
     )
     .unwrap();
 
-    let gs_out = Command::new(playright_bin())
-        .current_dir(work)
-        .env("PLAYRIGHT_RUNTIME_DIR", &env.runtime_dir)
-        .env("PLAYRIGHT_TEST_PKG_DIR", sdk_dir())
+    let gs_out = env
+        .command(&["test", "--workers=1"])
         .env("PLAYRIGHT_BINARY_PATH", playright_bin())
-        .args(["test", "--workers=1"])
         .output()
         .expect("run globalSetup chromium.launch() test");
     let gs_text = format!(
@@ -546,6 +657,4 @@ test('globalSetup chromium.launch() produced storageState and playwright fixture
         String::from_utf8_lossy(&gs_out.stderr)
     );
     assert!(gs_out.status.success(), "globalSetup chromium.launch() failed:\n{gs_text}");
-
-    stop.store(true, Ordering::Relaxed);
 }

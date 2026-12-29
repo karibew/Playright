@@ -41,7 +41,7 @@ import {
   resolveEngine,
   setActiveDaemonSocketPath,
 } from './browser.ts';
-import { warmEngine } from './warmup.ts';
+import { getCachedBrowserVersion, warmEngine } from './warmup.ts';
 import { BrowserContextImpl } from './browserContext.ts';
 import { assertSupportedOptions } from './optionGuard.ts';
 import { PageImpl, viewportOf } from './page.ts';
@@ -62,6 +62,7 @@ import type {
   APIRequestNewContextOptions,
   Browser,
   BrowserTracingOptions,
+  BrowserType,
   CDPSession,
   EngineName,
   MatrixCellInfo,
@@ -1248,6 +1249,9 @@ type ScopedResources = {
   builtins: {
     browser: Browser;
     playwright: {
+      chromium: BrowserType;
+      webkit: BrowserType;
+      firefox: BrowserType;
       request: { newContext: (o?: APIRequestNewContextOptions) => Promise<APIRequestContextImpl> };
       selectors: typeof selectors;
     };
@@ -1928,21 +1932,30 @@ async function executeJob(
 
       // Close the scopes while their last test is still in flight. A teardown
       // failure belongs to that test, but must not prevent the remaining cleanup.
+      const scopePrevTestIdAttrs = new Map<number, string>();
       const closeScopesDownTo = async (targetLen: number, hookTimeoutMs: number) => {
         let error: Error | undefined;
         while (activeScopes.length > targetLen) {
           const closing = activeScopes.pop()!;
           const customDefs = scopeCustomFixtures.get(closing.id);
           scopeCustomFixtures.delete(closing.id);
-          for (const h of closing.afterAllHooks) {
-            try {
-              await runHook(h, 'afterAll', hookTimeoutMs, customDefs);
-            } catch (cause) {
-              if (!failedScopeErrors.has(closing.id)) {
-                error ??= cause instanceof Error ? cause : new Error(String(cause));
-                // Restart the outer scopes before the next test after a failed teardown.
-                targetLen = 0;
+          try {
+            for (const h of closing.afterAllHooks) {
+              try {
+                await runHook(h, 'afterAll', hookTimeoutMs, customDefs);
+              } catch (cause) {
+                if (!failedScopeErrors.has(closing.id)) {
+                  error ??= cause instanceof Error ? cause : new Error(String(cause));
+                  // Restart the outer scopes before the next test after a failed teardown.
+                  targetLen = 0;
+                }
               }
+            }
+          } finally {
+            const savedAttr = scopePrevTestIdAttrs.get(closing.id);
+            scopePrevTestIdAttrs.delete(closing.id);
+            if (savedAttr !== undefined) {
+              selectors.setTestIdAttribute(savedAttr);
             }
           }
         }
@@ -2069,6 +2082,16 @@ async function executeJob(
               const entering = t.scopes[i];
               activeScopes.push(entering);
               scopeCustomFixtures.set(entering.id, t.customFixtures);
+              scopePrevTestIdAttrs.set(entering.id, getTestIdAttribute());
+              if (entering.useOptions.testIdAttribute !== undefined) {
+                try {
+                  selectors.setTestIdAttribute(entering.useOptions.testIdAttribute);
+                } catch (cause) {
+                  const error = cause instanceof Error ? cause : new Error(String(cause));
+                  if (hookRetry + 1 === maxAttempts) failedScopeErrors.set(entering.id, error);
+                  return error;
+                }
+              }
               for (const h of entering.beforeAllHooks) {
                 try {
                   await runHook(h, 'beforeAll', testTimeoutMs, t.customFixtures);
@@ -2359,9 +2382,6 @@ async function executeJob(
             let telemetryEvents: Array<Record<string, unknown>> = [];
 
             try {
-              if (t.useOptions.testIdAttribute !== undefined) {
-                selectors.setTestIdAttribute(t.useOptions.testIdAttribute);
-              }
               const configDir = job.configPath ? path.dirname(job.configPath) : process.cwd();
               // The options the context was made with (after option fixtures resolved): later
               // contexts and request contexts inherit them, as in Playwright.

@@ -379,7 +379,10 @@ async function ensureVendorBinary(info) {
   validateDownloadUrl(sumsUrl, allowLocalHttp);
   validateDownloadUrl(archiveUrl, allowLocalHttp);
 
-  const stageDir = path.join(vendorRoot, `.staging-${process.pid}-${Date.now()}`);
+  const stageDir = path.join(
+    vendorRoot,
+    `.staging-${process.pid}-${Date.now()}-${crypto.randomBytes(6).toString('hex')}`
+  );
   fs.mkdirSync(stageDir, { recursive: true, mode: 0o700 });
   const archivePath = path.join(stageDir, archiveName);
 
@@ -458,6 +461,8 @@ async function ensureVendorBinary(info) {
   }
 }
 
+const inFlightResolutions = new Map();
+
 export async function resolveBinaryPath() {
   if (process.env.PLAYRIGHT_RESOLVING_SYSTEM_BIN === '1') {
     throw new Error('Recursive PLAYRIGHT_RESOLVING_SYSTEM_BIN invocation prevented');
@@ -471,16 +476,28 @@ export async function resolveBinaryPath() {
     return overridePath;
   }
 
-  const info = getPlatformInfo();
-  const optBin = tryResolveOptionalPkg(info.pkg);
-  if (optBin) {
-    return optBin;
+  const cacheKey = `${process.env.PLAYRIGHT_DOWNLOAD_BASE_URL ?? ''}|${process.env.PLAYRIGHT_ALLOW_HTTP_DOWNLOAD ?? ''}`;
+  const existing = inFlightResolutions.get(cacheKey);
+  if (existing) {
+    return await existing;
   }
 
-  const sysBin = tryResolveSystemBinary();
-  if (sysBin) {
-    return sysBin;
-  }
+  const promise = (async () => {
+    const info = getPlatformInfo();
+    const optBin = tryResolveOptionalPkg(info.pkg);
+    if (optBin) {
+      return optBin;
+    }
 
-  return await ensureVendorBinary(info);
+    const sysBin = tryResolveSystemBinary();
+    if (sysBin) {
+      return sysBin;
+    }
+
+    return await ensureVendorBinary(info);
+  })().finally(() => {
+    inFlightResolutions.delete(cacheKey);
+  });
+  inFlightResolutions.set(cacheKey, promise);
+  return await promise;
 }

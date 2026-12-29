@@ -484,6 +484,7 @@ export class DaemonSocketClient {
   private pending = new Map<number, PendingCall>();
   private authPending: PendingAuth | null = null;
   private connecting: Promise<void> | null = null;
+  private connectWaiters = 0;
   private closed = false;
 
   private clearRxBuffer(): void {
@@ -835,6 +836,7 @@ export class DaemonSocketClient {
         if (firstKey !== undefined) {
           const item = this.pending.get(firstKey);
           this.pending.delete(firstKey);
+          this.abandoned.add(firstKey);
           if (item?.timer) clearTimeout(item.timer);
           item?.reject(parseErr);
         }
@@ -855,7 +857,10 @@ export class DaemonSocketClient {
         this.pending.delete(resp.request_id);
         if (item.timer) clearTimeout(item.timer);
         item.resolve(resp);
-      } else if (this.pending.size > 0) {
+      } else if (
+        (typeof resp.request_id !== 'number' || resp.request_id <= 0) &&
+        this.pending.size > 0
+      ) {
         const fallbackKey = this.pending.keys().next().value;
         if (fallbackKey !== undefined) {
           const fb = this.pending.get(fallbackKey);
@@ -930,16 +935,23 @@ export class DaemonSocketClient {
 
   private async connectWithTimeout(timeoutMs: number | undefined, cmdType: string): Promise<void> {
     if (timeoutMs === undefined) {
-      await this.connect();
+      this.connectWaiters++;
+      try {
+        await this.connect();
+      } finally {
+        this.connectWaiters = Math.max(0, this.connectWaiters - 1);
+      }
       return;
     }
+    this.connectWaiters++;
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
       await Promise.race([
         this.connect(),
         new Promise<never>((_resolve, reject) => {
           timer = setTimeout(() => {
-            if (this.connectingSock && !this.connectingSock.destroyed) {
+            // Only destroy the in-flight socket if no sibling caller is still waiting on it.
+            if (this.connectWaiters <= 1 && this.connectingSock && !this.connectingSock.destroyed) {
               this.connectingSock.destroy();
             }
             reject(
@@ -954,6 +966,7 @@ export class DaemonSocketClient {
       ]);
     } finally {
       if (timer) clearTimeout(timer);
+      this.connectWaiters = Math.max(0, this.connectWaiters - 1);
     }
   }
 
@@ -1010,12 +1023,33 @@ export class DaemonSocketClient {
       }
     }
     const remainingForConnect =
-      deadlineAt !== undefined ? Math.max(1, Math.min(deadlineAt - Date.now(), 2_147_483_647)) : undefined;
+      deadlineAt !== undefined ? Math.min(deadlineAt - Date.now(), 2_147_483_647) : undefined;
+    if (remainingForConnect !== undefined && remainingForConnect <= 0) {
+      throw new PlayRightTimeoutError({
+        code: 'TIMEOUT',
+        message: `playrightd RPC "${cmdType}" timed out after ${boundedTimeoutMs}ms`,
+        retryable: false,
+      });
+    }
     await this.connectWithTimeout(remainingForConnect, cmdType);
     if (!this.socket || this.socket.destroyed) {
       const retryConnect =
-        deadlineAt !== undefined ? Math.max(1, Math.min(deadlineAt - Date.now(), 2_147_483_647)) : undefined;
+        deadlineAt !== undefined ? Math.min(deadlineAt - Date.now(), 2_147_483_647) : undefined;
+      if (retryConnect !== undefined && retryConnect <= 0) {
+        throw new PlayRightTimeoutError({
+          code: 'TIMEOUT',
+          message: `playrightd RPC "${cmdType}" timed out after ${boundedTimeoutMs}ms`,
+          retryable: false,
+        });
+      }
       await this.connectWithTimeout(retryConnect, cmdType);
+    }
+    if (deadlineAt !== undefined && Date.now() >= deadlineAt) {
+      throw new PlayRightTimeoutError({
+        code: 'TIMEOUT',
+        message: `playrightd RPC "${cmdType}" timed out after ${boundedTimeoutMs}ms`,
+        retryable: false,
+      });
     }
     const reqId = this.nextReqId++;
     const req = {
@@ -1093,6 +1127,7 @@ export class DaemonSocketClient {
     }
     this.connectingSock = null;
     this.clearRxBuffer();
+    this.abandoned.clear();
     this.rejectAllPending(new Error('DaemonSocketClient closed'));
     if (this.socket && !this.socket.destroyed) {
       this.socket.end();

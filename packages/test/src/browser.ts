@@ -8,7 +8,7 @@ import { APIRequestContextImpl, contextCookieStore } from './apiRequest.ts';
 import { BrowserContextImpl } from './browserContext.ts';
 import { BrowserCDPSessionImpl } from './cdpSession.ts';
 import { SimpleEventEmitter } from './utils.ts';
-import { DaemonSocketClient, PlayRightRpcError, raceTestAbort } from './ipc.ts';
+import { DaemonSocketClient, PlayRightRpcError, TimeoutError, raceTestAbort } from './ipc.ts';
 import { viewportOf } from './networkTypes.ts';
 import { assertSupportedOptions } from './optionGuard.ts';
 import { PageImpl } from './page.ts';
@@ -275,6 +275,7 @@ export function makeBrowser(args: {
 }): Browser {
   let tracingPath: string | null = null;
   let connected = true;
+  let closingPromise: Promise<void> | null = null;
   let cachedVersion = args.initialVersion ?? '';
   const emitter = new SimpleEventEmitter();
   const resolvedBrowserType: BrowserType =
@@ -288,7 +289,7 @@ export function makeBrowser(args: {
   const browser: Browser = {
     newContext: async (o: NewContextOptions = {}) => {
       assertSupportedOptions('browser.newContext', o);
-      if (!connected) {
+      if (!connected || closingPromise) {
         throw new Error('browser.newContext: Target page, context or browser has been closed');
       }
       if (args.engineError && !o.engine && o.defaultBrowserType === undefined) {
@@ -296,6 +297,9 @@ export function makeBrowser(args: {
       }
       const contextEngine = resolveContextEngine(args.engine, o);
       if (args.ensureWarmed) await args.ensureWarmed(contextEngine);
+      if (!connected || closingPromise) {
+        throw new Error('browser.newContext: Target page, context or browser has been closed');
+      }
       const ctxOpts: PlayRightUseOptions = { ...args.baseUse() };
       if (!('recordHar' in o)) {
         delete ctxOpts.recordHar;
@@ -313,9 +317,17 @@ export function makeBrowser(args: {
         args.configDir,
         o.recordVideo
       );
+      if (!connected || closingPromise) {
+        await args.client
+          .send(extra.sessionId, 'release_test_context', {}, { privileged: true })
+          .catch(() => undefined);
+        throw new Error('browser.newContext: Target page, context or browser has been closed');
+      }
       extra.context.setBrowser(browser);
       extra.context.deferPrimaryPage();
       extra.context.onClose(async () => {
+        const idx = args.extraContexts.indexOf(extra.context);
+        if (idx >= 0) args.extraContexts.splice(idx, 1);
         try {
           const rel = await args.client.send(
             extra.sessionId,
@@ -343,7 +355,17 @@ export function makeBrowser(args: {
       args.extraContexts.push(extra.context);
       return extra.context;
     },
-    newPage: async (o?: NewContextOptions) => (await browser.newContext(o)).newPage(),
+    newPage: async (o?: NewContextOptions) => {
+      const ctx = await browser.newContext(o);
+      try {
+        const page = await ctx.newPage();
+        (page as PageImpl).setOwnedByNewPageClose(() => ctx.close());
+        return page;
+      } catch (err) {
+        await ctx.close().catch(() => undefined);
+        throw err;
+      }
+    },
     contexts: () => {
       const main = args.mainContext();
       return [...(main ? [main] : []), ...args.extraContexts].filter((c) => !c.isClosed());
@@ -352,31 +374,35 @@ export function makeBrowser(args: {
     version: () => getCachedBrowserVersion(args.engine) || cachedVersion,
     isConnected: () => connected,
     close: async () => {
+      if (closingPromise) return closingPromise;
       if (!connected) return;
       connected = false;
-      if (args.browserTracingState?.active) {
-        args.browserTracingState.active = false;
-        await args.client
-          .send('default', 'browser_stop_tracing', { engine: args.engine }, { privileged: true })
-          .catch(() => undefined);
-      }
-      if (args.browserCdpSessions && args.browserCdpSessions.length > 0) {
-        const sessions = [...args.browserCdpSessions];
-        args.browserCdpSessions.length = 0;
-        for (const s of sessions) {
-          await s.detach().catch(() => undefined);
+      closingPromise = (async () => {
+        if (args.browserTracingState?.active) {
+          args.browserTracingState.active = false;
+          await args.client
+            .send('default', 'browser_stop_tracing', { engine: args.engine }, { privileged: true })
+            .catch(() => undefined);
         }
-      }
-      const toClose = [...args.extraContexts];
-      for (const c of toClose) {
-        if (!c.isClosed()) {
-          await c.close().catch(() => undefined);
+        if (args.browserCdpSessions && args.browserCdpSessions.length > 0) {
+          const sessions = [...args.browserCdpSessions];
+          args.browserCdpSessions.length = 0;
+          for (const s of sessions) {
+            await s.detach().catch(() => undefined);
+          }
         }
-      }
-      if (args.ownClient) {
-        args.client.close();
-      }
-      emitter.emitEvent('disconnected', [browser]);
+        const toClose = [...args.extraContexts];
+        for (const c of toClose) {
+          if (!c.isClosed()) {
+            await c.close().catch(() => undefined);
+          }
+        }
+        if (args.ownClient) {
+          args.client.close();
+        }
+        emitter.emitEvent('disconnected', [browser]);
+      })();
+      return closingPromise;
     },
     on(event: string, listener: (...a: unknown[]) => unknown) {
       emitter.addEventListener(event, listener, false);
@@ -410,6 +436,9 @@ export function makeBrowser(args: {
       return emitter.listenerCount(event);
     },
     newBrowserCDPSession: async (): Promise<CDPSession> => {
+      if (!connected || closingPromise) {
+        throw new Error('browser.newBrowserCDPSession: Target page, context or browser has been closed');
+      }
       if (args.engineError) throw args.engineError;
       if (args.ensureWarmed) await args.ensureWarmed();
       const session = await BrowserCDPSessionImpl.attach({
@@ -421,6 +450,9 @@ export function makeBrowser(args: {
       return session;
     },
     startTracing: async (page?: Page, options?: BrowserTracingOptions): Promise<void> => {
+      if (!connected || closingPromise) {
+        throw new Error('browser.startTracing: Target page, context or browser has been closed');
+      }
       if (args.engineError) throw args.engineError;
       if (args.ensureWarmed) await args.ensureWarmed();
       let opts = options;
@@ -442,6 +474,9 @@ export function makeBrowser(args: {
       if (args.browserTracingState) args.browserTracingState.active = true;
     },
     stopTracing: async (): Promise<Buffer> => {
+      if (!connected || closingPromise) {
+        throw new Error('browser.stopTracing: Target page, context or browser has been closed');
+      }
       const outPath = tracingPath;
       tracingPath = null;
       if (args.browserTracingState) args.browserTracingState.active = false;
@@ -512,19 +547,28 @@ function verifyLocalSocketOwnership(
   }
 }
 
-function buildColdStartEnv(options: LaunchOptions, runtimeDir?: string): NodeJS.ProcessEnv {
+export function buildColdStartEnv(options: LaunchOptions, runtimeDir?: string): NodeJS.ProcessEnv {
   const childEnv: NodeJS.ProcessEnv = { ...process.env };
+  delete childEnv.PLAYRIGHT_LAUNCH_OPTIONS_JSON;
   if (runtimeDir) {
     childEnv.PLAYRIGHT_RUNTIME_DIR = runtimeDir;
   }
-  if (options.headless === false || options.devtools === true) {
+  if (options.headless === true) {
+    delete childEnv.PLAYRIGHT_HEADED;
+  } else if (options.headless === false || options.devtools === true) {
     childEnv.PLAYRIGHT_HEADED = '1';
   }
-  if (options.channel) {
+  if (options.channel !== undefined) {
     childEnv.PLAYRIGHT_CHROME_CHANNEL = options.channel;
+    if (options.executablePath === undefined) {
+      delete childEnv.PLAYRIGHT_CHROME_PATH;
+    }
   }
-  if (options.executablePath) {
+  if (options.executablePath !== undefined) {
     childEnv.PLAYRIGHT_CHROME_PATH = options.executablePath;
+    if (options.channel === undefined) {
+      delete childEnv.PLAYRIGHT_CHROME_CHANNEL;
+    }
   }
   const launchPayload: Record<string, unknown> = {};
   if (options.args !== undefined) launchPayload.args = options.args;
@@ -592,19 +636,57 @@ export function warnWarmDaemonLaunchMismatch(
   }
 }
 
+function remainingLaunchTimeout(deadlineAt: number | undefined, phase: string): number | undefined {
+  if (deadlineAt === undefined) return undefined;
+  const rem = deadlineAt - Date.now();
+  if (rem <= 0) {
+    throw new TimeoutError(`browserType.launch() timed out while ${phase}`);
+  }
+  return Math.min(rem, MAX_TIMER_MS);
+}
+
+async function raceLaunchDeadline<T>(
+  promise: Promise<T>,
+  deadlineAt: number | undefined,
+  phase: string
+): Promise<T> {
+  const boundedMs = remainingLaunchTimeout(deadlineAt, phase);
+  if (boundedMs === undefined) return await promise;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => {
+          reject(new TimeoutError(`browserType.launch() timed out after ${boundedMs}ms while ${phase}`));
+        }, boundedMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 async function spawnDaemonStart(
   options: LaunchOptions,
   runtimeDir: string | undefined,
-  timeoutMs: number | undefined
+  deadlineAt: number | undefined
 ): Promise<void> {
   // @ts-expect-error -- JS helper shipped under ../bin/resolveBinary.mjs
   const { resolveBinaryPath } = (await import('../bin/resolveBinary.mjs')) as {
     resolveBinaryPath(): Promise<string>;
   };
-  const binPath = await resolveBinaryPath();
+  const binPath = await raceLaunchDeadline(resolveBinaryPath(), deadlineAt, 'resolving playright binary');
   const childEnv = buildColdStartEnv(options, runtimeDir);
 
   await new Promise<void>((resolve, reject) => {
+    let boundedMs: number | undefined;
+    try {
+      boundedMs = remainingLaunchTimeout(deadlineAt, 'starting playrightd');
+    } catch (err) {
+      reject(err);
+      return;
+    }
     const child = spawn(binPath, ['daemon', 'start'], {
       stdio: ['ignore', 'ignore', 'pipe'],
       env: childEnv,
@@ -615,8 +697,6 @@ async function spawnDaemonStart(
       if (stderr.length < 4096) stderr += chunk;
     });
     let settled = false;
-    const boundedMs =
-      timeoutMs !== undefined ? Math.min(Math.ceil(timeoutMs), MAX_TIMER_MS) : undefined;
     const timer =
       boundedMs !== undefined
         ? setTimeout(() => {
@@ -627,7 +707,7 @@ async function spawnDaemonStart(
             } catch {
               // already exited
             }
-            reject(new Error(`playright daemon start timed out after ${boundedMs}ms`));
+            reject(new TimeoutError(`playright daemon start timed out after ${boundedMs}ms`));
           }, boundedMs)
         : undefined;
     const finish = (err?: Error) => {
@@ -699,6 +779,7 @@ async function launchStandaloneBrowser(
     timeoutMs = options.timeout === 0 ? undefined : Math.min(Math.ceil(options.timeout), MAX_TIMER_MS);
   }
 
+  const deadlineAt = timeoutMs !== undefined ? Date.now() + timeoutMs : undefined;
   const remoteConfigured = Boolean(process.env.PLAYRIGHT_REMOTE?.trim());
   const explicitSocket = process.env.PLAYRIGHT_SOCKET?.trim();
   const activeSocket = getActiveDaemonSocketPath();
@@ -718,14 +799,18 @@ async function launchStandaloneBrowser(
   if (remoteConfigured || explicitSocket) {
     // Remote TCP daemon or explicit PLAYRIGHT_SOCKET: never auto-spawn a local daemon.
     try {
-      statusResp = await client.send('default', 'status', undefined, { timeoutMs });
+      statusResp = await client.send('default', 'status', undefined, {
+        timeoutMs: remainingLaunchTimeout(deadlineAt, 'checking daemon status'),
+      });
     } catch (err) {
       client.close();
       throw err;
     }
   } else {
     try {
-      statusResp = await client.send('default', 'status', undefined, { timeoutMs });
+      statusResp = await client.send('default', 'status', undefined, {
+        timeoutMs: remainingLaunchTimeout(deadlineAt, 'checking daemon status'),
+      });
     } catch (err) {
       client.close();
       const code = (err as NodeJS.ErrnoException)?.code;
@@ -738,10 +823,10 @@ async function launchStandaloneBrowser(
       if (!isConnectMiss) {
         throw err;
       }
-      await spawnDaemonStart(options, activeSocket ? path.dirname(activeSocket) : runtimeDir, timeoutMs);
+      await spawnDaemonStart(options, activeSocket ? path.dirname(activeSocket) : runtimeDir, deadlineAt);
       verifyLocalSocketOwnership(socketPath, { requireExists: true });
       const freshClient = new DaemonSocketClient(socketPath);
-      return await finishStandaloneLaunch(engine, browserType, freshClient, socketPath, options, timeoutMs, undefined);
+      return await finishStandaloneLaunch(engine, browserType, freshClient, socketPath, options, deadlineAt, undefined);
     }
   }
 
@@ -749,7 +834,7 @@ async function launchStandaloneBrowser(
     statusResp.data?.payload as { launch_info?: Record<string, unknown> } | undefined
   )?.launch_info;
   warnWarmDaemonLaunchMismatch(options, launchInfo);
-  return await finishStandaloneLaunch(engine, browserType, client, socketPath, options, timeoutMs, launchInfo);
+  return await finishStandaloneLaunch(engine, browserType, client, socketPath, options, deadlineAt, launchInfo);
 }
 
 async function finishStandaloneLaunch(
@@ -758,7 +843,7 @@ async function finishStandaloneLaunch(
   client: DaemonSocketClient,
   socketPath: string,
   options: LaunchOptions,
-  timeoutMs: number | undefined,
+  deadlineAt: number | undefined,
   _launchInfo: Record<string, unknown> | undefined
 ): Promise<Browser> {
   // Fail-fast engine warm-up: validate engine availability (e.g. WebKit on Linux rejects with
@@ -772,7 +857,7 @@ async function finishStandaloneLaunch(
         engine,
         ...(options.proxy ? { proxy: options.proxy } : {}),
       },
-      { privileged: true, timeoutMs }
+      { privileged: true, timeoutMs: remainingLaunchTimeout(deadlineAt, 'warming up browser engine') }
     );
     const leased = leaseResp.data?.payload as
       | { session_id?: string; browser_version?: string | null }
@@ -782,8 +867,10 @@ async function finishStandaloneLaunch(
       setCachedBrowserVersion(engine, leased.browser_version);
     }
     if (leased?.session_id) {
+      const releaseTimeout =
+        deadlineAt !== undefined ? Math.max(1_000, Math.min(deadlineAt - Date.now(), MAX_TIMER_MS)) : undefined;
       await client
-        .send(leased.session_id, 'release_test_context', {}, { privileged: true, timeoutMs })
+        .send(leased.session_id, 'release_test_context', {}, { privileged: true, timeoutMs: releaseTimeout })
         .catch(() => undefined);
     }
   } catch (err) {

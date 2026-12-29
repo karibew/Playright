@@ -1348,6 +1348,7 @@ fn scan_source_file(
             || line.contains("browserName: \"webkit\"")
             || line.contains("defaultBrowserType: 'webkit'")
             || line.contains("defaultBrowserType: \"webkit\"")
+            || line.contains("webkit.launch(")
             || (is_config && (line.contains("devices['iPhone") || line.contains("devices[\"iPhone") || line.contains("devices['iPad") || line.contains("devices[\"iPad")))
         {
             *uses_webkit = true;

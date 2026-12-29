@@ -42,6 +42,7 @@ export type FixtureDefinitions<Base, Custom> = {
 
 export interface TestScopeHooks {
   id: number;
+  readonly useOptions: PlayRightUseOptions;
   beforeAllHooks: Array<(fixtures: Record<string, unknown>, workerInfo: WorkerInfo) => Promise<void> | void>;
   afterAllHooks: Array<(fixtures: Record<string, unknown>, workerInfo: WorkerInfo) => Promise<void> | void>;
 }
@@ -611,6 +612,9 @@ function buildTestFn<Fixtures>(
     const scopeOnly = reg.scopeStack.some((s) => !!s.only);
     const scopes: TestScopeHooks[] = reg.scopeStack.map((s) => ({
       id: s.scopeId,
+      get useOptions() {
+        return s.useOptions;
+      },
       beforeAllHooks: s.beforeAllHooks,
       afterAllHooks: s.afterAllHooks,
     }));
