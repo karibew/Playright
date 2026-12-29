@@ -435,10 +435,14 @@ test.describe('with settleMode smart', () => {
 
 #[test]
 fn test_v036_goto_and_reload_wait_for_the_load_event() {
+    // `LOAD_WAIT_SPEC` asserts `goto`/`reload` return within a tight 600ms window after `load`
+    // (before `dataset.fetched` flips to `'1'`). Run exclusively with `--workers=1` so sibling
+    // browser tests on 3-vCPU CI runners cannot starve the 600ms timing check.
+    let _exclusive = crate::common::exclusive_test_guard();
     let base = start_server();
     let env = new_env("load");
     env.write("tests/load.spec.ts", &LOAD_WAIT_SPEC.replace("__BASE__", &base));
-    let report = env.test_json(&["tests/load.spec.ts"]);
+    let report = env.test_json(&["--workers=1", "tests/load.spec.ts"]);
     assert_passed_everywhere(
         &report,
         &[

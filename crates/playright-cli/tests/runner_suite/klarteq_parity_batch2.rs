@@ -193,7 +193,20 @@ fn klarteq_parity_full_68_kit_passes_under_bun_and_node() {
 #[cfg(target_os = "macos")]
 #[test]
 fn klarteq_parity_full_68_kit_passes_on_webkit() {
+    // The unmodified parity kit enforces `actionTimeout: 2000` on every `page.goto`.
+    // Hold the exclusive guard and pre-warm `playright-webkit` + WebKit XPC services once so
+    // cold helper startup and sibling test threads do not push test #1 past 2000ms on 3-vCPU CI.
+    let _exclusive = crate::common::exclusive_test_guard();
     let env = RunnerEnv::with_shared_daemon("pr-klarteq-b2", "kit68-webkit");
+    let _ = env.json_ok(&[
+        "--engine",
+        "webkit",
+        "--session",
+        "kit68-warm",
+        "open",
+        "about:blank",
+    ]);
+    let _ = env.run(&["sessions", "close", "kit68-warm"]);
     let (port, stop) = spawn_batch2_server();
     let work = &env.project_dir;
     let kit_src = repo_root().join("bench/parity-kit");
