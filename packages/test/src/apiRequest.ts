@@ -4,6 +4,7 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 import { instrumentApi } from './apiCall.ts';
 import { CookieJar } from './cookieJar.ts';
+import { TimeoutError } from './ipc.ts';
 import { assertSupportedOptions } from './optionGuard.ts';
 import type {
   AddCookieInput,
@@ -268,7 +269,7 @@ export class APIRequestContextImpl implements APIRequestContext {
           });
         }
       } catch (err) {
-        if (signal?.aborted) throw new Error(`Request timed out after ${timeout}ms`);
+        if (signal?.aborted) throw new TimeoutError(`Request timed out after ${timeout}ms`);
         throw err;
       }
       await this.cookieStore.store(target, setCookieValues(res.headers));
@@ -300,7 +301,13 @@ export class APIRequestContextImpl implements APIRequestContext {
         }
       }
     }
-    const bodyBytes = Buffer.from(await res.arrayBuffer());
+    let bodyBytes: Buffer;
+    try {
+      bodyBytes = Buffer.from(await res.arrayBuffer());
+    } catch (err) {
+      if (signal?.aborted) throw new TimeoutError(`Request timed out after ${timeout}ms`);
+      throw err;
+    }
     const hdrObj: Record<string, string> = {};
     const hdrArray: Array<{ name: string; value: string }> = [];
     res.headers.forEach((val, key) => {

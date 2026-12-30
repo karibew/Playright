@@ -318,16 +318,15 @@ export function makeRequest(parts: {
       if (typeof kind.url === 'string' && kind.url) overrideUrl = kind.url;
       if (typeof kind.method === 'string' && kind.method) overrideMethod = kind.method;
       const evType = typeof kind.type === 'string' ? kind.type : '';
+      const isIncomplete = kind.request_headers_complete === false;
       const isComplete =
-        evType === 'http_request' ||
-        evType === 'http_failure' ||
-        evType === 'request_failed' ||
-        (evType === 'request_started' && kind.request_headers_complete === true);
+        !isIncomplete &&
+        (evType === 'http_request' ||
+          evType === 'http_failure' ||
+          evType === 'request_failed' ||
+          (evType === 'request_started' && kind.request_headers_complete === true));
       const hdrs = headerRecord(kind.request_headers);
-      if (
-        Object.keys(hdrs).length > 0 &&
-        !(headersSettled && evType === 'request_started' && !isComplete)
-      ) {
+      if (Object.keys(hdrs).length > 0 && !(headersSettled && !isComplete)) {
         if (isComplete) {
           wireHeaders = hdrs;
         }

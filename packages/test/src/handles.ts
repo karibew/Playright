@@ -1129,7 +1129,7 @@ export class ElementHandleImpl<T = any> extends RemoteJSHandleImpl<T> implements
       }
       if (satisfied) return;
       if (Date.now() >= deadline) {
-        throw new Error(
+        throw new TimeoutError(
           `elementHandle.waitForElementState: Timeout ${timeout}ms exceeded waiting for element to be ${state}`
         );
       }
@@ -1437,7 +1437,7 @@ export async function waitForSelectorOnHost(
       if (isTestAbortedError(err)) throw err;
     }
     if (Date.now() >= deadline) {
-      throw new Error(
+      throw new TimeoutError(
         `waitForSelector: Timeout ${timeout}ms exceeded waiting for selector ${JSON.stringify(selector)} to be ${state}`
       );
     }

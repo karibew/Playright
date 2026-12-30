@@ -886,6 +886,19 @@ export class BrowserContextImpl implements BrowserContext {
       typeof optionsOrPredicate === 'function'
         ? optionsOrPredicate
         : optionsOrPredicate?.predicate;
+    if (this.closed) {
+      if (event !== 'close') {
+        throw new Error('Target page, context or browser has been closed');
+      }
+      if (!predicate) {
+        return this;
+      }
+      const matched = await Promise.resolve(predicate(this));
+      if (matched) {
+        return this;
+      }
+      throw new Error('Target page, context or browser has been closed');
+    }
     const rawTimeout =
       typeof optionsOrPredicate === 'function' ? undefined : optionsOrPredicate?.timeout;
     const timeout =

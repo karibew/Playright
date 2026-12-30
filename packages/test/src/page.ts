@@ -2367,7 +2367,7 @@ ${rawExpr}
       }
       const left = timeout - (Date.now() - start);
       if (left <= 0) {
-        throw new Error(`waitForURL timed out after ${timeout}ms (last URL: ${lastUrl})`);
+        throw new TimeoutError(`waitForURL timed out after ${timeout}ms (last URL: ${lastUrl})`);
       }
       await abortableDelay(Math.min(30, left));
     }
@@ -2430,7 +2430,7 @@ ${rawExpr}
       }
       const left = timeout - (Date.now() - start);
       if (left <= 0) {
-        throw new Error(`waitForNavigation timed out after ${timeout}ms`);
+        throw new TimeoutError(`waitForNavigation timed out after ${timeout}ms`);
       }
       await abortableDelay(Math.min(30, left));
     }
@@ -2860,6 +2860,7 @@ ${rawExpr}
     const includeStarted = opts.field === 'request_headers';
     const filterByStartedSince = opts.requestId === undefined && opts.sinceSeq !== undefined;
     const deadline = Date.now() + (opts.maxWaitMs ?? 500);
+    let fallbackHeaders: Record<string, string> | null = null;
     while (!this.closed) {
       try {
         const resp = await this.client.send(
@@ -2908,15 +2909,26 @@ ${rawExpr}
               String(evKind.method ?? 'GET') === opts.method;
             if (!matchUrl) continue;
           }
-          return headerRecord(evKind[opts.field]);
+          const hdrs = headerRecord(evKind[opts.field]);
+          if (
+            opts.field === 'request_headers' &&
+            (evType === 'http_request' || evType === 'http_failure') &&
+            evKind.request_headers_complete === false
+          ) {
+            if (fallbackHeaders === null || Object.keys(hdrs).length > 0) {
+              fallbackHeaders = hdrs;
+            }
+            continue;
+          }
+          return hdrs;
         }
       } catch {
-        return null;
+        return fallbackHeaders;
       }
       if (Date.now() >= deadline) break;
       await abortableDelay(Math.min(15, Math.max(1, deadline - Date.now())));
     }
-    return null;
+    return fallbackHeaders;
   }
 
   /**
@@ -3069,10 +3081,17 @@ ${rawExpr}
     options?: TimeoutOption
   ): Promise<Response> {
     assertSupportedOptions('page.waitForResponse', options);
+    if (this.closed || Boolean(this.browserContext?.isClosed())) {
+      throw new Error('Target page, context or browser has been closed');
+    }
     const timeout = this.resolveActionTimeout(options?.timeout, 15000);
     const startSeq = this.lastWaitResponseSeq;
     const start = Date.now();
-    while (!this.closed && (timeout === 0 || Date.now() - start < timeout)) {
+    while (
+      !this.closed &&
+      !this.browserContext?.isClosed() &&
+      (timeout === 0 || Date.now() - start < timeout)
+    ) {
       const resp = await this.client.send(this.sessionId, 'get_network', {
         errors_only: false,
         clear: false,
@@ -3111,6 +3130,9 @@ ${rawExpr}
       }
       await this.waitForTimeout(30);
     }
+    if (this.closed || Boolean(this.browserContext?.isClosed())) {
+      throw new Error('Target page, context or browser has been closed');
+    }
     throw new TimeoutError(`waitForResponse timed out after ${timeout}ms`);
   }
 
@@ -3119,10 +3141,17 @@ ${rawExpr}
     options?: TimeoutOption
   ): Promise<Request> {
     assertSupportedOptions('page.waitForRequest', options);
+    if (this.closed || Boolean(this.browserContext?.isClosed())) {
+      throw new Error('Target page, context or browser has been closed');
+    }
     const timeout = this.resolveActionTimeout(options?.timeout, 15000);
     const startSeq = this.lastWaitRequestSeq;
     const start = Date.now();
-    while (!this.closed && (timeout === 0 || Date.now() - start < timeout)) {
+    while (
+      !this.closed &&
+      !this.browserContext?.isClosed() &&
+      (timeout === 0 || Date.now() - start < timeout)
+    ) {
       const resp = await this.client.send(this.sessionId, 'get_network', {
         errors_only: false,
         clear: false,
@@ -3155,6 +3184,9 @@ ${rawExpr}
         }
       }
       await this.waitForTimeout(30);
+    }
+    if (this.closed || Boolean(this.browserContext?.isClosed())) {
+      throw new Error('Target page, context or browser has been closed');
     }
     throw new TimeoutError(`waitForRequest timed out after ${timeout}ms`);
   }
@@ -3597,7 +3629,7 @@ ${rawExpr}
     this.stopDownloadFeed();
     this.ownedByNewPageClose = null;
     this.browserContext?.unregisterPage(this);
-    this.emit('close');
+    this.emit('close', this);
     this.cancelWaitForEventWaiters(true);
   }
 
@@ -3634,7 +3666,7 @@ ${rawExpr}
         closeClient.close();
       }
     }
-    this.emit('close');
+    this.emit('close', this);
     this.cancelWaitForEventWaiters(true);
   }
 
@@ -4058,6 +4090,20 @@ ${rawExpr}
       typeof optionsOrPredicate === 'function'
         ? optionsOrPredicate
         : optionsOrPredicate?.predicate;
+    const alreadyClosed = this.closed || Boolean(this.browserContext?.isClosed());
+    if (alreadyClosed) {
+      if (event !== 'close') {
+        throw new Error('Target page, context or browser has been closed');
+      }
+      if (!predicate) {
+        return this;
+      }
+      const matched = await Promise.resolve(predicate(this));
+      if (matched) {
+        return this;
+      }
+      throw new Error('Target page, context or browser has been closed');
+    }
     const rawTimeout =
       typeof optionsOrPredicate === 'function' ? undefined : optionsOrPredicate?.timeout;
     const timeout = this.resolveActionTimeout(rawTimeout);

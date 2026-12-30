@@ -42,7 +42,9 @@ class Playright < Formula
       (pkgshare/"sdk/test").install "packages/test/package.json"
       (pkgshare/"sdk/test").install "packages/test/test.js" if File.exist?("packages/test/test.js")
       (pkgshare/"sdk/test").install "packages/test/test.d.ts" if File.exist?("packages/test/test.d.ts")
-      (pkgshare/"sdk/test/bin").install "packages/test/bin/playright.mjs" if File.exist?("packages/test/bin/playright.mjs")
+      (pkgshare/"sdk/test").install "packages/test/reporter.js" if File.exist?("packages/test/reporter.js")
+      (pkgshare/"sdk/test").install "packages/test/reporter.d.ts" if File.exist?("packages/test/reporter.d.ts")
+      (pkgshare/"sdk/test/bin").install Dir["packages/test/bin/*"]
       (pkgshare/"sdk/test/dist").install Dir["packages/test/dist/*"]
       (pkgshare/"sdk/test/src").install Dir["packages/test/src/*"]
       (pkgshare/"skills/playright").install "skills/playright/SKILL.md" if File.exist?("skills/playright/SKILL.md")
