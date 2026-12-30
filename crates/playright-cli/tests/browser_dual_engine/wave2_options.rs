@@ -170,7 +170,7 @@ test('page.waitForURL honors commit, domcontentloaded, load, networkidle, and SP
   await page.evaluate(() => {
     setTimeout(() => { window.location.hash = '#section-2'; }, 30);
   });
-  await page.waitForURL('**/#section-2', { waitUntil: 'domcontentloaded', timeout: 5000 });
+  await page.waitForURL('**/*#section-2', { waitUntil: 'domcontentloaded', timeout: 5000 });
   expect(page.url()).toMatch(/\/spa\/route-1#section-2$/);
 });
 "#,
@@ -234,24 +234,32 @@ test('browser.newContext({ bypassCSP: true }) bypasses CSP on Chromium and rejec
     return;
   }
 
-  // Anti-false-pass control: default context blocks inline <script> and eval under script-src 'none'.
+  // Anti-false-pass control: default context blocks inline <script> and external <script src>
+  // under `Content-Security-Policy: script-src 'none'`.
   const controlCtx = await browser.newContext();
   const controlPage = await controlCtx.newPage();
   await controlPage.goto('/csp');
-  const blocked = await controlPage.evaluate(() => {
-    const s = document.createElement('script');
-    s.textContent = 'window.__blockedInline = 1;';
-    document.head.appendChild(s);
-    let evalThrew = false;
-    try {
-      (0, eval)('1 + 1');
-    } catch {
-      evalThrew = true;
-    }
-    return { inline: (window as any).__blockedInline ?? null, evalThrew };
+  const blocked = await controlPage.evaluate(async () => {
+    const inlineEl = document.createElement('script');
+    inlineEl.textContent = 'window.__blockedInline = 1;';
+    document.head.appendChild(inlineEl);
+    const extEl = document.createElement('script');
+    const extBlocked = await new Promise<boolean>((resolve) => {
+      extEl.onload = () => resolve(false);
+      extEl.onerror = () => resolve(true);
+      extEl.src = '/helper.js';
+      document.head.appendChild(extEl);
+      setTimeout(() => resolve(!(window as any).__externalScriptRan), 300);
+    });
+    return {
+      inline: (window as any).__blockedInline ?? null,
+      extRan: Boolean((window as any).__externalScriptRan),
+      extBlocked,
+    };
   });
   expect(blocked.inline).toBeNull();
-  expect(blocked.evalThrew).toBe(true);
+  expect(blocked.extRan).toBe(false);
+  expect(blocked.extBlocked).toBe(true);
   await controlCtx.close();
 
   // With bypassCSP: true, primary page, child newPage(), and iframe all bypass script-src 'none'.
