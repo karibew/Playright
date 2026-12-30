@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::io::unix::AsyncFd;
 use tokio::io::Interest;
-use tokio::sync::{mpsc, oneshot, Mutex};
+use tokio::sync::{mpsc, oneshot, Mutex, Notify};
 use tracing::{debug, warn};
 
 use crate::launcher::{build_chromium_args, ChromiumLaunchConfig};
@@ -417,6 +417,7 @@ pub struct CdpConnection {
     demux: Arc<CdpEventDemux>,
     main_frame_urls: UrlMap,
     alive: Arc<AtomicBool>,
+    disconnect_notify: Arc<Notify>,
     child_pid: u32,
     child: Mutex<Option<Child>>,
 }
@@ -440,6 +441,17 @@ impl CdpConnection {
             .stderr(Stdio::null());
         for (k, v) in &cfg.env {
             cmd.env(k, v);
+        }
+        // Never leak daemon or external CDP secrets into spawned browser subprocesses.
+        for var in [
+            "PLAYRIGHT_DAEMON_TOKEN",
+            "PLAYRIGHT_DAEMON_TOKEN_FILE",
+            "PLAYRIGHT_REMOTE_TOKEN",
+            "PLAYRIGHT_REMOTE_TOKEN_FILE",
+            "PLAYRIGHT_CDP_HEADERS_JSON",
+            "PLAYRIGHT_CDP_ENDPOINT",
+        ] {
+            cmd.env_remove(var);
         }
 
         let child_in_raw = child_read_fd.as_raw_fd();
@@ -525,6 +537,7 @@ impl CdpConnection {
         let detached_sessions = Arc::new(DetachedSessions::default());
         let main_frame_urls: UrlMap = Arc::default();
         let alive = Arc::new(AtomicBool::new(true));
+        let disconnect_notify = Arc::new(Notify::new());
 
         let conn = Arc::new(Self {
             next_id: AtomicU64::new(1),
@@ -534,6 +547,7 @@ impl CdpConnection {
             demux: demux.clone(),
             main_frame_urls: main_frame_urls.clone(),
             alive: alive.clone(),
+            disconnect_notify: disconnect_notify.clone(),
             child_pid,
             child: Mutex::new(Some(child)),
         });
@@ -544,6 +558,7 @@ impl CdpConnection {
             pending.clone(),
             demux.clone(),
             alive.clone(),
+            disconnect_notify.clone(),
         ));
         tokio::spawn(reader_loop(
             read_async,
@@ -552,6 +567,7 @@ impl CdpConnection {
             demux,
             main_frame_urls,
             alive,
+            disconnect_notify,
         ));
 
         Ok(conn)
@@ -573,6 +589,7 @@ impl CdpConnection {
         let detached_sessions = Arc::new(DetachedSessions::default());
         let main_frame_urls: UrlMap = Arc::default();
         let alive = Arc::new(AtomicBool::new(true));
+        let disconnect_notify = Arc::new(Notify::new());
 
         let conn = Arc::new(Self {
             next_id: AtomicU64::new(1),
@@ -582,6 +599,7 @@ impl CdpConnection {
             demux: demux.clone(),
             main_frame_urls: main_frame_urls.clone(),
             alive: alive.clone(),
+            disconnect_notify: disconnect_notify.clone(),
             child_pid: 0,
             child: Mutex::new(None),
         });
@@ -592,6 +610,7 @@ impl CdpConnection {
             pending.clone(),
             demux.clone(),
             alive.clone(),
+            disconnect_notify.clone(),
         ));
         tokio::spawn(ws_reader_loop(
             ws_reader,
@@ -601,6 +620,7 @@ impl CdpConnection {
             demux,
             main_frame_urls,
             alive,
+            disconnect_notify,
         ));
 
         Ok(conn)
@@ -639,6 +659,7 @@ impl CdpConnection {
         let detached_sessions = Arc::new(DetachedSessions::default());
         let main_frame_urls: UrlMap = Arc::default();
         let alive = Arc::new(AtomicBool::new(true));
+        let disconnect_notify = Arc::new(Notify::new());
 
         let conn = Arc::new(Self {
             next_id: AtomicU64::new(1),
@@ -648,6 +669,7 @@ impl CdpConnection {
             demux: demux.clone(),
             main_frame_urls: main_frame_urls.clone(),
             alive: alive.clone(),
+            disconnect_notify: disconnect_notify.clone(),
             child_pid: 0,
             child: Mutex::new(None),
         });
@@ -658,6 +680,7 @@ impl CdpConnection {
             pending.clone(),
             demux.clone(),
             alive.clone(),
+            disconnect_notify.clone(),
         ));
         tokio::spawn(reader_loop(
             read_async,
@@ -666,6 +689,7 @@ impl CdpConnection {
             demux,
             main_frame_urls,
             alive,
+            disconnect_notify,
         ));
 
         let (incoming_cmd_tx, incoming_cmd_rx) = mpsc::unbounded_channel::<Value>();
@@ -761,6 +785,19 @@ impl CdpConnection {
     /// when an explicit OS process liveness probe (`try_wait` + `kill(0)`) is desired.
     pub fn is_alive(&self) -> bool {
         self.alive.load(Ordering::Acquire)
+    }
+
+    /// Resolves once the underlying CDP transport has disconnected (EOF, Close, or I/O error).
+    pub async fn wait_disconnected(&self) {
+        loop {
+            let notified = self.disconnect_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if !self.alive.load(Ordering::Acquire) {
+                return;
+            }
+            notified.await;
+        }
     }
 
     /// Performs an explicit OS-level process liveness check (`try_wait` + `kill(pid, 0)`),
@@ -994,12 +1031,14 @@ impl CdpConnection {
             self.alive.store(false, Ordering::Release);
         }
         fail_all_pending(&self.pending, &self.demux).await;
+        self.disconnect_notify.notify_waiters();
     }
 }
 
 impl Drop for CdpConnection {
     fn drop(&mut self) {
         self.alive.store(false, Ordering::Release);
+        self.disconnect_notify.notify_waiters();
         self.demux.close_all();
         if let Ok(mut guard) = self.child.try_lock() {
             if let Some(mut child) = guard.take() {
@@ -1016,6 +1055,7 @@ async fn writer_loop(
     pending: PendingMap,
     demux: Arc<CdpEventDemux>,
     alive: Arc<AtomicBool>,
+    disconnect_notify: Arc<Notify>,
 ) {
     const MAX_COALESCE_BYTES: usize = 256 * 1024;
     let mut batch = Vec::with_capacity(INITIAL_READ_BUF_CAP);
@@ -1060,6 +1100,7 @@ async fn writer_loop(
                 Err(_) => {
                     alive.store(false, Ordering::Release);
                     fail_all_pending(&pending, &demux).await;
+                    disconnect_notify.notify_waiters();
                     return;
                 }
             };
@@ -1083,6 +1124,7 @@ async fn writer_loop(
                     warn!("CDP pipe write failed: {err}");
                     alive.store(false, Ordering::Release);
                     fail_all_pending(&pending, &demux).await;
+                    disconnect_notify.notify_waiters();
                     return;
                 }
             }
@@ -1103,6 +1145,7 @@ async fn ws_writer_loop(
     pending: PendingMap,
     demux: Arc<CdpEventDemux>,
     alive: Arc<AtomicBool>,
+    disconnect_notify: Arc<Notify>,
 ) {
     while let Some(msg) = rx.recv().await {
         match msg {
@@ -1111,6 +1154,7 @@ async fn ws_writer_loop(
                     warn!("CDP WebSocket write failed: {err}");
                     alive.store(false, Ordering::Release);
                     fail_all_pending(&pending, &demux).await;
+                    disconnect_notify.notify_waiters();
                     return;
                 }
             }
@@ -1119,6 +1163,7 @@ async fn ws_writer_loop(
                     warn!("CDP WebSocket pong write failed: {err}");
                     alive.store(false, Ordering::Release);
                     fail_all_pending(&pending, &demux).await;
+                    disconnect_notify.notify_waiters();
                     return;
                 }
             }
@@ -1134,6 +1179,7 @@ async fn ws_writer_loop(
     writer.send_close_and_shutdown().await;
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn ws_reader_loop(
     mut reader: WsReader,
     write_tx: mpsc::UnboundedSender<OutgoingWire>,
@@ -1142,6 +1188,7 @@ async fn ws_reader_loop(
     demux: Arc<CdpEventDemux>,
     main_frame_urls: UrlMap,
     alive: Arc<AtomicBool>,
+    disconnect_notify: Arc<Notify>,
 ) {
     loop {
         match reader.read_message().await {
@@ -1179,6 +1226,7 @@ async fn ws_reader_loop(
     }
     alive.store(false, Ordering::Release);
     fail_all_pending(&pending, &demux).await;
+    disconnect_notify.notify_waiters();
 }
 
 async fn reader_loop(
@@ -1188,6 +1236,7 @@ async fn reader_loop(
     demux: Arc<CdpEventDemux>,
     main_frame_urls: UrlMap,
     alive: Arc<AtomicBool>,
+    disconnect_notify: Arc<Notify>,
 ) {
     let mut buf = Vec::with_capacity(INITIAL_READ_BUF_CAP);
     let mut chunk = vec![0u8; 32 * 1024];
@@ -1229,6 +1278,7 @@ async fn reader_loop(
                 debug!("CDP pipe reached EOF");
                 alive.store(false, Ordering::Release);
                 fail_all_pending(&pending, &demux).await;
+                disconnect_notify.notify_waiters();
                 return;
             } else {
                 let err = std::io::Error::last_os_error();
@@ -1242,12 +1292,14 @@ async fn reader_loop(
                 warn!("CDP pipe read error: {err}");
                 alive.store(false, Ordering::Release);
                 fail_all_pending(&pending, &demux).await;
+                disconnect_notify.notify_waiters();
                 return;
             }
         }
     }
     alive.store(false, Ordering::Release);
     fail_all_pending(&pending, &demux).await;
+    disconnect_notify.notify_waiters();
 }
 
 async fn fail_all_pending(pending: &PendingMap, demux: &CdpEventDemux) {

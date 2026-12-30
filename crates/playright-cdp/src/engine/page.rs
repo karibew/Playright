@@ -1057,6 +1057,7 @@ impl EnginePage for ChromiumPage {
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
         if expected_loader.is_some() && expected_loader != prev_loader_id {
+            let mut saw_started_loading = false;
             loop {
                 let committed = {
                     let guard = self.telemetry.lock().await;
@@ -1071,21 +1072,48 @@ impl EnginePage for ChromiumPage {
                 }
                 let now = tokio::time::Instant::now();
                 if now >= nav_deadline {
-                    break;
+                    return Err(EngineError::coded(
+                        ErrorCode::NavigationTimeout,
+                        format!("navigation to {url} timed out after {timeout_ms}ms"),
+                        true,
+                    ));
                 }
                 let step = (nav_deadline - now).min(Duration::from_millis(25));
-                if let Ok(Some(ev)) = tokio::time::timeout(step, nav_rx.recv()).await {
-                    if ev.method == "Page.frameStoppedLoading"
-                        && ev.params["frameId"].as_str() == Some(&self.target_id)
-                    {
-                        break;
+                match tokio::time::timeout(step, nav_rx.recv()).await {
+                    Ok(None) => {
+                        return Err(EngineError::Disconnected(
+                            "CDP session disconnected during navigation".to_string(),
+                        ));
                     }
-                    if ev.method == "Page.frameNavigated"
-                        && ev.params["frame"]["id"].as_str() == Some(&self.target_id)
-                        && ev.params["frame"]["loaderId"].as_str() == expected_loader.as_deref()
-                    {
-                        break;
+                    Ok(Some(ev)) => {
+                        if (ev.method == "Target.detachedFromTarget"
+                            && ev.params["sessionId"].as_str() == Some(self.cdp_session_id.as_str()))
+                            || matches!(
+                                ev.method.as_str(),
+                                "Inspector.detached" | "Inspector.targetCrashed"
+                            )
+                        {
+                            return Err(EngineError::Disconnected(format!(
+                                "CDP session disconnected during navigation ({})",
+                                ev.method
+                            )));
+                        }
+                        if ev.method == "Page.frameStartedLoading"
+                            && ev.params["frameId"].as_str() == Some(&self.target_id)
+                        {
+                            saw_started_loading = true;
+                        } else if (ev.method == "Page.frameStoppedLoading"
+                            && ev.params["frameId"].as_str() == Some(&self.target_id)
+                            && saw_started_loading)
+                            || (ev.method == "Page.frameNavigated"
+                                && ev.params["frame"]["id"].as_str() == Some(&self.target_id)
+                                && ev.params["frame"]["loaderId"].as_str()
+                                    == expected_loader.as_deref())
+                        {
+                            break;
+                        }
                     }
+                    Err(_) => {}
                 }
             }
         }

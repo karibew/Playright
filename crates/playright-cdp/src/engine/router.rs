@@ -112,7 +112,12 @@ pub(super) async fn route_download_event(
     };
     let guard = st.lock().await;
     let (state, path, error) = if state == "completed" {
-        let p = download_dir(&guard.browser_context_id).join(guid);
+        let ctx_id = if guard.is_default_context {
+            ""
+        } else {
+            guard.browser_context_id.as_str()
+        };
+        let p = download_dir(ctx_id).join(guid);
         ("completed", Some(p.to_string_lossy().to_string()), None)
     } else {
         ("canceled", None, Some("canceled".to_string()))
@@ -2943,6 +2948,7 @@ pub(super) async fn cdp_session_event_router(
                                 let meta = st.auth_request_meta.remove(&request_id);
                                 let proxy_spec = st.proxy_spec.clone();
                                 let browser_context_id = st.browser_context_id.clone();
+                                let is_default_context = st.is_default_context;
                                 creds.and_then(|c| {
                                     let req_url = if !req_url_param.is_empty() {
                                         req_url_param.clone()
@@ -3018,6 +3024,7 @@ pub(super) async fn cdp_session_event_router(
                                                     ),
                                                     proxy: proxy_spec,
                                                     browser_context_id,
+                                                    is_default_context,
                                                     site_origin: m.site_origin,
                                                     is_navigation: m.is_navigation,
                                                 },

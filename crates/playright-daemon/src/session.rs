@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock as StdRwLock};
 use std::time::{Duration, Instant};
 
@@ -611,6 +611,7 @@ pub struct DaemonState {
     /// Approximate artifact bytes written since the last active retention sweep (watermark).
     pub retention_dirty_bytes: AtomicU64,
     pub shutdown_notify: Arc<Notify>,
+    pub shutdown_requested: Arc<AtomicBool>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -765,7 +766,13 @@ impl DaemonState {
             last_activity_ms: AtomicU64::new(0),
             retention_dirty_bytes: AtomicU64::new(0),
             shutdown_notify: Arc::new(Notify::new()),
+            shutdown_requested: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    pub fn request_shutdown(&self) {
+        self.shutdown_requested.store(true, Ordering::Release);
+        self.shutdown_notify.notify_waiters();
     }
 
     pub fn engine_epoch_for(&self, kind: EngineKind) -> u64 {
@@ -1006,6 +1013,15 @@ impl DaemonState {
             *self.chromium_profile_dir.lock().await = None;
             info!("Connected to external Chromium CDP endpoint");
             *guard = Some(Arc::clone(&eng));
+            let watch_eng = Arc::clone(&eng);
+            let shutdown_requested = Arc::clone(&self.shutdown_requested);
+            let shutdown_notify = Arc::clone(&self.shutdown_notify);
+            tokio::spawn(async move {
+                watch_eng.wait_disconnected().await;
+                info!("External Chromium CDP endpoint disconnected; requesting daemon shutdown");
+                shutdown_requested.store(true, Ordering::Release);
+                shutdown_notify.notify_waiters();
+            });
             return Ok((eng, self.engine_epoch_for(EngineKind::Chromium)));
         }
 
@@ -3683,13 +3699,28 @@ impl DaemonState {
     }
 
     /// Discovers existing browser contexts and open pages on an externally connected CDP
-    /// browser (`chromium.connectOverCDP`), installing each discovered page as a leased session.
+    /// browser (`chromium.connectOverCDP`), installing each discovered page as an independent
+    /// leased session so closing any tab never cascades to sibling tabs.
     pub async fn discover_cdp_contexts(
         &self,
         client_pid: Option<u32>,
         peer_pid: Option<u32>,
     ) -> Result<serde_json::Value, CodedAppError> {
+        if self.config.engines.chromium.cdp_endpoint.is_none() {
+            return Err(CodedAppError::simple(
+                ErrorCode::InvalidRequest,
+                "discover_cdp_contexts is only valid when connected to an external CDP endpoint",
+                false,
+            ));
+        }
         let (eng, engine_epoch) = self.ensure_chromium_engine_with_epoch().await?;
+        if !eng.is_external_cdp() {
+            return Err(CodedAppError::simple(
+                ErrorCode::InvalidRequest,
+                "discover_cdp_contexts is only valid when connected to an external CDP endpoint",
+                false,
+            ));
+        }
         let discovered = eng
             .discover_existing_contexts()
             .await
@@ -3699,99 +3730,72 @@ impl DaemonState {
         let mut contexts_json = Vec::with_capacity(discovered.len());
         for ctx_group in discovered {
             let mut pages_json = Vec::with_capacity(ctx_group.pages.len());
-            let mut root_sid: Option<String> = None;
 
             for (ctx_box, url) in ctx_group.pages {
-                if let Some(ref parent_sid) = root_sid {
-                    let child_sid = self
-                        .install_child_context(
-                            parent_sid,
-                            EngineKind::Chromium,
-                            ViewportConfig::default(),
-                            None,
-                            ctx_box,
-                        )
-                        .await?;
-                    if let Some(child_arc) = { self.sessions.read().await.get(&child_sid).cloned() }
-                    {
-                        let mut child_entry = child_arc.lock().await;
-                        child_entry.no_viewport = true;
-                        child_entry.use_default_context = ctx_group.is_default;
-                        if !url.is_empty() {
-                            child_entry.url = url.clone();
-                        }
-                        child_entry.sync_meta();
+                let sid = self.allocate_lease_session_id().await?;
+                let ctx_arc: Arc<dyn EngineContext> = Arc::from(ctx_box);
+                let arc = match self.get_or_create_session_checked(&sid).await {
+                    Ok(a) => a,
+                    Err(e) => {
+                        let _ = ctx_arc.dispose().await;
+                        return Err(e);
                     }
-                    pages_json.push(serde_json::json!({
-                        "session_id": child_sid,
-                        "url": url,
-                        "viewport": serde_json::Value::Null,
-                    }));
-                } else {
-                    let sid = self.allocate_lease_session_id().await?;
-                    let ctx_arc: Arc<dyn EngineContext> = Arc::from(ctx_box);
-                    let arc = match self.get_or_create_session_checked(&sid).await {
-                        Ok(a) => a,
-                        Err(e) => {
-                            let _ = ctx_arc.dispose().await;
-                            return Err(e);
-                        }
-                    };
-                    let mut entry = arc.lock().await;
-                    entry.lease_owner_pid = peer_pid;
-                    if let Ok(mut meta) = entry.meta.write() {
-                        meta.worker_pid = client_pid;
-                        meta.lease_owner_pid = peer_pid;
-                    }
-                    entry.pinned = true;
-                    entry.allow_popups = true;
-                    entry.engine_kind = EngineKind::Chromium;
-                    entry.no_viewport = true;
-                    entry.use_default_context = ctx_group.is_default;
-                    entry.url = url.clone();
-                    entry.flight_recorder.activate(
-                        &sid,
-                        EngineKind::Chromium,
-                        &entry.viewport,
-                    );
-                    let live = match Self::spawn_live_handles(
-                        Arc::clone(&ctx_arc),
-                        entry.telemetry.clone(),
-                        entry.flight_recorder.clone(),
-                        engine_epoch,
-                    )
-                    .await
-                    {
-                        Ok(l) => l,
-                        Err(e) => {
-                            entry.flight_recorder.evict_on_hibernation();
-                            drop(entry);
-                            let _ = ctx_arc.dispose().await;
-                            self.close_session(&sid).await;
-                            return Err(e);
-                        }
-                    };
-                    let _ = live.page.set_allow_popups(true).await;
-                    self.route_pages
-                        .write()
-                        .await
-                        .insert(sid.clone(), Arc::clone(&live.page));
-                    self.route_contexts
-                        .write()
-                        .await
-                        .insert(sid.clone(), ctx_arc);
-                    entry.state = TabLifecycleState::Hot;
-                    entry.live = Some(live);
-                    entry.sync_meta();
-                    drop(entry);
-
-                    root_sid = Some(sid.clone());
-                    pages_json.push(serde_json::json!({
-                        "session_id": sid,
-                        "url": url,
-                        "viewport": serde_json::Value::Null,
-                    }));
+                };
+                let mut entry = arc.lock().await;
+                entry.lease_owner_pid = peer_pid;
+                if let Ok(mut meta) = entry.meta.write() {
+                    meta.worker_pid = client_pid;
+                    meta.lease_owner_pid = peer_pid;
                 }
+                entry.pinned = true;
+                entry.allow_popups = true;
+                entry.engine_kind = EngineKind::Chromium;
+                entry.no_viewport = true;
+                entry.use_default_context = ctx_group.is_default;
+                if !url.is_empty() {
+                    entry.url = url.clone();
+                }
+                entry.flight_recorder.activate(
+                    &sid,
+                    EngineKind::Chromium,
+                    &entry.viewport,
+                );
+                let live = match Self::spawn_live_handles(
+                    Arc::clone(&ctx_arc),
+                    entry.telemetry.clone(),
+                    entry.flight_recorder.clone(),
+                    engine_epoch,
+                )
+                .await
+                {
+                    Ok(l) => l,
+                    Err(e) => {
+                        entry.flight_recorder.evict_on_hibernation();
+                        drop(entry);
+                        let _ = ctx_arc.dispose().await;
+                        self.close_session(&sid).await;
+                        return Err(e);
+                    }
+                };
+                let _ = live.page.set_allow_popups(true).await;
+                self.route_pages
+                    .write()
+                    .await
+                    .insert(sid.clone(), Arc::clone(&live.page));
+                self.route_contexts
+                    .write()
+                    .await
+                    .insert(sid.clone(), ctx_arc);
+                entry.state = TabLifecycleState::Hot;
+                entry.live = Some(live);
+                entry.sync_meta();
+                drop(entry);
+
+                pages_json.push(serde_json::json!({
+                    "session_id": sid,
+                    "url": url,
+                    "viewport": serde_json::Value::Null,
+                }));
             }
 
             contexts_json.push(serde_json::json!({
@@ -3860,7 +3864,7 @@ impl DaemonState {
         let _ = std::fs::remove_file(&self.paths.socket_path);
         let _ = std::fs::remove_file(&self.paths.pid_path);
         let _ = std::fs::remove_file(&self.paths.daemon_version_path);
-        self.shutdown_notify.notify_waiters();
+        self.request_shutdown();
     }
 }
 
@@ -5899,6 +5903,22 @@ mod engine_recovery_tests {
         let meta_last_used = entry.meta.read().unwrap().last_used;
         assert_eq!(meta_last_used, entry.last_used);
         drop(entry);
+        cleanup(&st).await;
+    }
+
+    #[tokio::test]
+    async fn discover_cdp_contexts_rejected_when_not_external_cdp() {
+        let st = state("discover-cdp-non-ext");
+        let err = st
+            .discover_cdp_contexts(None, None)
+            .await
+            .expect_err("discover_cdp_contexts must reject non-external-CDP daemons");
+        assert_eq!(err.code, ErrorCode::InvalidRequest);
+        assert!(
+            err.message.contains("external CDP endpoint"),
+            "unexpected error message: {}",
+            err.message
+        );
         cleanup(&st).await;
     }
 }

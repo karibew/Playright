@@ -157,17 +157,142 @@ fn write_private_file(path: &Path, content: &str) -> anyhow::Result<PathBuf> {
     Ok(path.to_path_buf())
 }
 
-/// Resolves the TCP bearer token from `PLAYRIGHT_DAEMON_TOKEN`, or auto-generates a
-/// random 256-bit hex token and writes it to `runtime_dir/remote.token` (`0600`).
-/// Returns `(token, was_generated, token_file_path)`.
+/// Reads a bearer token from a file configured via `PLAYRIGHT_DAEMON_TOKEN_FILE`.
+/// Enforces that `path` is a non-symlink regular file owned by the current effective UID
+/// with strict `0600` permissions (opened with `O_NOFOLLOW` to avoid TOCTOU races).
+pub fn read_daemon_token_file(path: &Path) -> anyhow::Result<String> {
+    use std::io::Read;
+
+    const MAX_TOKEN_FILE_BYTES: u64 = 4096;
+
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+        if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+            anyhow::bail!(
+                "PLAYRIGHT_DAEMON_TOKEN_FILE {} must not be a symlink",
+                path.display()
+            );
+        }
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)
+            .map_err(|e| {
+                anyhow::anyhow!(
+                    "failed to open PLAYRIGHT_DAEMON_TOKEN_FILE {}: {e}",
+                    path.display()
+                )
+            })?;
+        let meta = file.metadata().map_err(|e| {
+            anyhow::anyhow!(
+                "failed to stat PLAYRIGHT_DAEMON_TOKEN_FILE {}: {e}",
+                path.display()
+            )
+        })?;
+        if !meta.is_file() {
+            anyhow::bail!(
+                "PLAYRIGHT_DAEMON_TOKEN_FILE {} must be a regular file",
+                path.display()
+            );
+        }
+        let euid = unsafe { libc::geteuid() };
+        if meta.uid() != euid {
+            anyhow::bail!(
+                "PLAYRIGHT_DAEMON_TOKEN_FILE {} must be owned by current user (uid={euid}, got={})",
+                path.display(),
+                meta.uid()
+            );
+        }
+        let mode = meta.mode() & 0o777;
+        if mode != 0o600 {
+            anyhow::bail!(
+                "PLAYRIGHT_DAEMON_TOKEN_FILE {} must have 0600 permissions (got {mode:04o})",
+                path.display()
+            );
+        }
+        if meta.len() > MAX_TOKEN_FILE_BYTES {
+            anyhow::bail!(
+                "PLAYRIGHT_DAEMON_TOKEN_FILE {} exceeds {MAX_TOKEN_FILE_BYTES} bytes",
+                path.display()
+            );
+        }
+        file
+    };
+
+    #[cfg(not(unix))]
+    let file = {
+        let file = std::fs::File::open(path).map_err(|e| {
+            anyhow::anyhow!(
+                "failed to open PLAYRIGHT_DAEMON_TOKEN_FILE {}: {e}",
+                path.display()
+            )
+        })?;
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            anyhow::bail!(
+                "PLAYRIGHT_DAEMON_TOKEN_FILE {} must be a regular file",
+                path.display()
+            );
+        }
+        if meta.len() > MAX_TOKEN_FILE_BYTES {
+            anyhow::bail!(
+                "PLAYRIGHT_DAEMON_TOKEN_FILE {} exceeds {MAX_TOKEN_FILE_BYTES} bytes",
+                path.display()
+            );
+        }
+        file
+    };
+
+    let mut raw = String::new();
+    file.take(MAX_TOKEN_FILE_BYTES + 1)
+        .read_to_string(&mut raw)
+        .map_err(|e| {
+            anyhow::anyhow!(
+                "failed to read PLAYRIGHT_DAEMON_TOKEN_FILE {}: {e}",
+                path.display()
+            )
+        })?;
+    if raw.len() as u64 > MAX_TOKEN_FILE_BYTES {
+        anyhow::bail!(
+            "PLAYRIGHT_DAEMON_TOKEN_FILE {} exceeds {MAX_TOKEN_FILE_BYTES} bytes",
+            path.display()
+        );
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("PLAYRIGHT_DAEMON_TOKEN_FILE {} is empty", path.display());
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Resolves the TCP bearer token from `PLAYRIGHT_DAEMON_TOKEN_FILE` or `PLAYRIGHT_DAEMON_TOKEN`,
+/// or auto-generates a random 256-bit hex token and writes it to `runtime_dir/remote.token`
+/// (`0600`). Returns `(token, was_generated, token_file_path)`.
 pub fn resolve_or_create_bearer_token(
     runtime_dir: &Path,
 ) -> anyhow::Result<(String, bool, Option<PathBuf>)> {
-    if let Ok(env_token) = std::env::var("PLAYRIGHT_DAEMON_TOKEN") {
-        let trimmed = env_token.trim();
-        if !trimmed.is_empty() {
-            return Ok((trimmed.to_string(), false, None));
-        }
+    let env_token_file = std::env::var("PLAYRIGHT_DAEMON_TOKEN_FILE").ok();
+    let env_token = std::env::var("PLAYRIGHT_DAEMON_TOKEN").ok();
+    resolve_or_create_bearer_token_with(
+        runtime_dir,
+        env_token_file.as_deref(),
+        env_token.as_deref(),
+    )
+}
+
+fn resolve_or_create_bearer_token_with(
+    runtime_dir: &Path,
+    env_token_file: Option<&str>,
+    env_token: Option<&str>,
+) -> anyhow::Result<(String, bool, Option<PathBuf>)> {
+    if let Some(tf) = env_token_file.map(str::trim).filter(|s| !s.is_empty()) {
+        let token = read_daemon_token_file(Path::new(tf))?;
+        return Ok((token, false, None));
+    }
+    if let Some(tok) = env_token.map(str::trim).filter(|s| !s.is_empty()) {
+        return Ok((tok.to_string(), false, None));
     }
     let token = generate_bearer_token()?;
     let path = write_token_file(runtime_dir, &token)?;
@@ -349,5 +474,86 @@ mod tests {
             assert!(reply.error.is_some());
             assert!(server_task.await.unwrap().is_err());
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn daemon_token_file_enforces_0600_non_symlink_and_precedence() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "pr-daemon-tokfile-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let good_path = dir.join("secret.token");
+        write_private_file(&good_path, "tok-from-file-0123456789").unwrap();
+
+        // Valid 0600 regular file takes precedence over PLAYRIGHT_DAEMON_TOKEN and auto-gen.
+        let (tok, generated, out_path) = resolve_or_create_bearer_token_with(
+            &dir,
+            Some(good_path.to_str().unwrap()),
+            Some("tok-from-env"),
+        )
+        .unwrap();
+        assert_eq!(tok, "tok-from-file-0123456789");
+        assert!(!generated);
+        assert!(out_path.is_none());
+        assert!(!dir.join(REMOTE_TOKEN_FILE).exists());
+
+        // Symlink to a valid 0600 file MUST be rejected.
+        let link_path = dir.join("secret.link");
+        std::os::unix::fs::symlink(&good_path, &link_path).unwrap();
+        let link_err = resolve_or_create_bearer_token_with(
+            &dir,
+            Some(link_path.to_str().unwrap()),
+            Some("tok-from-env"),
+        )
+        .unwrap_err();
+        assert!(
+            link_err.to_string().contains("symlink"),
+            "unexpected symlink error: {link_err}"
+        );
+
+        // Loose permissions (0644) MUST be rejected.
+        let loose_path = dir.join("loose.token");
+        write_private_file(&loose_path, "tok-loose").unwrap();
+        std::fs::set_permissions(&loose_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let perm_err = resolve_or_create_bearer_token_with(
+            &dir,
+            Some(loose_path.to_str().unwrap()),
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            perm_err.to_string().contains("0600"),
+            "unexpected permissions error: {perm_err}"
+        );
+
+        // Empty 0600 file MUST be rejected.
+        let empty_path = dir.join("empty.token");
+        write_private_file(&empty_path, "   ").unwrap();
+        assert!(read_daemon_token_file(&empty_path).is_err());
+
+        // Fallback to PLAYRIGHT_DAEMON_TOKEN when token file is unset.
+        let (env_tok, env_gen, env_path) =
+            resolve_or_create_bearer_token_with(&dir, None, Some("  env-tok-abc  ")).unwrap();
+        assert_eq!(env_tok, "env-tok-abc");
+        assert!(!env_gen);
+        assert!(env_path.is_none());
+
+        // Fallback to auto-gen when both are unset.
+        let (auto_tok, auto_gen, auto_path) =
+            resolve_or_create_bearer_token_with(&dir, None, None).unwrap();
+        assert_eq!(auto_tok.len(), 64);
+        assert!(auto_gen);
+        assert_eq!(auto_path, Some(dir.join(REMOTE_TOKEN_FILE)));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

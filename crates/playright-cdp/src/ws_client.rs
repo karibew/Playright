@@ -101,10 +101,10 @@ pub fn parse_ws_url(raw: &str) -> Result<ParsedWsUrl, EngineError> {
             false,
         ));
     }
-    if trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+    if trimmed.bytes().any(|b| !b.is_ascii() || b <= 0x20 || b == 0x7f) {
         return Err(EngineError::coded(
             ErrorCode::InvalidRequest,
-            "CDP WebSocket URL must not contain whitespace, CR, LF, NUL, or control characters",
+            "CDP WebSocket URL must contain only printable ASCII characters without whitespace or control characters",
             false,
         ));
     }
@@ -485,6 +485,11 @@ impl WsReader {
                             .to_string(),
                     ));
                 }
+                if !matches!(opcode, OPCODE_PING | OPCODE_PONG | OPCODE_CLOSE) {
+                    return Err(EngineError::Disconnected(format!(
+                        "CDP WebSocket protocol error: unknown control opcode 0x{opcode:x}"
+                    )));
+                }
                 let payload = self
                     .read_exact_vec(payload_len, false)
                     .await?
@@ -493,11 +498,40 @@ impl WsReader {
                     OPCODE_PING => return Ok(Some(WsIncoming::Ping(payload))),
                     OPCODE_PONG => continue,
                     OPCODE_CLOSE => return Ok(Some(WsIncoming::Close)),
-                    _ => {
+                    _ => unreachable!(),
+                }
+            }
+
+            // Validate data opcode, fragmentation state, and combined message size BEFORE
+            // allocating or reading `payload_len` bytes from the socket.
+            match opcode {
+                OPCODE_TEXT | OPCODE_BINARY => {
+                    if self.frag_opcode.is_some() {
+                        return Err(EngineError::Disconnected(
+                            "CDP WebSocket protocol error: new data frame while fragmented message in progress"
+                                .to_string(),
+                        ));
+                    }
+                }
+                OPCODE_CONTINUATION => {
+                    if self.frag_opcode.is_none() {
+                        return Err(EngineError::Disconnected(
+                            "CDP WebSocket protocol error: unexpected continuation frame"
+                                .to_string(),
+                        ));
+                    }
+                    if self.frag_buf.len().saturating_add(payload_len) > MAX_WS_MESSAGE_BYTES {
+                        self.frag_buf.clear();
+                        self.frag_opcode = None;
                         return Err(EngineError::Disconnected(format!(
-                            "CDP WebSocket protocol error: unknown control opcode 0x{opcode:x}"
+                            "CDP WebSocket fragmented message exceeds {MAX_WS_MESSAGE_BYTES} byte limit"
                         )));
                     }
+                }
+                _ => {
+                    return Err(EngineError::Disconnected(format!(
+                        "CDP WebSocket protocol error: unknown data opcode 0x{opcode:x}"
+                    )));
                 }
             }
 
@@ -508,12 +542,6 @@ impl WsReader {
 
             match opcode {
                 OPCODE_TEXT | OPCODE_BINARY => {
-                    if self.frag_opcode.is_some() {
-                        return Err(EngineError::Disconnected(
-                            "CDP WebSocket protocol error: new data frame while fragmented message in progress"
-                                .to_string(),
-                        ));
-                    }
                     if fin {
                         return if opcode == OPCODE_TEXT {
                             Ok(Some(WsIncoming::Text(payload)))
@@ -526,19 +554,7 @@ impl WsReader {
                     self.frag_buf.extend_from_slice(&payload);
                 }
                 OPCODE_CONTINUATION => {
-                    let Some(initial_op) = self.frag_opcode else {
-                        return Err(EngineError::Disconnected(
-                            "CDP WebSocket protocol error: unexpected continuation frame"
-                                .to_string(),
-                        ));
-                    };
-                    if self.frag_buf.len().saturating_add(payload.len()) > MAX_WS_MESSAGE_BYTES {
-                        self.frag_buf.clear();
-                        self.frag_opcode = None;
-                        return Err(EngineError::Disconnected(format!(
-                            "CDP WebSocket fragmented message exceeds {MAX_WS_MESSAGE_BYTES} byte limit"
-                        )));
-                    }
+                    let initial_op = self.frag_opcode.expect("validated frag_opcode above");
                     self.frag_buf.extend_from_slice(&payload);
                     if fin {
                         self.frag_opcode = None;
@@ -550,11 +566,7 @@ impl WsReader {
                         };
                     }
                 }
-                _ => {
-                    return Err(EngineError::Disconnected(format!(
-                        "CDP WebSocket protocol error: unknown data opcode 0x{opcode:x}"
-                    )));
-                }
+                _ => unreachable!(),
             }
         }
     }
@@ -729,9 +741,14 @@ pub(crate) async fn connect_ws(
             || !status_parts[0].eq_ignore_ascii_case("HTTP/1.1")
             || status_parts[1] != "101"
         {
+            let sanitized_status: String = status_line
+                .chars()
+                .filter(|c| !c.is_control())
+                .take(120)
+                .collect();
             return Err(EngineError::coded(
                 ErrorCode::EngineUnavailable,
-                format!("CDP WebSocket upgrade rejected with status line: {status_line}"),
+                format!("CDP WebSocket upgrade rejected with status line: {sanitized_status}"),
                 false,
             ));
         }
@@ -749,7 +766,11 @@ pub(crate) async fn connect_ws(
             };
             let key = k.trim();
             let val = v.trim();
-            if key.eq_ignore_ascii_case("upgrade") && val.eq_ignore_ascii_case("websocket") {
+            if key.eq_ignore_ascii_case("upgrade")
+                && val
+                    .split(',')
+                    .any(|tok| tok.trim().eq_ignore_ascii_case("websocket"))
+            {
                 has_upgrade = true;
             } else if key.eq_ignore_ascii_case("connection")
                 && val
@@ -826,6 +847,7 @@ mod tests {
         assert!(parse_ws_url("ws://127.0.0.1:9222/path#frag").is_err());
         assert!(parse_ws_url("ws://user:pass@127.0.0.1:9222/").is_err());
         assert!(parse_ws_url("ws://127.0.0.1:0/").is_err());
+        assert!(parse_ws_url("ws://127.0.0.1:9222/caf\u{00e9}").is_err());
 
         let mut ok = BTreeMap::new();
         ok.insert("Authorization".to_string(), "Bearer tok-123".to_string());
@@ -1064,5 +1086,36 @@ mod tests {
         let err3 = r3.read_message().await.err().expect("must reject >64 MiB frame");
         assert!(err3.to_string().contains("byte limit"));
         s3.await.unwrap();
+
+        // 4. Oversized continuation frame rejected BEFORE reading/allocating payload bytes
+        let l4 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let p4 = l4.local_addr().unwrap().port();
+        let s4 = tokio::spawn(async move {
+            let (mut sock, _) = l4.accept().await.unwrap();
+            let _ = server_handshake(&mut sock, false).await;
+            // First fragment: 5 bytes, non-final TEXT
+            write_server_frame(&mut sock, false, OPCODE_TEXT, b"hello").await;
+            // Second fragment header ONLY: CONTINUATION declaring MAX_WS_MESSAGE_BYTES
+            // (5 + MAX_WS_MESSAGE_BYTES > MAX_WS_MESSAGE_BYTES) without sending payload bytes.
+            let mut hdr = [0u8; 10];
+            hdr[0] = 0x80 | OPCODE_CONTINUATION;
+            hdr[1] = 127;
+            hdr[2..10].copy_from_slice(&(MAX_WS_MESSAGE_BYTES as u64).to_be_bytes());
+            sock.write_all(&hdr).await.unwrap();
+        });
+        let (mut r4, _w4) = connect_ws(
+            &format!("ws://127.0.0.1:{p4}/"),
+            &BTreeMap::new(),
+            Duration::from_secs(3),
+        )
+        .await
+        .unwrap();
+        let err4 = tokio::time::timeout(Duration::from_secs(2), r4.read_message())
+            .await
+            .expect("oversized continuation must reject immediately without reading payload")
+            .err()
+            .expect("must reject oversized fragmented continuation");
+        assert!(err4.to_string().contains("byte limit"));
+        s4.await.unwrap();
     }
 }

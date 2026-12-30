@@ -4302,24 +4302,58 @@ async fn default_context_omits_browser_context_id_and_uses_default_download_dir(
     let page = ctx.primary_page().await.unwrap();
     page.cancel_download("dl-1").await.unwrap();
 
-    let log = wire_log.lock().unwrap();
-    for expected in [
-        "Storage.setCookies",
-        "Storage.getCookies",
-        "Storage.clearCookies",
-        "Browser.grantPermissions",
-        "Browser.resetPermissions",
-        "Browser.cancelDownload",
-    ] {
-        let call = log
-            .iter()
-            .find(|c| c["method"].as_str() == Some(expected))
-            .unwrap_or_else(|| panic!("missing CDP call {expected}"));
-        assert!(
-            call["params"].get("browserContextId").is_none(),
-            "{expected} must omit browserContextId for default context: {call:?}"
-        );
+    {
+        let log = wire_log.lock().unwrap();
+        for expected in [
+            "Storage.setCookies",
+            "Storage.getCookies",
+            "Storage.clearCookies",
+            "Browser.grantPermissions",
+            "Browser.resetPermissions",
+            "Browser.cancelDownload",
+        ] {
+            let call = log
+                .iter()
+                .find(|c| c["method"].as_str() == Some(expected))
+                .unwrap_or_else(|| panic!("missing CDP call {expected}"));
+            assert!(
+                call["params"].get("browserContextId").is_none(),
+                "{expected} must omit browserContextId for default context: {call:?}"
+            );
+        }
     }
+
+    // Completed download on a default context with a non-empty Chromium GUID must resolve
+    // under `<download_root>/default/<guid>`, matching `attach_default_context_slot`.
+    let mut dl_rx = st_arc.lock().await.events_tx.subscribe();
+    let dl_dispatchers: TelemetryMap = Arc::new(RwLock::new(HashMap::new()));
+    dl_dispatchers
+        .write()
+        .await
+        .insert("s-def".to_string(), Arc::clone(&st_arc));
+    let mut owners: DownloadOwners = HashMap::new();
+    let begin = json!({
+        "frameId": "t-def",
+        "guid": "dl-default-1",
+        "url": "http://127.0.0.1/file.txt",
+        "suggestedFilename": "file.txt"
+    });
+    let done = json!({ "guid": "dl-default-1", "state": "completed" });
+    assert!(route_download_event(&dl_dispatchers, &mut owners, true, &begin).await);
+    assert!(route_download_event(&dl_dispatchers, &mut owners, false, &done).await);
+    let mut completed_path = None;
+    while let Ok(EngineRawEvent::Telemetry(TelemetryEventKind::Download { state, path, .. })) =
+        dl_rx.try_recv()
+    {
+        if state == "completed" {
+            completed_path = path;
+        }
+    }
+    assert_eq!(
+        completed_path,
+        Some(download_dir("").join("dl-default-1").to_string_lossy().to_string()),
+        "default-context download path must resolve under default/ even when browserContextId is non-empty"
+    );
 }
 
 #[tokio::test]
@@ -4402,5 +4436,133 @@ async fn external_attached_dispose_detaches_on_shutdown_and_closes_on_explicit_c
             c["method"] == "Target.closeTarget" && c["params"]["targetId"] == "t-ext-2"
         }));
         assert!(!log.iter().any(|c| c["method"] == "Target.disposeBrowserContext"));
+    }
+}
+
+#[tokio::test]
+async fn navigate_commit_wait_fails_on_disconnect_and_timeout() {
+    // 1. Timeout before commit must return NavigationTimeout (never Ok), and a stray
+    //    `Page.frameStoppedLoading` without `Page.frameStartedLoading` must be ignored.
+    {
+        let (conn, mut cmd_rx, msg_tx) = CdpConnection::spawn_mock_for_test();
+        let responder = tokio::spawn(async move {
+            while let Some(cmd) = cmd_rx.recv().await {
+                let id = cmd["id"].as_u64().unwrap_or(0);
+                let sid = cmd["sessionId"].as_str().map(ToString::to_string);
+                if cmd["method"].as_str() == Some("Page.navigate") {
+                    let _ = msg_tx.send(json!({
+                        "id": id,
+                        "sessionId": sid,
+                        "result": { "frameId": "t-timeout", "loaderId": "loader-new" }
+                    }));
+                    // Stale stop event without a preceding frameStartedLoading must NOT commit.
+                    let _ = msg_tx.send(json!({
+                        "sessionId": "s-timeout",
+                        "method": "Page.frameStoppedLoading",
+                        "params": { "frameId": "t-timeout" }
+                    }));
+                } else {
+                    let _ = msg_tx.send(json!({ "id": id, "sessionId": sid, "result": {} }));
+                }
+            }
+        });
+
+        let mut st = PageTelemetryState::new();
+        st.init_main_frame("t-timeout".into(), "s-timeout".into());
+        let page = make_test_page(&conn, "t-timeout", "s-timeout", Arc::new(Mutex::new(st)));
+        let err = page
+            .navigate_with_referer("http://127.0.0.1/hang", None, 120)
+            .await
+            .expect_err("uncommitted navigation must time out, never succeed");
+        assert_eq!(
+            err.code(),
+            ErrorCode::NavigationTimeout,
+            "expected NavigationTimeout, got {err:?}"
+        );
+        responder.abort();
+    }
+
+    // 2. Transport disconnect mid-commit (`nav_rx` closes -> Ok(None)) must immediately return
+    //    Disconnected without busy-spinning until the 10s deadline.
+    {
+        let (conn, mut cmd_rx, msg_tx) = CdpConnection::spawn_mock_for_test();
+        tokio::spawn(async move {
+            while let Some(cmd) = cmd_rx.recv().await {
+                let id = cmd["id"].as_u64().unwrap_or(0);
+                let sid = cmd["sessionId"].as_str().map(ToString::to_string);
+                if cmd["method"].as_str() == Some("Page.navigate") {
+                    let _ = msg_tx.send(json!({
+                        "id": id,
+                        "sessionId": sid,
+                        "result": { "frameId": "t-eof", "loaderId": "loader-eof" }
+                    }));
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    // Dropping `msg_tx` closes the mock server pipe write end -> reader EOF.
+                    break;
+                }
+            }
+        });
+
+        let mut st = PageTelemetryState::new();
+        st.init_main_frame("t-eof".into(), "s-eof".into());
+        let page = make_test_page(&conn, "t-eof", "s-eof", Arc::new(Mutex::new(st)));
+        let started = std::time::Instant::now();
+        let err = page
+            .navigate_with_referer("http://127.0.0.1/drop", None, 10_000)
+            .await
+            .expect_err("disconnected navigation must fail");
+        assert!(
+            matches!(err, EngineError::Disconnected(_)),
+            "expected Disconnected on EOF mid-commit, got {err:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "disconnect mid-commit took too long (possible spin): {:?}",
+            started.elapsed()
+        );
+    }
+
+    // 3. Target.detachedFromTarget mid-commit must immediately return Disconnected.
+    {
+        let (conn, mut cmd_rx, msg_tx) = CdpConnection::spawn_mock_for_test();
+        let responder = tokio::spawn(async move {
+            while let Some(cmd) = cmd_rx.recv().await {
+                let id = cmd["id"].as_u64().unwrap_or(0);
+                let sid = cmd["sessionId"].as_str().map(ToString::to_string);
+                if cmd["method"].as_str() == Some("Page.navigate") {
+                    let _ = msg_tx.send(json!({
+                        "id": id,
+                        "sessionId": sid,
+                        "result": { "frameId": "t-det", "loaderId": "loader-det" }
+                    }));
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    let _ = msg_tx.send(json!({
+                        "method": "Target.detachedFromTarget",
+                        "params": { "sessionId": "s-det" }
+                    }));
+                } else {
+                    let _ = msg_tx.send(json!({ "id": id, "sessionId": sid, "result": {} }));
+                }
+            }
+        });
+
+        let mut st = PageTelemetryState::new();
+        st.init_main_frame("t-det".into(), "s-det".into());
+        let page = make_test_page(&conn, "t-det", "s-det", Arc::new(Mutex::new(st)));
+        let started = std::time::Instant::now();
+        let err = page
+            .navigate_with_referer("http://127.0.0.1/detach", None, 10_000)
+            .await
+            .expect_err("detached target during navigation must fail");
+        assert!(
+            matches!(err, EngineError::Disconnected(_)),
+            "expected Disconnected on Target.detachedFromTarget, got {err:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "detach mid-commit took too long: {:?}",
+            started.elapsed()
+        );
+        responder.abort();
     }
 }

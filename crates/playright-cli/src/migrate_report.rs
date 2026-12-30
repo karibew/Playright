@@ -2608,8 +2608,36 @@ fn scan_unsupported_options(rel_path: &str, src: &str, builder: &mut ReportBuild
         };
 
         let args = split_call_args(src, after_method, close_paren);
-        if args.len() > min_arg_idx {
-            let (last_start, last_end) = *args.last().unwrap();
+        let is_connect_overload_method = matches!(
+            canonical_method,
+            "browserType.connect" | "browserType.connectOverCDP"
+        );
+        let is_object_literal_arg = |arg_start: usize, arg_end: usize| -> bool {
+            let ts = skip_ws(bytes, arg_start);
+            let mut te = arg_end;
+            while te > ts && bytes[te - 1].is_ascii_whitespace() {
+                te -= 1;
+            }
+            ts < te
+                && bytes[ts] == b'{'
+                && bytes[te - 1] == b'}'
+                && delim_matches.get(&ts).copied() == Some(te - 1)
+        };
+        let (opt_arg, is_single_obj_connect) = if is_connect_overload_method {
+            if args
+                .first()
+                .is_some_and(|&(s, e)| is_object_literal_arg(s, e))
+            {
+                (args.first().copied(), true)
+            } else {
+                (args.get(1).copied(), false)
+            }
+        } else if args.len() > min_arg_idx {
+            (args.last().copied(), false)
+        } else {
+            (None, false)
+        };
+        if let Some((last_start, last_end)) = opt_arg {
             let trimmed_start = skip_ws(bytes, last_start);
             let mut trimmed_end = last_end;
             while trimmed_end > trimmed_start && bytes[trimmed_end - 1].is_ascii_whitespace() {
@@ -2644,6 +2672,9 @@ fn scan_unsupported_options(rel_path: &str, src: &str, builder: &mut ReportBuild
                     };
                 if !skip_non_playwright_filter && !is_known_data_arg_on_unknown_receiver {
                     for (key, key_offset) in keys {
+                        if is_single_obj_connect && key == "wsEndpoint" {
+                            continue;
+                        }
                         if !allowed.contains(&key.as_str()) {
                             let line_no = line_number_at(src, key_offset);
                             let method_slug = canonical_method.replace('.', "_");
@@ -3253,5 +3284,44 @@ test('wave3 APIs', async () => {
             .iter()
             .any(|f| f.id == "api_persistent_context" && f.status == SupportStatus::Partial));
         assert_eq!(report.summary.unsupported_count, 0);
+    }
+
+    #[test]
+    fn connect_and_connect_over_cdp_lint_both_one_arg_and_two_arg_overloads() {
+        let src = r#"
+import { chromium } from '@playwright/test';
+async function run() {
+  await chromium.connect({ wsEndpoint: 'ws://127.0.0.1:9444/tok', timeout: 5000 });
+  await chromium.connect({ wsEndpoint: 'ws://127.0.0.1:9444/tok', exposeNetwork: '*' });
+  await chromium.connect('ws://127.0.0.1:9444/tok', { bogusTwoArgConnect: true });
+  await chromium.connectOverCDP({ endpointURL: 'http://127.0.0.1:9222', timeout: 5000 });
+  await chromium.connectOverCDP({ endpointURL: 'http://127.0.0.1:9222', bogusOneArgCdp: true });
+  await chromium.connectOverCDP('http://127.0.0.1:9222', { bogusTwoArgCdp: true });
+}
+"#;
+        let mut builder = ReportBuilder::new();
+        scan_unsupported_options("tests/connect.spec.ts", src, &mut builder);
+        let ids: Vec<String> = builder.findings.keys().cloned().collect();
+        assert!(
+            ids.contains(&"unsupported_option_browserType_connect_exposeNetwork".to_string()),
+            "missing 1-arg connect unsupported option: {ids:?}"
+        );
+        assert!(
+            ids.contains(&"unsupported_option_browserType_connect_bogusTwoArgConnect".to_string()),
+            "missing 2-arg connect unsupported option: {ids:?}"
+        );
+        assert!(
+            ids.contains(&"unsupported_option_browserType_connectOverCDP_bogusOneArgCdp".to_string()),
+            "missing 1-arg connectOverCDP unsupported option: {ids:?}"
+        );
+        assert!(
+            ids.contains(&"unsupported_option_browserType_connectOverCDP_bogusTwoArgCdp".to_string()),
+            "missing 2-arg connectOverCDP unsupported option: {ids:?}"
+        );
+        assert_eq!(
+            ids.len(),
+            4,
+            "unexpected extra unsupported option findings (wsEndpoint/endpointURL/timeout should be accepted): {ids:?}"
+        );
     }
 }

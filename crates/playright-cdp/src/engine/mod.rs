@@ -122,6 +122,11 @@ impl ChromiumEngine {
         self.conn.health_check()
     }
 
+    /// Resolves once the underlying CDP transport disconnects (e.g. external Chromium exited).
+    pub async fn wait_disconnected(&self) {
+        self.conn.wait_disconnected().await;
+    }
+
     /// Headless shell can use the same executable name for every process role.
     pub async fn renderer_pids(&self) -> Result<Vec<u32>, EngineError> {
         let result = self.conn.call_with_timeout(

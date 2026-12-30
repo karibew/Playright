@@ -178,6 +178,17 @@ impl WebKitTransport {
         let shm_prefix = format!("/prwk_{daemon_pid}_{instance_id}");
 
         let mut cmd = Command::new(binary);
+        // Never leak daemon or external CDP secrets into spawned WebKit helper processes.
+        for var in [
+            "PLAYRIGHT_DAEMON_TOKEN",
+            "PLAYRIGHT_DAEMON_TOKEN_FILE",
+            "PLAYRIGHT_REMOTE_TOKEN",
+            "PLAYRIGHT_REMOTE_TOKEN_FILE",
+            "PLAYRIGHT_CDP_HEADERS_JSON",
+            "PLAYRIGHT_CDP_ENDPOINT",
+        ] {
+            cmd.env_remove(var);
+        }
         if let Some(root) = playright_engine::DOWNLOAD_ROOT.get() {
             cmd.env("PLAYRIGHT_DOWNLOAD_ROOT", root.join("webkit"));
         }

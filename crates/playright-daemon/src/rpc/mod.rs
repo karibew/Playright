@@ -216,19 +216,42 @@ async fn handle_rpc_loop<R, W>(
         }
 
         let is_shutdown = matches!(req.command, Command::Shutdown);
-        if is_shutdown && readonly_lifecycle {
-            send_rpc_decode_error(
-                &mut writer,
-                fmt,
-                &mut write_buf,
-                req_id,
-                session_id,
-                ErrorCode::InvalidRequest,
-                "shutdown is disabled over remote TCP connections (PLAYRIGHT_TCP_READONLY_LIFECYCLE=1)"
-                    .to_string(),
-            )
-            .await;
-            continue;
+        if readonly_lifecycle {
+            let blocked_msg: Option<String> = match &req.command {
+                Command::Shutdown => Some(
+                    "shutdown is disabled over remote TCP connections (PLAYRIGHT_TCP_READONLY_LIFECYCLE=1)"
+                        .to_string(),
+                ),
+                Command::DiscoverCdpContexts => Some(
+                    "discover_cdp_contexts is disabled over remote TCP connections (PLAYRIGHT_TCP_READONLY_LIFECYCLE=1)"
+                        .to_string(),
+                ),
+                Command::BrowserCdpSessionSend { method, .. }
+                | Command::CdpSessionSend { method, .. }
+                    if matches!(
+                        method.as_str(),
+                        "Browser.close" | "Browser.crash" | "Browser.crashGpuProcess"
+                    ) =>
+                {
+                    Some(format!(
+                        "CDP method '{method}' is disabled over remote TCP connections (PLAYRIGHT_TCP_READONLY_LIFECYCLE=1)"
+                    ))
+                }
+                _ => None,
+            };
+            if let Some(msg) = blocked_msg {
+                send_rpc_decode_error(
+                    &mut writer,
+                    fmt,
+                    &mut write_buf,
+                    req_id,
+                    session_id,
+                    ErrorCode::InvalidRequest,
+                    msg,
+                )
+                .await;
+                continue;
+            }
         }
         let is_lease = matches!(req.command, Command::LeaseTestContext(_));
         let target_for_access = match &req.command {
@@ -741,13 +764,79 @@ mod tcp_readonly_tests {
             Some(ErrorCode::InvalidRequest)
         );
 
-        // 2. Command::Ping and Command::Status still succeed on the same connection
+        // 2. Command::DiscoverCdpContexts must be rejected with InvalidRequest
         write_frame(
             &mut client,
             WireFormat::MsgPack,
             &RpcRequest {
                 protocol_version: PROTOCOL_VERSION,
                 request_id: 2,
+                session_id: "default".to_string(),
+                client_pid: None,
+                command: Command::DiscoverCdpContexts,
+            },
+        )
+        .await
+        .unwrap();
+        let discover_resp: RpcResponse = read_frame(&mut client, WireFormat::MsgPack)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(discover_resp.status, ResponseStatus::Error);
+        assert_eq!(
+            discover_resp.error.as_ref().map(|e| e.code),
+            Some(ErrorCode::InvalidRequest)
+        );
+
+        // 3. Browser-terminating CDP methods via BrowserCdpSessionSend must be rejected
+        for (idx, bad_method) in [
+            "Browser.close",
+            "Browser.crash",
+            "Browser.crashGpuProcess",
+        ]
+        .iter()
+        .enumerate()
+        {
+            write_frame(
+                &mut client,
+                WireFormat::MsgPack,
+                &RpcRequest {
+                    protocol_version: PROTOCOL_VERSION,
+                    request_id: 10 + idx as u64,
+                    session_id: "default".to_string(),
+                    client_pid: None,
+                    command: Command::BrowserCdpSessionSend {
+                        engine: playright_protocol::EngineKind::Chromium,
+                        cdp_session_id: "browser-cdp-1".to_string(),
+                        method: (*bad_method).to_string(),
+                        params: None,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+            let cdp_resp: RpcResponse = read_frame(&mut client, WireFormat::MsgPack)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                cdp_resp.status,
+                ResponseStatus::Error,
+                "{bad_method} must be rejected over readonly_lifecycle TCP"
+            );
+            assert_eq!(
+                cdp_resp.error.as_ref().map(|e| e.code),
+                Some(ErrorCode::InvalidRequest)
+            );
+        }
+
+        // 4. Command::Ping and Command::Status still succeed on the same connection
+        write_frame(
+            &mut client,
+            WireFormat::MsgPack,
+            &RpcRequest {
+                protocol_version: PROTOCOL_VERSION,
+                request_id: 20,
                 session_id: "default".to_string(),
                 client_pid: None,
                 command: Command::Ping,
@@ -767,7 +856,7 @@ mod tcp_readonly_tests {
             WireFormat::MsgPack,
             &RpcRequest {
                 protocol_version: PROTOCOL_VERSION,
-                request_id: 3,
+                request_id: 21,
                 session_id: "default".to_string(),
                 client_pid: None,
                 command: Command::Status,

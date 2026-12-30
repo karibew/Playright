@@ -2391,7 +2391,10 @@ async fn handle_daemon_cmd(
             let has_listen = listen.is_some();
             let had_env_token = std::env::var("PLAYRIGHT_DAEMON_TOKEN")
                 .ok()
-                .is_some_and(|v| !v.trim().is_empty());
+                .is_some_and(|v| !v.trim().is_empty())
+                || std::env::var("PLAYRIGHT_DAEMON_TOKEN_FILE")
+                    .ok()
+                    .is_some_and(|v| !v.trim().is_empty());
             if let Some(ref listen_addr) = listen {
                 playright_daemon::remote::validate_tcp_bind_addr(listen_addr, allow_remote_bind)?;
             }
