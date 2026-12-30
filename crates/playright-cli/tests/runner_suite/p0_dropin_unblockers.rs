@@ -497,7 +497,8 @@ assert.equal(await p2.title(), 'P0-OK');
 await b2.close();
 assert.equal(b2.isConnected(), false);
 
-// macOS: verify webkit.launch() standalone works; Linux: verify fail-fast UnsupportedByEngine.
+// macOS: verify webkit.launch() standalone works; Linux (fresh runtime without installed WebKit):
+// verify fail-fast EngineUnavailable pointing to `playright install webkit`; other OS: UnsupportedByEngine.
 if (process.platform === 'darwin') {{
   const wb = await webkit.launch();
   assert.equal(wb.browserType().name(), 'webkit');
@@ -505,6 +506,11 @@ if (process.platform === 'darwin') {{
   await wp.goto(base);
   assert.equal(await wp.title(), 'P0-OK');
   await wb.close();
+}} else if (process.platform === 'linux') {{
+  await assert.rejects(
+    () => webkit.launch(),
+    (err) => err?.code === 'ENGINE_UNAVAILABLE' || /EngineUnavailable|playright install webkit/i.test(err?.message ?? '')
+  );
 }} else {{
   await assert.rejects(
     () => webkit.launch(),

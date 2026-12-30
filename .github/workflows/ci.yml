@@ -54,7 +54,7 @@ jobs:
         run: node --test bench/parallel-agents/test/unit.test.mjs bench/parallel-agents/test/integration.test.mjs
 
   linux-build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
@@ -667,7 +667,7 @@ jobs:
 
   linux-e2e-webkit:
     needs: [linux-build]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:
       PLAYRIGHT_TEST_DAEMON_SLOTS: "2"
