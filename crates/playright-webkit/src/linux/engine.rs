@@ -214,7 +214,14 @@ async fn run_browser_event_loop(
                 if uuid.is_empty() {
                     continue;
                 }
-                let path = download_dir.join(&uuid);
+                let page_opt = page_sinks.read().await.get(&ppid).cloned();
+                let path = page_opt
+                    .as_ref()
+                    .map(|p| p.ctx.download_dir.join(&uuid))
+                    .unwrap_or_else(|| download_dir.join(&uuid));
+                if let Some(ref page) = page_opt {
+                    page.ctx.active_downloads.lock().await.push(uuid.clone());
+                }
                 downloads.insert(
                     uuid,
                     DownloadTracker {
@@ -228,7 +235,6 @@ async fn run_browser_event_loop(
                 // Hold TelemetryEventKind::Download { state: "started" } until
                 // `Playwright.downloadFilenameSuggested` (or `downloadFinished` fallback) so
                 // `waitForEvent('download')` receives the real suggested filename.
-                let page_opt = page_sinks.read().await.get(&ppid).cloned();
                 if let Some(page) = page_opt {
                     let _ = page.events_tx.send(EngineRawEvent::MainFrameNavigationEnded);
                 }
@@ -283,6 +289,11 @@ async fn run_browser_event_loop(
                     };
                     let page_opt = page_sinks.read().await.get(&dl.page_proxy_id).cloned();
                     if let Some(page) = page_opt {
+                        page.ctx
+                            .active_downloads
+                            .lock()
+                            .await
+                            .retain(|id| id != uuid);
                         if !dl.started_emitted {
                             let _ = page.events_tx.send(EngineRawEvent::Telemetry(
                                 TelemetryEventKind::Download {

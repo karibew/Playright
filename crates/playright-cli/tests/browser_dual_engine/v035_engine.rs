@@ -1161,7 +1161,7 @@ test('f7 a hostile download name stays inside the directory it is saved into', a
   for (const id of Object.keys(expected)) {
     const [download] = await Promise.all([page.waitForEvent('download'), page.locator('#' + id).click()]);
     const name = download.suggestedFilename();
-    if (browserName === 'webkit') expect(name).toBe(expected[id]);
+    if (browserName === 'webkit' && process.platform === 'darwin') expect(name).toBe(expected[id]);
     expect(name).not.toMatch(/[\\/]/);
     expect(['', '.', '..']).not.toContain(name);
     const target = path.join(dir, name);

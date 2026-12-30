@@ -2517,21 +2517,42 @@ impl LinuxWebKitPage {
         let rpc_timeout = Duration::from_millis(timeout_ms)
             .saturating_add(Duration::from_secs(5))
             .max(Duration::from_secs(10));
-        let (tid, cid) = self
-            .wait_main_context(frame_id, Duration::from_millis(timeout_ms.clamp(500, 3000)))
-            .await?;
-        let res = self
-            .eval_in_context(&tid, cid, script, await_promise, rpc_timeout)
-            .await;
-        if let Err(ref err) = res {
-            if Self::is_nav_interrupted(err) {
-                let mut st = self.shared.state.lock().await;
-                if let Some(ctxs) = st.contexts_by_target.get_mut(&tid) {
-                    ctxs.main_by_frame.retain(|_, v| *v != cid);
+        for attempt in 0..2 {
+            let (tid, cid) = match self
+                .wait_main_context(frame_id, Duration::from_millis(timeout_ms.clamp(500, 3000)))
+                .await
+            {
+                Ok(t) => t,
+                Err(err) if attempt == 0 && Self::is_nav_interrupted(&err) => {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    continue;
                 }
+                Err(err) => return Err(err),
+            };
+            match self
+                .eval_in_context(&tid, cid, script, await_promise, rpc_timeout)
+                .await
+            {
+                Ok(v) => return Ok(v),
+                Err(err) if Self::is_nav_interrupted(&err) => {
+                    {
+                        let mut st = self.shared.state.lock().await;
+                        if let Some(ctxs) = st.contexts_by_target.get_mut(&tid) {
+                            ctxs.main_by_frame.retain(|_, v| *v != cid);
+                        }
+                    }
+                    if attempt == 0 {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        continue;
+                    }
+                    return Err(err);
+                }
+                Err(err) => return Err(err),
             }
         }
-        res
+        Err(EngineError::Internal(
+            "WebKit main world evaluation exhausted retries".into(),
+        ))
     }
 
     async fn ensure_utility_bootstrapped(
@@ -2967,11 +2988,11 @@ impl EnginePage for LinuxWebKitPage {
         }
         let deadline = tokio::time::Instant::now() + nav_timeout_duration(timeout_ms);
         let (_, frame_id) = self.require_active_target().await?;
-        let start_nav_seq = {
+        let (start_nav_seq, prev_url) = {
             let mut st = self.shared.state.lock().await;
             st.last_provisional_error = None;
             st.active_nav_loader_id = None;
-            st.nav_counter
+            (st.nav_counter, st.last_url.clone())
         };
 
         let mut params = json!({
@@ -3009,17 +3030,18 @@ impl EnginePage for LinuxWebKitPage {
             .as_str()
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
-        let has_new_doc = loader_id.is_some();
-        if let Some(lid) = loader_id {
-            self.shared.state.lock().await.active_nav_loader_id = Some(lid);
+        if let Some(ref lid) = loader_id {
+            self.shared.state.lock().await.active_nav_loader_id = Some(lid.clone());
         }
 
-        let final_url = if has_new_doc {
-            self.wait_for_frame_event("main", start_nav_seq, "load", deadline)
-                .await?
-                .0
-        } else {
-            // Same-document / hash navigation: return current URL once frame updates or immediately.
+        // Playwright.navigate omits loaderId both for same-document hash jumps AND when a
+        // provisional cross-process navigation starts (e.g. `about:blank` -> `http://...`).
+        // Only treat it as same-document when the target URL shares the current base URL.
+        let is_same_doc_hash = loader_id.is_none()
+            && url.contains('#')
+            && prev_url.split('#').next().unwrap_or("") == url.split('#').next().unwrap_or("");
+
+        let final_url = if is_same_doc_hash {
             self.wait_for_frame_event(
                 "main",
                 start_nav_seq,
@@ -3029,6 +3051,10 @@ impl EnginePage for LinuxWebKitPage {
             .await
             .map(|(u, _)| u)
             .unwrap_or_else(|_| url.to_string())
+        } else {
+            self.wait_for_frame_event("main", start_nav_seq, "load", deadline)
+                .await?
+                .0
         };
 
         let title = self.current_title().await.unwrap_or_default();

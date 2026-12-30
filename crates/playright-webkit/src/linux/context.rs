@@ -65,6 +65,8 @@ pub(crate) struct ContextShared {
     pub(crate) init_scripts: Mutex<Vec<String>>,
     pub(crate) origin_seeds: Mutex<BTreeMap<String, String>>,
     pub(crate) pages: Mutex<Vec<Arc<PageSharedState>>>,
+    pub(crate) download_dir: PathBuf,
+    pub(crate) active_downloads: Mutex<Vec<String>>,
 }
 
 impl ContextShared {
@@ -115,6 +117,7 @@ impl ContextShared {
             }
         }
         for (k, v) in page_headers {
+            merged.retain(|ek, _| !ek.eq_ignore_ascii_case(k));
             merged.insert(k.clone(), v.clone());
         }
         merged
@@ -246,14 +249,26 @@ impl LinuxWebKitContext {
             })?
             .to_string();
 
-        // Configure context-level browser settings before opening the first page (`wkBrowser.js`).
+        // Configure per-context download directory so stored files are isolated and cleaned up
+        // when this context disposes (`wkBrowser.js`).
+        let safe_ctx_dir: String = browser_context_id
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
+            .collect();
+        let ctx_download_dir = download_dir.join(if safe_ctx_dir.is_empty() {
+            "default".to_string()
+        } else {
+            safe_ctx_dir
+        });
+        let _ = std::fs::create_dir_all(&ctx_download_dir);
+
         let download_behavior = if opts.accept_downloads { "allow" } else { "deny" };
         if let Err(err) = conn
             .call_browser(
                 "Playwright.setDownloadBehavior",
                 Some(json!({
                     "behavior": download_behavior,
-                    "downloadPath": download_dir.to_string_lossy(),
+                    "downloadPath": ctx_download_dir.to_string_lossy(),
                     "browserContextId": &browser_context_id,
                 })),
             )
@@ -265,6 +280,7 @@ impl LinuxWebKitContext {
                     Some(json!({ "browserContextId": &browser_context_id })),
                 )
                 .await;
+            let _ = std::fs::remove_dir_all(&ctx_download_dir);
             return Err(err);
         }
 
@@ -285,6 +301,7 @@ impl LinuxWebKitContext {
                         Some(json!({ "browserContextId": &browser_context_id })),
                     )
                     .await;
+                let _ = std::fs::remove_dir_all(&ctx_download_dir);
                 return Err(err);
             }
         }
@@ -320,6 +337,8 @@ impl LinuxWebKitContext {
             init_scripts: Mutex::new(Vec::new()),
             origin_seeds: Mutex::new(BTreeMap::new()),
             pages: Mutex::new(Vec::new()),
+            download_dir: ctx_download_dir,
+            active_downloads: Mutex::new(Vec::new()),
         });
 
         let page = match Self::create_and_attach_page(&shared).await {
@@ -331,6 +350,7 @@ impl LinuxWebKitContext {
                         Some(json!({ "browserContextId": &browser_context_id })),
                     )
                     .await;
+                let _ = std::fs::remove_dir_all(&shared.download_dir);
                 return Err(err);
             }
         };
@@ -805,6 +825,17 @@ impl EngineContext for LinuxWebKitContext {
             return Ok(());
         }
         if self.is_root {
+            let active_dls: Vec<String> = {
+                let mut dls = self.shared.active_downloads.lock().await;
+                std::mem::take(&mut *dls)
+            };
+            for uuid in active_dls {
+                let _ = self
+                    .shared
+                    .conn
+                    .call_browser("Playwright.cancelDownload", Some(json!({ "uuid": uuid })))
+                    .await;
+            }
             let pages = self.shared.live_pages().await;
             for p in pages {
                 p.mark_closed().await;
@@ -818,6 +849,7 @@ impl EngineContext for LinuxWebKitContext {
                     Some(json!({ "browserContextId": &self.shared.browser_context_id })),
                 )
                 .await;
+            let _ = std::fs::remove_dir_all(&self.shared.download_dir);
         } else {
             let target_id = self.page.active_target_id().await;
             if let Some(tid) = target_id {
