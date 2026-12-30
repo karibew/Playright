@@ -40,19 +40,23 @@ use playright_protocol::{
     WorkerTargetInfo,
 };
 use serde_json::{json, Value};
-use tokio::sync::{broadcast, mpsc, Mutex, Notify};
+use tokio::sync::{broadcast, mpsc, Mutex, Notify, Semaphore};
 use tokio::task::JoinHandle;
 use tracing::debug;
 
-use super::context::ContextShared;
+use super::context::{
+    build_auth_credentials_params, http_credentials_needs_origin_interception,
+    origin_scoped_always_auth_header_for, ContextShared,
+};
 use super::input::{
     cdp_mods_to_wk_mods, map_wk_key_descriptor, wk_modifier_bit_for_token, wk_mouse_button_bit,
     wk_mouse_button_str, WkInputState,
 };
 use super::network::{
     apply_interception_state, build_request_failed_event, build_request_started_event,
-    build_response_telemetry_event, decode_wk_post_data, parse_wk_headers, resolve_wk_intercept,
-    PendingIntercept, TrackedRequest, WkNetworkState,
+    build_response_telemetry_event, decode_wk_post_data, next_redirect_hop, parse_wk_headers,
+    resolve_wk_intercept, validate_route_resolution, PendingIntercept, TrackedRequest,
+    WkNetworkState,
 };
 use super::transport::{WkConnection, WkEvent};
 use super::workers::{eval_in_wk_worker, initialize_worker_async, WkWorkersState};
@@ -60,8 +64,60 @@ use super::workers::{eval_in_wk_worker, initialize_worker_async, WkWorkersState}
 const UTILITY_WORLD_NAME: &str = "__playright_utility_world__";
 const WK_INTERNAL_BINDING_NAME: &str = "__playright_binding";
 const MAX_TRACKED_HANDLES: usize = 2048;
+const MAX_QUEUED_EVENTS: usize = 2048;
+const MAX_CONCURRENT_FILE_CHOOSER_PROBES: usize = 32;
 const MAX_LINUX_SCREENSHOT_DIM: f64 = 32767.0;
 const MAX_RESPONSE_BODY_BYTES: usize = 8 * 1024 * 1024;
+
+fn canonicalize_regular_input_files(files: Vec<PathBuf>) -> Result<Vec<String>, EngineError> {
+    let mut paths = Vec::with_capacity(files.len());
+    for path in files {
+        let canonical = std::fs::canonicalize(&path).map_err(|e| {
+            EngineError::coded(
+                ErrorCode::InvalidRequest,
+                format!("invalid input file '{}': {e}", path.display()),
+                false,
+            )
+        })?;
+        let meta = std::fs::metadata(&canonical).map_err(|e| {
+            EngineError::coded(
+                ErrorCode::InvalidRequest,
+                format!("failed to stat input file '{}': {e}", canonical.display()),
+                false,
+            )
+        })?;
+        if !meta.is_file() {
+            return Err(EngineError::coded(
+                ErrorCode::InvalidRequest,
+                format!("input path '{}' is not a regular file", canonical.display()),
+                false,
+            ));
+        }
+        paths.push(canonical.to_string_lossy().to_string());
+    }
+    Ok(paths)
+}
+
+fn build_continue_headers_with_auth(
+    raw_headers: &Value,
+    auth_value: &str,
+) -> Option<BTreeMap<String, String>> {
+    let mut map = BTreeMap::new();
+    if let Some(obj) = raw_headers.as_object() {
+        for (k, v) in obj {
+            if k.eq_ignore_ascii_case("authorization") {
+                return None;
+            }
+            let val = match v {
+                Value::String(s) => s.clone(),
+                other => other.to_string(),
+            };
+            map.insert(k.clone(), val);
+        }
+    }
+    map.insert("Authorization".to_string(), auth_value.to_string());
+    Some(map)
+}
 
 /// Locale, timezone, and Web Worker emulation page script; `__PR_LOCALE__` / `__PR_TZ__` are filled in.
 const EMULATION_SHIM_JS: &str = include_str!("../emulation_shim.js");
@@ -632,6 +688,19 @@ impl PageSharedState {
         }
     }
 
+    pub(crate) async fn should_intercept_requests(&self) -> bool {
+        let has_routes = self.state.lock().await.network.interception_enabled();
+        has_routes || self.ctx.needs_origin_scoped_auth_interception().await
+    }
+
+    pub(crate) async fn sync_interception_state(&self) {
+        let enabled = self.should_intercept_requests().await;
+        let targets = self.state.lock().await.all_live_targets();
+        for tid in targets {
+            apply_interception_state(&self.ctx.conn, &self.page_proxy_id, &tid, enabled).await;
+        }
+    }
+
     pub(crate) async fn update_offline(&self, offline: bool) {
         let targets = self.state.lock().await.all_live_targets();
         for tid in targets {
@@ -789,8 +858,10 @@ async fn initialize_page_proxy_session(shared: &Arc<PageSharedState>) -> Result<
     let vp = shared.state.lock().await.viewport.clone();
     shared.apply_viewport_on_proxy(&vp).await?;
 
-    if let Some(creds) = shared.ctx.http_credentials.lock().await.clone() {
-        let params = super::context::build_auth_credentials_params(Some(&creds));
+    let http_creds = shared.ctx.http_credentials.lock().await.clone();
+    let proxy_creds = shared.ctx.config.proxy_credentials.as_ref();
+    if http_creds.is_some() || proxy_creds.is_some() {
+        let params = build_auth_credentials_params(http_creds.as_ref(), proxy_creds);
         let _ = conn
             .call_page_proxy(ppid, "Emulation.setAuthCredentials", Some(params))
             .await;
@@ -897,7 +968,7 @@ async fn initialize_target_session(
 
     let (
         binding_installed,
-        interception_enabled,
+        route_interception_enabled,
         intercept_file_chooser,
         vp,
         media,
@@ -913,6 +984,8 @@ async fn initialize_target_session(
             st.page_extra_headers.clone(),
         )
     };
+    let interception_enabled =
+        route_interception_enabled || shared.ctx.needs_origin_scoped_auth_interception().await;
 
     if binding_installed {
         let _ = conn
@@ -1149,7 +1222,7 @@ async fn resolve_console_message(
                         "Runtime.callFunctionOn",
                         Some(json!({
                             "objectId": oid,
-                            "functionDeclaration": "function() { return JSON.stringify(this); }",
+                            "functionDeclaration": "function() { const s = JSON.stringify(this); return typeof s === 'string' && s.length <= 65536 ? s : undefined; }",
                             "returnByValue": true,
                         })),
                         Duration::from_secs(1),
@@ -1232,8 +1305,9 @@ async fn run_page_event_loop(
     mut rx: mpsc::UnboundedReceiver<WkEvent>,
 ) {
     // Dedicated FIFO worker resolves console object/array args in arrival order without blocking
-    // the page event loop.
-    let (console_tx, mut console_rx) = mpsc::unbounded_channel::<(Option<String>, Value)>();
+    // the page event loop. Bounded channel prevents OOM if a hostile page floods console.log.
+    let (console_tx, mut console_rx) = mpsc::channel::<(Option<String>, Value)>(256);
+    let file_chooser_sem = Arc::new(Semaphore::new(MAX_CONCURRENT_FILE_CHOOSER_PROBES));
     let console_shared = Arc::clone(&shared);
     let _console_worker = AbortOnDrop(tokio::spawn(async move {
         while let Some((tid, params)) = console_rx.recv().await {
@@ -1692,30 +1766,40 @@ async fn run_page_event_loop(
                         .filter(|s| !s.is_empty())
                         .map(ToString::to_string);
                     let call_id = next_id("wk-bind");
-                    {
+                    let enqueued = {
                         let mut st = shared.state.lock().await;
-                        st.pending_bindings.insert(
-                            call_id.clone(),
-                            PendingBindingCall {
-                                target_id,
-                                context_id,
-                                page_seq,
-                            },
-                        );
-                        st.binding_queue.push_back(ExposedBindingCallPayload {
-                            call_id,
-                            name,
-                            args,
-                            is_main_frame,
-                            frame_url,
-                            frame_name,
-                        });
+                        if st.exposed_bindings.contains(&name)
+                            && st.pending_bindings.len() < MAX_QUEUED_EVENTS
+                            && st.binding_queue.len() < MAX_QUEUED_EVENTS
+                        {
+                            st.pending_bindings.insert(
+                                call_id.clone(),
+                                PendingBindingCall {
+                                    target_id,
+                                    context_id,
+                                    page_seq,
+                                },
+                            );
+                            st.binding_queue.push_back(ExposedBindingCallPayload {
+                                call_id,
+                                name,
+                                args,
+                                is_main_frame,
+                                frame_url,
+                                frame_name,
+                            });
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if enqueued {
+                        shared.binding_notify.notify_waiters();
                     }
-                    shared.binding_notify.notify_waiters();
                 }
             }
             "Console.messageAdded" => {
-                let _ = console_tx.send((ev.target_id, ev.params));
+                let _ = console_tx.try_send((ev.target_id, ev.params));
             }
             "Dialog.javascriptDialogOpening" => {
                 let dialog_type = ev.params["type"].as_str().unwrap_or("alert").to_string();
@@ -1732,7 +1816,10 @@ async fn run_page_event_loop(
 
                 let intercepted = {
                     let mut st = shared.state.lock().await;
-                    if st.intercept_dialogs {
+                    if st.intercept_dialogs
+                        && st.pending_dialogs.len() < MAX_QUEUED_EVENTS
+                        && st.dialog_queue.len() < MAX_QUEUED_EVENTS
+                    {
                         let dialog_id = next_id("wk-dlg");
                         st.pending_dialogs.insert(
                             dialog_id.clone(),
@@ -1767,47 +1854,83 @@ async fn run_page_event_loop(
                     .as_str()
                     .map(ToString::to_string);
                 let target_id = ev.target_id.clone();
-                let enabled = shared.state.lock().await.intercept_file_chooser;
-                if let (true, Some(oid), Some(tid)) = (enabled, object_id, target_id) {
-                    let fc_shared = Arc::clone(&shared);
-                    tokio::spawn(async move {
-                        let is_multiple = fc_shared
-                            .ctx
-                            .conn
-                            .call_target_with_timeout(
-                                &fc_shared.page_proxy_id,
-                                &tid,
-                                "Runtime.callFunctionOn",
-                                Some(json!({
-                                    "objectId": &oid,
-                                    "functionDeclaration": "function() { return !!this.multiple; }",
-                                    "returnByValue": true,
-                                })),
-                                Duration::from_secs(2),
-                            )
-                            .await
-                            .ok()
-                            .and_then(|v| v["result"]["value"].as_bool())
-                            .unwrap_or(false);
-                        let chooser_id = next_id("wk-fc");
-                        {
-                            let mut st = fc_shared.state.lock().await;
-                            st.file_choosers.insert(
-                                chooser_id.clone(),
-                                PendingFileChooser {
-                                    target_id: tid,
-                                    object_id: oid,
-                                },
-                            );
-                            st.file_chooser_queue.push_back(InterceptedFileChooserPayload {
-                                chooser_id,
-                                is_multiple,
-                                backend_node_id: None,
-                                selector: None,
-                            });
-                        }
-                        fc_shared.file_chooser_notify.notify_waiters();
-                    });
+                if let (Some(oid), Some(tid)) = (object_id, target_id) {
+                    let can_enqueue = {
+                        let st = shared.state.lock().await;
+                        st.intercept_file_chooser
+                            && st.file_choosers.len() < MAX_QUEUED_EVENTS
+                            && st.file_chooser_queue.len() < MAX_QUEUED_EVENTS
+                    };
+                    if let (true, Ok(permit)) =
+                        (can_enqueue, file_chooser_sem.clone().try_acquire_owned())
+                    {
+                        let fc_shared = Arc::clone(&shared);
+                        tokio::spawn(async move {
+                            let _permit = permit;
+                            let is_multiple = fc_shared
+                                .ctx
+                                .conn
+                                .call_target_with_timeout(
+                                    &fc_shared.page_proxy_id,
+                                    &tid,
+                                    "Runtime.callFunctionOn",
+                                    Some(json!({
+                                        "objectId": &oid,
+                                        "functionDeclaration": "function() { return !!this.multiple; }",
+                                        "returnByValue": true,
+                                    })),
+                                    Duration::from_secs(2),
+                                )
+                                .await
+                                .ok()
+                                .and_then(|v| v["result"]["value"].as_bool())
+                                .unwrap_or(false);
+                            let chooser_id = next_id("wk-fc");
+                            let stored = {
+                                let mut st = fc_shared.state.lock().await;
+                                if st.intercept_file_chooser
+                                    && st.file_choosers.len() < MAX_QUEUED_EVENTS
+                                    && st.file_chooser_queue.len() < MAX_QUEUED_EVENTS
+                                {
+                                    st.file_choosers.insert(
+                                        chooser_id.clone(),
+                                        PendingFileChooser {
+                                            target_id: tid.clone(),
+                                            object_id: oid.clone(),
+                                        },
+                                    );
+                                    st.file_chooser_queue.push_back(
+                                        InterceptedFileChooserPayload {
+                                            chooser_id,
+                                            is_multiple,
+                                            backend_node_id: None,
+                                            selector: None,
+                                        },
+                                    );
+                                    true
+                                } else {
+                                    false
+                                }
+                            };
+                            if stored {
+                                fc_shared.file_chooser_notify.notify_waiters();
+                            } else {
+                                fc_shared.ctx.conn.send_target_fire_and_forget(
+                                    &fc_shared.page_proxy_id,
+                                    &tid,
+                                    "Runtime.releaseObject",
+                                    Some(json!({ "objectId": &oid })),
+                                );
+                            }
+                        });
+                    } else {
+                        shared.ctx.conn.send_target_fire_and_forget(
+                            &shared.page_proxy_id,
+                            &tid,
+                            "Runtime.releaseObject",
+                            Some(json!({ "objectId": &oid })),
+                        );
+                    }
                 }
             }
             "Network.requestWillBeSent" => {
@@ -1820,24 +1943,35 @@ async fn run_page_event_loop(
                 };
                 let target_id = ev.target_id.clone().unwrap_or_default();
                 let has_redirect = ev.params.get("redirectResponse").is_some_and(|v| !v.is_null());
+                let origin_auth_interception =
+                    shared.ctx.needs_origin_scoped_auth_interception().await;
 
                 let mut emit_events: Vec<TelemetryEventKind> = Vec::new();
                 {
                     let mut st = shared.state.lock().await;
-                    if st.network.interception_enabled() && !has_redirect {
+                    if (st.network.interception_enabled() || origin_auth_interception)
+                        && !has_redirect
+                    {
                         st.network
                             .stashed_requests
                             .insert(request_id.to_string(), (target_id, ev.params.clone()));
                     } else {
-                        let redirected_from = if has_redirect {
+                        let hop_override = if has_redirect {
                             if let Some(prev) = st.network.in_flight.remove(request_id) {
+                                if !prev.target_id.is_empty() {
+                                    st.network.record_response_target(
+                                        &prev.hop_id,
+                                        &prev.target_id,
+                                        &prev.request_id,
+                                    );
+                                }
                                 emit_events.push(build_response_telemetry_event(
                                     &prev,
                                     &ev.params["redirectResponse"],
                                     None,
                                     ev.params["timestamp"].as_f64(),
                                 ));
-                                Some(prev.request_id)
+                                Some(next_redirect_hop(&prev))
                             } else {
                                 None
                             }
@@ -1845,7 +1979,7 @@ async fn run_page_event_loop(
                             None
                         };
                         let tracked =
-                            build_tracked_request(&st, &target_id, &ev.params, redirected_from);
+                            build_tracked_request(&st, &target_id, &ev.params, hop_override);
                         emit_events.push(build_request_started_event(&tracked));
                         st.network
                             .in_flight
@@ -1861,7 +1995,8 @@ async fn run_page_event_loop(
                     continue;
                 };
                 let target_id = ev.target_id.clone().unwrap_or_default();
-                let (matched_payload, started_ev) = {
+                let http_creds = shared.ctx.http_credentials.lock().await.clone();
+                let (matched_payload, started_ev, continue_tid, continue_headers) = {
                     let mut st = shared.state.lock().await;
                     if let Some((orig_tid, req_ev)) = st.network.stashed_requests.remove(request_id)
                     {
@@ -1870,12 +2005,14 @@ async fn run_page_event_loop(
                         } else {
                             target_id.clone()
                         };
-                        let tracked = build_tracked_request(&st, &tid, &req_ev, None);
+                        let mut tracked = build_tracked_request(&st, &tid, &req_ev, None);
                         let matches = st.network.route_matcher.is_match(&tracked.url);
-                        st.network
-                            .in_flight
-                            .insert(request_id.to_string(), tracked.clone());
-                        if matches {
+                        let can_enqueue = st.network.pending_intercepts.len() < MAX_QUEUED_EVENTS
+                            && st.network.intercept_queue.len() < MAX_QUEUED_EVENTS;
+                        if matches && can_enqueue {
+                            st.network
+                                .in_flight
+                                .insert(request_id.to_string(), tracked.clone());
                             // Hold `RequestStarted` until `resolve_route_intercept` runs so any
                             // `route.continue({ url, method, headers, postData })` rewrite is
                             // reflected in the emitted `RequestStarted` event.
@@ -1883,7 +2020,7 @@ async fn run_page_event_loop(
                             st.network.pending_intercepts.insert(
                                 intercept_id.clone(),
                                 PendingIntercept {
-                                    target_id: tid,
+                                    target_id: tid.clone(),
                                     request_id: request_id.to_string(),
                                 },
                             );
@@ -1895,18 +2032,35 @@ async fn run_page_event_loop(
                                 headers: tracked.request_headers,
                                 post_data: tracked.post_data,
                                 frame_origin: tracked.frame_origin,
-                                request_id: Some(request_id.to_string()),
+                                request_id: Some(tracked.hop_id),
                                 frame_id: tracked.frame_id,
                                 frame_url: tracked.frame_url,
                             };
                             st.network.intercept_queue.push_back(payload);
-                            (true, None)
+                            (true, None, tid, None)
                         } else {
+                            let auth_headers = origin_scoped_always_auth_header_for(
+                                http_creds.as_ref(),
+                                &tracked.url,
+                            )
+                            .and_then(|auth_val| {
+                                let hdrs = build_continue_headers_with_auth(
+                                    &req_ev["request"]["headers"],
+                                    &auth_val,
+                                )?;
+                                tracked
+                                    .request_headers
+                                    .insert("authorization".to_string(), auth_val);
+                                Some(hdrs)
+                            });
                             let started = build_request_started_event(&tracked);
-                            (false, Some(started))
+                            st.network
+                                .in_flight
+                                .insert(request_id.to_string(), tracked);
+                            (false, Some(started), tid, auth_headers)
                         }
                     } else {
-                        (false, None)
+                        (false, None, target_id.clone(), None)
                     }
                 };
                 if let Some(started) = started_ev {
@@ -1915,11 +2069,15 @@ async fn run_page_event_loop(
                 if matched_payload {
                     shared.route_notify.notify_waiters();
                 } else {
+                    let mut params = json!({ "requestId": request_id });
+                    if let Some(hdrs) = continue_headers {
+                        params["headers"] = json!(hdrs);
+                    }
                     shared.ctx.conn.send_target_fire_and_forget(
                         &shared.page_proxy_id,
-                        &target_id,
+                        &continue_tid,
                         "Network.interceptWithRequest",
-                        Some(json!({ "requestId": request_id })),
+                        Some(params),
                     );
                 }
             }
@@ -1929,6 +2087,7 @@ async fn run_page_event_loop(
                 };
                 let target_id = ev.target_id.clone().unwrap_or_default();
                 let mut emit = Vec::new();
+                let mut became_idle = false;
                 {
                     let mut st = shared.state.lock().await;
                     if let Some((orig_tid, req_ev)) = st.network.stashed_requests.remove(request_id)
@@ -1943,9 +2102,6 @@ async fn run_page_event_loop(
                         st.network
                             .in_flight
                             .insert(request_id.to_string(), tracked);
-                    }
-                    if !target_id.is_empty() {
-                        st.network.record_response_target(request_id, &target_id);
                     }
                     let tracked_opt = st.network.in_flight.get(request_id).cloned().or_else(|| {
                         let resp_url = ev.params["response"]["url"]
@@ -1981,6 +2137,8 @@ async fn run_page_event_loop(
                         let ts = ev.params["timestamp"].as_f64().unwrap_or(0.0);
                         Some(TrackedRequest {
                             request_id: request_id.to_string(),
+                            hop_id: request_id.to_string(),
+                            redirect_count: 0,
                             target_id: target_id.clone(),
                             loader_id: ev.params["loaderId"]
                                 .as_str()
@@ -2000,6 +2158,13 @@ async fn run_page_event_loop(
                         })
                     });
                     if let Some(tracked) = tracked_opt {
+                        if !target_id.is_empty() {
+                            st.network.record_response_target(
+                                &tracked.hop_id,
+                                &target_id,
+                                request_id,
+                            );
+                        }
                         emit.push(build_response_telemetry_event(
                             &tracked,
                             &ev.params["response"],
@@ -2021,18 +2186,28 @@ async fn run_page_event_loop(
                         }
                         if status == 204 && tracked.resource_type == "document" {
                             st.network.in_flight.remove(request_id);
+                            became_idle = st.network.in_flight.is_empty();
                         }
                     }
                 }
                 for telem in emit {
                     let _ = shared.events_tx.send(EngineRawEvent::Telemetry(telem));
                 }
+                if became_idle {
+                    shared.nav_notify.notify_waiters();
+                }
             }
             "Network.loadingFinished" => {
                 if let Some(request_id) = ev.params["requestId"].as_str() {
-                    let mut st = shared.state.lock().await;
-                    st.network.in_flight.remove(request_id);
-                    st.network.stashed_requests.remove(request_id);
+                    let became_idle = {
+                        let mut st = shared.state.lock().await;
+                        st.network.in_flight.remove(request_id);
+                        st.network.stashed_requests.remove(request_id);
+                        st.network.in_flight.is_empty()
+                    };
+                    if became_idle {
+                        shared.nav_notify.notify_waiters();
+                    }
                 }
             }
             "Network.loadingFailed" => {
@@ -2044,7 +2219,7 @@ async fn run_page_event_loop(
                     .as_str()
                     .unwrap_or("net::ERR_FAILED");
                 let mut emit = Vec::new();
-                {
+                let became_idle = {
                     let mut st = shared.state.lock().await;
                     if let Some((orig_tid, req_ev)) = st.network.stashed_requests.remove(request_id)
                     {
@@ -2059,9 +2234,13 @@ async fn run_page_event_loop(
                     } else if let Some(tracked) = st.network.in_flight.remove(request_id) {
                         emit.push(build_request_failed_event(&tracked, error_text));
                     }
-                }
+                    st.network.in_flight.is_empty()
+                };
                 for telem in emit {
                     let _ = shared.events_tx.send(EngineRawEvent::Telemetry(telem));
+                }
+                if became_idle {
+                    shared.nav_notify.notify_waiters();
                 }
             }
             "Network.webSocketCreated" => {
@@ -2111,7 +2290,7 @@ async fn run_page_event_loop(
                 if let Some(msg_str) = ev.params["message"].as_str() {
                     if let Ok(inner) = serde_json::from_str::<Value>(msg_str) {
                         if inner["method"].as_str() == Some("Console.messageAdded") {
-                            let _ = console_tx.send((None, inner["params"].clone()));
+                            let _ = console_tx.try_send((None, inner["params"].clone()));
                         }
                     }
                 }
@@ -2154,9 +2333,13 @@ fn build_tracked_request(
     st: &PageInnerState,
     target_id: &str,
     ev: &Value,
-    redirected_from: Option<String>,
+    hop_override: Option<(String, u32, String)>,
 ) -> TrackedRequest {
     let request_id = ev["requestId"].as_str().unwrap_or_default().to_string();
+    let (hop_id, redirect_count, redirected_from) = match hop_override {
+        Some((hid, count, from)) => (hid, count, Some(from)),
+        None => (request_id.clone(), 0, None),
+    };
     let loader_id = ev["loaderId"]
         .as_str()
         .filter(|s| !s.is_empty())
@@ -2190,6 +2373,8 @@ fn build_tracked_request(
 
     TrackedRequest {
         request_id,
+        hop_id,
+        redirect_count,
         target_id: target_id.to_string(),
         loader_id,
         url,
@@ -2807,6 +2992,9 @@ impl LinuxWebKitPage {
                     let satisfied = match target_state {
                         "commit" => progressed,
                         "domcontentloaded" => progressed && frame.dom_content_loaded,
+                        "networkidle" => {
+                            progressed && frame.loaded && st.network.in_flight.is_empty()
+                        }
                         _ => progressed && frame.loaded,
                     };
                     if satisfied {
@@ -3184,8 +3372,7 @@ impl EnginePage for LinuxWebKitPage {
         }
         let (url, cross_doc) = self
             .wait_for_frame_event("main", start_nav_seq, "load", deadline, false)
-            .await
-            .unwrap_or_default();
+            .await?;
         Ok(cross_doc && (url.starts_with("http://") || url.starts_with("https://")))
     }
 
@@ -3216,8 +3403,7 @@ impl EnginePage for LinuxWebKitPage {
         }
         let (url, cross_doc) = self
             .wait_for_frame_event("main", start_nav_seq, "load", deadline, false)
-            .await
-            .unwrap_or_default();
+            .await?;
         Ok(cross_doc && (url.starts_with("http://") || url.starts_with("https://")))
     }
 
@@ -4004,11 +4190,7 @@ impl EnginePage for LinuxWebKitPage {
         fallback_css: Option<&str>,
         files: Vec<PathBuf>,
     ) -> Result<(), EngineError> {
-        let paths: Vec<String> = files
-            .into_iter()
-            .map(|p| std::fs::canonicalize(&p).unwrap_or(p))
-            .map(|p| p.to_string_lossy().to_string())
-            .collect();
+        let paths = canonicalize_regular_input_files(files)?;
 
         let Some((tid, _cid, object_id)) = self
             .resolve_utility_object_id(fallback_css, None, None, Duration::from_secs(5))
@@ -4295,13 +4477,15 @@ impl EnginePage for LinuxWebKitPage {
     }
 
     async fn response_body(&self, request_id: &str) -> Result<(String, bool), EngineError> {
-        let tid = {
+        let (tid, wire_request_id) = {
             let st = self.shared.state.lock().await;
             st.network
-                .response_targets
-                .get(request_id)
-                .cloned()
-                .or_else(|| st.active_target_id.clone())
+                .lookup_response_target(request_id)
+                .or_else(|| {
+                    st.active_target_id
+                        .clone()
+                        .map(|tid| (tid, request_id.to_string()))
+                })
         }
         .ok_or_else(|| {
             EngineError::coded(
@@ -4317,7 +4501,7 @@ impl EnginePage for LinuxWebKitPage {
                 self.ppid(),
                 &tid,
                 "Network.getResponseBody",
-                Some(json!({ "requestId": request_id })),
+                Some(json!({ "requestId": wire_request_id })),
             )
             .await?;
         let body = res["body"].as_str().unwrap_or_default().to_string();
@@ -4363,6 +4547,15 @@ impl EnginePage for LinuxWebKitPage {
         locale: Option<&str>,
         timezone_id: Option<&str>,
     ) -> Result<(), EngineError> {
+        if let Some(loc) = locale {
+            if loc.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+                return Err(EngineError::coded(
+                    ErrorCode::InvalidRequest,
+                    "invalid locale: must not contain CR, LF, or NUL characters",
+                    false,
+                ));
+            }
+        }
         if let Some(cs) = color_scheme {
             self.emulate_media(None, Some(cs), None, None, None).await?;
         }
@@ -4382,23 +4575,30 @@ impl EnginePage for LinuxWebKitPage {
             }
         }
         if let Some(tz) = timezone_id {
-            let targets = self.shared.state.lock().await.all_live_targets();
-            for tid in targets {
-                self.conn()
-                    .call_target(
-                        self.ppid(),
-                        &tid,
-                        "Page.setTimeZone",
-                        Some(json!({ "timeZone": tz })),
-                    )
-                    .await
-                    .map_err(|_| {
-                        EngineError::coded(
-                            ErrorCode::InvalidRequest,
-                            format!("Invalid timezone ID: {tz}"),
-                            false,
+            let live_pages = self.shared.ctx.live_pages().await;
+            for page in &live_pages {
+                let targets = page.state.lock().await.all_live_targets();
+                for tid in targets {
+                    self.conn()
+                        .call_target(
+                            &page.page_proxy_id,
+                            &tid,
+                            "Page.setTimeZone",
+                            Some(json!({ "timeZone": tz })),
                         )
-                    })?;
+                        .await
+                        .map_err(|err| {
+                            if err.code() == ErrorCode::InvalidRequest {
+                                EngineError::coded(
+                                    ErrorCode::InvalidRequest,
+                                    format!("Invalid timezone ID: {tz}"),
+                                    false,
+                                )
+                            } else {
+                                err
+                            }
+                        })?;
+                }
             }
             *self.shared.ctx.timezone_id.lock().await = Some(tz.to_string());
         }
@@ -4663,13 +4863,17 @@ impl EnginePage for LinuxWebKitPage {
     async fn set_fetch_patterns(&self, patterns: Vec<String>) -> Result<(), EngineError> {
         let matcher = GlobSetMatcher::from_patterns(&patterns)
             .map_err(|e| EngineError::coded(ErrorCode::InvalidRequest, e.to_string(), false))?;
-        let enabled = !patterns.is_empty();
+        let routes_enabled = !patterns.is_empty();
+        let http_creds = self.shared.ctx.http_credentials.lock().await.clone();
+        let effective_enabled =
+            routes_enabled || http_credentials_needs_origin_interception(http_creds.as_ref());
         let (targets, drained_intercepts, drained_started) = {
             let mut st = self.shared.state.lock().await;
             st.network.route_patterns = patterns;
             st.network.route_matcher = matcher;
             let mut started_evs = Vec::new();
-            let drained = if !enabled {
+            let mut drained: Vec<(PendingIntercept, Option<BTreeMap<String, String>>)> = Vec::new();
+            if !routes_enabled {
                 st.network.intercept_queue.clear();
                 let items = st
                     .network
@@ -4677,15 +4881,31 @@ impl EnginePage for LinuxWebKitPage {
                     .drain()
                     .map(|(_, v)| v)
                     .collect::<Vec<_>>();
-                for pending in &items {
-                    if let Some(tracked) = st.network.in_flight.get(&pending.request_id) {
+                for pending in items {
+                    let mut auth_headers = None;
+                    if let Some(tracked) = st.network.in_flight.get_mut(&pending.request_id) {
+                        if let Some(auth_val) = origin_scoped_always_auth_header_for(
+                            http_creds.as_ref(),
+                            &tracked.url,
+                        ) {
+                            if !tracked
+                                .request_headers
+                                .keys()
+                                .any(|k| k.eq_ignore_ascii_case("authorization"))
+                            {
+                                let mut hdrs = tracked.request_headers.clone();
+                                hdrs.insert("Authorization".to_string(), auth_val.clone());
+                                tracked
+                                    .request_headers
+                                    .insert("authorization".to_string(), auth_val);
+                                auth_headers = Some(hdrs);
+                            }
+                        }
                         started_evs.push(build_request_started_event(tracked));
                     }
+                    drained.push((pending, auth_headers));
                 }
-                items
-            } else {
-                Vec::new()
-            };
+            }
             (st.all_live_targets(), drained, started_evs)
         };
         for telem in drained_started {
@@ -4694,16 +4914,20 @@ impl EnginePage for LinuxWebKitPage {
                 .events_tx
                 .send(EngineRawEvent::Telemetry(telem));
         }
-        for pending in drained_intercepts {
+        for (pending, auth_headers) in drained_intercepts {
+            let mut params = json!({ "requestId": pending.request_id });
+            if let Some(hdrs) = auth_headers {
+                params["headers"] = json!(hdrs);
+            }
             self.conn().send_target_fire_and_forget(
                 self.ppid(),
                 &pending.target_id,
                 "Network.interceptWithRequest",
-                Some(json!({ "requestId": pending.request_id })),
+                Some(params),
             );
         }
         for tid in targets {
-            apply_interception_state(self.conn(), self.ppid(), &tid, enabled).await;
+            apply_interception_state(self.conn(), self.ppid(), &tid, effective_enabled).await;
         }
         Ok(())
     }
@@ -4722,8 +4946,10 @@ impl EnginePage for LinuxWebKitPage {
     async fn resolve_route_intercept(
         &self,
         intercept_id: &str,
-        resolution: RouteResolution,
+        mut resolution: RouteResolution,
     ) -> Result<(), EngineError> {
+        validate_route_resolution(&resolution)?;
+        let http_creds = self.shared.ctx.http_credentials.lock().await.clone();
         let (pending, started_ev) = {
             let mut st = self.shared.state.lock().await;
             let pending = st.network.pending_intercepts.remove(intercept_id);
@@ -4734,10 +4960,36 @@ impl EnginePage for LinuxWebKitPage {
                     if let RouteResolution::Continue {
                         ref url,
                         ref method,
-                        ref headers,
+                        ref mut headers,
                         ref post_data_base64,
                     } = resolution
                     {
+                        let target_url = url.as_deref().unwrap_or(tracked.url.as_str());
+                        if let Some(auth_val) =
+                            origin_scoped_always_auth_header_for(http_creds.as_ref(), target_url)
+                        {
+                            match headers {
+                                Some(hdrs) => {
+                                    if !hdrs
+                                        .keys()
+                                        .any(|k| k.eq_ignore_ascii_case("authorization"))
+                                    {
+                                        hdrs.insert("Authorization".to_string(), auth_val);
+                                    }
+                                }
+                                None => {
+                                    if !tracked
+                                        .request_headers
+                                        .keys()
+                                        .any(|k| k.eq_ignore_ascii_case("authorization"))
+                                    {
+                                        let mut hdrs = tracked.request_headers.clone();
+                                        hdrs.insert("Authorization".to_string(), auth_val);
+                                        *headers = Some(hdrs);
+                                    }
+                                }
+                            }
+                        }
                         if let Some(u) = url {
                             tracked.url = u.clone();
                         }
@@ -4794,11 +5046,25 @@ impl EnginePage for LinuxWebKitPage {
     }
 
     async fn set_dialog_interception(&self, enabled: bool) -> Result<(), EngineError> {
-        let mut st = self.shared.state.lock().await;
-        st.intercept_dialogs = enabled;
-        if !enabled {
-            st.dialog_queue.clear();
-            st.pending_dialogs.clear();
+        let drained_count = {
+            let mut st = self.shared.state.lock().await;
+            st.intercept_dialogs = enabled;
+            if !enabled {
+                st.dialog_queue.clear();
+                st.pending_dialogs.drain().count()
+            } else {
+                0
+            }
+        };
+        for _ in 0..drained_count {
+            let _ = self
+                .conn()
+                .call_page_proxy(
+                    self.ppid(),
+                    "Dialog.handleJavaScriptDialog",
+                    Some(json!({ "accept": false })),
+                )
+                .await;
         }
         Ok(())
     }
@@ -4820,13 +5086,16 @@ impl EnginePage for LinuxWebKitPage {
         accept: bool,
         prompt_text: Option<&str>,
     ) -> Result<(), EngineError> {
-        let pending = self
+        let Some(pending) = self
             .shared
             .state
             .lock()
             .await
             .pending_dialogs
-            .remove(dialog_id);
+            .remove(dialog_id)
+        else {
+            return Ok(());
+        };
         let mut params = json!({ "accept": accept });
         if let Some(txt) = prompt_text {
             params["promptText"] = json!(txt);
@@ -4835,7 +5104,7 @@ impl EnginePage for LinuxWebKitPage {
             .conn()
             .call_page_proxy(self.ppid(), "Dialog.handleJavaScriptDialog", Some(params))
             .await;
-        if pending.is_some_and(|d| d.dialog_type == "beforeunload") && !accept {
+        if pending.dialog_type == "beforeunload" && !accept {
             let _ = self
                 .shared
                 .events_tx
@@ -4845,15 +5114,25 @@ impl EnginePage for LinuxWebKitPage {
     }
 
     async fn set_file_chooser_interception(&self, enabled: bool) -> Result<(), EngineError> {
-        let targets = {
+        let (targets, drained_choosers) = {
             let mut st = self.shared.state.lock().await;
             st.intercept_file_chooser = enabled;
-            if !enabled {
+            let drained = if !enabled {
                 st.file_chooser_queue.clear();
-                st.file_choosers.clear();
-            }
-            st.all_live_targets()
+                st.file_choosers.drain().map(|(_, v)| v).collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            };
+            (st.all_live_targets(), drained)
         };
+        for fc in drained_choosers {
+            self.conn().send_target_fire_and_forget(
+                self.ppid(),
+                &fc.target_id,
+                "Runtime.releaseObject",
+                Some(json!({ "objectId": fc.object_id })),
+            );
+        }
         for tid in targets {
             let _ = self
                 .conn()
@@ -4955,34 +5234,41 @@ impl EnginePage for LinuxWebKitPage {
                 Ok(())
             }
         } else {
-            let paths: Vec<String> = files
-                .into_iter()
-                .map(|p| std::fs::canonicalize(&p).unwrap_or(p))
-                .map(|p| p.to_string_lossy().to_string())
-                .collect();
-            if !paths.is_empty() {
-                self.conn()
-                    .call_browser(
-                        "Playwright.grantFileReadAccess",
-                        Some(json!({
-                            "pageProxyId": self.ppid(),
-                            "paths": &paths,
-                        })),
-                    )
-                    .await?;
+            match canonicalize_regular_input_files(files) {
+                Err(err) => Err(err),
+                Ok(paths) => {
+                    let grant_res = if !paths.is_empty() {
+                        self.conn()
+                            .call_browser(
+                                "Playwright.grantFileReadAccess",
+                                Some(json!({
+                                    "pageProxyId": self.ppid(),
+                                    "paths": &paths,
+                                })),
+                            )
+                            .await
+                            .map(|_| ())
+                    } else {
+                        Ok(())
+                    };
+                    match grant_res {
+                        Err(err) => Err(err),
+                        Ok(()) => self
+                            .conn()
+                            .call_target(
+                                self.ppid(),
+                                &fc.target_id,
+                                "DOM.setInputFiles",
+                                Some(json!({
+                                    "objectId": &fc.object_id,
+                                    "paths": &paths,
+                                })),
+                            )
+                            .await
+                            .map(|_| ()),
+                    }
+                }
             }
-            self.conn()
-                .call_target(
-                    self.ppid(),
-                    &fc.target_id,
-                    "DOM.setInputFiles",
-                    Some(json!({
-                        "objectId": &fc.object_id,
-                        "paths": &paths,
-                    })),
-                )
-                .await
-                .map(|_| ())
         };
 
         self.conn().send_target_fire_and_forget(
@@ -5262,10 +5548,15 @@ impl EnginePage for LinuxWebKitPage {
             && url.contains('#')
             && prev_url.split('#').next().unwrap_or("") == url.split('#').next().unwrap_or("");
         let ignore_blank = !url.trim().to_ascii_lowercase().starts_with("about:");
+        let wait_fid = if is_main_frame {
+            "main"
+        } else {
+            target_fid.as_str()
+        };
         if is_same_doc_hash {
             Ok(self
                 .wait_for_frame_event(
-                    &target_fid,
+                    wait_fid,
                     start_nav_seq,
                     "commit",
                     (tokio::time::Instant::now() + Duration::from_millis(250)).min(deadline),
@@ -5276,7 +5567,7 @@ impl EnginePage for LinuxWebKitPage {
                 .unwrap_or_else(|_| url.to_string()))
         } else {
             self.wait_for_frame_event(
-                &target_fid,
+                wait_fid,
                 start_nav_seq,
                 wait_until.unwrap_or("load"),
                 deadline,
@@ -5571,7 +5862,7 @@ impl EnginePage for LinuxWebKitPage {
                 (active, None)
             }
         };
-        let timeout = Duration::from_millis(timeout_ms.unwrap_or(30_000));
+        let timeout = nav_timeout_duration(timeout_ms.unwrap_or(30_000));
         let call_args = wk_args_from_handle_args(args);
         let res = self
             .conn()

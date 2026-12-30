@@ -15,7 +15,7 @@ use playright_engine::{
 use playright_protocol::{EngineKind, ErrorCode, TelemetryEventKind};
 use tokio::sync::{Mutex, Notify, RwLock};
 use tokio::task::JoinHandle;
-use tracing::debug;
+use tracing::{debug, warn};
 
 use crate::linux_pins::{
     discover_linux_webkit_binary, MANAGED_WEBKIT_BIN, PINNED_WEBKIT_BROWSER_VERSION,
@@ -24,6 +24,59 @@ use crate::linux_pins::{
 use super::context::LinuxWebKitContext;
 use super::page::PageSharedState;
 use super::transport::{WkConnection, WkEvent};
+
+const MAX_DOWNLOAD_UUID_BYTES: usize = 128;
+const MAX_TRACKED_DOWNLOADS: usize = 2048;
+const MAX_QUEUED_POPUPS: usize = 2048;
+
+pub(crate) fn create_private_dir(path: &Path) -> Result<(), EngineError> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(path)
+        .map_err(|e| {
+            EngineError::Internal(format!(
+                "failed to create private download directory {}: {e}",
+                path.display()
+            ))
+        })?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).map_err(|e| {
+        EngineError::Internal(format!(
+            "failed to set 0700 permissions on download directory {}: {e}",
+            path.display()
+        ))
+    })?;
+    Ok(())
+}
+
+fn validate_download_uuid(uuid: &str) -> bool {
+    !uuid.is_empty()
+        && uuid.len() <= MAX_DOWNLOAD_UUID_BYTES
+        && uuid
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+fn resolve_safe_download_path(base_dir: &Path, uuid: &str) -> Option<PathBuf> {
+    if !validate_download_uuid(uuid) {
+        return None;
+    }
+    let path = base_dir.join(uuid);
+    if path.parent() != Some(base_dir) {
+        return None;
+    }
+    Some(path)
+}
+
+fn prune_destroyed_popup(map: &mut HashMap<String, VecDeque<PopupAnnouncement>>, ppid: &str) {
+    map.remove(ppid);
+    map.retain(|_, queue| {
+        queue.retain(|item| item.page_proxy_id != ppid);
+        !queue.is_empty()
+    });
+}
 
 #[derive(Debug, Clone)]
 pub(crate) struct PopupAnnouncement {
@@ -67,7 +120,7 @@ impl WebKitEngine {
             .cloned()
             .unwrap_or_else(|| runtime_dir.join("downloads"))
             .join("webkit");
-        let _ = std::fs::create_dir_all(&download_dir);
+        create_private_dir(&download_dir)?;
 
         let conn = WkConnection::spawn(&binary, headless)?;
         let browser_rx = conn.subscribe_browser();
@@ -169,20 +222,32 @@ async fn run_browser_event_loop(
                     .to_string();
                 if !page_proxy_id.is_empty() && !opener_id.is_empty() {
                     let mut map = popups_by_opener.lock().await;
-                    map.entry(opener_id)
-                        .or_default()
-                        .push_back(PopupAnnouncement {
-                            page_proxy_id,
-                            browser_context_id,
-                        });
-                    drop(map);
-                    popup_notify.notify_waiters();
+                    let total_queued: usize = map.values().map(VecDeque::len).sum();
+                    if total_queued < MAX_QUEUED_POPUPS {
+                        map.entry(opener_id)
+                            .or_default()
+                            .push_back(PopupAnnouncement {
+                                page_proxy_id,
+                                browser_context_id,
+                            });
+                        drop(map);
+                        popup_notify.notify_waiters();
+                    } else {
+                        warn!(
+                            count = total_queued,
+                            "dropping Playwright.pageProxyCreated popup: queue limit reached"
+                        );
+                    }
                 }
             }
             "Playwright.pageProxyDestroyed" => {
                 if let Some(ppid) = ev.params["pageProxyId"].as_str() {
                     if let Some(page) = page_sinks.write().await.remove(ppid) {
                         page.mark_closed().await;
+                    }
+                    {
+                        let mut map = popups_by_opener.lock().await;
+                        prune_destroyed_popup(&mut map, ppid);
                     }
                     conn.remove_page_proxy(ppid);
                 }
@@ -211,16 +276,27 @@ async fn run_browser_event_loop(
                     .unwrap_or_default()
                     .to_string();
                 let url = ev.params["url"].as_str().unwrap_or_default().to_string();
-                if uuid.is_empty() {
+                let page_opt = page_sinks.read().await.get(&ppid).cloned();
+                let base_dir = page_opt
+                    .as_ref()
+                    .map(|p| p.ctx.download_dir.as_path())
+                    .unwrap_or(download_dir.as_path());
+                let Some(path) = resolve_safe_download_path(base_dir, &uuid) else {
+                    warn!(uuid = %uuid, "rejecting invalid WebKit download uuid");
+                    continue;
+                };
+                if downloads.len() >= MAX_TRACKED_DOWNLOADS {
+                    warn!(
+                        count = downloads.len(),
+                        "dropping WebKit downloadCreated: tracked downloads limit reached"
+                    );
                     continue;
                 }
-                let page_opt = page_sinks.read().await.get(&ppid).cloned();
-                let path = page_opt
-                    .as_ref()
-                    .map(|p| p.ctx.download_dir.join(&uuid))
-                    .unwrap_or_else(|| download_dir.join(&uuid));
                 if let Some(ref page) = page_opt {
-                    page.ctx.active_downloads.lock().await.push(uuid.clone());
+                    let mut active = page.ctx.active_downloads.lock().await;
+                    if active.len() < MAX_TRACKED_DOWNLOADS {
+                        active.push(uuid.clone());
+                    }
                 }
                 downloads.insert(
                     uuid,
@@ -385,5 +461,80 @@ impl BrowserEngine for WebKitEngine {
             handle.abort();
         }
         self.conn.shutdown().await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn download_uuid_rejects_hostile_and_accepts_safe_values() {
+        let base = Path::new("/tmp/playright-downloads/ctx-1");
+
+        let max_len = "a".repeat(MAX_DOWNLOAD_UUID_BYTES);
+        for valid in [
+            "550e8400-e29b-41d4-a716-446655440000",
+            "abc_123-XYZ",
+            max_len.as_str(),
+        ] {
+            let resolved = resolve_safe_download_path(base, valid);
+            assert_eq!(resolved, Some(base.join(valid)), "expected valid: {valid}");
+        }
+
+        let too_long = "a".repeat(MAX_DOWNLOAD_UUID_BYTES + 1);
+        for hostile in [
+            "",
+            "../etc/passwd",
+            "../../secret",
+            "/etc/passwd",
+            "a/b",
+            "a\\b",
+            ".",
+            "..",
+            "file.txt",
+            "abc\0def",
+            "café",
+            too_long.as_str(),
+        ] {
+            assert!(
+                resolve_safe_download_path(base, hostile).is_none(),
+                "expected hostile uuid to be rejected: {hostile:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn prune_destroyed_popup_removes_unclaimed_popups_and_empty_openers() {
+        let mut map: HashMap<String, VecDeque<PopupAnnouncement>> = HashMap::new();
+        map.entry("opener-1".to_string())
+            .or_default()
+            .push_back(PopupAnnouncement {
+                page_proxy_id: "popup-1".to_string(),
+                browser_context_id: "ctx-1".to_string(),
+            });
+        map.entry("opener-1".to_string())
+            .or_default()
+            .push_back(PopupAnnouncement {
+                page_proxy_id: "popup-2".to_string(),
+                browser_context_id: "ctx-1".to_string(),
+            });
+        map.entry("opener-2".to_string())
+            .or_default()
+            .push_back(PopupAnnouncement {
+                page_proxy_id: "popup-3".to_string(),
+                browser_context_id: "ctx-1".to_string(),
+            });
+
+        prune_destroyed_popup(&mut map, "popup-1");
+        assert_eq!(map["opener-1"].len(), 1);
+        assert_eq!(map["opener-1"][0].page_proxy_id, "popup-2");
+
+        prune_destroyed_popup(&mut map, "popup-2");
+        assert!(!map.contains_key("opener-1"));
+        assert!(map.contains_key("opener-2"));
+
+        prune_destroyed_popup(&mut map, "opener-2");
+        assert!(map.is_empty());
     }
 }

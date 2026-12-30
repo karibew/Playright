@@ -6,8 +6,9 @@ use std::collections::{BTreeMap, HashMap, VecDeque};
 use base64::Engine as _;
 use playright_engine::{EngineError, GlobSetMatcher};
 use playright_protocol::{
-    ErrorCode, InterceptedRequestPayload, NetworkDetail, NetworkDetailExtra,
-    NetworkSecurityDetails, NetworkSizes, NetworkTiming, RouteResolution, TelemetryEventKind,
+    validate_extra_headers, ErrorCode, InterceptedRequestPayload, NetworkDetail,
+    NetworkDetailExtra, NetworkSecurityDetails, NetworkSizes, NetworkTiming, RouteResolution,
+    TelemetryEventKind,
 };
 use serde_json::{json, Value};
 
@@ -25,7 +26,11 @@ const PLAYWRIGHT_SET_COOKIE_SEPARATOR: &str = "playwright-set-cookie-separator";
 /// Tracked in-flight request metadata for settle probe, redirects, and telemetry correlation.
 #[derive(Debug, Clone)]
 pub(crate) struct TrackedRequest {
+    /// Wire `requestId` from WebKit inspector protocol (reused across redirect hops).
     pub(crate) request_id: String,
+    /// Distinct per-hop telemetry ID (`request_id` for hop 0, `"{request_id}:redirect-{n}"` for redirects).
+    pub(crate) hop_id: String,
+    pub(crate) redirect_count: u32,
     pub(crate) target_id: String,
     pub(crate) loader_id: Option<String>,
     pub(crate) url: String,
@@ -39,6 +44,14 @@ pub(crate) struct TrackedRequest {
     pub(crate) timestamp_s: f64,
     pub(crate) wall_time_ms: f64,
     pub(crate) redirected_from: Option<String>,
+}
+
+/// Computes `(next_hop_id, next_redirect_count, prev_hop_id)` for a redirect hop so every hop
+/// emits a distinct acyclic `request_id` / `redirected_from_request_id` chain.
+pub(crate) fn next_redirect_hop(prev: &TrackedRequest) -> (String, u32, String) {
+    let next_count = prev.redirect_count.saturating_add(1);
+    let next_hop_id = format!("{}:redirect-{next_count}", prev.request_id);
+    (next_hop_id, next_count, prev.hop_id.clone())
 }
 
 /// An intercepted request awaiting `resolve_route_intercept`.
@@ -55,10 +68,10 @@ pub(crate) struct WkNetworkState {
     pub(crate) route_matcher: GlobSetMatcher,
     /// Stashed `requestWillBeSent` events waiting for `requestIntercepted` when interception is on.
     pub(crate) stashed_requests: HashMap<String, (String, Value)>,
-    /// Currently in-flight requests keyed by `requestId`.
+    /// Currently in-flight requests keyed by wire `requestId`.
     pub(crate) in_flight: HashMap<String, TrackedRequest>,
-    /// Maps `requestId` -> `targetId` for `Network.getResponseBody` lookups (bounded ring).
-    pub(crate) response_targets: HashMap<String, String>,
+    /// Maps telemetry `hop_id` -> `(target_id, wire_request_id)` for `Network.getResponseBody` lookups (bounded ring).
+    pub(crate) response_targets: HashMap<String, (String, String)>,
     pub(crate) response_order: VecDeque<String>,
     /// Pending intercepted requests awaiting SDK resolution (`intercept_id -> PendingIntercept`).
     pub(crate) pending_intercepts: HashMap<String, PendingIntercept>,
@@ -72,8 +85,13 @@ impl WkNetworkState {
         !self.route_patterns.is_empty()
     }
 
-    pub(crate) fn record_response_target(&mut self, request_id: &str, target_id: &str) {
-        if !self.response_targets.contains_key(request_id) {
+    pub(crate) fn record_response_target(
+        &mut self,
+        hop_id: &str,
+        target_id: &str,
+        wire_request_id: &str,
+    ) {
+        if !self.response_targets.contains_key(hop_id) {
             while self.response_targets.len() >= MAX_TRACKED_RESPONSES {
                 if let Some(old) = self.response_order.pop_front() {
                     self.response_targets.remove(&old);
@@ -81,10 +99,26 @@ impl WkNetworkState {
                     break;
                 }
             }
-            self.response_order.push_back(request_id.to_string());
+            self.response_order.push_back(hop_id.to_string());
         }
-        self.response_targets
-            .insert(request_id.to_string(), target_id.to_string());
+        self.response_targets.insert(
+            hop_id.to_string(),
+            (target_id.to_string(), wire_request_id.to_string()),
+        );
+    }
+
+    pub(crate) fn lookup_response_target(&self, lookup_id: &str) -> Option<(String, String)> {
+        if let Some(entry) = self.response_targets.get(lookup_id) {
+            return Some(entry.clone());
+        }
+        for key in self.response_order.iter().rev() {
+            if let Some((tid, wire_id)) = self.response_targets.get(key) {
+                if wire_id == lookup_id {
+                    return Some((tid.clone(), wire_id.clone()));
+                }
+            }
+        }
+        None
     }
 }
 
@@ -239,7 +273,7 @@ pub(crate) fn build_request_started_event(req: &TrackedRequest) -> TelemetryEven
     TelemetryEventKind::RequestStarted {
         method: req.method.clone(),
         url: req.url.clone(),
-        request_id: Some(req.request_id.clone()),
+        request_id: Some(req.hop_id.clone()),
         resource_type: Some(req.resource_type.clone()),
         detail: NetworkDetail {
             request_headers: req.request_headers.clone(),
@@ -345,7 +379,7 @@ pub(crate) fn build_response_telemetry_event(
             url: req.url.clone(),
             status,
             body_preview: None,
-            request_id: Some(req.request_id.clone()),
+            request_id: Some(req.hop_id.clone()),
             detail,
         }
     } else {
@@ -353,7 +387,7 @@ pub(crate) fn build_response_telemetry_event(
             method: req.method.clone(),
             url: req.url.clone(),
             status,
-            request_id: Some(req.request_id.clone()),
+            request_id: Some(req.hop_id.clone()),
             detail,
         }
     }
@@ -367,7 +401,7 @@ pub(crate) fn build_request_failed_event(
         method: req.method.clone(),
         url: req.url.clone(),
         error_text: error_text.to_string(),
-        request_id: Some(req.request_id.clone()),
+        request_id: Some(req.hop_id.clone()),
         detail: NetworkDetail {
             request_headers: req.request_headers.clone(),
             response_headers: BTreeMap::new(),
@@ -425,6 +459,57 @@ pub(crate) async fn apply_interception_state(
     }
 }
 
+/// Validates a `RouteResolution` before mutating intercept state or forwarding to WebKit.
+pub(crate) fn validate_route_resolution(resolution: &RouteResolution) -> Result<(), EngineError> {
+    match resolution {
+        RouteResolution::Abort { .. } => Ok(()),
+        RouteResolution::Fulfill {
+            status, headers, ..
+        } => {
+            if (300..400).contains(status) {
+                return Err(EngineError::coded(
+                    ErrorCode::InvalidRequest,
+                    format!("Cannot fulfill with redirect status: {status}"),
+                    false,
+                ));
+            }
+            validate_extra_headers(headers)
+                .map_err(|msg| EngineError::coded(ErrorCode::InvalidRequest, msg, false))?;
+            Ok(())
+        }
+        RouteResolution::Continue {
+            url,
+            method,
+            headers,
+            ..
+        } => {
+            if let Some(u) = url {
+                if u.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+                    return Err(EngineError::coded(
+                        ErrorCode::InvalidRequest,
+                        "invalid route continue url: must not contain CR, LF, or NUL characters",
+                        false,
+                    ));
+                }
+            }
+            if let Some(m) = method {
+                if m.bytes().any(|b| b == b'\r' || b == b'\n' || b == 0) {
+                    return Err(EngineError::coded(
+                        ErrorCode::InvalidRequest,
+                        "invalid route continue method: must not contain CR, LF, or NUL characters",
+                        false,
+                    ));
+                }
+            }
+            if let Some(hdrs) = headers {
+                validate_extra_headers(hdrs)
+                    .map_err(|msg| EngineError::coded(ErrorCode::InvalidRequest, msg, false))?;
+            }
+            Ok(())
+        }
+    }
+}
+
 /// Resolves an intercepted WebKit network request via `Network.interceptWithRequest`,
 /// `Network.interceptRequestWithResponse`, or `Network.interceptRequestWithError`.
 pub(crate) async fn resolve_wk_intercept(
@@ -434,6 +519,7 @@ pub(crate) async fn resolve_wk_intercept(
     request_id: &str,
     resolution: RouteResolution,
 ) -> Result<(), EngineError> {
+    validate_route_resolution(&resolution)?;
     match resolution {
         RouteResolution::Abort { error_reason } => {
             let error_type = map_wk_abort_error_type(error_reason.as_deref());
@@ -455,13 +541,6 @@ pub(crate) async fn resolve_wk_intercept(
             headers,
             body_base64,
         } => {
-            if (300..400).contains(&status) {
-                return Err(EngineError::coded(
-                    ErrorCode::InvalidRequest,
-                    format!("Cannot fulfill with redirect status: {status}"),
-                    false,
-                ));
-            }
             let mut lc_headers = serde_json::Map::new();
             let mut mime_type: Option<String> = None;
             for (k, v) in headers {
@@ -527,5 +606,177 @@ pub(crate) async fn resolve_wk_intercept(
                 .await;
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_req(request_id: &str, url: &str) -> TrackedRequest {
+        TrackedRequest {
+            request_id: request_id.to_string(),
+            hop_id: request_id.to_string(),
+            redirect_count: 0,
+            target_id: "target-1".to_string(),
+            loader_id: None,
+            url: url.to_string(),
+            method: "GET".to_string(),
+            resource_type: "document".to_string(),
+            frame_id: Some("frame-1".to_string()),
+            frame_url: None,
+            frame_origin: None,
+            request_headers: BTreeMap::new(),
+            post_data: None,
+            timestamp_s: 1.0,
+            wall_time_ms: 1000.0,
+            redirected_from: None,
+        }
+    }
+
+    #[test]
+    fn redirect_hops_have_distinct_hop_ids_and_acyclic_redirected_from() {
+        let hop0 = sample_req("1.1", "https://example.test/login");
+        let (hop1_id, hop1_count, hop1_from) = next_redirect_hop(&hop0);
+        assert_eq!(hop1_id, "1.1:redirect-1");
+        assert_eq!(hop1_count, 1);
+        assert_eq!(hop1_from, "1.1");
+        assert_ne!(hop1_id, hop1_from);
+
+        let hop1 = TrackedRequest {
+            hop_id: hop1_id,
+            redirect_count: hop1_count,
+            url: "https://example.test/step2".to_string(),
+            redirected_from: Some(hop1_from),
+            ..hop0.clone()
+        };
+        let (hop2_id, hop2_count, hop2_from) = next_redirect_hop(&hop1);
+        assert_eq!(hop2_id, "1.1:redirect-2");
+        assert_eq!(hop2_count, 2);
+        assert_eq!(hop2_from, "1.1:redirect-1");
+
+        let hop2 = TrackedRequest {
+            hop_id: hop2_id,
+            redirect_count: hop2_count,
+            url: "https://example.test/dashboard".to_string(),
+            redirected_from: Some(hop2_from),
+            ..hop1.clone()
+        };
+
+        let ev0 = build_request_started_event(&hop0);
+        let ev1 = build_request_started_event(&hop1);
+        let ev2 = build_response_telemetry_event(&hop2, &json!({ "status": 200 }), None, None);
+
+        match ev0 {
+            TelemetryEventKind::RequestStarted {
+                request_id, detail, ..
+            } => {
+                assert_eq!(request_id.as_deref(), Some("1.1"));
+                assert_eq!(detail.extra.unwrap().redirected_from_request_id, None);
+            }
+            _ => panic!("expected RequestStarted"),
+        }
+        match ev1 {
+            TelemetryEventKind::RequestStarted {
+                request_id, detail, ..
+            } => {
+                assert_eq!(request_id.as_deref(), Some("1.1:redirect-1"));
+                assert_eq!(
+                    detail.extra.unwrap().redirected_from_request_id.as_deref(),
+                    Some("1.1")
+                );
+            }
+            _ => panic!("expected RequestStarted"),
+        }
+        match ev2 {
+            TelemetryEventKind::HttpRequest {
+                request_id, detail, ..
+            } => {
+                assert_eq!(request_id.as_deref(), Some("1.1:redirect-2"));
+                assert_eq!(
+                    detail.extra.unwrap().redirected_from_request_id.as_deref(),
+                    Some("1.1:redirect-1")
+                );
+            }
+            _ => panic!("expected HttpRequest"),
+        }
+
+        let mut net = WkNetworkState::default();
+        net.record_response_target(&hop0.hop_id, "target-1", &hop0.request_id);
+        net.record_response_target(&hop2.hop_id, "target-2", &hop2.request_id);
+        assert_eq!(
+            net.lookup_response_target("1.1:redirect-2"),
+            Some(("target-2".to_string(), "1.1".to_string()))
+        );
+        assert_eq!(
+            net.lookup_response_target("1.1"),
+            Some(("target-1".to_string(), "1.1".to_string()))
+        );
+    }
+
+    #[test]
+    fn validate_route_resolution_rejects_redirect_fulfill_and_crlf_injection() {
+        let redirect_fulfill = RouteResolution::Fulfill {
+            status: 302,
+            headers: BTreeMap::new(),
+            body_base64: None,
+        };
+        assert_eq!(
+            validate_route_resolution(&redirect_fulfill)
+                .unwrap_err()
+                .code(),
+            ErrorCode::InvalidRequest
+        );
+
+        let mut bad_hdrs = BTreeMap::new();
+        bad_hdrs.insert("X-Test".to_string(), "ok\r\nX-Injected: yes".to_string());
+        let crlf_fulfill = RouteResolution::Fulfill {
+            status: 200,
+            headers: bad_hdrs.clone(),
+            body_base64: None,
+        };
+        assert_eq!(
+            validate_route_resolution(&crlf_fulfill).unwrap_err().code(),
+            ErrorCode::InvalidRequest
+        );
+
+        let crlf_continue_url = RouteResolution::Continue {
+            url: Some("https://example.test/\r\nX-Bad: 1".to_string()),
+            method: None,
+            headers: None,
+            post_data_base64: None,
+        };
+        assert_eq!(
+            validate_route_resolution(&crlf_continue_url)
+                .unwrap_err()
+                .code(),
+            ErrorCode::InvalidRequest
+        );
+
+        let crlf_continue_method = RouteResolution::Continue {
+            url: None,
+            method: Some("GET\nPOST".to_string()),
+            headers: None,
+            post_data_base64: None,
+        };
+        assert_eq!(
+            validate_route_resolution(&crlf_continue_method)
+                .unwrap_err()
+                .code(),
+            ErrorCode::InvalidRequest
+        );
+
+        let crlf_continue_headers = RouteResolution::Continue {
+            url: None,
+            method: None,
+            headers: Some(bad_hdrs),
+            post_data_base64: None,
+        };
+        assert_eq!(
+            validate_route_resolution(&crlf_continue_headers)
+                .unwrap_err()
+                .code(),
+            ErrorCode::InvalidRequest
+        );
     }
 }

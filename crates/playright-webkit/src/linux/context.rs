@@ -35,8 +35,11 @@ pub(crate) fn default_webkit_user_agent() -> String {
 }
 
 /// Builds the `Emulation.setAuthCredentials` payload for Playwright WebKit 27.2 (`rev 2420`).
+/// Passes `proxyCredentials` separately so WebKit only answers proxy authentication challenges
+/// at the proxy hop and never leaks proxy credentials to HTTPS origins or `proxy.bypass` hosts.
 pub(crate) fn build_auth_credentials_params(
     creds: Option<&HttpCredentialsSpec>,
+    proxy_creds: Option<&(String, String)>,
 ) -> serde_json::Value {
     let list: Vec<serde_json::Value> = match creds {
         Some(c) => {
@@ -53,7 +56,44 @@ pub(crate) fn build_auth_credentials_params(
         }
         None => Vec::new(),
     };
-    json!({ "credentials": list })
+    let mut params = json!({ "credentials": list });
+    if let Some((username, password)) = proxy_creds {
+        params["proxyCredentials"] = json!({
+            "username": username,
+            "password": password,
+        });
+    }
+    params
+}
+
+/// Returns `true` when `http_credentials` requires per-request interception to attach
+/// preemptive `Authorization: Basic ...` only for requests matching `origin`.
+pub(crate) fn http_credentials_needs_origin_interception(
+    creds: Option<&HttpCredentialsSpec>,
+) -> bool {
+    creds.is_some_and(|c| {
+        c.send.as_deref() == Some("always")
+            && c.origin.as_deref().is_some_and(|o| !o.trim().is_empty())
+    })
+}
+
+/// If `creds` is origin-scoped with `send == "always"` and matches `url`'s origin,
+/// returns the `Basic <base64>` `Authorization` header value.
+pub(crate) fn origin_scoped_always_auth_header_for(
+    creds: Option<&HttpCredentialsSpec>,
+    url: &str,
+) -> Option<String> {
+    let c = creds?;
+    if c.send.as_deref() != Some("always") {
+        return None;
+    }
+    let origin = c.origin.as_deref()?.trim();
+    if origin.is_empty() || !origins_match(origin, url) {
+        return None;
+    }
+    let encoded = base64::engine::general_purpose::STANDARD
+        .encode(format!("{}:{}", c.username, c.password));
+    Some(format!("Basic {encoded}"))
 }
 
 #[derive(Clone)]
@@ -65,7 +105,7 @@ pub(crate) struct ContextStaticConfig {
     pub(crate) javascript_enabled: bool,
     pub(crate) bypass_csp: bool,
     pub(crate) block_service_workers: bool,
-    pub(crate) proxy_auth_header: Option<String>,
+    pub(crate) proxy_credentials: Option<(String, String)>,
 }
 
 /// State shared across every page (`primary_page`, `new_page_context`, `claim_popup_context`)
@@ -113,22 +153,19 @@ impl ContextShared {
         self.pages.lock().await.clone()
     }
 
+    pub(crate) async fn needs_origin_scoped_auth_interception(&self) -> bool {
+        let creds = self.http_credentials.lock().await;
+        http_credentials_needs_origin_interception(creds.as_ref())
+    }
+
     /// Computes merged context-level + optional page-level extra HTTP headers, including
-    /// `Accept-Language` (when `locale` is configured) and `Proxy-Authorization` (when an
-    /// authenticated HTTP proxy is configured).
+    /// `Accept-Language` (when `locale` is configured) and unscoped preemptive `Authorization`
+    /// (when `httpCredentials.send == "always"` without an `origin` restriction).
     pub(crate) async fn compute_merged_headers(
         &self,
         page_headers: &BTreeMap<String, String>,
     ) -> BTreeMap<String, String> {
         let mut merged = self.extra_headers.lock().await.clone();
-        if let Some(ref auth) = self.config.proxy_auth_header {
-            let has_proxy_auth = merged
-                .keys()
-                .any(|k| k.eq_ignore_ascii_case("proxy-authorization"));
-            if !has_proxy_auth {
-                merged.insert("Proxy-Authorization".to_string(), auth.clone());
-            }
-        }
         if let Some(creds) = self.http_credentials.lock().await.clone() {
             if creds.send.as_deref() == Some("always")
                 && creds.origin.as_deref().is_none_or(|o| o.trim().is_empty())
@@ -187,7 +224,44 @@ fn extract_url_origin(raw: &str) -> Option<String> {
         return None;
     }
     let host_port = authority.rsplit('@').next().unwrap_or(authority);
-    Some(format!("{}://{}", scheme.to_ascii_lowercase(), host_port))
+    let scheme_lc = scheme.to_ascii_lowercase();
+    let norm_authority = if let Some(rest_v6) = host_port.strip_prefix('[') {
+        if let Some((host, tail)) = rest_v6.split_once(']') {
+            let port_part = tail.strip_prefix(':').unwrap_or("");
+            if (scheme_lc == "http" && port_part == "80")
+                || (scheme_lc == "https" && port_part == "443")
+                || port_part.is_empty()
+            {
+                format!("[{}]", host.to_ascii_lowercase())
+            } else {
+                format!("[{}]:{port_part}", host.to_ascii_lowercase())
+            }
+        } else {
+            host_port.to_ascii_lowercase()
+        }
+    } else if let Some((host, port)) = host_port.rsplit_once(':') {
+        if (scheme_lc == "http" && port == "80")
+            || (scheme_lc == "https" && port == "443")
+            || port.is_empty()
+        {
+            host.to_ascii_lowercase()
+        } else {
+            format!("{}:{port}", host.to_ascii_lowercase())
+        }
+    } else {
+        host_port.to_ascii_lowercase()
+    };
+    Some(format!("{scheme_lc}://{norm_authority}"))
+}
+
+pub(crate) fn origins_match(expected: &str, actual: &str) -> bool {
+    match (extract_url_origin(expected), extract_url_origin(actual)) {
+        (Some(a), Some(b)) => a == b,
+        _ => expected
+            .trim()
+            .trim_end_matches('/')
+            .eq_ignore_ascii_case(actual.trim().trim_end_matches('/')),
+    }
 }
 
 fn parse_cookie_url_domain_path(url: &str) -> Option<(String, String, bool)> {
@@ -245,7 +319,7 @@ impl LinuxWebKitContext {
             validate_user_agent(ua)?;
         }
 
-        let mut proxy_auth_header = None;
+        let mut proxy_credentials = None;
         let create_params = if let Some(ref proxy) = opts.proxy {
             validate_proxy_spec(proxy)
                 .map_err(|msg| EngineError::coded(ErrorCode::InvalidRequest, msg, false))?;
@@ -257,13 +331,10 @@ impl LinuxWebKitContext {
                         false,
                     ));
                 }
-                let creds = format!(
-                    "{}:{}",
-                    proxy.username.as_deref().unwrap_or(""),
-                    proxy.password.as_deref().unwrap_or("")
-                );
-                let encoded = base64::engine::general_purpose::STANDARD.encode(creds.as_bytes());
-                proxy_auth_header = Some(format!("Basic {encoded}"));
+                proxy_credentials = Some((
+                    proxy.username.clone().unwrap_or_default(),
+                    proxy.password.clone().unwrap_or_default(),
+                ));
             }
             let mut obj = json!({ "proxyServer": proxy.server });
             if let Some(ref bypass) = proxy.bypass {
@@ -297,7 +368,15 @@ impl LinuxWebKitContext {
         } else {
             safe_ctx_dir
         });
-        let _ = std::fs::create_dir_all(&ctx_download_dir);
+        if let Err(err) = super::engine::create_private_dir(&ctx_download_dir) {
+            let _ = conn
+                .call_browser(
+                    "Playwright.deleteContext",
+                    Some(json!({ "browserContextId": &browser_context_id })),
+                )
+                .await;
+            return Err(err);
+        }
 
         let download_behavior = if opts.accept_downloads { "allow" } else { "deny" };
         if let Err(err) = conn
@@ -362,7 +441,7 @@ impl LinuxWebKitContext {
                 javascript_enabled: opts.javascript_enabled,
                 bypass_csp: opts.bypass_csp,
                 block_service_workers: opts.service_workers == ServiceWorkersPolicy::Block,
-                proxy_auth_header,
+                proxy_credentials,
             },
             default_viewport: Mutex::new(opts.viewport),
             extra_headers: Mutex::new(opts.extra_headers),
@@ -776,7 +855,10 @@ impl EngineContext for LinuxWebKitContext {
         http_credentials: Option<HttpCredentialsSpec>,
     ) -> Result<(), EngineError> {
         *self.shared.http_credentials.lock().await = http_credentials.clone();
-        let params = build_auth_credentials_params(http_credentials.as_ref());
+        let params = build_auth_credentials_params(
+            http_credentials.as_ref(),
+            self.shared.config.proxy_credentials.as_ref(),
+        );
         for page in self.shared.live_pages().await {
             let _ = self
                 .shared
@@ -788,6 +870,7 @@ impl EngineContext for LinuxWebKitContext {
                 )
                 .await;
             page.update_extra_headers().await;
+            page.sync_interception_state().await;
         }
         Ok(())
     }
@@ -898,5 +981,82 @@ impl EngineContext for LinuxWebKitContext {
             self.shared.unregister_page(&self.page.page_proxy_id).await;
         }
         Ok(())
+    }
+}
+
+impl Drop for LinuxWebKitContext {
+    fn drop(&mut self) {
+        if self.is_root && !self.disposed.swap(true, Ordering::AcqRel) {
+            let _ = std::fs::remove_dir_all(&self.shared.download_dir);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_auth_credentials_params_includes_proxy_credentials_without_http_creds() {
+        let proxy = ("svc".to_string(), "secret".to_string());
+        let params = build_auth_credentials_params(None, Some(&proxy));
+        assert_eq!(params["credentials"], json!([]));
+        assert_eq!(
+            params["proxyCredentials"],
+            json!({ "username": "svc", "password": "secret" })
+        );
+
+        let http = HttpCredentialsSpec {
+            username: "alice".to_string(),
+            password: "pw".to_string(),
+            origin: Some("https://api.example.com".to_string()),
+            send: Some("always".to_string()),
+        };
+        let both = build_auth_credentials_params(Some(&http), Some(&proxy));
+        assert_eq!(both["credentials"][0]["username"], "alice");
+        assert_eq!(both["credentials"][0]["origin"], "https://api.example.com");
+        assert_eq!(both["proxyCredentials"]["username"], "svc");
+
+        let neither = build_auth_credentials_params(None, None);
+        assert!(neither.get("proxyCredentials").is_none());
+    }
+
+    #[test]
+    fn origin_scoped_always_auth_matches_only_configured_origin() {
+        let creds = HttpCredentialsSpec {
+            username: "alice".to_string(),
+            password: "secret".to_string(),
+            origin: Some("https://API.Example.com:443".to_string()),
+            send: Some("always".to_string()),
+        };
+        assert!(http_credentials_needs_origin_interception(Some(&creds)));
+        let hdr = origin_scoped_always_auth_header_for(
+            Some(&creds),
+            "https://api.example.com/v1/data",
+        );
+        assert_eq!(hdr.as_deref(), Some("Basic YWxpY2U6c2VjcmV0"));
+        assert!(
+            origin_scoped_always_auth_header_for(Some(&creds), "https://evil.example.com/v1")
+                .is_none()
+        );
+        assert!(
+            origin_scoped_always_auth_header_for(Some(&creds), "http://api.example.com/v1")
+                .is_none()
+        );
+
+        let challenge_only = HttpCredentialsSpec {
+            send: Some("unauthorized".to_string()),
+            ..creds
+        };
+        assert!(!http_credentials_needs_origin_interception(Some(
+            &challenge_only
+        )));
+        assert!(
+            origin_scoped_always_auth_header_for(
+                Some(&challenge_only),
+                "https://api.example.com/v1"
+            )
+            .is_none()
+        );
     }
 }

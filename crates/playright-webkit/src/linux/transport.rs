@@ -18,14 +18,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::io::unix::AsyncFd;
 use tokio::io::Interest;
-use tokio::sync::{mpsc, oneshot, Mutex, Notify};
+use tokio::sync::{mpsc, oneshot, Notify};
 use tracing::{debug, warn};
 
 /// Playwright's sentinel message ID for graceful browser shutdown (`wkConnection.js`).
 const BROWSER_CLOSE_MESSAGE_ID: i64 = -9999;
 
 const INITIAL_READ_BUF_CAP: usize = 64 * 1024;
-const MAX_RETAINED_READ_BUF_CAP: usize = 1024 * 1024;
+const MAX_INSPECTOR_FRAME_BYTES: usize = 64 * 1024 * 1024;
 const MAX_EARLY_PROXY_EVENTS: usize = 512;
 const MAX_UNSUBSCRIBED_PROXIES: usize = 64;
 const MAX_STDERR_BYTES: usize = 8192;
@@ -107,8 +107,71 @@ struct PendingEntry {
     tx: oneshot::Sender<Result<Value, EngineError>>,
 }
 
-type PendingMap = Arc<Mutex<HashMap<u64, PendingEntry>>>;
+type PendingMap = Arc<std::sync::Mutex<HashMap<u64, PendingEntry>>>;
 type TunnelLinkMap = Arc<std::sync::Mutex<HashMap<u64, u64>>>;
+
+/// RAII cleanup guard ensuring cancelled `call_*` futures never leak `pending` or `tunnel_links`
+/// map entries when dropped (for example inside `tokio::select!`).
+struct PendingGuard<'a> {
+    pending: &'a PendingMap,
+    tunnel_links: &'a TunnelLinkMap,
+    pending_id: u64,
+    tunnel_ids: [Option<u64>; 2],
+}
+
+impl<'a> PendingGuard<'a> {
+    fn new(
+        pending: &'a PendingMap,
+        tunnel_links: &'a TunnelLinkMap,
+        pending_id: u64,
+        tunnel_ids: [Option<u64>; 2],
+    ) -> Self {
+        Self {
+            pending,
+            tunnel_links,
+            pending_id,
+            tunnel_ids,
+        }
+    }
+}
+
+impl Drop for PendingGuard<'_> {
+    fn drop(&mut self) {
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.pending_id);
+        if self.tunnel_ids.iter().any(Option::is_some) {
+            let mut links = self.tunnel_links.lock().unwrap_or_else(|e| e.into_inner());
+            for tid in self.tunnel_ids.into_iter().flatten() {
+                links.remove(&tid);
+            }
+        }
+    }
+}
+
+fn kill_and_reap_child(mut child: Child) {
+    let pid = child.id();
+    if pid > 1 {
+        // SAFETY: `child` was placed in its own process group (`setpgid(0, 0)` in `pre_exec`),
+        // so signalling `-pid` targets only the WebKit helper process group.
+        unsafe {
+            libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+struct ChildSpawnGuard(Option<Child>);
+
+impl Drop for ChildSpawnGuard {
+    fn drop(&mut self) {
+        if let Some(child) = self.0.take() {
+            kill_and_reap_child(child);
+        }
+    }
+}
 
 #[derive(Default)]
 struct MainFrameUrl {
@@ -423,6 +486,9 @@ impl WkConnection {
         drop(child_read_fd);
         drop(child_write_fd);
 
+        // Guard `child` so any post-spawn setup error kills and reaps the process group.
+        let mut child_guard = ChildSpawnGuard(Some(child));
+
         set_nonblocking(parent_read_fd.as_raw_fd())?;
         set_nonblocking(parent_write_fd.as_raw_fd())?;
 
@@ -436,7 +502,7 @@ impl WkConnection {
 
         let (write_tx, write_rx) = mpsc::unbounded_channel::<OutgoingWire>();
         let demux = Arc::new(WkEventDemux::default());
-        let pending = Arc::new(Mutex::new(HashMap::new()));
+        let pending = Arc::new(std::sync::Mutex::new(HashMap::new()));
         let tunnel_links = Arc::new(std::sync::Mutex::new(HashMap::new()));
         let main_frame_urls: UrlMap = Arc::default();
         let alive = Arc::new(AtomicBool::new(true));
@@ -453,7 +519,7 @@ impl WkConnection {
             disconnect_notify: Arc::clone(&disconnect_notify),
             recent_stderr: Arc::clone(&recent_stderr),
             child_pid,
-            child: std::sync::Mutex::new(Some(child)),
+            child: std::sync::Mutex::new(child_guard.0.take()),
         });
 
         tokio::spawn(writer_loop(
@@ -508,7 +574,7 @@ impl WkConnection {
 
         let (write_tx, write_rx) = mpsc::unbounded_channel::<OutgoingWire>();
         let demux = Arc::new(WkEventDemux::default());
-        let pending = Arc::new(Mutex::new(HashMap::new()));
+        let pending = Arc::new(std::sync::Mutex::new(HashMap::new()));
         let tunnel_links = Arc::new(std::sync::Mutex::new(HashMap::new()));
         let main_frame_urls: UrlMap = Arc::default();
         let alive = Arc::new(AtomicBool::new(true));
@@ -741,7 +807,6 @@ impl WkConnection {
 
     async fn await_reply(
         &self,
-        id: u64,
         method: &str,
         rx: oneshot::Receiver<Result<Value, EngineError>>,
         timeout: Duration,
@@ -749,14 +814,14 @@ impl WkConnection {
         match tokio::time::timeout(timeout, rx).await {
             Ok(Ok(res)) => res,
             Ok(Err(_)) => Err(self.disconnected_error()),
-            Err(_) => {
-                self.pending.lock().await.remove(&id);
-                Err(EngineError::coded(
-                    ErrorCode::SettleTimeout,
-                    format!("WebKit protocol call '{method}' timed out after {}ms", timeout.as_millis()),
-                    true,
-                ))
-            }
+            Err(_) => Err(EngineError::coded(
+                ErrorCode::SettleTimeout,
+                format!(
+                    "WebKit protocol call '{method}' timed out after {}ms",
+                    timeout.as_millis()
+                ),
+                true,
+            )),
         }
     }
 
@@ -780,24 +845,25 @@ impl WkConnection {
         }
         let id = self.alloc_id();
         let (tx, rx) = oneshot::channel();
-        self.pending.lock().await.insert(
-            id,
-            PendingEntry {
-                scope: PendingScope::Browser,
-                tx,
-            },
-        );
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                id,
+                PendingEntry {
+                    scope: PendingScope::Browser,
+                    tx,
+                },
+            );
+        let _guard = PendingGuard::new(&self.pending, &self.tunnel_links, id, [None, None]);
         let msg = WkOutgoing {
             id: id as i64,
             method,
             params,
             page_proxy_id: None,
         };
-        if let Err(err) = self.enqueue_wire(&msg) {
-            self.pending.lock().await.remove(&id);
-            return Err(err);
-        }
-        self.await_reply(id, method, rx, timeout).await
+        self.enqueue_wire(&msg)?;
+        self.await_reply(method, rx, timeout).await
     }
 
     pub(crate) async fn call_page_proxy(
@@ -822,24 +888,25 @@ impl WkConnection {
         }
         let id = self.alloc_id();
         let (tx, rx) = oneshot::channel();
-        self.pending.lock().await.insert(
-            id,
-            PendingEntry {
-                scope: PendingScope::PageProxy(page_proxy_id.to_string()),
-                tx,
-            },
-        );
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                id,
+                PendingEntry {
+                    scope: PendingScope::PageProxy(page_proxy_id.to_string()),
+                    tx,
+                },
+            );
+        let _guard = PendingGuard::new(&self.pending, &self.tunnel_links, id, [None, None]);
         let msg = WkOutgoing {
             id: id as i64,
             method,
             params,
             page_proxy_id: Some(page_proxy_id),
         };
-        if let Err(err) = self.enqueue_wire(&msg) {
-            self.pending.lock().await.remove(&id);
-            return Err(err);
-        }
-        self.await_reply(id, method, rx, timeout).await
+        self.enqueue_wire(&msg)?;
+        self.await_reply(method, rx, timeout).await
     }
 
     pub(crate) fn send_page_proxy_fire_and_forget(
@@ -901,20 +968,29 @@ impl WkConnection {
             .map_err(|e| EngineError::Internal(format!("serialize target message: {e}")))?;
 
         let (tx, rx) = oneshot::channel();
-        self.pending.lock().await.insert(
-            inner_id,
-            PendingEntry {
-                scope: PendingScope::Target {
-                    page_proxy_id: page_proxy_id.to_string(),
-                    target_id: target_id.to_string(),
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                inner_id,
+                PendingEntry {
+                    scope: PendingScope::Target {
+                        page_proxy_id: page_proxy_id.to_string(),
+                        target_id: target_id.to_string(),
+                    },
+                    tx,
                 },
-                tx,
-            },
-        );
+            );
         self.tunnel_links
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .insert(outer_id, inner_id);
+        let _guard = PendingGuard::new(
+            &self.pending,
+            &self.tunnel_links,
+            inner_id,
+            [Some(outer_id), None],
+        );
 
         let outer_msg = WkOutgoing {
             id: outer_id as i64,
@@ -925,20 +1001,8 @@ impl WkConnection {
             })),
             page_proxy_id: Some(page_proxy_id),
         };
-        if let Err(err) = self.enqueue_wire(&outer_msg) {
-            self.tunnel_links
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .remove(&outer_id);
-            self.pending.lock().await.remove(&inner_id);
-            return Err(err);
-        }
-        let res = self.await_reply(inner_id, method, rx, timeout).await;
-        self.tunnel_links
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&outer_id);
-        res
+        self.enqueue_wire(&outer_msg)?;
+        self.await_reply(method, rx, timeout).await
     }
 
     pub(crate) fn send_target_fire_and_forget(
@@ -1012,22 +1076,31 @@ impl WkConnection {
             .map_err(|e| EngineError::Internal(format!("serialize worker tunnel: {e}")))?;
 
         let (tx, rx) = oneshot::channel();
-        self.pending.lock().await.insert(
-            worker_msg_id,
-            PendingEntry {
-                scope: PendingScope::Worker {
-                    page_proxy_id: page_proxy_id.to_string(),
-                    target_id: target_id.to_string(),
-                    worker_id: worker_id.to_string(),
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(
+                worker_msg_id,
+                PendingEntry {
+                    scope: PendingScope::Worker {
+                        page_proxy_id: page_proxy_id.to_string(),
+                        target_id: target_id.to_string(),
+                        worker_id: worker_id.to_string(),
+                    },
+                    tx,
                 },
-                tx,
-            },
-        );
+            );
         {
             let mut links = self.tunnel_links.lock().unwrap_or_else(|e| e.into_inner());
             links.insert(outer_id, worker_msg_id);
             links.insert(target_msg_id, worker_msg_id);
         }
+        let _guard = PendingGuard::new(
+            &self.pending,
+            &self.tunnel_links,
+            worker_msg_id,
+            [Some(outer_id), Some(target_msg_id)],
+        );
 
         let outer_msg = WkOutgoing {
             id: outer_id as i64,
@@ -1038,23 +1111,8 @@ impl WkConnection {
             })),
             page_proxy_id: Some(page_proxy_id),
         };
-        if let Err(err) = self.enqueue_wire(&outer_msg) {
-            {
-                let mut links = self.tunnel_links.lock().unwrap_or_else(|e| e.into_inner());
-                links.remove(&outer_id);
-                links.remove(&target_msg_id);
-            }
-            self.pending.lock().await.remove(&worker_msg_id);
-            return Err(err);
-        }
-
-        let res = self.await_reply(worker_msg_id, method, rx, timeout).await;
-        {
-            let mut links = self.tunnel_links.lock().unwrap_or_else(|e| e.into_inner());
-            links.remove(&outer_id);
-            links.remove(&target_msg_id);
-        }
-        res
+        self.enqueue_wire(&outer_msg)?;
+        self.await_reply(method, rx, timeout).await
     }
 
     pub(crate) fn send_worker_fire_and_forget(
@@ -1119,8 +1177,10 @@ impl WkConnection {
                     }
                 }
                 // Graceful close timed out: terminate the entire process group first, then SIGKILL.
-                unsafe {
-                    libc::kill(-(pid as libc::pid_t), libc::SIGTERM);
+                if pid > 1 {
+                    unsafe {
+                        libc::kill(-(pid as libc::pid_t), libc::SIGTERM);
+                    }
                 }
                 let term_deadline = std::time::Instant::now() + Duration::from_millis(500);
                 while std::time::Instant::now() < term_deadline {
@@ -1129,11 +1189,7 @@ impl WkConnection {
                     }
                     std::thread::sleep(Duration::from_millis(25));
                 }
-                unsafe {
-                    libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
-                }
-                let _ = child.kill();
-                let _ = child.wait();
+                kill_and_reap_child(child);
             })
             .await;
         }
@@ -1141,13 +1197,24 @@ impl WkConnection {
         self.alive.store(false, Ordering::Release);
         self.demux.close_all();
         self.disconnect_notify.notify_waiters();
-        let mut map = self.pending.lock().await;
+        let mut map = self.pending.lock().unwrap_or_else(|e| e.into_inner());
         for (_, entry) in map.drain() {
             let _ = entry
                 .tx
                 .send(Err(EngineError::Disconnected("WebKit engine shut down".into())));
         }
         Ok(())
+    }
+}
+
+impl Drop for WkConnection {
+    fn drop(&mut self) {
+        self.alive.store(false, Ordering::Release);
+        self.demux.close_all();
+        self.disconnect_notify.notify_waiters();
+        if let Some(child) = self.child.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            kill_and_reap_child(child);
+        }
     }
 }
 
@@ -1183,12 +1250,12 @@ fn record_main_frame_url(urls: &UrlMap, page_proxy_id: &str, method: &str, param
     }
 }
 
-async fn fail_pending_matching(
+fn fail_pending_matching(
     pending: &PendingMap,
     reason: &str,
     predicate: impl Fn(&PendingScope) -> bool,
 ) {
-    let mut map = pending.lock().await;
+    let mut map = pending.lock().unwrap_or_else(|e| e.into_inner());
     let to_fail: Vec<u64> = map
         .iter()
         .filter(|(_, entry)| predicate(&entry.scope))
@@ -1205,7 +1272,7 @@ async fn fail_pending_matching(
     }
 }
 
-async fn resolve_pending_reply(
+fn resolve_pending_reply(
     pending: &PendingMap,
     tunnel_links: &TunnelLinkMap,
     id: u64,
@@ -1219,14 +1286,22 @@ async fn resolve_pending_reply(
         .remove(&id);
     if let Some(child_id) = linked_child {
         if let Some(err) = error {
-            if let Some(entry) = pending.lock().await.remove(&child_id) {
+            if let Some(entry) = pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&child_id)
+            {
                 let _ = entry.tx.send(Err(wk_protocol_error(err)));
             }
         }
         return;
     }
 
-    if let Some(entry) = pending.lock().await.remove(&id) {
+    if let Some(entry) = pending
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&id)
+    {
         let outcome = match error {
             Some(err) => Err(wk_protocol_error(err)),
             None => Ok(result.unwrap_or(Value::Null)),
@@ -1244,7 +1319,7 @@ fn wk_protocol_error(err: WkErrorObj) -> EngineError {
     EngineError::coded(ErrorCode::InvalidRequest, msg, false)
 }
 
-async fn handle_incoming_frame(
+fn handle_incoming_frame(
     frame: &[u8],
     pending: &PendingMap,
     tunnel_links: &TunnelLinkMap,
@@ -1266,7 +1341,7 @@ async fn handle_incoming_frame(
         if raw_id == BROWSER_CLOSE_MESSAGE_ID || raw_id < 0 {
             return;
         }
-        resolve_pending_reply(pending, tunnel_links, raw_id as u64, msg.result, msg.error).await;
+        resolve_pending_reply(pending, tunnel_links, raw_id as u64, msg.result, msg.error);
         return;
     }
 
@@ -1300,8 +1375,7 @@ async fn handle_incoming_frame(
                     inner_id as u64,
                     inner.result,
                     inner.error,
-                )
-                .await;
+                );
             }
             return;
         }
@@ -1322,8 +1396,7 @@ async fn handle_incoming_frame(
                                 w_id as u64,
                                 w_inner.result,
                                 w_inner.error,
-                            )
-                            .await;
+                            );
                         }
                         return;
                     }
@@ -1337,8 +1410,7 @@ async fn handle_incoming_frame(
                         PendingScope::Worker { page_proxy_id, target_id: tid, worker_id }
                         if page_proxy_id == ppid && tid == target_id && worker_id == wid
                     )
-                })
-                .await;
+                });
             }
         }
 
@@ -1373,8 +1445,7 @@ async fn handle_incoming_frame(
                     ..
                 } => page_proxy_id == ppid && target_id == tid,
                 _ => false,
-            })
-            .await;
+            });
         }
     }
 
@@ -1394,8 +1465,7 @@ async fn handle_incoming_frame(
                     page_proxy_id: p, ..
                 } => p == ppid,
                 PendingScope::Browser => false,
-            })
-            .await;
+            });
         }
     }
 
@@ -1407,14 +1477,7 @@ async fn handle_incoming_frame(
     });
 }
 
-fn reset_frame_buffer(buf: &mut Vec<u8>) {
-    buf.clear();
-    if buf.capacity() > MAX_RETAINED_READ_BUF_CAP {
-        buf.shrink_to(INITIAL_READ_BUF_CAP);
-    }
-}
-
-async fn fail_all_on_disconnect(
+fn fail_all_on_disconnect(
     pending: &PendingMap,
     demux: &WkEventDemux,
     alive: &AtomicBool,
@@ -1435,7 +1498,7 @@ async fn fail_all_on_disconnect(
     } else {
         format!("{reason} (stderr: {stderr})")
     };
-    let mut map = pending.lock().await;
+    let mut map = pending.lock().unwrap_or_else(|e| e.into_inner());
     for (_, entry) in map.drain() {
         let _ = entry.tx.send(Err(EngineError::Disconnected(full.clone())));
     }
@@ -1472,8 +1535,7 @@ async fn writer_loop(
                                 &disconnect_notify,
                                 &recent_stderr,
                                 &format!("WebKit pipe write poll error: {e}"),
-                            )
-                            .await;
+                            );
                             return;
                         }
                     };
@@ -1494,8 +1556,7 @@ async fn writer_loop(
                             &disconnect_notify,
                             &recent_stderr,
                             "WebKit pipe write EOF",
-                        )
-                        .await;
+                        );
                         return;
                     } else {
                         let err = std::io::Error::last_os_error();
@@ -1513,8 +1574,7 @@ async fn writer_loop(
                                 &disconnect_notify,
                                 &recent_stderr,
                                 &format!("WebKit pipe write error: {err}"),
-                            )
-                            .await;
+                            );
                             return;
                         }
                     }
@@ -1535,6 +1595,32 @@ async fn reader_loop(
     disconnect_notify: Arc<Notify>,
     recent_stderr: Arc<std::sync::Mutex<String>>,
 ) {
+    reader_loop_with_limit(
+        read_fd,
+        pending,
+        tunnel_links,
+        demux,
+        main_frame_urls,
+        alive,
+        disconnect_notify,
+        recent_stderr,
+        MAX_INSPECTOR_FRAME_BYTES,
+    )
+    .await;
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn reader_loop_with_limit(
+    read_fd: AsyncFd<OwnedFd>,
+    pending: PendingMap,
+    tunnel_links: TunnelLinkMap,
+    demux: Arc<WkEventDemux>,
+    main_frame_urls: UrlMap,
+    alive: Arc<AtomicBool>,
+    disconnect_notify: Arc<Notify>,
+    recent_stderr: Arc<std::sync::Mutex<String>>,
+    max_frame_bytes: usize,
+) {
     let mut buf = Vec::with_capacity(INITIAL_READ_BUF_CAP);
     let mut chunk = vec![0u8; 64 * 1024];
 
@@ -1550,8 +1636,7 @@ async fn reader_loop(
                     &disconnect_notify,
                     &recent_stderr,
                     &format!("WebKit pipe read poll error: {e}"),
-                )
-                .await;
+                );
                 return;
             }
         };
@@ -1569,15 +1654,37 @@ async fn reader_loop(
             };
             if n > 0 {
                 let mut unread = &chunk[..n as usize];
+                let mut frame_too_large = false;
                 while let Some(end) = unread.iter().position(|&b| b == 0) {
+                    if buf.len().saturating_add(end) > max_frame_bytes {
+                        eof_reason = Some(format!(
+                            "WebKit inspector frame exceeded max size ({max_frame_bytes} bytes)"
+                        ));
+                        completed_frames.clear();
+                        buf.clear();
+                        frame_too_large = true;
+                        break;
+                    }
                     if buf.is_empty() {
                         completed_frames.push(unread[..end].to_vec());
                     } else {
                         buf.extend_from_slice(&unread[..end]);
-                        completed_frames.push(buf.clone());
-                        reset_frame_buffer(&mut buf);
+                        let completed =
+                            std::mem::replace(&mut buf, Vec::with_capacity(INITIAL_READ_BUF_CAP));
+                        completed_frames.push(completed);
                     }
                     unread = &unread[end + 1..];
+                }
+                if frame_too_large {
+                    break;
+                }
+                if buf.len().saturating_add(unread.len()) > max_frame_bytes {
+                    eof_reason = Some(format!(
+                        "WebKit inspector frame exceeded max size ({max_frame_bytes} bytes)"
+                    ));
+                    completed_frames.clear();
+                    buf.clear();
+                    break;
                 }
                 buf.extend_from_slice(unread);
             } else if n == 0 {
@@ -1599,7 +1706,7 @@ async fn reader_loop(
         drop(guard);
 
         for frame in completed_frames {
-            handle_incoming_frame(&frame, &pending, &tunnel_links, &demux, &main_frame_urls).await;
+            handle_incoming_frame(&frame, &pending, &tunnel_links, &demux, &main_frame_urls);
         }
 
         if let Some(reason) = eof_reason {
@@ -1610,8 +1717,7 @@ async fn reader_loop(
                 &disconnect_notify,
                 &recent_stderr,
                 &reason,
-            )
-            .await;
+            );
             return;
         }
     }
@@ -1619,14 +1725,11 @@ async fn reader_loop(
 
 fn create_pipe() -> Result<(OwnedFd, OwnedFd), EngineError> {
     let mut fds = [0 as libc::c_int; 2];
-    if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
         return Err(EngineError::Internal(format!(
-            "pipe() failed: {}",
+            "pipe2() failed: {}",
             std::io::Error::last_os_error()
         )));
-    }
-    for fd in fds {
-        let _ = unsafe { libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC) };
     }
     let read_fd = unsafe { OwnedFd::from_raw_fd(fds[0]) };
     let write_fd = unsafe { OwnedFd::from_raw_fd(fds[1]) };
@@ -1803,6 +1906,145 @@ mod tests {
         let err = pending_task.await.unwrap().unwrap_err();
         assert_eq!(err.code(), ErrorCode::EngineDisconnected);
         assert!(err.to_string().contains("crashed"));
+        conn.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn oversized_inspector_frame_disconnects_fail_closed() {
+        assert_eq!(MAX_INSPECTOR_FRAME_BYTES, 64 * 1024 * 1024);
+
+        let (client_read_fd, server_write_fd) = create_pipe().expect("pipe 1");
+        let (_server_read_fd, client_write_fd) = create_pipe().expect("pipe 2");
+        set_nonblocking(client_read_fd.as_raw_fd()).expect("nb 1");
+        set_nonblocking(client_write_fd.as_raw_fd()).expect("nb 2");
+        set_nonblocking(server_write_fd.as_raw_fd()).expect("nb 3");
+
+        let read_async =
+            unsafe { AsyncFd::register_with_interest(client_read_fd, Interest::READABLE) }
+                .expect("read async");
+        let write_async =
+            unsafe { AsyncFd::register_with_interest(client_write_fd, Interest::WRITABLE) }
+                .expect("write async");
+        let srv_write_async =
+            unsafe { AsyncFd::register_with_interest(server_write_fd, Interest::WRITABLE) }
+                .expect("srv write async");
+
+        let (write_tx, write_rx) = mpsc::unbounded_channel::<OutgoingWire>();
+        let demux = Arc::new(WkEventDemux::default());
+        let pending = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let tunnel_links = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let main_frame_urls: UrlMap = Arc::default();
+        let alive = Arc::new(AtomicBool::new(true));
+        let disconnect_notify = Arc::new(Notify::new());
+        let recent_stderr = Arc::new(std::sync::Mutex::new(String::new()));
+
+        let conn = Arc::new(WkConnection {
+            next_id: AtomicU64::new(1),
+            write_tx,
+            pending: Arc::clone(&pending),
+            tunnel_links: Arc::clone(&tunnel_links),
+            demux: Arc::clone(&demux),
+            main_frame_urls: Arc::clone(&main_frame_urls),
+            alive: Arc::clone(&alive),
+            disconnect_notify: Arc::clone(&disconnect_notify),
+            recent_stderr: Arc::clone(&recent_stderr),
+            child_pid: 0,
+            child: std::sync::Mutex::new(None),
+        });
+
+        tokio::spawn(writer_loop(
+            write_async,
+            write_rx,
+            Arc::clone(&pending),
+            Arc::clone(&demux),
+            Arc::clone(&alive),
+            Arc::clone(&disconnect_notify),
+            Arc::clone(&recent_stderr),
+        ));
+        tokio::spawn(reader_loop_with_limit(
+            read_async,
+            pending,
+            tunnel_links,
+            demux,
+            main_frame_urls,
+            alive,
+            disconnect_notify,
+            recent_stderr,
+            1024,
+        ));
+
+        let call_task = tokio::spawn({
+            let c = Arc::clone(&conn);
+            async move { c.call_browser("Playwright.enable", None).await }
+        });
+        while conn.pending.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+
+        let oversized = vec![b'x'; 2048];
+        let mut offset = 0usize;
+        while offset < oversized.len() {
+            let mut guard = srv_write_async.writable().await.unwrap();
+            let n = unsafe {
+                libc::write(
+                    guard.get_inner().as_raw_fd(),
+                    oversized[offset..].as_ptr() as *const libc::c_void,
+                    oversized.len() - offset,
+                )
+            };
+            if n > 0 {
+                offset += n as usize;
+            } else {
+                guard.clear_ready();
+            }
+        }
+
+        let err = call_task.await.unwrap().unwrap_err();
+        assert!(matches!(err, EngineError::Disconnected(_)));
+        assert!(err.to_string().contains("exceeded max size"));
+        assert!(!conn.is_alive());
+    }
+
+    #[tokio::test]
+    async fn cancelled_call_cleans_up_pending_and_tunnel_links() {
+        let (conn, mut srv_rx, _srv_tx) = WkConnection::spawn_mock_for_test();
+
+        {
+            let target_fut = conn.call_target("pp-cancel", "t-1", "Runtime.evaluate", None);
+            tokio::pin!(target_fut);
+
+            tokio::select! {
+                _ = &mut target_fut => panic!("expected cancellation before reply"),
+                req = srv_rx.recv() => {
+                    assert!(req.is_some());
+                }
+            }
+        }
+
+        assert!(conn.pending.lock().unwrap().is_empty());
+        assert!(conn.tunnel_links.lock().unwrap().is_empty());
+
+        {
+            let worker_fut = conn.call_worker_with_timeout(
+                "pp-cancel",
+                "t-1",
+                "w-1",
+                "Runtime.evaluate",
+                None,
+                Duration::from_secs(5),
+            );
+            tokio::pin!(worker_fut);
+            tokio::select! {
+                _ = &mut worker_fut => panic!("expected cancellation before worker reply"),
+                req = srv_rx.recv() => {
+                    assert!(req.is_some());
+                }
+            }
+        }
+
+        assert!(conn.pending.lock().unwrap().is_empty());
+        assert!(conn.tunnel_links.lock().unwrap().is_empty());
+
         conn.shutdown().await.unwrap();
     }
 }
