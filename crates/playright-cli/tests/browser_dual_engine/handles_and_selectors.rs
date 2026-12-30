@@ -321,6 +321,9 @@ fn assert_all_passed(report: &Value) {
 
 #[test]
 fn test_handles_and_selectors_chromium() {
+    if !crate::common::engines().contains(&"chromium") {
+        return;
+    }
     let base = start_server();
     let env = new_env("chromium", "chromium", &base);
     env.write("tests/handles.spec.ts", SPEC);

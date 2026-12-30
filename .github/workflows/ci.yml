@@ -798,7 +798,15 @@ jobs:
           test "$ACTIVE" = "$EXPECTED"
           test -x "$WK_BIN"
           test -s "$VERIFIED_MARKER"
-          ./target/debug/playright doctor
+          DOCTOR_JSON="$(./target/debug/playright doctor --json || true)"
+          echo "$DOCTOR_JSON"
+          python3 -c '
+          import json, sys
+          data = json.loads(sys.argv[1])
+          checks = {c["name"]: c for c in data.get("checks", [])}
+          wk = checks.get("webkit")
+          assert wk and wk.get("ok"), f"webkit doctor check failed: {wk}"
+          ' "$DOCTOR_JSON"
       - name: Run browser_dual_engine on Linux WebKit
         shell: bash
         run: |

@@ -2029,7 +2029,10 @@ impl LinuxWebKitPage {
             || msg.contains("Cannot find context")
             || msg.contains("No execution context")
             || msg.contains("WebKit target destroyed")
+            || msg.contains("Target was destroyed")
             || msg.contains("Missing execution context")
+            || msg.contains("Missing executionContextId")
+            || msg.contains("Missing injected script")
             || msg.contains("Inspected target navigated")
     }
 
@@ -2260,8 +2263,18 @@ impl LinuxWebKitPage {
         let (tid, cid) = self
             .wait_main_context(frame_id, Duration::from_millis(timeout_ms.clamp(500, 3000)))
             .await?;
-        self.eval_in_context(&tid, cid, script, await_promise, rpc_timeout)
-            .await
+        let res = self
+            .eval_in_context(&tid, cid, script, await_promise, rpc_timeout)
+            .await;
+        if let Err(ref err) = res {
+            if Self::is_nav_interrupted(err) {
+                let mut st = self.shared.state.lock().await;
+                if let Some(ctxs) = st.contexts_by_target.get_mut(&tid) {
+                    ctxs.main_by_frame.retain(|_, v| *v != cid);
+                }
+            }
+        }
+        res
     }
 
     async fn ensure_utility_bootstrapped(
@@ -2317,9 +2330,19 @@ impl LinuxWebKitPage {
                 .await
             {
                 Ok(v) => v,
-                Err(err) if attempt == 0 && Self::is_nav_interrupted(&err) => {
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                    continue;
+                Err(err) if Self::is_nav_interrupted(&err) => {
+                    {
+                        let mut st = self.shared.state.lock().await;
+                        if let Some(ctxs) = st.contexts_by_target.get_mut(&tid) {
+                            ctxs.utility_by_frame.retain(|_, v| *v != cid);
+                            ctxs.bootstrapped_utility.remove(&cid);
+                        }
+                    }
+                    if attempt == 0 {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        continue;
+                    }
+                    return Err(err);
                 }
                 Err(err) => return Err(err),
             };

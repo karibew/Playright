@@ -221,8 +221,8 @@ fn wave2_bypass_csp_context_child_iframe_and_webkit_rejection() {
         "tests/wave2-bypass-csp-ctx.spec.ts",
         r#"import { test, expect } from '@crewkit/playright';
 
-test('browser.newContext({ bypassCSP: true }) bypasses CSP on Chromium and rejects on WebKit', async ({ browser, browserName }) => {
-  if (browserName === 'webkit') {
+test('browser.newContext({ bypassCSP: true }) bypasses CSP on Chromium/Linux WebKit and rejects on macOS WebKit', async ({ browser, browserName }) => {
+  if (browserName === 'webkit' && process.platform === 'darwin') {
     let caught: unknown = null;
     try {
       await browser.newContext({ bypassCSP: true });
@@ -305,7 +305,7 @@ test('browser.newContext({ bypassCSP: true }) bypasses CSP on Chromium and rejec
     let ctx_report = env.test_json(&["tests/wave2-bypass-csp-ctx.spec.ts"]);
     assert_passed_on_all_engines(
         &ctx_report,
-        &["browser.newContext({ bypassCSP: true }) bypasses CSP on Chromium and rejects on WebKit"],
+        &["browser.newContext({ bypassCSP: true }) bypasses CSP on Chromium/Linux WebKit and rejects on macOS WebKit"],
     );
 
     // Also verify `test.use({ bypassCSP: true })`: passes on Chromium, rejects on WebKit.
@@ -330,12 +330,12 @@ test('test.use({ bypassCSP: true }) allows inline eval under CSP', async ({ page
             .iter()
             .find(|t| t["projectName"] == engine || t["engine"] == engine)
             .unwrap_or_else(|| panic!("missing result for engine {engine}: {use_report:#}"));
-        if engine == "chromium" {
-            assert_eq!(entry["status"], "passed", "chromium bypassCSP use failed: {entry:#}");
+        if engine == "chromium" || (engine == "webkit" && cfg!(target_os = "linux")) {
+            assert_eq!(entry["status"], "passed", "{engine} bypassCSP use failed: {entry:#}");
         } else if engine == "webkit" {
             assert_eq!(
                 entry["status"], "failed",
-                "webkit test.use(bypassCSP: true) must fail closed: {entry:#}"
+                "webkit test.use(bypassCSP: true) must fail closed on macOS WKWebView: {entry:#}"
             );
             let msg = entry["errorMessage"].as_str().unwrap_or("");
             assert!(
