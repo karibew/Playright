@@ -3742,3 +3742,83 @@ async fn early_execution_context_created_attaches_on_frame_register_and_rejects_
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
+
+#[tokio::test]
+async fn apply_emulation_ignores_already_in_effect_locale_and_timezone_and_still_sets_accept_language() {
+    let (conn, mut cmd_rx, msg_tx) = CdpConnection::spawn_mock_for_test();
+    let seen_ua_override = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let seen_clone = Arc::clone(&seen_ua_override);
+
+    tokio::spawn(async move {
+        while let Some(cmd) = cmd_rx.recv().await {
+            let id = cmd["id"].as_u64().unwrap();
+            let method = cmd["method"].as_str().unwrap_or("");
+            let reply = match method {
+                "Emulation.setLocaleOverride" => {
+                    let loc = cmd["params"]["locale"].as_str().unwrap_or("");
+                    if loc == "invalid-locale!!!" {
+                        json!({ "id": id, "error": { "code": -32602, "message": "Invalid locale" } })
+                    } else {
+                        json!({ "id": id, "error": { "code": -32000, "message": "Another locale override is already in effect" } })
+                    }
+                }
+                "Emulation.setTimezoneOverride" => {
+                    let tz = cmd["params"]["timezoneId"].as_str().unwrap_or("");
+                    if tz == "Mars/Olympus" {
+                        json!({ "id": id, "error": { "code": -32602, "message": "Invalid timezone ID: Mars/Olympus" } })
+                    } else {
+                        json!({ "id": id, "error": { "code": -32000, "message": "Timezone override is already in effect" } })
+                    }
+                }
+                "Browser.getVersion" => json!({
+                    "id": id,
+                    "result": { "product": "Chrome/130.0.0.0", "userAgent": "Mozilla/5.0 Chrome/130.0.0.0" }
+                }),
+                "Runtime.evaluate" => json!({
+                    "id": id,
+                    "result": { "result": { "type": "string", "value": "Mozilla/5.0 Chrome/130.0.0.0" } }
+                }),
+                "Emulation.setUserAgentOverride" => {
+                    seen_clone.lock().await.push(cmd["params"].clone());
+                    json!({ "id": id, "result": {} })
+                }
+                _ => json!({ "id": id, "result": {} }),
+            };
+            let _ = msg_tx.send(reply);
+        }
+    });
+
+    let mut st = PageTelemetryState::new();
+    st.init_main_frame("t2".into(), "s2".into());
+    let page = make_test_page(&conn, "t2", "s2", Arc::new(Mutex::new(st)));
+
+    // Second tab sharing renderer process: both "already in effect" errors must be ignored AND
+    // Emulation.setUserAgentOverride MUST still be sent with acceptLanguage: "fr-FR".
+    page.apply_emulation(None, Some("fr-FR"), Some("Europe/Paris"))
+        .await
+        .expect("already-in-effect locale/timezone overrides must succeed");
+
+    let ua_calls = seen_ua_override.lock().await;
+    assert_eq!(ua_calls.len(), 1, "setUserAgentOverride must still run");
+    assert_eq!(ua_calls[0]["acceptLanguage"], "fr-FR");
+    drop(ua_calls);
+
+    // Invalid locale and invalid timezone must STILL be rejected with InvalidRequest.
+    let err_loc = page
+        .apply_emulation(None, Some("invalid-locale!!!"), None)
+        .await
+        .expect_err("invalid locale must fail");
+    assert!(matches!(
+        err_loc,
+        EngineError::Coded { code: ErrorCode::InvalidRequest, .. }
+    ));
+
+    let err_tz = page
+        .apply_emulation(None, None, Some("Mars/Olympus"))
+        .await
+        .expect_err("invalid timezone must fail");
+    assert!(matches!(
+        err_tz,
+        EngineError::Coded { code: ErrorCode::InvalidRequest, .. }
+    ));
+}

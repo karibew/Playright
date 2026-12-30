@@ -2583,20 +2583,28 @@ impl EnginePage for ChromiumPage {
         if let Some(loc) = locale {
             // `setLocaleOverride` only drives Intl/ICU formatting. `navigator.language(s)` and
             // the Accept-Language header follow the user-agent override's `acceptLanguage`.
-            self.conn
+            // Chromium enforces ICU locale overrides per renderer process and returns
+            // `CDP -32000: Another locale override is already in effect` when a second tab shares
+            // a renderer process with an already-configured tab (or when emulation was applied at
+            // target-attach time). Ignore that specific benign error so `setUserAgentOverride`
+            // (which is per-page) still runs — matching upstream Playwright's `crPage.ts`.
+            if let Err(e) = self
+                .conn
                 .call(
                     Some(&self.cdp_session_id),
                     "Emulation.setLocaleOverride",
                     Some(json!({ "locale": loc })),
                 )
                 .await
-                .map_err(|e| {
-                    EngineError::coded(
+            {
+                if !e.to_string().contains("Another locale override is already in effect") {
+                    return Err(EngineError::coded(
                         ErrorCode::InvalidRequest,
                         format!("locale '{loc}' was rejected by the browser: {e}"),
                         false,
-                    )
-                })?;
+                    ));
+                }
+            }
             let cached_ua_params = {
                 let guard = self.context_emulation.lock().await;
                 if guard.locale.as_deref() == Some(loc) {
@@ -2699,20 +2707,23 @@ impl EnginePage for ChromiumPage {
             }
         }
         if let Some(tz) = timezone_id {
-            self.conn
+            if let Err(e) = self
+                .conn
                 .call(
                     Some(&self.cdp_session_id),
                     "Emulation.setTimezoneOverride",
                     Some(json!({ "timezoneId": tz })),
                 )
                 .await
-                .map_err(|e| {
-                    EngineError::coded(
+            {
+                if !e.to_string().contains("Timezone override is already in effect") {
+                    return Err(EngineError::coded(
                         ErrorCode::InvalidRequest,
                         format!("timezone '{tz}' was rejected by the browser: {e}"),
                         false,
-                    )
-                })?;
+                    ));
+                }
+            }
             self.context_emulation.lock().await.timezone_id = Some(tz.to_string());
             let oopifs: Vec<String> = {
                 let mut guard = self.telemetry.lock().await;
