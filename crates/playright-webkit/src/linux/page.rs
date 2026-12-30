@@ -1164,6 +1164,7 @@ async fn run_page_event_loop(
                 st.last_provisional_error = None;
                 if let Some(new_main_fid) = st.provisional_main_frame_id.take() {
                     let prev_url = st.last_url.clone();
+                    let nav_seq = st.nav_counter;
                     st.frame_tree.clear();
                     st.main_frame_id = new_main_fid.clone();
                     st.frame_tree.insert(
@@ -1176,7 +1177,7 @@ async fn run_page_event_loop(
                             dom_content_loaded: false,
                             loaded: false,
                             same_document: false,
-                            nav_seq: st.nav_counter,
+                            nav_seq,
                         },
                     );
                     shared
@@ -1905,7 +1906,7 @@ fn build_tracked_request(
     let frame_origin = frame_id
         .as_deref()
         .filter(|fid| *fid != st.main_frame_id)
-        .and_then(|_| frame_url.as_deref())
+        .and(frame_url.as_deref())
         .and_then(extract_origin);
     let request_headers = parse_wk_headers(&ev["request"]["headers"], false);
     let post_data = decode_wk_post_data(&ev["request"]["postData"]);
@@ -3072,7 +3073,7 @@ impl EnginePage for LinuxWebKitPage {
         let wanted = resolve_modifiers(modifiers)?;
         let current = self.held_modifiers().await;
         for name in &current {
-            if !wanted.iter().any(|w| *w == name.as_str()) {
+            if !wanted.contains(&name.as_str()) {
                 self.key_up(name).await?;
             }
         }
