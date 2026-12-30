@@ -1,13 +1,13 @@
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock as StdRwLock};
 use std::time::{Duration, Instant};
 
 use playright_cdp::{
     build_hibernation_init_script, build_hibernation_restore_dom_js,
-    discover_chrome_binary_for_mode, resolve_channel_binary, ChromiumEngine, ChromiumLaunchConfig,
-    IgnoreDefaultArgs,
+    discover_chrome_binary_for_options, has_extension_args, resolve_channel_binary,
+    ChromiumEngine, ChromiumLaunchConfig, IgnoreDefaultArgs,
 };
 use playright_engine::process_mem::single_process_rss_bytes;
 use playright_engine::{
@@ -19,8 +19,8 @@ use playright_engine::{
 use playright_protocol::{
     BatchStep, ContextCapsule, DaemonLaunchInfo, DaemonStatus, DiffEnginesOpts, ElementLayoutDrift,
     ElementRefSummary, EngineDiffCapsule, EngineKind, ErrorCode, HistoryDirection, MouseButton,
-    RpcError, ScrollDirection, SessionSummary, TabLifecycleState, TelemetryDelta, TelemetryEvent,
-    TelemetryEventKind, ViewportConfig,
+    RpcError, ScrollDirection, ServiceWorkersPolicy, SessionSummary, TabLifecycleState,
+    TelemetryDelta, TelemetryEvent, TelemetryEventKind, ViewportConfig,
 };
 use playright_webkit::{IosSafariDriver, WebKitEngine};
 use tokio::sync::{Mutex, Notify, RwLock};
@@ -316,6 +316,10 @@ pub struct SessionEntry {
     pub accept_downloads: bool,
     pub offline: bool,
     pub proxy: Option<playright_protocol::ProxySpec>,
+    pub bypass_csp: bool,
+    pub service_workers: ServiceWorkersPolicy,
+    pub use_default_context: bool,
+    pub no_viewport: bool,
     pub record_video: Option<playright_protocol::RecordVideoSpec>,
     pub video_recorder: Option<crate::video::VideoRecorder>,
     pub engine_kind: EngineKind,
@@ -453,6 +457,10 @@ impl SessionEntry {
             accept_downloads: true,
             offline: false,
             proxy: None,
+            bypass_csp: false,
+            service_workers: ServiceWorkersPolicy::Allow,
+            use_default_context: false,
+            no_viewport: false,
             record_video: None,
             video_recorder: None,
             engine_kind: EngineKind::Chromium,
@@ -498,6 +506,13 @@ impl SessionEntry {
         }
     }
 
+    /// Stamps `last_used` as now and publishes it to `meta`, so idle freeze/hibernation timers
+    /// measure from when work finishes rather than when it began.
+    pub(crate) fn touch(&mut self) {
+        self.last_used = Instant::now();
+        self.sync_meta();
+    }
+
     pub fn sync_meta(&self) {
         if let Ok(mut m) = self.meta.write() {
             m.engine = self.engine_kind;
@@ -539,6 +554,30 @@ impl SessionEntry {
     }
 }
 
+/// RAII wrapper around a `SessionEntry` mutex guard that stamps `last_used` on drop, ensuring
+/// idle freeze/hibernation timers measure from when a command finishes (both `Ok` and `Err`).
+pub(crate) struct TouchOnDropGuard<'a>(pub tokio::sync::MutexGuard<'a, SessionEntry>);
+
+impl std::ops::Deref for TouchOnDropGuard<'_> {
+    type Target = SessionEntry;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for TouchOnDropGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl Drop for TouchOnDropGuard<'_> {
+    fn drop(&mut self) {
+        self.0.touch();
+    }
+}
+
 #[derive(Clone, Copy)]
 pub enum CaptureOutput<'a> {
     Export(&'a str),
@@ -572,6 +611,7 @@ pub struct DaemonState {
     /// Approximate artifact bytes written since the last active retention sweep (watermark).
     pub retention_dirty_bytes: AtomicU64,
     pub shutdown_notify: Arc<Notify>,
+    pub shutdown_requested: Arc<AtomicBool>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -726,7 +766,13 @@ impl DaemonState {
             last_activity_ms: AtomicU64::new(0),
             retention_dirty_bytes: AtomicU64::new(0),
             shutdown_notify: Arc::new(Notify::new()),
+            shutdown_requested: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    pub fn request_shutdown(&self) {
+        self.shutdown_requested.store(true, Ordering::Release);
+        self.shutdown_notify.notify_waiters();
     }
 
     pub fn engine_epoch_for(&self, kind: EngineKind) -> u64 {
@@ -743,7 +789,7 @@ impl DaemonState {
     async fn engine_is_alive(&self, kind: EngineKind) -> bool {
         match kind {
             EngineKind::Chromium => match self.chromium_engine.read().await.as_ref() {
-                Some(eng) => eng.browser_pid().is_some(),
+                Some(eng) => eng.is_alive(),
                 None => false,
             },
             EngineKind::WebKit => match self.webkit_engine.read().await.as_ref() {
@@ -949,6 +995,37 @@ impl DaemonState {
         }
 
         let chrom_cfg = &self.config.engines.chromium;
+        if let Some(ref cdp_endpoint) = chrom_cfg.cdp_endpoint {
+            if let Some(ref err_msg) = chrom_cfg.cdp_headers_error {
+                return Err(CodedAppError::simple(
+                    ErrorCode::InvalidRequest,
+                    err_msg.clone(),
+                    false,
+                ));
+            }
+            let timeout = chrom_cfg
+                .launch_timeout_ms
+                .map(|ms| Duration::from_millis(ms.max(1000)))
+                .unwrap_or(Duration::from_secs(15));
+            let eng = ChromiumEngine::connect_cdp(cdp_endpoint, &chrom_cfg.cdp_headers.0, timeout)
+                .await
+                .map_err(CodedAppError::from_engine)?;
+            *self.chromium_profile_dir.lock().await = None;
+            info!("Connected to external Chromium CDP endpoint");
+            *guard = Some(Arc::clone(&eng));
+            let watch_eng = Arc::clone(&eng);
+            let shutdown_requested = Arc::clone(&self.shutdown_requested);
+            let shutdown_notify = Arc::clone(&self.shutdown_notify);
+            tokio::spawn(async move {
+                watch_eng.wait_disconnected().await;
+                info!("External Chromium CDP endpoint disconnected; requesting daemon shutdown");
+                shutdown_requested.store(true, Ordering::Release);
+                shutdown_notify.notify_waiters();
+            });
+            return Ok((eng, self.engine_epoch_for(EngineKind::Chromium)));
+        }
+
+        let prefer_full_browser = has_extension_args(&chrom_cfg.extra_args);
         let bin = if (chrom_cfg.binary_path.is_empty() || chrom_cfg.binary_path == "auto")
             && chrom_cfg.channel.is_some()
         {
@@ -959,13 +1036,44 @@ impl DaemonState {
             )
             .map_err(CodedAppError::from_engine)?
         } else {
-            discover_chrome_binary_for_mode(
+            discover_chrome_binary_for_options(
                 &self.paths.runtime_dir,
                 &chrom_cfg.binary_path,
                 chrom_cfg.headless,
+                prefer_full_browser,
             )
             .map_err(CodedAppError::from_engine)?
         };
+
+        if let Some(ref persistent_dir) = chrom_cfg.persistent_user_data_dir {
+            let launch_cfg = ChromiumLaunchConfig {
+                binary_path: bin,
+                user_data_dir: persistent_dir.clone(),
+                headless: chrom_cfg.headless,
+                renderer_process_limit: chrom_cfg.renderer_process_limit,
+                js_max_old_space_mb: chrom_cfg.js_max_old_space_mb,
+                gpu_mem_available_mb: chrom_cfg.gpu_mem_available_mb,
+                gpu: chrom_cfg.gpu || !chrom_cfg.headless,
+                extra_args: chrom_cfg.extra_args.clone(),
+                ignore_default_args: chrom_cfg.ignore_default_args.clone(),
+                devtools: chrom_cfg.devtools,
+                env: chrom_cfg.env.clone(),
+                proxy_server: chrom_cfg.proxy_server.clone(),
+                proxy_bypass: chrom_cfg.proxy_bypass.clone(),
+                launch_timeout_ms: chrom_cfg.launch_timeout_ms,
+            };
+            let eng = ChromiumEngine::launch_persistent(launch_cfg)
+                .await
+                .map_err(CodedAppError::from_engine)?;
+            // Never track caller's persistent userDataDir as a managed profile dir.
+            *self.chromium_profile_dir.lock().await = None;
+            info!(
+                "Chromium engine started in persistent profile mode (pid={})",
+                eng.health_check().await.ok().and_then(|h| h.pid).unwrap_or(0)
+            );
+            *guard = Some(Arc::clone(&eng));
+            return Ok((eng, self.engine_epoch_for(EngineKind::Chromium)));
+        }
 
         let profile_dir = retention::browser_dir(&self.paths, Kind::Profiles)
             .map_err(|e| CodedAppError::simple(ErrorCode::EngineUnavailable, e.to_string(), false))?;
@@ -1513,6 +1621,34 @@ impl DaemonState {
         auth_profile: Option<String>,
         ctx: Box<dyn EngineContext>,
     ) -> Result<String, CodedAppError> {
+        self.install_child_context_inner(parent_sid, engine, viewport, auth_profile, ctx, false)
+            .await
+    }
+
+    /// Like `install_child_context`, but propagates inherited emulation/media failures instead
+    /// of logging and continuing (used by explicit `context.newPage()` tabs where partial
+    /// locale/timezone state would silently diverge from the context's options).
+    pub async fn install_child_context_strict(
+        &self,
+        parent_sid: &str,
+        engine: EngineKind,
+        viewport: ViewportConfig,
+        auth_profile: Option<String>,
+        ctx: Box<dyn EngineContext>,
+    ) -> Result<String, CodedAppError> {
+        self.install_child_context_inner(parent_sid, engine, viewport, auth_profile, ctx, true)
+            .await
+    }
+
+    async fn install_child_context_inner(
+        &self,
+        parent_sid: &str,
+        engine: EngineKind,
+        viewport: ViewportConfig,
+        auth_profile: Option<String>,
+        ctx: Box<dyn EngineContext>,
+        strict_emulation: bool,
+    ) -> Result<String, CodedAppError> {
         let mut root_parent_sid = parent_sid.to_string();
         for _ in 0..16 {
             let p_arc_opt = { self.sessions.read().await.get(&root_parent_sid).cloned() };
@@ -1639,19 +1775,33 @@ impl DaemonState {
         let _ = live.page.set_allow_popups(true).await;
         if let Some(ref emu) = inherited_emulation {
             // Locale, timezone and media features are context-wide in Playwright.
-            let _ = live
+            if let Err(e) = live
                 .page
                 .apply_emulation(
                     emu.color_scheme.as_deref(),
                     emu.locale.as_deref(),
                     emu.timezone_id.as_deref(),
                 )
-                .await;
+                .await
+            {
+                warn!(
+                    "failed to apply inherited emulation for child session {child_sid}: {e}"
+                );
+                if strict_emulation {
+                    live._event_task.abort();
+                    entry.flight_recorder.evict_on_hibernation();
+                    drop(entry);
+                    drop(cap_guard);
+                    let _ = ctx_arc.dispose().await;
+                    self.close_session(&child_sid).await;
+                    return Err(CodedAppError::from_engine(e));
+                }
+            }
             if emu.reduced_motion.is_some()
                 || emu.forced_colors.is_some()
                 || emu.contrast.is_some()
             {
-                let _ = live
+                if let Err(e) = live
                     .page
                     .emulate_media(
                         None,
@@ -1660,7 +1810,21 @@ impl DaemonState {
                         emu.forced_colors.as_deref(),
                         emu.contrast.as_deref(),
                     )
-                    .await;
+                    .await
+                {
+                    warn!(
+                        "failed to apply inherited media emulation for child session {child_sid}: {e}"
+                    );
+                    if strict_emulation {
+                        live._event_task.abort();
+                        entry.flight_recorder.evict_on_hibernation();
+                        drop(entry);
+                        drop(cap_guard);
+                        let _ = ctx_arc.dispose().await;
+                        self.close_session(&child_sid).await;
+                        return Err(CodedAppError::from_engine(e));
+                    }
+                }
             }
         }
         entry.test_emulation = inherited_emulation;
@@ -1773,7 +1937,7 @@ impl DaemonState {
                     .map_err(CodedAppError::from_engine)?;
                 inject_profile_into_context(live.context.as_ref(), &prof).await?;
             }
-            entry.sync_meta();
+            entry.touch();
             return Ok(false);
         }
 
@@ -1804,6 +1968,10 @@ impl DaemonState {
                         accept_downloads: entry.accept_downloads,
                         offline: entry.offline,
                         proxy: entry.proxy.clone(),
+                        bypass_csp: entry.bypass_csp,
+                        service_workers: entry.service_workers,
+                        use_default_context: entry.use_default_context,
+                        no_viewport: entry.no_viewport,
                     })
                     .await
                 {
@@ -1938,6 +2106,7 @@ impl DaemonState {
             }
         }
 
+        entry.touch();
         Ok(is_rehydration)
     }
 
@@ -2347,7 +2516,7 @@ impl DaemonState {
             }
         }
 
-        entry.sync_meta();
+        entry.touch();
         // The refs below go back to the caller, so its view of the table is current again.
         entry.refs_unseen = false;
         entry.seen_ref_url = Some(entry.url.clone());
@@ -3102,7 +3271,8 @@ impl DaemonState {
         let chrom_opt = { self.chromium_engine.read().await.clone() };
         let chrom_binary = chrom_opt
             .as_ref()
-            .map(|eng| eng.launch_config().binary_path.to_string_lossy().to_string());
+            .map(|eng| eng.launch_config().binary_path.to_string_lossy().to_string())
+            .filter(|s| !s.is_empty());
         let chrom_health = if let Some(eng) = chrom_opt {
             eng.health_check().await.ok()
         } else {
@@ -3196,6 +3366,7 @@ impl DaemonState {
                     self.config.engines.chromium.ignore_default_args,
                     IgnoreDefaultArgs::None
                 ),
+                server_engine: self.config.daemon.server_engine,
             }),
         }
     }
@@ -3527,7 +3698,123 @@ impl DaemonState {
         })
     }
 
+    /// Discovers existing browser contexts and open pages on an externally connected CDP
+    /// browser (`chromium.connectOverCDP`), installing each discovered page as an independent
+    /// leased session so closing any tab never cascades to sibling tabs.
+    pub async fn discover_cdp_contexts(
+        &self,
+        client_pid: Option<u32>,
+        peer_pid: Option<u32>,
+    ) -> Result<serde_json::Value, CodedAppError> {
+        if self.config.engines.chromium.cdp_endpoint.is_none() {
+            return Err(CodedAppError::simple(
+                ErrorCode::InvalidRequest,
+                "discover_cdp_contexts is only valid when connected to an external CDP endpoint",
+                false,
+            ));
+        }
+        let (eng, engine_epoch) = self.ensure_chromium_engine_with_epoch().await?;
+        if !eng.is_external_cdp() {
+            return Err(CodedAppError::simple(
+                ErrorCode::InvalidRequest,
+                "discover_cdp_contexts is only valid when connected to an external CDP endpoint",
+                false,
+            ));
+        }
+        let discovered = eng
+            .discover_existing_contexts()
+            .await
+            .map_err(CodedAppError::from_engine)?;
+        let browser_version = eng.browser_version();
+
+        let mut contexts_json = Vec::with_capacity(discovered.len());
+        for ctx_group in discovered {
+            let mut pages_json = Vec::with_capacity(ctx_group.pages.len());
+
+            for (ctx_box, url) in ctx_group.pages {
+                let sid = self.allocate_lease_session_id().await?;
+                let ctx_arc: Arc<dyn EngineContext> = Arc::from(ctx_box);
+                let arc = match self.get_or_create_session_checked(&sid).await {
+                    Ok(a) => a,
+                    Err(e) => {
+                        let _ = ctx_arc.dispose().await;
+                        return Err(e);
+                    }
+                };
+                let mut entry = arc.lock().await;
+                entry.lease_owner_pid = peer_pid;
+                if let Ok(mut meta) = entry.meta.write() {
+                    meta.worker_pid = client_pid;
+                    meta.lease_owner_pid = peer_pid;
+                }
+                entry.pinned = true;
+                entry.allow_popups = true;
+                entry.engine_kind = EngineKind::Chromium;
+                entry.no_viewport = true;
+                entry.use_default_context = ctx_group.is_default;
+                if !url.is_empty() {
+                    entry.url = url.clone();
+                }
+                entry.flight_recorder.activate(
+                    &sid,
+                    EngineKind::Chromium,
+                    &entry.viewport,
+                );
+                let live = match Self::spawn_live_handles(
+                    Arc::clone(&ctx_arc),
+                    entry.telemetry.clone(),
+                    entry.flight_recorder.clone(),
+                    engine_epoch,
+                )
+                .await
+                {
+                    Ok(l) => l,
+                    Err(e) => {
+                        entry.flight_recorder.evict_on_hibernation();
+                        drop(entry);
+                        let _ = ctx_arc.dispose().await;
+                        self.close_session(&sid).await;
+                        return Err(e);
+                    }
+                };
+                let _ = live.page.set_allow_popups(true).await;
+                self.route_pages
+                    .write()
+                    .await
+                    .insert(sid.clone(), Arc::clone(&live.page));
+                self.route_contexts
+                    .write()
+                    .await
+                    .insert(sid.clone(), ctx_arc);
+                entry.state = TabLifecycleState::Hot;
+                entry.live = Some(live);
+                entry.sync_meta();
+                drop(entry);
+
+                pages_json.push(serde_json::json!({
+                    "session_id": sid,
+                    "url": url,
+                    "viewport": serde_json::Value::Null,
+                }));
+            }
+
+            contexts_json.push(serde_json::json!({
+                "browser_context_id": ctx_group.browser_context_id,
+                "is_default": ctx_group.is_default,
+                "pages": pages_json,
+            }));
+        }
+
+        Ok(serde_json::json!({
+            "browser_version": browser_version,
+            "contexts": contexts_json,
+        }))
+    }
+
     pub async fn shutdown(&self) {
+        if let Some(eng) = self.chromium_engine.read().await.as_ref() {
+            eng.mark_shutting_down();
+        }
         self.worker_budget.close();
         let _ = std::fs::remove_file(self.paths.runtime_dir.join(crate::top::SOCKET));
         let _ = std::fs::remove_file(self.paths.runtime_dir.join(crate::budget::SOCKET));
@@ -3577,7 +3864,7 @@ impl DaemonState {
         let _ = std::fs::remove_file(&self.paths.socket_path);
         let _ = std::fs::remove_file(&self.paths.pid_path);
         let _ = std::fs::remove_file(&self.paths.daemon_version_path);
-        self.shutdown_notify.notify_waiters();
+        self.request_shutdown();
     }
 }
 
@@ -4363,6 +4650,10 @@ async fn capture_engine_for_diff(
             accept_downloads: true,
             offline: false,
             proxy: None,
+            bypass_csp: false,
+            service_workers: ServiceWorkersPolicy::Allow,
+            use_default_context: false,
+            no_viewport: false,
         })
         .await
         .map_err(CodedAppError::from_engine)?;
@@ -5259,6 +5550,10 @@ mod engine_recovery_tests {
                 accept_downloads: true,
                 offline: false,
                 proxy: None,
+                bypass_csp: false,
+                service_workers: ServiceWorkersPolicy::Allow,
+                use_default_context: false,
+                no_viewport: false,
             })
             .await
             .unwrap();
@@ -5584,6 +5879,46 @@ mod engine_recovery_tests {
 
         let after = st.daemon_status().await;
         assert_eq!(after.active_worker_leases, 0);
+        cleanup(&st).await;
+    }
+
+    #[tokio::test]
+    async fn touch_and_guard_refresh_last_used_on_completion() {
+        let st = state("touch-last-used");
+        let arc = st.get_or_create_session("touch-sess").await;
+        let before = {
+            let entry = arc.lock().await;
+            entry.last_used
+        };
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        {
+            let guard = TouchOnDropGuard(arc.lock().await);
+            assert_eq!(guard.last_used, before);
+        }
+        let entry = arc.lock().await;
+        assert!(
+            entry.last_used > before,
+            "TouchOnDropGuard must advance last_used when dropped"
+        );
+        let meta_last_used = entry.meta.read().unwrap().last_used;
+        assert_eq!(meta_last_used, entry.last_used);
+        drop(entry);
+        cleanup(&st).await;
+    }
+
+    #[tokio::test]
+    async fn discover_cdp_contexts_rejected_when_not_external_cdp() {
+        let st = state("discover-cdp-non-ext");
+        let err = st
+            .discover_cdp_contexts(None, None)
+            .await
+            .expect_err("discover_cdp_contexts must reject non-external-CDP daemons");
+        assert_eq!(err.code, ErrorCode::InvalidRequest);
+        assert!(
+            err.message.contains("external CDP endpoint"),
+            "unexpected error message: {}",
+            err.message
+        );
         cleanup(&st).await;
     }
 }

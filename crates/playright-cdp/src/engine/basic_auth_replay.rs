@@ -10,7 +10,7 @@ use tokio::net::TcpStream;
 
 use crate::transport::CdpConnection;
 
-use super::state::basic_auth_header;
+use super::state::{basic_auth_header, maybe_insert_bctx};
 
 const MAX_REPLAY_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_REPLAY_HEADER_BYTES: usize = 64 * 1024;
@@ -24,6 +24,7 @@ pub(super) struct ReplayRequest {
     pub(super) authorization_header: String,
     pub(super) proxy: Option<Arc<ProxySpec>>,
     pub(super) browser_context_id: String,
+    pub(super) is_default_context: bool,
     pub(super) site_origin: Option<String>,
     pub(super) is_navigation: bool,
 }
@@ -36,6 +37,7 @@ impl std::fmt::Debug for ReplayRequest {
             .field("authorization_header", &"[REDACTED]")
             .field("proxy", &self.proxy)
             .field("browser_context_id", &self.browser_context_id)
+            .field("is_default_context", &self.is_default_context)
             .field("is_navigation", &self.is_navigation)
             .finish()
     }
@@ -319,21 +321,20 @@ fn cookie_samesite_allows(
 async fn collect_cookie_header(
     conn: &Arc<CdpConnection>,
     browser_context_id: &str,
+    is_default_context: bool,
     parsed: &ParsedHttpUrl,
     req_method: &str,
     site_origin: Option<&str>,
     is_navigation: bool,
 ) -> Option<String> {
-    if browser_context_id.is_empty() {
+    if !is_default_context && browser_context_id.is_empty() {
         return None;
     }
+    let mut params = json!({});
+    maybe_insert_bctx(&mut params, browser_context_id, is_default_context);
     let res = tokio::time::timeout(
         Duration::from_secs(2),
-        conn.call(
-            None,
-            "Storage.getCookies",
-            Some(json!({ "browserContextId": browser_context_id })),
-        ),
+        conn.call(None, "Storage.getCookies", Some(params)),
     )
     .await
     .ok()?
@@ -706,6 +707,7 @@ pub(super) async fn execute_http_basic_replay(
         collect_cookie_header(
             conn,
             &req.browser_context_id,
+            req.is_default_context,
             &parsed,
             &req.method,
             req.site_origin.as_deref(),
@@ -920,5 +922,57 @@ mod tests {
                 .await
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn collect_cookie_header_supports_default_context_and_omits_bctx_id() {
+        let (conn, mut cmd_rx, msg_tx) = CdpConnection::spawn_mock_for_test();
+        let seen_params: Arc<std::sync::Mutex<Vec<Value>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_bg = Arc::clone(&seen_params);
+        tokio::spawn(async move {
+            while let Some(cmd) = cmd_rx.recv().await {
+                let id = cmd["id"].as_u64().unwrap_or(0);
+                seen_bg.lock().unwrap().push(cmd["params"].clone());
+                let _ = msg_tx.send(json!({
+                    "id": id,
+                    "result": {
+                        "cookies": [{
+                            "name": "sid",
+                            "value": "abc123",
+                            "domain": "127.0.0.1",
+                            "path": "/",
+                            "secure": false
+                        }]
+                    }
+                }));
+            }
+        });
+
+        let parsed = parse_http_url("http://127.0.0.1:8080/protected").unwrap();
+
+        // Default context with empty browser_context_id still fetches cookies without browserContextId.
+        let hdr_empty = collect_cookie_header(&conn, "", true, &parsed, "GET", None, true).await;
+        assert_eq!(hdr_empty.as_deref(), Some("sid=abc123"));
+
+        // Default context with non-empty GUID still omits browserContextId.
+        let hdr_guid =
+            collect_cookie_header(&conn, "DEFAULT-GUID", true, &parsed, "GET", None, true).await;
+        assert_eq!(hdr_guid.as_deref(), Some("sid=abc123"));
+
+        // Non-default context with empty browser_context_id returns None without calling CDP.
+        let hdr_none = collect_cookie_header(&conn, "", false, &parsed, "GET", None, true).await;
+        assert!(hdr_none.is_none());
+
+        // Non-default context with explicit id passes browserContextId.
+        let hdr_scoped =
+            collect_cookie_header(&conn, "bctx-42", false, &parsed, "GET", None, true).await;
+        assert_eq!(hdr_scoped.as_deref(), Some("sid=abc123"));
+
+        let calls = seen_params.lock().unwrap();
+        assert_eq!(calls.len(), 3);
+        assert!(calls[0].get("browserContextId").is_none());
+        assert!(calls[1].get("browserContextId").is_none());
+        assert_eq!(calls[2]["browserContextId"].as_str(), Some("bctx-42"));
     }
 }

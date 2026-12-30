@@ -227,6 +227,10 @@ mod macos {
                 accept_downloads: opts.accept_downloads,
                 offline: opts.offline,
                 proxy: opts.proxy,
+                bypass_csp: opts.bypass_csp,
+                service_workers: opts.service_workers,
+                use_default_context: opts.use_default_context,
+                no_viewport: opts.no_viewport,
             };
 
             let inner = self.webkit.claim_context(webkit_opts).await?;

@@ -142,7 +142,10 @@ export class BrowserContextImpl implements BrowserContext {
   /** Set by the runner right after the context is created. */
   request!: APIRequestContext;
   private browserRef: Browser | null = null;
-  private primaryPage: PageImpl;
+  private primaryPage: PageImpl | null;
+  private readonly contextSocketPath: string;
+  private emptyContextPageFactory: (() => Promise<PageImpl>) | null = null;
+  private emptyContextInitPromise: Promise<PageImpl> | null = null;
   private openPages: PageImpl[];
   private recordedVideos: VideoImpl[] = [];
   private readonly emitter = new SimpleEventEmitter();
@@ -400,28 +403,104 @@ export class BrowserContextImpl implements BrowserContext {
     return this.closed;
   }
 
-  constructor(page: PageImpl) {
+  /**
+   * Creates a context with zero initial pages (used for a 0-page default CDP context
+   * discovered by `connectOverCDP()`). `pages()` returns `[]` until `newPage()` creates
+   * the first page via `onFirstNewPage`.
+   */
+  static createEmpty(opts: {
+    socketPath: string;
+    onFirstNewPage: () => Promise<PageImpl>;
+    actionTimeout?: number;
+    navigationTimeout?: number;
+  }): BrowserContextImpl {
+    return new BrowserContextImpl(null, opts);
+  }
+
+  constructor(
+    page: PageImpl | null,
+    emptyOpts?: {
+      socketPath: string;
+      onFirstNewPage: () => Promise<PageImpl>;
+      actionTimeout?: number;
+      navigationTimeout?: number;
+    }
+  ) {
     this.primaryPage = page;
-    this.openPages = [page];
-    const primaryVideo = page.videoHandle();
-    if (primaryVideo) {
-      this.recordedVideos.push(primaryVideo);
-    }
-    if (page.initOptions.actionTimeout !== undefined) {
-      this.initialActionTimeout = page.initOptions.actionTimeout;
-    }
-    if (page.initOptions.navigationTimeout !== undefined) {
-      this.initialNavigationTimeout = page.initOptions.navigationTimeout;
+    this.openPages = page ? [page] : [];
+    if (page) {
+      this.contextSocketPath = page.socketPath;
+      const primaryVideo = page.videoHandle();
+      if (primaryVideo) {
+        this.recordedVideos.push(primaryVideo);
+      }
+      if (page.initOptions.actionTimeout !== undefined) {
+        this.initialActionTimeout = page.initOptions.actionTimeout;
+      }
+      if (page.initOptions.navigationTimeout !== undefined) {
+        this.initialNavigationTimeout = page.initOptions.navigationTimeout;
+      }
+    } else {
+      if (!emptyOpts) {
+        throw new Error('BrowserContextImpl: empty context requires socketPath and onFirstNewPage');
+      }
+      this.contextSocketPath = emptyOpts.socketPath;
+      this.emptyContextPageFactory = emptyOpts.onFirstNewPage;
+      if (emptyOpts.actionTimeout !== undefined) {
+        this.initialActionTimeout = emptyOpts.actionTimeout;
+      }
+      if (emptyOpts.navigationTimeout !== undefined) {
+        this.initialNavigationTimeout = emptyOpts.navigationTimeout;
+      }
     }
     this.serviceWorkerFeed = new PollingFeed({
-      socketPath: page.socketPath,
-      isClosed: () => this.closed || this.primaryPage.isClosed(),
+      socketPath: this.contextSocketPath,
+      isClosed: () => this.closed || !this.primaryPage || this.primaryPage.isClosed(),
       onPoll: async (feed) => {
+        if (!this.primaryPage) return;
         const resp = await feed.send(this.primaryPage.sessionId, 'list_service_workers');
         this.reconcileServiceWorkers(resp.data?.payload);
       },
     });
-    page.setBrowserContext(this);
+    if (page) {
+      page.setBrowserContext(this);
+    }
+  }
+
+  private requirePrimaryPage(method: string): PageImpl {
+    if (!this.primaryPage) {
+      throw new Error(
+        `browserContext.${method}: context has no open pages yet; call context.newPage() first`
+      );
+    }
+    return this.primaryPage;
+  }
+
+  /**
+   * Registers a fallback page factory used if all open pages in this context are closed
+   * and `newPage()` is called again (e.g. discovered `connectOverCDP()` contexts).
+   */
+  setEmptyContextPageFactory(factory: () => Promise<PageImpl>): void {
+    this.emptyContextPageFactory = factory;
+  }
+
+  /**
+   * Registers pre-existing pages discovered during `connectOverCDP()` without emitting
+   * spurious `'page'` events.
+   */
+  attachDiscoveredPages(extraPages: PageImpl[]): void {
+    for (const page of extraPages) {
+      if (this.openPages.some((p) => p.sessionId === page.sessionId)) continue;
+      if (!this.primaryPage) {
+        this.primaryPage = page;
+      }
+      const video = page.videoHandle();
+      if (video) {
+        this.recordedVideos.push(video);
+      }
+      page.setBrowserContext(this);
+      this.openPages.push(page);
+    }
   }
 
   videos(): VideoImpl[] {
@@ -439,9 +518,10 @@ export class BrowserContextImpl implements BrowserContext {
     if (existing) {
       return existing;
     }
-    const childClient = new DaemonSocketClient(this.primaryPage.socketPath);
-    const child = new PageImpl(childClient, this.primaryPage.socketPath, sessionId, {
-      ...this.primaryPage.initOptions,
+    const primary = this.requirePrimaryPage('attachChildSession');
+    const childClient = new DaemonSocketClient(primary.socketPath);
+    const child = new PageImpl(childClient, primary.socketPath, sessionId, {
+      ...primary.initOptions,
       ownsClient: true,
       isPrimary: false,
       viewport,
@@ -557,10 +637,68 @@ export class BrowserContextImpl implements BrowserContext {
   unregisterPage(page: PageImpl): void {
     this.detachAllForwardersFromPage(page);
     this.openPages = this.openPages.filter((p) => p !== page);
+    if (this.primaryPage === page) {
+      this.primaryPage = this.openPages.find((p) => !p.isClosed()) ?? null;
+      if (this.primaryPage === null) {
+        this.primaryDeferred = false;
+      }
+    }
   }
 
   async newPage(): Promise<Page> {
-    if (this.primaryDeferred) {
+    if (this.closed) {
+      throw new Error('browserContext.newPage: Target page, context or browser has been closed');
+    }
+    if (!this.primaryPage && this.emptyContextPageFactory) {
+      if (!this.emptyContextInitPromise) {
+        const factory = this.emptyContextPageFactory;
+        this.emptyContextInitPromise = (async () => {
+          const page = await factory();
+          if (this.closed) {
+            await page.cleanup().catch(() => undefined);
+            page.markClosed();
+            throw new Error(
+              'browserContext.newPage: Target page, context or browser has been closed'
+            );
+          }
+          this.primaryPage = page;
+          const video = page.videoHandle();
+          if (video) {
+            this.recordedVideos.push(video);
+          }
+          page.setBrowserContext(this);
+          if (!this.openPages.includes(page)) {
+            this.openPages.push(page);
+          }
+          if (this.contextRoutes.length > 0) await page.syncFetchPatterns();
+          if (this.contextWsRoutes.length > 0) await page.ensureWsRouteInstalled(true);
+          for (const [name, entry] of this.contextBindings) {
+            await page.registerExposedBinding(name, entry.callback, entry.needsHandle, true);
+          }
+          if (this.closed) {
+            await page.cleanup().catch(() => undefined);
+            page.markClosed();
+            throw new Error(
+              'browserContext.newPage: Target page, context or browser has been closed'
+            );
+          }
+          this.attachAllForwardersToPage(page, false);
+          this.emit('page', page);
+          if (this.hasPageWaiters()) {
+            page.ensurePopupLoop();
+          }
+          return page;
+        })().finally(() => {
+          this.emptyContextInitPromise = null;
+        });
+        return await this.emptyContextInitPromise;
+      }
+      await this.emptyContextInitPromise;
+      if (this.closed) {
+        throw new Error('browserContext.newPage: Target page, context or browser has been closed');
+      }
+    }
+    if (this.primaryDeferred && this.primaryPage) {
       this.primaryDeferred = false;
       this.attachAllForwardersToPage(this.primaryPage, false);
       this.emit('page', this.primaryPage);
@@ -569,10 +707,8 @@ export class BrowserContextImpl implements BrowserContext {
       }
       return this.primaryPage;
     }
-    const resp = await this.primaryPage.client.send(
-      this.primaryPage.sessionId,
-      'context_new_page'
-    );
+    const primary = this.requirePrimaryPage('newPage');
+    const resp = await primary.client.send(primary.sessionId, 'context_new_page');
     const payload = resp.data?.payload as
       | { session_id?: string; viewport?: unknown; video_path?: string | null }
       | undefined;
@@ -607,7 +743,7 @@ export class BrowserContextImpl implements BrowserContext {
   }
 
   async syncServiceWorkers(): Promise<void> {
-    if (this.closed || this.primaryPage.isClosed()) return;
+    if (this.closed || !this.primaryPage || this.primaryPage.isClosed()) return;
     const sock = this.serviceWorkerFeed.client ?? this.primaryPage.client;
     try {
       const resp = await sock.send(this.primaryPage.sessionId, 'list_service_workers');
@@ -622,7 +758,8 @@ export class BrowserContextImpl implements BrowserContext {
   }
 
   private reconcileServiceWorkers(raw: unknown): void {
-    if (!Array.isArray(raw)) return;
+    if (!Array.isArray(raw) || !this.primaryPage) return;
+    const primary = this.primaryPage;
     const liveIds = new Set<string>();
     const newlyAdded: WorkerImpl[] = [];
     for (const item of raw as Array<{ worker_id?: string; url?: string }>) {
@@ -630,8 +767,8 @@ export class BrowserContextImpl implements BrowserContext {
       liveIds.add(item.worker_id);
       if (!this.knownServiceWorkers.has(item.worker_id)) {
         const w = new WorkerImpl(
-          this.primaryPage.client,
-          this.primaryPage.sessionId,
+          primary.client,
+          primary.sessionId,
           item.worker_id,
           typeof item.url === 'string' ? item.url : '',
           () => this.defaultTimeoutOverride ?? this.initialActionTimeout ?? DEFAULT_ACTION_TIMEOUT_MS
@@ -834,8 +971,9 @@ export class BrowserContextImpl implements BrowserContext {
           ...(Array.isArray(o.indexedDB) && o.indexedDB.length > 0 ? { indexedDB: o.indexedDB } : {}),
         }));
       if (origins.length > 0) {
-        await this.primaryPage.client.send(
-          this.primaryPage.sessionId,
+        const primary = this.requirePrimaryPage('setStorageState');
+        await primary.client.send(
+          primary.sessionId,
           'context_seed_storage_origins',
           { origins }
         );
@@ -886,6 +1024,19 @@ export class BrowserContextImpl implements BrowserContext {
       typeof optionsOrPredicate === 'function'
         ? optionsOrPredicate
         : optionsOrPredicate?.predicate;
+    if (this.closed) {
+      if (event !== 'close') {
+        throw new Error('Target page, context or browser has been closed');
+      }
+      if (!predicate) {
+        return this;
+      }
+      const matched = await Promise.resolve(predicate(this));
+      if (matched) {
+        return this;
+      }
+      throw new Error('Target page, context or browser has been closed');
+    }
     const rawTimeout =
       typeof optionsOrPredicate === 'function' ? undefined : optionsOrPredicate?.timeout;
     const timeout =
@@ -979,6 +1130,7 @@ export class BrowserContextImpl implements BrowserContext {
   }
 
   async cookies(urls?: string | string[]): Promise<Cookie[]> {
+    if (!this.primaryPage) return [];
     const urlList = urls === undefined ? [] : Array.isArray(urls) ? urls : [urls];
     const resp = await this.primaryPage.client.send(
       this.primaryPage.sessionId,
@@ -989,7 +1141,8 @@ export class BrowserContextImpl implements BrowserContext {
   }
 
   async addCookies(cookies: AddCookieInput[]): Promise<void> {
-    await this.primaryPage.client.send(this.primaryPage.sessionId, 'context_add_cookies', {
+    const primary = this.requirePrimaryPage('addCookies');
+    await primary.client.send(primary.sessionId, 'context_add_cookies', {
       cookies,
     });
   }
@@ -1000,11 +1153,12 @@ export class BrowserContextImpl implements BrowserContext {
     path?: string | RegExp;
   }): Promise<void> {
     assertSupportedOptions('context.clearCookies', options);
+    const primary = this.requirePrimaryPage('clearCookies');
     const hasFilter =
       options !== undefined &&
       (options.name !== undefined || options.domain !== undefined || options.path !== undefined);
     if (!hasFilter) {
-      await this.primaryPage.client.send(this.primaryPage.sessionId, 'context_clear_cookies');
+      await primary.client.send(primary.sessionId, 'context_clear_cookies');
       return;
     }
     const current = await this.cookies();
@@ -1029,7 +1183,7 @@ export class BrowserContextImpl implements BrowserContext {
         path: c.path,
       }));
     if (doomed.length > 0) {
-      await this.primaryPage.client.send(this.primaryPage.sessionId, 'context_delete_cookies', {
+      await primary.client.send(primary.sessionId, 'context_delete_cookies', {
         cookies: doomed,
       });
     }
@@ -1037,24 +1191,28 @@ export class BrowserContextImpl implements BrowserContext {
 
   async grantPermissions(permissions: string[], options?: { origin?: string }): Promise<void> {
     assertSupportedOptions('context.grantPermissions', options);
-    await this.primaryPage.client.send(this.primaryPage.sessionId, 'context_grant_permissions', {
+    const primary = this.requirePrimaryPage('grantPermissions');
+    await primary.client.send(primary.sessionId, 'context_grant_permissions', {
       permissions,
       origin: options?.origin ?? null,
     });
   }
 
   async clearPermissions(): Promise<void> {
-    await this.primaryPage.client.send(this.primaryPage.sessionId, 'context_clear_permissions');
+    const primary = this.requirePrimaryPage('clearPermissions');
+    await primary.client.send(primary.sessionId, 'context_clear_permissions');
   }
 
   async setOffline(offline: boolean): Promise<void> {
-    await this.primaryPage.client.send(this.primaryPage.sessionId, 'context_set_offline', {
+    const primary = this.requirePrimaryPage('setOffline');
+    await primary.client.send(primary.sessionId, 'context_set_offline', {
       offline: Boolean(offline),
     });
   }
 
   async setGeolocation(geolocation: Geolocation | null): Promise<void> {
-    await this.primaryPage.client.send(this.primaryPage.sessionId, 'context_set_geolocation', {
+    const primary = this.requirePrimaryPage('setGeolocation');
+    await primary.client.send(primary.sessionId, 'context_set_geolocation', {
       geolocation:
         geolocation === null
           ? null
@@ -1067,18 +1225,16 @@ export class BrowserContextImpl implements BrowserContext {
   }
 
   async setHTTPCredentials(httpCredentials: HttpCredentials | null): Promise<void> {
-    await this.primaryPage.client.send(
-      this.primaryPage.sessionId,
-      'context_set_http_credentials',
-      {
-        http_credentials: httpCredentials === null ? null : httpCredentials,
-      }
-    );
+    const primary = this.requirePrimaryPage('setHTTPCredentials');
+    await primary.client.send(primary.sessionId, 'context_set_http_credentials', {
+      http_credentials: httpCredentials === null ? null : httpCredentials,
+    });
   }
 
   async setExtraHTTPHeaders(headers: Record<string, string>): Promise<void> {
     const copy = normalizeExtraHTTPHeaders('browserContext.setExtraHTTPHeaders', headers);
-    await this.primaryPage.client.send(this.primaryPage.sessionId, 'context_set_extra_headers', {
+    const primary = this.requirePrimaryPage('setExtraHTTPHeaders');
+    await primary.client.send(primary.sessionId, 'context_set_extra_headers', {
       headers: copy,
     });
     if (this.request instanceof APIRequestContextImpl) {
@@ -1091,14 +1247,11 @@ export class BrowserContextImpl implements BrowserContext {
     arg?: Arg
   ): Promise<void> {
     const resolved = await resolveInitScriptSource(script, arg);
-    await this.primaryPage.client.send(
-      this.primaryPage.sessionId,
-      'context_add_init_script',
-      {
-        script: resolved,
-        page_only: false,
-      }
-    );
+    const primary = this.requirePrimaryPage('addInitScript');
+    await primary.client.send(primary.sessionId, 'context_add_init_script', {
+      script: resolved,
+      page_only: false,
+    });
   }
 
   hasExposedBinding(name: string): boolean {
@@ -1154,11 +1307,10 @@ export class BrowserContextImpl implements BrowserContext {
 
   async storageState(options?: StorageStateOptions): Promise<StorageState> {
     assertSupportedOptions('context.storageState', options);
-    const resp = await this.primaryPage.client.send(
-      this.primaryPage.sessionId,
-      'context_storage_state',
-      { indexed_db: !!options?.indexedDB }
-    );
+    const primary = this.requirePrimaryPage('storageState');
+    const resp = await primary.client.send(primary.sessionId, 'context_storage_state', {
+      indexed_db: !!options?.indexedDB,
+    });
     const raw = (resp.data?.payload ?? {}) as {
       cookies?: unknown;
       origins?: StorageState['origins'];
@@ -1233,6 +1385,9 @@ export class BrowserContextImpl implements BrowserContext {
     };
     cancelWaiters(false);
     this.tracingImpl?.dispose();
+    if (this.request && typeof this.request.dispose === 'function') {
+      await this.request.dispose({ reason: 'Browser context closed.' }).catch(() => {});
+    }
     this.stopServiceWorkerFeed();
     for (const sw of this.knownServiceWorkers.values()) {
       sw.markClosed();
@@ -1247,8 +1402,15 @@ export class BrowserContextImpl implements BrowserContext {
     for (const child of children) {
       await child.close();
     }
-    await this.primaryPage.cleanup();
-    this.primaryPage.markClosed();
+    if (this.primaryPage) {
+      const primary = this.primaryPage;
+      if (primary.closeSessionOnClose) {
+        await primary.close();
+      } else {
+        await primary.cleanup();
+        primary.markClosed();
+      }
+    }
     if (this.closeHook) {
       const hook = this.closeHook;
       this.closeHook = null;
@@ -1261,11 +1423,56 @@ export class BrowserContextImpl implements BrowserContext {
       throw harFlushError;
     }
   }
+
+  /**
+   * Local-only teardown used by `connectOverCDP()` when `browser.close()` disconnects from an
+   * external browser without closing pre-existing external tabs.
+   */
+  async cleanupLocal(): Promise<void> {
+    if (this.closed) return;
+    this.closed = true;
+    const cancelWaiters = (includeClose: boolean) => {
+      if (this.activeWaitForEventCancelers.size === 0) return;
+      const closedErr = new Error('Target page, context or browser has been closed');
+      for (const entry of [...this.activeWaitForEventCancelers]) {
+        if (!includeClose && entry.event === 'close') continue;
+        if (includeClose && entry.event === 'close' && entry.inFlight?.()) continue;
+        this.activeWaitForEventCancelers.delete(entry);
+        entry.cancel(closedErr);
+      }
+    };
+    cancelWaiters(false);
+    this.tracingImpl?.dispose();
+    if (this.request && typeof this.request.dispose === 'function') {
+      await this.request.dispose({ reason: 'Browser disconnected.' }).catch(() => {});
+    }
+    this.stopServiceWorkerFeed();
+    for (const sw of this.knownServiceWorkers.values()) {
+      sw.markClosed();
+    }
+    this.knownServiceWorkers.clear();
+    for (const forwarded of FORWARDED_PAGE_EVENTS) {
+      this.detachForwarderFromAllPages(forwarded);
+    }
+    this.contextWsRoutes = [];
+    this.contextWsInitScriptPromise = null;
+    for (const page of [...this.openPages]) {
+      await page.cleanup().catch(() => undefined);
+      page.markClosed();
+    }
+    this.closeHook = null;
+    this.emit('close', this);
+    cancelWaiters(true);
+    this.emitter.clearAll();
+  }
 }
 
 instrumentApi(BrowserContextImpl.prototype, 'browserContext', undefined, [
   'setBrowser',
+  'setEmptyContextPageFactory',
   'attachChildSession',
+  'attachDiscoveredPages',
+  'cleanupLocal',
   'syncPageRoutes',
   'syncServiceWorkers',
   'flushServiceWorkers',

@@ -2,13 +2,14 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use playright_protocol::{
-    Command, ErrorCode, EvalOpts, LeaseContextOpts, ResponsePayload, TelemetryEventKind,
+    Command, ErrorCode, EvalOpts, LeaseContextOpts, ResponsePayload, ServiceWorkersPolicy,
+    TelemetryEventKind,
 };
 use tracing::warn;
 
 use crate::auth::load_profile;
 use crate::recorder::RecordedActionKind;
-use crate::session::{CaptureOutput, CodedAppError, DaemonState};
+use crate::session::{CaptureOutput, CodedAppError, DaemonState, TouchOnDropGuard};
 use crate::settle::wait_for_smart_settle;
 
 use super::helpers::{
@@ -23,7 +24,7 @@ pub(super) async fn handle_eval(
     opts: EvalOpts,
 ) -> DispatchResult {
     let arc = state.get_or_create_session(&session_id).await;
-    let mut entry = arc.lock().await;
+    let mut entry = TouchOnDropGuard(arc.lock().await);
     let res = async {
         let _ = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
         let live = entry.live.as_ref().unwrap();
@@ -93,6 +94,22 @@ pub(super) async fn handle_lease_test_context(
             );
         }
     }
+    let service_workers = match opts.service_workers.as_deref() {
+        None | Some("allow") => ServiceWorkersPolicy::Allow,
+        Some("block") => ServiceWorkersPolicy::Block,
+        Some(other) => {
+            return (
+                Err(CodedAppError::simple(
+                    ErrorCode::InvalidRequest,
+                    format!(
+                        "invalid serviceWorkers policy \"{other}\" (expected \"allow\" or \"block\")"
+                    ),
+                    false,
+                )),
+                None,
+            );
+        }
+    };
     let test_sid = match state.allocate_lease_session_id().await {
         Ok(id) => id,
         Err(e) => return (Err(e), None),
@@ -117,6 +134,10 @@ pub(super) async fn handle_lease_test_context(
     entry.accept_downloads = opts.accept_downloads;
     entry.offline = opts.offline;
     entry.proxy = opts.proxy.clone();
+    entry.bypass_csp = opts.bypass_csp;
+    entry.service_workers = service_workers;
+    entry.use_default_context = opts.use_default_context;
+    entry.no_viewport = opts.no_viewport;
     entry.record_video = opts.record_video.clone();
     entry.sync_meta();
     let effective_viewport = match (opts.viewport.as_ref(), opts.device_scale_factor) {
@@ -224,7 +245,7 @@ pub(super) async fn handle_lease_test_context(
         let browser_version = state.browser_version_for(entry.engine_kind).await;
         Ok(ResponsePayload::LeaseCreated {
             session_id: test_sid.clone(),
-            viewport: Some(vp),
+            viewport: if opts.no_viewport { None } else { Some(vp) },
             video_path,
             browser_version,
         })
@@ -544,7 +565,7 @@ pub(super) async fn dispatch_other(
     }
     Command::CancelDownload { download_id } => {
         let arc = state.get_or_create_session(&session_id).await;
-        let mut entry = arc.lock().await;
+        let mut entry = TouchOnDropGuard(arc.lock().await);
         let res = async {
             let _ = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
             let live = entry.live.as_ref().unwrap();
@@ -572,7 +593,7 @@ pub(super) async fn dispatch_other(
             Ok(a) => a,
             Err(e) => return (Err(e), None),
         };
-        let mut entry = arc.lock().await;
+        let mut entry = TouchOnDropGuard(arc.lock().await);
         let res = async {
             entry.telemetry.lock().await.reset_dropped();
             let mut rehydrated = state
@@ -731,7 +752,7 @@ pub(super) async fn dispatch_other(
             );
         }
         let arc = state.get_or_create_session(&session_id).await;
-        let mut entry = arc.lock().await;
+        let mut entry = TouchOnDropGuard(arc.lock().await);
         let timeout = timeout_ms.unwrap_or(state.config.settle.default_timeout_ms);
         let res = async {
             let _ = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
@@ -802,7 +823,7 @@ pub(super) async fn dispatch_other(
     }
     Command::SetContent(opts) => {
         let arc = state.get_or_create_session(&session_id).await;
-        let mut entry = arc.lock().await;
+        let mut entry = TouchOnDropGuard(arc.lock().await);
         let res = async {
             let (engine_wait_until, do_smart_settle) = match opts.wait_until.as_deref() {
                 Some("commit") => ("commit", false),
@@ -867,15 +888,17 @@ pub(super) async fn dispatch_other(
     }
     Command::Snap(opts) => {
         let arc = state.get_or_create_session(&session_id).await;
-        let mut entry = arc.lock().await;
 
         if opts.cached {
+            let mut entry = arc.lock().await;
             // The cached capsule hands the current ref table to the caller.
             entry.refs_unseen = false;
             entry.seen_ref_url = Some(entry.url.clone());
             let cached_res = Ok(build_cached_capsule(&entry, started.elapsed().as_millis() as u64));
             return (cached_res.map(ResponsePayload::Capsule), None);
         }
+
+        let mut entry = TouchOnDropGuard(arc.lock().await);
 
         let res = async {
             let rehydrated = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
@@ -912,7 +935,7 @@ pub(super) async fn dispatch_other(
             Ok(a) => a,
             Err(e) => return (Err(e), None),
         };
-        let mut entry = arc.lock().await;
+        let mut entry = TouchOnDropGuard(arc.lock().await);
         let res = async {
             let rehydrated = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
             let timeout = timeout_ms.unwrap_or(state.config.settle.default_timeout_ms);
@@ -969,7 +992,7 @@ pub(super) async fn dispatch_other(
     }
     Command::AuthSave { name } => {
         let arc = state.get_or_create_session(&session_id).await;
-        let mut entry = arc.lock().await;
+        let mut entry = TouchOnDropGuard(arc.lock().await);
         let res = async {
             let _ = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
             let summary = state.save_auth_profile(&mut entry, &name).await?;
@@ -985,7 +1008,7 @@ pub(super) async fn dispatch_other(
     }
     Command::AuthUse { name } => {
         let arc = state.get_or_create_session(&session_id).await;
-        let mut entry = arc.lock().await;
+        let mut entry = TouchOnDropGuard(arc.lock().await);
         let res = async {
             let prof = load_profile(&state.paths.profiles_dir, &name)
                 .map_err(CodedAppError::from_engine)?;
@@ -1008,7 +1031,7 @@ pub(super) async fn dispatch_other(
             Ok(a) => a,
             Err(e) => return (Err(e), None),
         };
-        let mut entry = arc.lock().await;
+        let mut entry = TouchOnDropGuard(arc.lock().await);
         let res = async {
             let _ = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
             entry.viewport.width = width.max(1);

@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -23,13 +23,13 @@ use playright_engine::{
     ContextOptions, CookieRecord, EngineCapabilities, EngineContext, EngineError, EngineHealth,
     EnginePage, EngineRawEvent, GlobSetMatcher, HitGuard, HitTarget, InteractiveElementRaw,
     LifecycleState, LocatorMode, MediaEmulationState, NavigationOutcome, NavigationSignal,
-    NavigationSignals, SettleStateSnapshot,
+    NavigationSignals, SettleStateSnapshot, BLOCK_SERVICE_WORKERS_INIT_SCRIPT,
 };
 use playright_protocol::{
     EngineKind, ErrorCode, ExposedBindingCallPayload, FrameInfo, HandleArg, HandlePropertyEntry,
     InterceptedDialogPayload, InterceptedRequestPayload, LocatorAssertionKind, LocatorChain,
     LocatorQueryKind, MouseButton, PageAssertionKind, RemoteHandleDescriptor, RouteResolution,
-    SelectOptionSpec, TelemetryEventKind, ViewportConfig,
+    SelectOptionSpec, ServiceWorkersPolicy, TelemetryEventKind, ViewportConfig,
 };
 use serde_json::{json, Value};
 use tokio::sync::{broadcast, Mutex};
@@ -40,6 +40,7 @@ use crate::shm::ShmRingReader;
 use crate::transport::{PageEventDispatch, PageRouteSink, WebKitTransport};
 
 static WK_SETTLE_GLOB_CACHE: CachedPatternMatcher<Arc<GlobSetMatcher>> = CachedPatternMatcher::new();
+static ACTIONABILITY_PROBE_GEN: AtomicU64 = AtomicU64::new(1);
 
 fn parse_webkit_version_plist(raw: &str) -> Option<String> {
     fn extract_key<'a>(raw: &'a str, key: &str) -> Option<&'a str> {
@@ -171,6 +172,8 @@ impl WebKitEngine {
             && opts.user_agent.is_none()
             && !opts.is_mobile
             && !opts.has_touch
+            && !opts.bypass_csp
+            && opts.service_workers != ServiceWorkersPolicy::Block
     }
 
     async fn create_prewarmed_slot(
@@ -365,6 +368,14 @@ impl BrowserEngine for WebKitEngine {
                 false,
             ));
         }
+        if opts.bypass_csp {
+            return Err(EngineError::coded(
+                ErrorCode::UnsupportedByEngine,
+                "use.{bypassCSP} is not supported by the WebKit engine (WKWebView does not expose a CSP bypass API); run this test on Chromium"
+                    .to_string(),
+                false,
+            ));
+        }
         if let Some(ref ua) = opts.user_agent {
             validate_user_agent(ua)?;
         }
@@ -513,7 +524,7 @@ impl BrowserEngine for WebKitEngine {
             }
         }
 
-        Ok(Box::new(WebKitContext {
+        let ctx = WebKitContext {
             context_id: ctx_id,
             page_id,
             viewport: Arc::new(Mutex::new(opts.viewport)),
@@ -527,7 +538,14 @@ impl BrowserEngine for WebKitEngine {
             is_root: true,
             live_contexts: Arc::clone(&self.live_contexts),
             disposed: AtomicBool::new(false),
-        }))
+        };
+        if opts.service_workers == ServiceWorkersPolicy::Block {
+            if let Err(err) = ctx.add_init_script(BLOCK_SERVICE_WORKERS_INIT_SCRIPT).await {
+                let _ = ctx.dispose().await;
+                return Err(err);
+            }
+        }
+        Ok(Box::new(ctx))
     }
 
     async fn shutdown(&self) -> Result<(), EngineError> {
@@ -1929,7 +1947,7 @@ impl EnginePage for WebKitPage {
             let text_json = serde_json::to_string(&tq).unwrap_or_else(|_| "null".into());
             format!("h.resolveSelector({css_json}, {role_json}, {name_json}, {text_json})")
         };
-        let combined_js = if let Some(bnid) = backend_node_id {
+        let el_setup_js = if let Some(bnid) = backend_node_id {
             let fallback_js = match rebound_role_for_lost_node(role_name, fallback_css, text_query) {
                 Some(rebound_role) => {
                     let role_pair = rebound_role.as_ref().map(|(r, n)| (r.as_str(), n.as_str()));
@@ -1938,45 +1956,20 @@ impl EnginePage for WebKitPage {
                 None => "(window.__prAmbiguousTarget = 0, null)".to_string(),
             };
             format!(
-                r#"(async () => {{
-  const h = globalThis.__prDomHelpers;
-  if (!h || h.v !== {DOM_HELPERS_VERSION}) return "{LOCATOR_RUNTIME_SENTINEL}";
-  const __prById = (id) => {{
+                r#"const __prById = (id) => {{
     const m = window.__pr_node_map;
     if (!m) return null;
     const entry = m.get(id);
     const node = entry && typeof entry.deref === 'function' ? entry.deref() : entry;
     return (node && node.isConnected) ? node : null;
   }};
-  const el = __prById({bnid}) || ({fallback_js});
-  if (!el) {{
-    const n = window.__prAmbiguousTarget | 0;
-    return n > 0 ? {{ status: 'ambiguous', count: n }} : {{ status: 'not_found' }};
-  }}
-  window.__pr_loc_target = el;
-  return await h.checkActionability.call(el, {force}, __PR_LENIENT__, {skip_frame_wait});
-}})()"#,
-                skip_frame_wait = !self.javascript_enabled,
+  const el = __prById({bnid}) || ({fallback_js});"#
             )
         } else {
             let resolve_js = resolve_args_call(fallback_css, role_name, text_query);
-            format!(
-                r#"(async () => {{
-  const h = globalThis.__prDomHelpers;
-  if (!h || h.v !== {DOM_HELPERS_VERSION}) return "{LOCATOR_RUNTIME_SENTINEL}";
-  const el = ({resolve_js});
-  if (!el) {{
-    const n = window.__prAmbiguousTarget | 0;
-    return n > 0 ? {{ status: 'ambiguous', count: n }} : {{ status: 'not_found' }};
-  }}
-  window.__pr_loc_target = el;
-  return await h.checkActionability.call(el, {force}, __PR_LENIENT__, {skip_frame_wait});
-}})()"#,
-                skip_frame_wait = !self.javascript_enabled,
-            )
+            format!("const el = ({resolve_js});")
         };
-        let strict_js = combined_js.replace("__PR_LENIENT__", "false");
-        let lenient_js = combined_js.replace("__PR_LENIENT__", "true");
+        let skip_frame_wait = !self.javascript_enabled;
         // See ChromiumPage::check_actionability: ambient motion gets one hit-test-only probe
         // once it has stayed unstable for the grace period.
         let unstable_grace = Duration::from_millis((timeout_ms / 2).min(750));
@@ -1989,15 +1982,41 @@ impl EnginePage for WebKitPage {
                 .as_millis() as u64;
             let lenient =
                 !force && unstable_since.is_some_and(|since| since.elapsed() >= unstable_grace);
-            let js = if lenient { &lenient_js } else { &strict_js };
+            let probe_gen = ACTIONABILITY_PROBE_GEN.fetch_add(1, Ordering::Relaxed);
+            let js = format!(
+                r#"(async () => {{
+  const h = globalThis.__prDomHelpers;
+  if (!h || h.v !== {DOM_HELPERS_VERSION}) return "{LOCATOR_RUNTIME_SENTINEL}";
+  window.__pr_loc_target = null;
+  window.__pr_loc_probe_gen = 0;
+  {el_setup_js}
+  if (!el) {{
+    const n = window.__prAmbiguousTarget | 0;
+    return n > 0 ? {{ status: 'ambiguous', count: n }} : {{ status: 'not_found' }};
+  }}
+  window.__pr_loc_target = el;
+  window.__pr_loc_probe_gen = {probe_gen};
+  return await h.checkActionability.call(el, {force}, {lenient}, {skip_frame_wait});
+}})()"#
+            );
             let probe = self
-                .eval_in_world_with_timeout("playright", js, true, remaining_ms.clamp(250, 5000))
+                .eval_in_world_with_timeout("playright", &js, true, remaining_ms.clamp(250, 5000))
                 .await;
-            // A probe that never answered means the element is there but its page-side check
-            // hung (frozen frames): report "not stable", as Chromium does, not "not found".
+            // Only report `NotStable` on timeout when THIS probe actually resolved the element
+            // before hanging inside `checkActionability` (frozen frames); a timeout before
+            // resolution (or on a missing element) must not clobber `NotFound` into `NotStable`.
             if let Err(err) = &probe {
                 if err.to_string().contains("timed out") {
-                    last = ActionPointResult::NotStable;
+                    let check_js = format!(
+                        "window.__pr_loc_probe_gen === {probe_gen} && Boolean(window.__pr_loc_target && window.__pr_loc_target.isConnected)"
+                    );
+                    let target_resolved = self
+                        .eval_in_world_with_timeout("playright", &check_js, false, 150)
+                        .await
+                        .ok()
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    last = actionability_after_timeout(last, target_resolved);
                 }
             }
             if let Ok(val) = probe {
@@ -2401,20 +2420,31 @@ impl EnginePage for WebKitPage {
         // asynchronously, so the state is polled for a while. One more click is tried only if
         // the element is still in the page with its state unchanged (a first event can be
         // swallowed by window activation); a replaced element is never clicked again.
-        for attempt in 0..2 {
+        let mut detached = false;
+        for _ in 0..2 {
             self.mouse_click(x, y, MouseButton::Left, 1).await?;
-            let mut still_there = true;
             for _ in 0..20 {
                 let now = self.eval_in_world("playright", READ_KEPT, false).await?;
                 if now.get("checked").and_then(|v| v.as_bool()) == Some(checked) {
                     return Ok(());
                 }
-                still_there = now.get("connected").and_then(|v| v.as_bool()).unwrap_or(false);
+                let still_there = now.get("connected").and_then(|v| v.as_bool()).unwrap_or(false);
+                if !still_there {
+                    detached = true;
+                    break;
+                }
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             }
-            if attempt == 0 && !still_there {
+            if detached {
                 break;
             }
+        }
+        if detached {
+            return Err(EngineError::coded(
+                ErrorCode::ElementNotFound,
+                "checkbox/switch element detached before state changed",
+                true,
+            ));
         }
         Err(EngineError::coded(
             ErrorCode::ElementObscured,
@@ -2429,17 +2459,29 @@ impl EnginePage for WebKitPage {
         fallback_css: Option<&str>,
         files: Vec<PathBuf>,
     ) -> Result<(), EngineError> {
-        let paths: Vec<String> = files
+        let canonical_paths: Vec<PathBuf> = files
             .into_iter()
+            .map(|p| std::fs::canonicalize(&p).unwrap_or(p))
+            .collect();
+        let expected_files: Vec<Value> = canonical_paths
+            .iter()
             .map(|p| {
-                std::fs::canonicalize(&p)
-                    .unwrap_or(p)
-                    .to_string_lossy()
-                    .to_string()
+                let name = p
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_default();
+                let size = std::fs::metadata(p).ok().map(|m| m.len());
+                json!({ "name": name, "size": size })
             })
+            .collect();
+        let paths: Vec<String> = canonical_paths
+            .iter()
+            .map(|p| p.to_string_lossy().to_string())
             .collect();
 
         let css_json = serde_json::to_string(&fallback_css).unwrap_or("null".into());
+        let paths_json = serde_json::to_string(&paths).unwrap_or_else(|_| "[]".into());
+        let expected_json = serde_json::to_string(&expected_files).unwrap_or_else(|_| "[]".into());
         let rect_js = format!(
             r#"(() => {{
   const css = {css_json};
@@ -2476,11 +2518,51 @@ impl EnginePage for WebKitPage {
     height *= sy;
     doc = frEl.ownerDocument;
   }}
+  const paths = {paths_json};
+  const expected = {expected_json};
+  const matchFiles = (fl, exp) => {{
+    if (!fl || fl.length !== exp.length) return false;
+    for (let i = 0; i < exp.length; i++) {{
+      const f = fl[i];
+      const e = exp[i];
+      if (!f || f.name !== e.name) return false;
+      if (e.size !== null && f.size !== e.size) return false;
+    }}
+    return true;
+  }};
+  const prevMap = (window.__pr_wk_upload_paths = window.__pr_wk_upload_paths || new WeakMap());
+  const prevPaths = prevMap.get(el);
+  const samePaths = Array.isArray(prevPaths)
+    && prevPaths.length === paths.length
+    && prevPaths.every((p, i) => p === paths[i]);
+  const samePathReselect = samePaths && matchFiles(el.files, expected);
+
+  window.__pr_wk_upload_cleanup?.();
   window.__pr_wk_upload_el = el;
   const gen = (window.__pr_wk_upload_gen = (window.__pr_wk_upload_gen || 0) + 1);
   window.__pr_wk_upload_done = 0;
-  el.addEventListener('change', () => {{ window.__pr_wk_upload_done = gen; }}, {{ once: true }});
-  return {{ left: left, x: left + width * 0.5, y: top + height * 0.5, w: width, h: height, gen: gen }};
+  window.__pr_wk_upload_done_match = false;
+  const root = el.getRootNode?.() || el.ownerDocument || window;
+  const onChange = (e) => {{
+    if (!e || e.target !== el || !e.isTrusted) return;
+    window.__pr_wk_upload_done = gen;
+    window.__pr_wk_upload_done_match = matchFiles(el.files, expected);
+    try {{ root.removeEventListener('change', onChange, {{ capture: true }}); }} catch (_) {{}}
+  }};
+  root.addEventListener('change', onChange, {{ capture: true }});
+  window.__pr_wk_upload_cleanup = () => {{
+    try {{ root.removeEventListener('change', onChange, {{ capture: true }}); }} catch (_) {{}}
+    window.__pr_wk_upload_cleanup = null;
+  }};
+  return {{
+    left: left,
+    x: left + width * 0.5,
+    y: top + height * 0.5,
+    w: width,
+    h: height,
+    gen: gen,
+    same_path_reselect: samePathReselect
+  }};
 }})()"#
         );
         let box_val = self.eval_in_world("playright", &rect_js, false).await?;
@@ -2495,8 +2577,10 @@ impl EnginePage for WebKitPage {
         let expected_len = paths.len();
         if expected_len == 0 {
             let clear_js = r#"(() => {
+  window.__pr_wk_upload_cleanup?.();
   const el = window.__pr_wk_upload_el;
   if (!el) return;
+  window.__pr_wk_upload_paths?.delete(el);
   const hadFiles = (el.files && el.files.length > 0) || !!el.value;
   el.value = '';
   if (hadFiles) {
@@ -2510,10 +2594,11 @@ impl EnginePage for WebKitPage {
         }
 
         let gen = box_val["gen"].as_u64().unwrap_or(1);
+        let same_path_reselect = box_val["same_path_reselect"].as_bool().unwrap_or(false);
         self.transport
             .call(
                 "prepare_file_upload",
-                json!({ "page_id": self.page_id, "files": paths }),
+                json!({ "page_id": self.page_id, "files": paths, "gen": gen }),
             )
             .await?;
 
@@ -2540,12 +2625,33 @@ impl EnginePage for WebKitPage {
         // once as a deterministic fallback.
         let started_at = tokio::time::Instant::now();
         let upload_deadline = started_at + Duration::from_secs(5);
-        let fallback_at = started_at + Duration::from_millis(250);
+        let fallback_at = started_at + Duration::from_millis(600);
         let mut fallback_clicked = !(w >= 1.0 && h >= 1.0);
         let mut panel_triggered = false;
         let mut triggered_at: Option<tokio::time::Instant> = None;
         let probe_js = format!(
-            "({{ len: window.__pr_wk_upload_el?.files?.length ?? 0, done: window.__pr_wk_upload_done === {gen} }})"
+            r#"(() => {{
+  const el = window.__pr_wk_upload_el;
+  const fl = el && el.files;
+  const exp = {expected_json};
+  let filesMatch = !!fl && fl.length === exp.length;
+  if (filesMatch) {{
+    for (let i = 0; i < exp.length; i++) {{
+      const f = fl[i];
+      const e = exp[i];
+      if (!f || f.name !== e.name || (e.size !== null && f.size !== e.size)) {{
+        filesMatch = false;
+        break;
+      }}
+    }}
+  }}
+  return {{
+    len: fl ? fl.length : 0,
+    done: window.__pr_wk_upload_done === {gen},
+    done_match: window.__pr_wk_upload_done === {gen} && !!window.__pr_wk_upload_done_match,
+    files_match: filesMatch
+  }};
+}})()"#
         );
         let applied_ok = loop {
             // Ask whether the panel fired BEFORE sampling the files, so the same-path shortcut
@@ -2553,7 +2659,10 @@ impl EnginePage for WebKitPage {
             if !panel_triggered {
                 panel_triggered = self
                     .transport
-                    .call("upload_panel_status", json!({ "page_id": self.page_id }))
+                    .call(
+                        "upload_panel_status",
+                        json!({ "page_id": self.page_id, "gen": gen }),
+                    )
                     .await
                     .ok()
                     .and_then(|v| v["triggered"].as_bool())
@@ -2569,12 +2678,21 @@ impl EnginePage for WebKitPage {
             let sampled_at = tokio::time::Instant::now();
             let applied = st["len"].as_u64().unwrap_or(0);
             let change_done = st["done"].as_bool().unwrap_or(false);
-            if change_done && applied == expected_len as u64 {
+            let files_match = st["files_match"].as_bool().unwrap_or(false);
+            let done_match = st["done_match"].as_bool().unwrap_or(false);
+            if change_done && (files_match || done_match) {
                 break true;
             }
             // Re-selecting the exact same path on WebKit triggers `runOpenPanelWith` without a
             // second `change` event once the FileList is already populated.
-            if reselect_done(triggered_at, sampled_at, applied, expected_len as u64) {
+            if reselect_done(
+                triggered_at,
+                sampled_at,
+                applied,
+                expected_len as u64,
+                same_path_reselect,
+                files_match,
+            ) {
                 break true;
             }
             if tokio::time::Instant::now() >= upload_deadline {
@@ -2592,10 +2710,13 @@ impl EnginePage for WebKitPage {
         };
         if !applied_ok {
             let _ = self
+                .eval_in_world("playright", "window.__pr_wk_upload_cleanup?.()", false)
+                .await;
+            let _ = self
                 .transport
                 .call(
                     "prepare_file_upload",
-                    json!({ "page_id": self.page_id, "files": Vec::<String>::new() }),
+                    json!({ "page_id": self.page_id, "files": Vec::<String>::new(), "gen": 0 }),
                 )
                 .await;
             return Err(EngineError::coded(
@@ -2604,6 +2725,17 @@ impl EnginePage for WebKitPage {
                 true,
             ));
         }
+        let commit_js = format!(
+            r#"(() => {{
+  window.__pr_wk_upload_cleanup?.();
+  const el = window.__pr_wk_upload_el;
+  if (el) {{
+    const m = (window.__pr_wk_upload_paths = window.__pr_wk_upload_paths || new WeakMap());
+    m.set(el, {paths_json});
+  }}
+}})()"#
+        );
+        let _ = self.eval_in_world("playright", &commit_js, false).await;
         Ok(())
     }
 
@@ -4016,15 +4148,35 @@ fn probe_finite_animations(outcome: &ProbeOutcome) -> usize {
     }
 }
 
-/// A same-path re-selection fires the panel without a `change` event. It is done only when the
-/// file state was sampled at least 80 ms after the panel was seen to fire, never before.
+/// Decides the actionability result to keep after an eval timeout. Mirrors Chromium's
+/// separation between element resolution and the async stability check: only report
+/// `NotStable` when the timed-out probe actually resolved the element on the page.
+fn actionability_after_timeout(
+    previous: ActionPointResult,
+    target_resolved_in_probe: bool,
+) -> ActionPointResult {
+    if target_resolved_in_probe {
+        ActionPointResult::NotStable
+    } else {
+        previous
+    }
+}
+
+/// A same-path re-selection fires the panel without a `change` event. It is done only when
+/// the element's previous upload had the exact same canonical paths, the current `FileList`
+/// matches the expected `(name, size)` entries, and the file state was sampled at least
+/// 80 ms after the panel was seen to fire for this upload generation.
 fn reselect_done(
     triggered_at: Option<tokio::time::Instant>,
     sampled_at: tokio::time::Instant,
     applied: u64,
     expected: u64,
+    same_path_reselect: bool,
+    files_match: bool,
 ) -> bool {
-    applied == expected
+    same_path_reselect
+        && files_match
+        && applied == expected
         && triggered_at.is_some_and(|t| sampled_at >= t + Duration::from_millis(80))
 }
 
@@ -4290,12 +4442,37 @@ mod settle_probe_tests {
         let t0 = tokio::time::Instant::now();
         let ms = Duration::from_millis;
         // Panel not seen yet: never done, whatever the count says.
-        assert!(!reselect_done(None, t0 + ms(500), 1, 1));
+        assert!(!reselect_done(None, t0 + ms(500), 1, 1, true, true));
         // Sampled right as the panel was seen: the list may not be applied yet.
-        assert!(!reselect_done(Some(t0), t0 + ms(10), 1, 1));
-        assert!(!reselect_done(Some(t0 + ms(100)), t0, 1, 1));
-        assert!(!reselect_done(Some(t0), t0 + ms(100), 2, 1));
-        assert!(reselect_done(Some(t0), t0 + ms(100), 1, 1));
+        assert!(!reselect_done(Some(t0), t0 + ms(10), 1, 1, true, true));
+        assert!(!reselect_done(Some(t0 + ms(100)), t0, 1, 1, true, true));
+        assert!(!reselect_done(Some(t0), t0 + ms(100), 2, 1, true, true));
+        // Replacing a file (different path or non-matching FileList) must never take the
+        // same-path shortcut, no matter how long ago the panel fired.
+        assert!(!reselect_done(Some(t0), t0 + ms(500), 1, 1, false, true));
+        assert!(!reselect_done(Some(t0), t0 + ms(500), 1, 1, false, false));
+        assert!(!reselect_done(Some(t0), t0 + ms(500), 1, 1, true, false));
+        assert!(reselect_done(Some(t0), t0 + ms(100), 1, 1, true, true));
+    }
+
+    #[test]
+    fn actionability_timeout_never_clobbers_not_found_without_resolved_target() {
+        assert!(matches!(
+            actionability_after_timeout(ActionPointResult::NotFound, false),
+            ActionPointResult::NotFound
+        ));
+        assert!(matches!(
+            actionability_after_timeout(ActionPointResult::NotVisible, false),
+            ActionPointResult::NotVisible
+        ));
+        assert!(matches!(
+            actionability_after_timeout(ActionPointResult::NotFound, true),
+            ActionPointResult::NotStable
+        ));
+        assert!(matches!(
+            actionability_after_timeout(ActionPointResult::NotVisible, true),
+            ActionPointResult::NotStable
+        ));
     }
 
     #[test]
@@ -4468,6 +4645,10 @@ mod settle_probe_tests {
             accept_downloads: true,
             offline: false,
             proxy: None,
+            bypass_csp: false,
+            service_workers: ServiceWorkersPolicy::Allow,
+            use_default_context: false,
+            no_viewport: false,
         };
         assert!(WebKitEngine::can_use_prewarmed(&base));
 
@@ -4486,6 +4667,14 @@ mod settle_probe_tests {
         let mut with_offline = base.clone();
         with_offline.offline = true;
         assert!(!WebKitEngine::can_use_prewarmed(&with_offline));
+
+        let mut with_bypass_csp = base.clone();
+        with_bypass_csp.bypass_csp = true;
+        assert!(!WebKitEngine::can_use_prewarmed(&with_bypass_csp));
+
+        let mut with_block_sw = base.clone();
+        with_block_sw.service_workers = ServiceWorkersPolicy::Block;
+        assert!(!WebKitEngine::can_use_prewarmed(&with_block_sw));
 
         assert!(validate_user_agent("PlayRightBot/2.0").is_ok());
         assert!(validate_user_agent("bad\r\nX-Inject: 1").is_err());

@@ -30,6 +30,67 @@ const SUPPORTED_METHOD_OPTIONS: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        "browserType.launchPersistentContext",
+        &[
+            "headless",
+            "channel",
+            "executablePath",
+            "args",
+            "devtools",
+            "env",
+            "timeout",
+            "slowMo",
+            "ignoreDefaultArgs",
+            "proxy",
+            "viewport",
+            "deviceScaleFactor",
+            "colorScheme",
+            "reducedMotion",
+            "forcedColors",
+            "contrast",
+            "locale",
+            "timezoneId",
+            "offline",
+            "geolocation",
+            "userAgent",
+            "isMobile",
+            "hasTouch",
+            "httpCredentials",
+            "javaScriptEnabled",
+            "permissions",
+            "acceptDownloads",
+            "extraHTTPHeaders",
+            "ignoreHTTPSErrors",
+            "baseURL",
+            "recordVideo",
+            "recordHar",
+            "actionTimeout",
+            "navigationTimeout",
+        ],
+    ),
+    (
+        "browserType.launchServer",
+        &[
+            "headless",
+            "channel",
+            "executablePath",
+            "args",
+            "devtools",
+            "env",
+            "timeout",
+            "ignoreDefaultArgs",
+            "proxy",
+            "host",
+            "port",
+            "wsPath",
+        ],
+    ),
+    ("browserType.connect", &["headers", "slowMo", "timeout"]),
+    (
+        "browserType.connectOverCDP",
+        &["endpointURL", "headers", "slowMo", "timeout", "isLocal"],
+    ),
+    (
         "request.newContext",
         &[
             "baseURL",
@@ -37,6 +98,12 @@ const SUPPORTED_METHOD_OPTIONS: &[(&str, &[&str])] = &[
             "ignoreHTTPSErrors",
             "storageState",
             "timeout",
+            "proxy",
+            "httpCredentials",
+            "userAgent",
+            "maxRedirects",
+            "failOnStatusCode",
+            "clientCertificates",
         ],
     ),
     (
@@ -71,6 +138,9 @@ const SUPPORTED_METHOD_OPTIONS: &[(&str, &[&str])] = &[
             "actionTimeout",
             "navigationTimeout",
             "as",
+            "serviceWorkers",
+            "bypassCSP",
+            "strictSelectors",
         ],
     ),
     ("context.clearCookies", &["name", "domain", "path"]),
@@ -96,8 +166,8 @@ const SUPPORTED_METHOD_OPTIONS: &[(&str, &[&str])] = &[
         "page.emulateMedia",
         &["media", "colorScheme", "reducedMotion", "forcedColors", "contrast"],
     ),
-    ("page.waitForURL", &["timeout"]),
-    ("page.waitForSelector", &["state", "timeout"]),
+    ("page.waitForURL", &["timeout", "waitUntil"]),
+    ("page.waitForSelector", &["state", "timeout", "strict"]),
     ("page.waitForRequest", &["timeout"]),
     ("page.waitForResponse", &["timeout"]),
     (
@@ -119,7 +189,7 @@ const SUPPORTED_METHOD_OPTIONS: &[(&str, &[&str])] = &[
         ],
     ),
     ("frame.goto", &["waitUntil", "timeout", "referer"]),
-    ("frame.waitForSelector", &["state", "timeout"]),
+    ("frame.waitForSelector", &["state", "timeout", "strict"]),
     (
         "route.fulfill",
         &["status", "headers", "contentType", "body", "json", "response"],
@@ -611,7 +681,7 @@ pub fn analyze_directory(root: &Path) -> anyhow::Result<MigrationReport> {
                 "WebKit HTTPS network routing",
                 FindingCategory::Api,
                 SupportStatus::Partial,
-                "WebKit `https://` `fetch`/`XHR` routing falls back to the JS wrapper (`CONNECT` tunnels pass through transparently on macOS 14+).",
+                "On macOS, WebKit `https://` `fetch`/`XHR` routing falls back to the JS wrapper (`CONNECT` tunnels pass through transparently on macOS 14+); on Linux WebKit, HTTPS routing is intercepted natively.",
                 None,
                 &loc.file,
                 loc.line,
@@ -1357,7 +1427,7 @@ fn scan_source_file(
                 "WebKit browser engine",
                 FindingCategory::Engine,
                 SupportStatus::Supported,
-                "Supported natively on macOS (`WKWebView`); unavailable on Linux.",
+                "Supported natively on macOS (`WKWebView`) and on Linux via managed Playwright WPE WebKit (`playright install webkit`).",
                 None,
                 rel_path,
                 line_no,
@@ -1385,8 +1455,8 @@ fn scan_source_file(
                 "api_launch_server",
                 "browserType.launchServer()",
                 FindingCategory::Api,
-                SupportStatus::Unsupported,
-                "Remote browser server (`launchServer`) is not supported.",
+                SupportStatus::Supported,
+                "Programmatic `chromium.launchServer()` and `webkit.launchServer()` are supported, backed by isolated authenticated `playrightd` TCP servers.",
                 None,
                 rel_path,
                 line_no,
@@ -1401,8 +1471,8 @@ fn scan_source_file(
                 "api_browser_connect",
                 "browserType.connect()",
                 FindingCategory::Api,
-                SupportStatus::Unsupported,
-                "Remote `browserType.connect()` is not supported.",
+                SupportStatus::Supported,
+                "Remote `browserType.connect()` is supported against `launchServer()` `ws://` endpoints and `tcp://` `playrightd` listeners.",
                 None,
                 rel_path,
                 line_no,
@@ -1413,8 +1483,8 @@ fn scan_source_file(
                 "api_connect_over_cdp",
                 "chromium.connectOverCDP()",
                 FindingCategory::Api,
-                SupportStatus::Unsupported,
-                "`connectOverCDP()` is not supported; PlayRight manages its own shared Chromium daemon.",
+                SupportStatus::Partial,
+                "`connectOverCDP()` is Chromium-only (WebKit and Firefox reject with `UnsupportedByEngine`).",
                 None,
                 rel_path,
                 line_no,
@@ -1491,7 +1561,7 @@ fn scan_source_file(
                 "launchPersistentContext()",
                 FindingCategory::Api,
                 SupportStatus::Partial,
-                "`launchPersistentContext()` is not directly supported; use `storageState` or `playright auth` profiles instead.",
+                "`launchPersistentContext()` is Chromium-only (WebKit rejects with `UnsupportedByEngine` due to macOS `WKWebsiteDataStore` constraints).",
                 None,
                 rel_path,
                 line_no,
@@ -1653,7 +1723,7 @@ fn scan_source_file(
                 "Network interception (`route`, `unroute`, `waitForRequest/Response`)",
                 FindingCategory::Api,
                 SupportStatus::Supported,
-                "Supported on Chromium (CDP) and macOS 14+ WebKit (native per-context loopback proxy).",
+                "Supported on Chromium (CDP), macOS 14+ WebKit (native per-context loopback proxy), and Linux WebKit (native protocol interception).",
                 None,
                 rel_path,
                 line_no,
@@ -2293,6 +2363,16 @@ fn classify_method_call(receiver: &str, method: &str) -> Option<(&'static str, u
     };
     match (norm_receiver, method) {
         ("chromium" | "webkit" | "browserType", "launch") => Some(("browserType.launch", 0)),
+        ("chromium" | "webkit" | "browserType", "launchPersistentContext") => {
+            Some(("browserType.launchPersistentContext", 1))
+        }
+        ("chromium" | "webkit" | "browserType", "launchServer") => {
+            Some(("browserType.launchServer", 0))
+        }
+        ("chromium" | "webkit" | "browserType", "connect") => Some(("browserType.connect", 1)),
+        ("chromium" | "webkit" | "browserType", "connectOverCDP") => {
+            Some(("browserType.connectOverCDP", 1))
+        }
         ("request", "newContext") => Some(("request.newContext", 0)),
         ("clock", "install") => Some(("clock.install", 0)),
         ("browser", "newContext") => Some(("browser.newContext", 0)),
@@ -2528,8 +2608,36 @@ fn scan_unsupported_options(rel_path: &str, src: &str, builder: &mut ReportBuild
         };
 
         let args = split_call_args(src, after_method, close_paren);
-        if args.len() > min_arg_idx {
-            let (last_start, last_end) = *args.last().unwrap();
+        let is_connect_overload_method = matches!(
+            canonical_method,
+            "browserType.connect" | "browserType.connectOverCDP"
+        );
+        let is_object_literal_arg = |arg_start: usize, arg_end: usize| -> bool {
+            let ts = skip_ws(bytes, arg_start);
+            let mut te = arg_end;
+            while te > ts && bytes[te - 1].is_ascii_whitespace() {
+                te -= 1;
+            }
+            ts < te
+                && bytes[ts] == b'{'
+                && bytes[te - 1] == b'}'
+                && delim_matches.get(&ts).copied() == Some(te - 1)
+        };
+        let (opt_arg, is_single_obj_connect) = if is_connect_overload_method {
+            if args
+                .first()
+                .is_some_and(|&(s, e)| is_object_literal_arg(s, e))
+            {
+                (args.first().copied(), true)
+            } else {
+                (args.get(1).copied(), false)
+            }
+        } else if args.len() > min_arg_idx {
+            (args.last().copied(), false)
+        } else {
+            (None, false)
+        };
+        if let Some((last_start, last_end)) = opt_arg {
             let trimmed_start = skip_ws(bytes, last_start);
             let mut trimmed_end = last_end;
             while trimmed_end > trimmed_start && bytes[trimmed_end - 1].is_ascii_whitespace() {
@@ -2564,6 +2672,9 @@ fn scan_unsupported_options(rel_path: &str, src: &str, builder: &mut ReportBuild
                     };
                 if !skip_non_playwright_filter && !is_known_data_arg_on_unknown_receiver {
                     for (key, key_offset) in keys {
+                        if is_single_obj_connect && key == "wsEndpoint" {
+                            continue;
+                        }
                         if !allowed.contains(&key.as_str()) {
                             let line_no = line_number_at(src, key_offset);
                             let method_slug = canonical_method.replace('.', "_");
@@ -3128,6 +3239,89 @@ test('aliases and regexes', async ({ page }) => {
             ids.len(),
             2,
             "unexpected false-positive unsupported options: {ids:?}"
+        );
+    }
+
+    #[test]
+    fn wave3_remote_and_persistent_findings_report_supported_and_partial() {
+        let dir = TempDir::new("wave3-findings");
+        dir.write(
+            "playwright.config.ts",
+            "import { defineConfig } from '@playwright/test';\nexport default defineConfig({ testDir: './tests' });\n",
+        );
+        dir.write(
+            "tests/remote.spec.ts",
+            r#"import { test } from '@playwright/test';
+import { chromium } from 'playwright';
+
+test('wave3 APIs', async () => {
+  const srv = await chromium.launchServer({ host: '127.0.0.1', port: 0, wsPath: '/secret' });
+  const b = await chromium.connect(srv.wsEndpoint(), { timeout: 5000 });
+  const cdp = await chromium.connectOverCDP('http://127.0.0.1:9222', { timeout: 5000 });
+  const ctx = await chromium.launchPersistentContext('/tmp/profile', { viewport: null });
+  await ctx.close();
+  await cdp.close();
+  await b.close();
+  await srv.close();
+});
+"#,
+        );
+        let report = analyze_directory(&dir.0).expect("analyze");
+        assert!(report
+            .findings
+            .iter()
+            .any(|f| f.id == "api_launch_server" && f.status == SupportStatus::Supported));
+        assert!(report
+            .findings
+            .iter()
+            .any(|f| f.id == "api_browser_connect" && f.status == SupportStatus::Supported));
+        assert!(report
+            .findings
+            .iter()
+            .any(|f| f.id == "api_connect_over_cdp" && f.status == SupportStatus::Partial));
+        assert!(report
+            .findings
+            .iter()
+            .any(|f| f.id == "api_persistent_context" && f.status == SupportStatus::Partial));
+        assert_eq!(report.summary.unsupported_count, 0);
+    }
+
+    #[test]
+    fn connect_and_connect_over_cdp_lint_both_one_arg_and_two_arg_overloads() {
+        let src = r#"
+import { chromium } from '@playwright/test';
+async function run() {
+  await chromium.connect({ wsEndpoint: 'ws://127.0.0.1:9444/tok', timeout: 5000 });
+  await chromium.connect({ wsEndpoint: 'ws://127.0.0.1:9444/tok', exposeNetwork: '*' });
+  await chromium.connect('ws://127.0.0.1:9444/tok', { bogusTwoArgConnect: true });
+  await chromium.connectOverCDP({ endpointURL: 'http://127.0.0.1:9222', timeout: 5000 });
+  await chromium.connectOverCDP({ endpointURL: 'http://127.0.0.1:9222', bogusOneArgCdp: true });
+  await chromium.connectOverCDP('http://127.0.0.1:9222', { bogusTwoArgCdp: true });
+}
+"#;
+        let mut builder = ReportBuilder::new();
+        scan_unsupported_options("tests/connect.spec.ts", src, &mut builder);
+        let ids: Vec<String> = builder.findings.keys().cloned().collect();
+        assert!(
+            ids.contains(&"unsupported_option_browserType_connect_exposeNetwork".to_string()),
+            "missing 1-arg connect unsupported option: {ids:?}"
+        );
+        assert!(
+            ids.contains(&"unsupported_option_browserType_connect_bogusTwoArgConnect".to_string()),
+            "missing 2-arg connect unsupported option: {ids:?}"
+        );
+        assert!(
+            ids.contains(&"unsupported_option_browserType_connectOverCDP_bogusOneArgCdp".to_string()),
+            "missing 1-arg connectOverCDP unsupported option: {ids:?}"
+        );
+        assert!(
+            ids.contains(&"unsupported_option_browserType_connectOverCDP_bogusTwoArgCdp".to_string()),
+            "missing 2-arg connectOverCDP unsupported option: {ids:?}"
+        );
+        assert_eq!(
+            ids.len(),
+            4,
+            "unexpected extra unsupported option findings (wsEndpoint/endpointURL/timeout should be accepted): {ids:?}"
         );
     }
 }

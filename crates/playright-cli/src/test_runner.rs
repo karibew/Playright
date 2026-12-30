@@ -293,14 +293,21 @@ pub fn validate_matrix_flag(
     raw: &str,
     engine_override: Option<EngineKind>,
 ) -> anyhow::Result<()> {
-    parse_matrix_spec(raw, engine_override, cfg!(target_os = "macos")).map(|_| ())
+    parse_matrix_spec(
+        raw,
+        engine_override,
+        cfg!(any(target_os = "macos", target_os = "linux")),
+        cfg!(target_os = "macos"),
+    )
+    .map(|_| ())
 }
 
 /// Parse and expand a `--matrix` specification into concrete matrix cells.
 pub(crate) fn parse_matrix_spec(
     raw: &str,
     engine_override: Option<EngineKind>,
-    is_macos: bool,
+    webkit_supported: bool,
+    ios_supported: bool,
 ) -> anyhow::Result<ParsedMatrixSpec> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -442,7 +449,15 @@ pub(crate) fn parse_matrix_spec(
     let mut warnings: Vec<String> = Vec::new();
     let mut runnable_engines: Vec<EngineKind> = Vec::new();
     for eng in engines {
-        if !is_macos && matches!(eng, EngineKind::WebKit | EngineKind::IosSafari) {
+        if !webkit_supported && eng == EngineKind::WebKit {
+            warnings.push(format!(
+                "[playright] matrix: skipping {} on {} (requires macOS or Linux)",
+                engine_kind_str(eng),
+                std::env::consts::OS
+            ));
+            continue;
+        }
+        if !ios_supported && eng == EngineKind::IosSafari {
             warnings.push(format!(
                 "[playright] matrix: skipping {} on {} (requires macOS)",
                 engine_kind_str(eng),
@@ -454,7 +469,7 @@ pub(crate) fn parse_matrix_spec(
     }
     if runnable_engines.is_empty() {
         anyhow::bail!(
-            "--matrix produced 0 runnable cells on {} (webkit/ios-safari require macOS)",
+            "--matrix produced 0 runnable cells on {} (webkit requires macOS or Linux; ios-safari requires macOS)",
             std::env::consts::OS
         );
     }
@@ -2106,6 +2121,16 @@ impl JsLauncher {
     fn command(&self) -> TokioCommand {
         let mut cmd = TokioCommand::new(&self.runtime_bin);
         cmd.env("NODE_PATH", build_node_path_env(&self.node_modules_root));
+        if std::env::var_os("PLAYRIGHT_BINARY_PATH").is_none()
+            && !self
+                .extra_env
+                .iter()
+                .any(|(k, _)| k == "PLAYRIGHT_BINARY_PATH")
+        {
+            if let Ok(exe) = std::env::current_exe() {
+                cmd.env("PLAYRIGHT_BINARY_PATH", exe);
+            }
+        }
         cmd.envs(&self.extra_env);
         if self.is_bun {
             cmd.arg("--no-install");
@@ -2865,7 +2890,14 @@ pub async fn run_test_command(paths: &RuntimePaths, mut opts: TestCmdOpts) -> an
     let parsed_matrix = opts
         .matrix
         .as_deref()
-        .map(|raw| parse_matrix_spec(raw, opts.engine_override, cfg!(target_os = "macos")))
+        .map(|raw| {
+            parse_matrix_spec(
+                raw,
+                opts.engine_override,
+                cfg!(any(target_os = "macos", target_os = "linux")),
+                cfg!(target_os = "macos"),
+            )
+        })
         .transpose()?;
     if let Some(ref pm) = parsed_matrix {
         for warning in &pm.warnings {
@@ -10315,7 +10347,7 @@ mod tests {
 
     #[test]
     fn parse_matrix_default_macos_and_linux_graceful_skip() {
-        let mac = parse_matrix_spec("default", None, true).expect("default matrix on macOS");
+        let mac = parse_matrix_spec("default", None, true, true).expect("default matrix on macOS");
         assert!(mac.warnings.is_empty());
         assert_eq!(mac.cells.len(), 8);
         let ids: Vec<&str> = mac.cells.iter().map(|c| c.id.as_str()).collect();
@@ -10341,15 +10373,24 @@ mod tests {
         assert!(mac.cells[4].has_touch);
         assert_eq!(mac.cells[4].device_scale_factor, 3);
 
-        // Non-macOS gracefully skips webkit with a warning and keeps the 4 chromium cells.
-        let linux = parse_matrix_spec("default", None, false).expect("default matrix on non-macOS");
-        assert_eq!(linux.cells.len(), 4);
-        assert!(linux.cells.iter().all(|c| c.engine == "chromium"));
-        assert_eq!(linux.warnings.len(), 1);
-        assert!(linux.warnings[0].contains("skipping webkit"));
+        // Linux keeps both chromium and webkit, and gracefully skips ios-safari with a warning.
+        let linux_ios = parse_matrix_spec("desktop x light x chromium,webkit,ios-safari", None, true, false)
+            .expect("linux supports webkit and skips ios-safari");
+        assert_eq!(linux_ios.cells.len(), 2);
+        assert_eq!(linux_ios.warnings.len(), 1);
+        assert!(linux_ios.warnings[0].contains("skipping ios-safari"));
+        assert!(parse_matrix_spec("desktop x light x ios-safari", None, true, false).is_err());
 
-        // Webkit-only matrix on non-macOS fails cleanly with 0 runnable cells.
-        let err = parse_matrix_spec("desktop x light x webkit", None, false)
+        // Unsupported OS gracefully skips webkit with a warning and keeps the 4 chromium cells.
+        let unsupported =
+            parse_matrix_spec("default", None, false, false).expect("default matrix on unsupported OS");
+        assert_eq!(unsupported.cells.len(), 4);
+        assert!(unsupported.cells.iter().all(|c| c.engine == "chromium"));
+        assert_eq!(unsupported.warnings.len(), 1);
+        assert!(unsupported.warnings[0].contains("skipping webkit"));
+
+        // Webkit-only matrix on unsupported OS fails cleanly with 0 runnable cells.
+        let err = parse_matrix_spec("desktop x light x webkit", None, false, false)
             .unwrap_err()
             .to_string();
         assert!(err.contains("0 runnable cells"), "unexpected error: {err}");
@@ -10361,6 +10402,7 @@ mod tests {
         let parsed = parse_matrix_spec(
             "desktop,tablet,1440x900,desktop × light,dark,no-preference × chromium",
             None,
+            true,
             true,
         )
         .expect("custom cross product");
@@ -10380,6 +10422,7 @@ mod tests {
             "viewport=375x667;theme=dark;engine=chromium",
             None,
             false,
+            false,
         )
         .expect("key=value syntax");
         assert_eq!(kv.cells.len(), 1);
@@ -10388,7 +10431,7 @@ mod tests {
         assert_eq!(kv.cells[0].device_scale_factor, 2);
 
         // --engine narrows default or engine-less matrix; conflicts with explicit mismatching engine.
-        let narrowed = parse_matrix_spec("default", Some(EngineKind::Chromium), true)
+        let narrowed = parse_matrix_spec("default", Some(EngineKind::Chromium), true, true)
             .expect("default narrowed by --engine");
         assert_eq!(narrowed.cells.len(), 4);
         assert!(narrowed.cells.iter().all(|c| c.engine == "chromium"));
@@ -10397,21 +10440,22 @@ mod tests {
             "desktop x light x webkit",
             Some(EngineKind::Chromium),
             true,
+            true,
         )
         .unwrap_err()
         .to_string();
         assert!(conflict.contains("conflicts with explicit engine axis"));
 
         // Invalid specs fail fast.
-        assert!(parse_matrix_spec("", None, true).is_err());
-        assert!(parse_matrix_spec("desktop,dark", None, true).is_err());
-        assert!(parse_matrix_spec("50x50 x light", None, true).is_err());
-        assert!(parse_matrix_spec("foo=bar", None, true).is_err());
+        assert!(parse_matrix_spec("", None, true, true).is_err());
+        assert!(parse_matrix_spec("desktop,dark", None, true, true).is_err());
+        assert!(parse_matrix_spec("50x50 x light", None, true, true).is_err());
+        assert!(parse_matrix_spec("foo=bar", None, true, true).is_err());
     }
 
     #[test]
     fn expand_project_runs_for_matrix_preserves_dependencies_and_merges_use() {
-        let cells = parse_matrix_spec("desktop,mobile x light,dark x chromium", None, true)
+        let cells = parse_matrix_spec("desktop,mobile x light,dark x chromium", None, true, true)
             .expect("4-cell matrix")
             .cells;
         let runs = vec![
@@ -10489,7 +10533,7 @@ mod tests {
 
     #[test]
     fn expand_project_runs_for_matrix_preserves_standalone_teardown_pair() {
-        let cells = parse_matrix_spec("desktop,mobile x light x chromium", None, true)
+        let cells = parse_matrix_spec("desktop,mobile x light x chromium", None, true, true)
             .expect("2-cell matrix")
             .cells;
         let runs = vec![

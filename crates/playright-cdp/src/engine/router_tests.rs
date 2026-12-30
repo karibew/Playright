@@ -638,6 +638,7 @@ fn make_test_page(
         binary_path: Arc::from(Path::new("/usr/bin/chromium")),
         mouse: std::sync::Mutex::new(MouseState::default()),
         browser_context_id: "bctx-1".to_string(),
+        is_default_context: false,
         raw_sessions: Mutex::new(HashMap::new()),
         is_mobile: false,
         user_agent: None,
@@ -647,6 +648,7 @@ fn make_test_page(
         javascript_enabled: true,
         screencast_task: Mutex::new(None),
         handles: Mutex::new(CdpHandleRegistry::default()),
+        context_emulation: Arc::new(Mutex::new(ContextEmulationState::default())),
     }
 }
 
@@ -1161,6 +1163,9 @@ async fn event_driven_load_wait_and_about_blank_popup_settle_promptly_without_bu
             device_scale_factor: 1.0,
         })),
         owns_browser_context: false,
+        is_default_context: false,
+        is_external_attached: false,
+        no_viewport: false,
         init_scripts: Arc::new(Mutex::new(Vec::new())),
         extra_headers: Arc::new(Mutex::new(BTreeMap::new())),
         known_targets: Arc::new(Mutex::new(HashSet::new())),
@@ -1180,6 +1185,9 @@ async fn event_driven_load_wait_and_about_blank_popup_settle_promptly_without_bu
         proxy_credentials: None,
         proxy_spec: None,
         javascript_enabled: true,
+        bypass_csp: false,
+        block_service_workers: false,
+        emulation: Arc::new(Mutex::new(ContextEmulationState::default())),
     };
 
     let t0 = tokio::time::Instant::now();
@@ -2344,8 +2352,8 @@ async fn extra_info_timeout_restores_redirect_skip_counters_and_304_revalidation
         }))
         .unwrap();
 
-    // Wait past the 150ms pending_extra_info deadline (no loadingFinished sent, so in_flight stays open).
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    // Wait past the 400ms pending_extra_info deadline (no loadingFinished sent, so in_flight stays open).
+    tokio::time::sleep(Duration::from_millis(450)).await;
 
     // Now Hop-0's very late requestWillBeSentExtraInfo arrives carrying origin-a's secret cookie.
     msg_tx
@@ -2717,6 +2725,9 @@ async fn set_http_credentials_revokes_always_auth_headers_and_preserves_proxy_fe
         shutting_down: Arc::new(AtomicBool::new(false)),
         viewport: Arc::new(Mutex::new(ViewportConfig::default())),
         owns_browser_context: true,
+        is_default_context: false,
+        is_external_attached: false,
+        no_viewport: false,
         init_scripts: Arc::new(Mutex::new(Vec::new())),
         extra_headers: Arc::new(Mutex::new(extra)),
         known_targets: Arc::new(Mutex::new(HashSet::new())),
@@ -2741,6 +2752,9 @@ async fn set_http_credentials_revokes_always_auth_headers_and_preserves_proxy_fe
         proxy_credentials: Some(Arc::new(("pu".into(), "pp".into()))),
         proxy_spec: None,
         javascript_enabled: true,
+        bypass_csp: false,
+        block_service_workers: false,
+        emulation: Arc::new(Mutex::new(ContextEmulationState::default())),
     };
 
     // Clearing http_credentials while proxy_credentials is present MUST:
@@ -2871,6 +2885,9 @@ async fn page_set_extra_headers_is_isolated_from_sibling_tabs_and_preserves_on_c
         shutting_down: Arc::new(AtomicBool::new(false)),
         viewport: Arc::new(Mutex::new(ViewportConfig::default())),
         owns_browser_context: true,
+        is_default_context: false,
+        is_external_attached: false,
+        no_viewport: false,
         init_scripts: Arc::new(Mutex::new(Vec::new())),
         extra_headers: Arc::clone(&ctx_hdrs_arc),
         known_targets: Arc::new(Mutex::new(HashSet::new())),
@@ -2890,6 +2907,9 @@ async fn page_set_extra_headers_is_isolated_from_sibling_tabs_and_preserves_on_c
         proxy_credentials: None,
         proxy_spec: None,
         javascript_enabled: true,
+        bypass_csp: false,
+        block_service_workers: false,
+        emulation: Arc::new(Mutex::new(ContextEmulationState::default())),
     };
 
     let page1 = ctx.primary_page().await.unwrap();
@@ -3127,4 +3147,1422 @@ async fn mouse_click_with_delay_deadline_releases_button_on_timeout() {
         types.contains(&"mousePressed") && types.last() == Some(&"mouseReleased"),
         "mouseReleased MUST run even when deadline expires mid-hold: {types:?}"
     );
+}
+
+#[tokio::test]
+async fn apply_emulation_falls_back_to_browser_version_ua_and_merges_custom_ua_with_locale() {
+    let (conn, mut cmd_rx, msg_tx) = CdpConnection::spawn_mock_for_test();
+    let wire_log: Arc<std::sync::Mutex<Vec<Value>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let wire_clone = Arc::clone(&wire_log);
+    let msg_tx_resp = msg_tx.clone();
+
+    tokio::spawn(async move {
+        while let Some(cmd) = cmd_rx.recv().await {
+            let id = cmd["id"].as_u64().unwrap();
+            let sid = cmd["sessionId"].as_str().map(ToString::to_string);
+            let method = cmd["method"].as_str().unwrap_or_default().to_string();
+            let expr = cmd["params"]["expression"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            wire_clone.lock().unwrap().push(cmd);
+
+            if method == "Runtime.evaluate" && expr == "navigator.userAgent" {
+                let _ = msg_tx_resp.send(json!({
+                    "id": id,
+                    "sessionId": sid,
+                    "error": { "code": -32000, "message": "Cannot find context with specified id" }
+                }));
+            } else if method == "Browser.getVersion" {
+                let _ = msg_tx_resp.send(json!({
+                    "id": id,
+                    "sessionId": sid,
+                    "result": {
+                        "product": "HeadlessChrome/146.0.7680.153",
+                        "userAgent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/146.0.7680.153 Safari/537.36"
+                    }
+                }));
+            } else {
+                let _ = msg_tx_resp.send(json!({
+                    "id": id,
+                    "sessionId": sid,
+                    "result": {}
+                }));
+            }
+        }
+    });
+
+    // 1. Default UA: Runtime.evaluate("navigator.userAgent") fails on brand-new about:blank ->
+    //    apply_emulation falls back to Browser.getVersion["userAgent"] and still sends
+    //    Emulation.setUserAgentOverride with acceptLanguage: "fr-FR".
+    let mut st = PageTelemetryState::new();
+    st.init_main_frame("t1".into(), "s1".into());
+    let page = make_test_page(&conn, "t1", "s1", Arc::new(Mutex::new(st)));
+    page.apply_emulation(None, Some("fr-FR"), Some("Europe/Paris"))
+        .await
+        .expect("apply_emulation must succeed via Browser.getVersion fallback");
+
+    {
+        let log = wire_log.lock().unwrap();
+        let ua_call = log
+            .iter()
+            .find(|c| c["method"] == "Emulation.setUserAgentOverride")
+            .expect("Emulation.setUserAgentOverride sent");
+        assert_eq!(ua_call["params"]["acceptLanguage"], "fr-FR");
+        assert!(
+            ua_call["params"]["userAgent"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("HeadlessChrome/146.0.7680.153"),
+            "fallback UA missing: {ua_call}"
+        );
+    }
+    {
+        let emu = page.context_emulation.lock().await;
+        assert_eq!(emu.locale.as_deref(), Some("fr-FR"));
+        assert_eq!(emu.timezone_id.as_deref(), Some("Europe/Paris"));
+        assert!(emu.ua_override.is_some());
+    }
+
+    // 2. Custom userAgent + locale must send BOTH userAgent and acceptLanguage in one call.
+    wire_log.lock().unwrap().clear();
+    let mut st2 = PageTelemetryState::new();
+    st2.init_main_frame("t2".into(), "s2".into());
+    let mut custom_page = make_test_page(&conn, "t2", "s2", Arc::new(Mutex::new(st2)));
+    custom_page.user_agent = Some("CustomAgent/2.0".to_string());
+    custom_page
+        .apply_emulation(None, Some("fr-FR"), None)
+        .await
+        .expect("custom UA + locale apply_emulation");
+
+    let log = wire_log.lock().unwrap();
+    let ua_calls: Vec<&Value> = log
+        .iter()
+        .filter(|c| c["method"] == "Emulation.setUserAgentOverride")
+        .collect();
+    assert_eq!(ua_calls.len(), 1);
+    assert_eq!(ua_calls[0]["params"]["userAgent"], "CustomAgent/2.0");
+    assert_eq!(ua_calls[0]["params"]["acceptLanguage"], "fr-FR");
+}
+
+#[tokio::test]
+async fn popup_close_detach_during_mouse_released_resolves_click_and_rejects_subsequent_calls() {
+    let (conn, mut cmd_rx, msg_tx) = CdpConnection::spawn_mock_for_test();
+    let msg_tx_resp = msg_tx.clone();
+
+    tokio::spawn(async move {
+        while let Some(cmd) = cmd_rx.recv().await {
+            let id = cmd["id"].as_u64().unwrap();
+            let sid = cmd["sessionId"].as_str().map(ToString::to_string);
+            let method = cmd["method"].as_str().unwrap_or_default();
+            if method == "Input.dispatchMouseEvent"
+                && cmd["params"]["type"].as_str() == Some("mouseReleased")
+            {
+                // Simulate window.close(): Chrome detaches the popup target without replying
+                // to the in-flight mouseReleased command.
+                let _ = msg_tx_resp.send(json!({
+                    "method": "Target.detachedFromTarget",
+                    "params": { "sessionId": "popup-sid" }
+                }));
+                continue;
+            }
+            let _ = msg_tx_resp.send(json!({ "id": id, "sessionId": sid, "result": {} }));
+        }
+    });
+
+    let mut st = PageTelemetryState::new();
+    st.init_main_frame("popup-t".into(), "popup-sid".into());
+    let page = make_test_page(&conn, "popup-t", "popup-sid", Arc::new(Mutex::new(st)));
+
+    let t0 = tokio::time::Instant::now();
+    page.mouse_click_with_delay_deadline(
+        10.0,
+        20.0,
+        MouseButton::Left,
+        1,
+        0,
+        t0 + Duration::from_secs(8),
+    )
+    .await
+    .expect("click that closes its own popup must resolve cleanly");
+    assert!(
+        t0.elapsed() < Duration::from_millis(200),
+        "popup-close click stalled for {:?}",
+        t0.elapsed()
+    );
+    assert!(
+        conn.is_alive(),
+        "underlying browser CDP connection must remain alive after popup target detaches"
+    );
+
+    // Subsequent calls on the detached popup session must fail immediately with Disconnected.
+    let t1 = tokio::time::Instant::now();
+    let err = conn
+        .call_with_timeout(
+            Some("popup-sid"),
+            "Runtime.evaluate",
+            Some(json!({ "expression": "window.location.href", "returnByValue": true })),
+            Duration::from_secs(5),
+        )
+        .await
+        .expect_err("detached session call must fail immediately");
+    assert!(
+        matches!(err, EngineError::Disconnected(_)),
+        "expected Disconnected, got {err:?}"
+    );
+    assert!(
+        t1.elapsed() < Duration::from_millis(50),
+        "detached session call stalled for {:?}",
+        t1.elapsed()
+    );
+}
+
+#[tokio::test]
+async fn late_request_extra_info_after_loading_finished_and_expiry_emits_headers_updated() {
+    let (conn, _cmd_rx, msg_tx) = CdpConnection::spawn_mock_for_test();
+    let dispatchers: TelemetryMap = Arc::new(RwLock::new(HashMap::new()));
+    let mut st = PageTelemetryState::new();
+    st.init_main_frame("main-f".into(), "main-s".into());
+    let mut rx = st.events_tx.subscribe();
+    let telemetry = Arc::new(Mutex::new(st));
+    dispatchers
+        .write()
+        .await
+        .insert("main-s".to_string(), Arc::clone(&telemetry));
+
+    let session_rx = conn.subscribe_session("main-s");
+    spawn_cdp_session_event_router(
+        "main-s".to_string(),
+        session_rx,
+        Arc::clone(&conn),
+        Arc::clone(&telemetry),
+        dispatchers,
+        Arc::new(Notify::new()),
+        Arc::new(AtomicBool::new(false)),
+    );
+    tokio::task::yield_now().await;
+
+    // 1. Late extraInfo arriving at ~200ms (past the old 150ms cliff, within new 400ms window)
+    //    after loadingFinished already removed in_flight: HttpRequest still includes cookie and
+    //    request_headers_complete == Some(true).
+    msg_tx
+        .send(json!({
+            "sessionId": "main-s",
+            "method": "Network.requestWillBeSent",
+            "params": {
+                "requestId": "req-200ms",
+                "type": "Fetch",
+                "request": { "url": "http://127.0.0.1:39978/warm", "method": "GET", "headers": { "x-init": "1" } }
+            }
+        }))
+        .unwrap();
+    msg_tx
+        .send(json!({
+            "sessionId": "main-s",
+            "method": "Network.responseReceived",
+            "params": {
+                "requestId": "req-200ms",
+                "hasExtraInfo": true,
+                "response": { "url": "http://127.0.0.1:39978/warm", "status": 200, "statusText": "OK", "headers": {} }
+            }
+        }))
+        .unwrap();
+    msg_tx
+        .send(json!({
+            "sessionId": "main-s",
+            "method": "Network.loadingFinished",
+            "params": { "requestId": "req-200ms" }
+        }))
+        .unwrap();
+
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    msg_tx
+        .send(json!({
+            "sessionId": "main-s",
+            "method": "Network.requestWillBeSentExtraInfo",
+            "params": { "requestId": "req-200ms", "headers": { "cookie": "a=1; b=2" } }
+        }))
+        .unwrap();
+    msg_tx
+        .send(json!({
+            "sessionId": "main-s",
+            "method": "Network.responseReceivedExtraInfo",
+            "params": { "requestId": "req-200ms", "statusCode": 200, "headers": { "set-cookie": "s=1" } }
+        }))
+        .unwrap();
+
+    let mut got_200ms: Option<NetworkDetail> = None;
+    let dl1 = tokio::time::Instant::now() + Duration::from_secs(2);
+    while got_200ms.is_none() && tokio::time::Instant::now() < dl1 {
+        if let Ok(Ok(EngineRawEvent::Telemetry(TelemetryEventKind::HttpRequest {
+            request_id: Some(rid),
+            detail,
+            ..
+        }))) = tokio::time::timeout(Duration::from_millis(300), rx.recv()).await
+        {
+            if rid == "req-200ms" {
+                got_200ms = Some(detail);
+            }
+        }
+    }
+    let detail_200ms = got_200ms.expect("req-200ms HttpRequest emitted");
+    assert_eq!(detail_200ms.request_headers.get("cookie").map(String::as_str), Some("a=1; b=2"));
+    assert_eq!(detail_200ms.request_headers.get("x-init").map(String::as_str), Some("1"));
+    assert_eq!(
+        detail_200ms
+            .extra
+            .as_ref()
+            .and_then(|e| e.request_headers_complete),
+        Some(true)
+    );
+
+    // 2. Very late requestWillBeSentExtraInfo arriving AFTER the 400ms expiry + loadingFinished:
+    //    HttpRequest marks request_headers_complete == Some(false), and the subsequent late
+    //    extraInfo still emits RequestHeadersUpdated containing the cookie + initial headers.
+    msg_tx
+        .send(json!({
+            "sessionId": "main-s",
+            "method": "Network.requestWillBeSent",
+            "params": {
+                "requestId": "req-post-expiry",
+                "type": "Fetch",
+                "request": { "url": "http://127.0.0.1:39978/slow-extra", "method": "GET", "headers": { "x-keep": "yes" } }
+            }
+        }))
+        .unwrap();
+    msg_tx
+        .send(json!({
+            "sessionId": "main-s",
+            "method": "Network.responseReceived",
+            "params": {
+                "requestId": "req-post-expiry",
+                "hasExtraInfo": true,
+                "response": { "url": "http://127.0.0.1:39978/slow-extra", "status": 200, "statusText": "OK", "headers": {} }
+            }
+        }))
+        .unwrap();
+    msg_tx
+        .send(json!({
+            "sessionId": "main-s",
+            "method": "Network.loadingFinished",
+            "params": { "requestId": "req-post-expiry" }
+        }))
+        .unwrap();
+
+    let mut expired_detail: Option<NetworkDetail> = None;
+    let dl2 = tokio::time::Instant::now() + Duration::from_secs(2);
+    while expired_detail.is_none() && tokio::time::Instant::now() < dl2 {
+        if let Ok(Ok(EngineRawEvent::Telemetry(TelemetryEventKind::HttpRequest {
+            request_id: Some(rid),
+            detail,
+            ..
+        }))) = tokio::time::timeout(Duration::from_millis(600), rx.recv()).await
+        {
+            if rid == "req-post-expiry" {
+                expired_detail = Some(detail);
+            }
+        }
+    }
+    let expired_detail = expired_detail.expect("req-post-expiry HttpRequest emitted after expiry");
+    assert_eq!(
+        expired_detail
+            .extra
+            .as_ref()
+            .and_then(|e| e.request_headers_complete),
+        Some(false),
+        "expired PendingExtraInfoResponse without requestWillBeSentExtraInfo must mark incomplete"
+    );
+
+    msg_tx
+        .send(json!({
+            "sessionId": "main-s",
+            "method": "Network.requestWillBeSentExtraInfo",
+            "params": { "requestId": "req-post-expiry", "headers": { "cookie": "late=1; b=2" } }
+        }))
+        .unwrap();
+
+    let mut late_update: Option<BTreeMap<String, String>> = None;
+    let dl3 = tokio::time::Instant::now() + Duration::from_secs(1);
+    while late_update.is_none() && tokio::time::Instant::now() < dl3 {
+        if let Ok(Ok(EngineRawEvent::Telemetry(TelemetryEventKind::RequestHeadersUpdated {
+            request_id,
+            request_headers,
+        }))) = tokio::time::timeout(Duration::from_millis(250), rx.recv()).await
+        {
+            if request_id == "req-post-expiry" {
+                late_update = Some(request_headers);
+            }
+        }
+    }
+    let late_hdrs = late_update.expect("late RequestHeadersUpdated emitted after expiry");
+    assert_eq!(late_hdrs.get("cookie").map(String::as_str), Some("late=1; b=2"));
+    assert_eq!(late_hdrs.get("x-keep").map(String::as_str), Some("yes"));
+}
+
+#[tokio::test]
+async fn eval_in_frame_detached_subframe_never_falls_back_to_main_frame() {
+    let (conn, mut cmd_rx, msg_tx) = CdpConnection::spawn_mock_for_test();
+    let wire_log: Arc<std::sync::Mutex<Vec<Value>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let wire_clone = Arc::clone(&wire_log);
+    let msg_tx_resp = msg_tx.clone();
+
+    tokio::spawn(async move {
+        while let Some(cmd) = cmd_rx.recv().await {
+            let id = cmd["id"].as_u64().unwrap();
+            let sid = cmd["sessionId"].as_str().map(ToString::to_string);
+            let method = cmd["method"].as_str().unwrap_or_default().to_string();
+            wire_clone.lock().unwrap().push(cmd);
+
+            if method == "Page.createIsolatedWorld" {
+                let _ = msg_tx_resp.send(json!({
+                    "id": id,
+                    "sessionId": sid,
+                    "error": { "code": -32000, "message": "No frame for given id found" }
+                }));
+            } else {
+                let _ = msg_tx_resp.send(json!({
+                    "id": id,
+                    "sessionId": sid,
+                    "result": { "result": { "type": "string", "value": "http://main-leak.test/" } }
+                }));
+            }
+        }
+    });
+
+    let dispatchers: TelemetryMap = Arc::new(RwLock::new(HashMap::new()));
+    let mut st = PageTelemetryState::new();
+    st.init_main_frame("main-frame".into(), "main-sid".into());
+    st.frame_tree.insert(
+        "sub-1".to_string(),
+        TrackedFrame {
+            frame_id: "sub-1".to_string(),
+            parent_frame_id: Some("main-frame".to_string()),
+            name: "child1".to_string(),
+            url: "about:blank".to_string(),
+            cdp_session_id: "main-sid".to_string(),
+            execution_context_id: None,
+            loader_id: None,
+            attached_emitted: true,
+            order: 1,
+        },
+    );
+    st.frame_tree.insert(
+        "sub-2".to_string(),
+        TrackedFrame {
+            frame_id: "sub-2".to_string(),
+            parent_frame_id: Some("main-frame".to_string()),
+            name: "child2".to_string(),
+            url: "about:blank".to_string(),
+            cdp_session_id: "main-sid".to_string(),
+            execution_context_id: None,
+            loader_id: None,
+            attached_emitted: true,
+            order: 2,
+        },
+    );
+    let telemetry = Arc::new(Mutex::new(st));
+    dispatchers
+        .write()
+        .await
+        .insert("main-sid".to_string(), Arc::clone(&telemetry));
+
+    let session_rx = conn.subscribe_session("main-sid");
+    spawn_cdp_session_event_router(
+        "main-sid".to_string(),
+        session_rx,
+        Arc::clone(&conn),
+        Arc::clone(&telemetry),
+        dispatchers,
+        Arc::new(Notify::new()),
+        Arc::new(AtomicBool::new(false)),
+    );
+
+    let page = make_test_page(&conn, "main-frame", "main-sid", Arc::clone(&telemetry));
+
+    // Case 1: Subframe detaches mid-wait.
+    let detach_tx = msg_tx.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        let _ = detach_tx.send(json!({
+            "sessionId": "main-sid",
+            "method": "Page.frameDetached",
+            "params": { "frameId": "sub-1", "reason": "remove" }
+        }));
+    });
+    let err1 = page
+        .eval_in_frame("sub-1", "location.href", false, Some(2000))
+        .await
+        .expect_err("detached subframe eval must fail");
+    assert_eq!(err1.code(), ErrorCode::InvalidRequest);
+
+    // Case 2: Subframe stays in frame_tree without default context and createIsolatedWorld fails.
+    let err2 = page
+        .eval_in_frame("sub-2", "location.href", false, Some(100))
+        .await
+        .expect_err("failed createIsolatedWorld must fail instead of falling back to main frame");
+    assert_eq!(err2.code(), ErrorCode::InvalidRequest);
+
+    // Case 3: resolve_handle_frame_context refuses in-process subframe lacking contextId.
+    let err3 = page
+        .resolve_handle_frame_context(Some("sub-2"))
+        .await
+        .expect_err("handle context resolution must refuse subframe without contextId");
+    assert_eq!(err3.code(), ErrorCode::InvalidRequest);
+
+    // Zero Runtime.evaluate calls without contextId may ever have been sent on main-sid.
+    let log = wire_log.lock().unwrap();
+    let leaked = log.iter().any(|c| {
+        c["method"] == "Runtime.evaluate"
+            && c["sessionId"] == "main-sid"
+            && c["params"].get("contextId").is_none()
+    });
+    assert!(
+        !leaked,
+        "subframe eval must NEVER send Runtime.evaluate without contextId on main-sid: {log:?}"
+    );
+}
+
+#[tokio::test]
+async fn early_execution_context_created_attaches_on_frame_register_and_rejects_stale_or_cross_session() {
+    let (conn, _cmd_rx, msg_tx) = CdpConnection::spawn_mock_for_test();
+    let dispatchers: TelemetryMap = Arc::new(RwLock::new(HashMap::new()));
+    let mut st = PageTelemetryState::new();
+    st.init_main_frame("main-frame".into(), "main-sid".into());
+    let telemetry = Arc::new(Mutex::new(st));
+    dispatchers
+        .write()
+        .await
+        .insert("main-sid".to_string(), Arc::clone(&telemetry));
+
+    let session_rx = conn.subscribe_session("main-sid");
+    spawn_cdp_session_event_router(
+        "main-sid".to_string(),
+        session_rx,
+        Arc::clone(&conn),
+        Arc::clone(&telemetry),
+        dispatchers,
+        Arc::new(Notify::new()),
+        Arc::new(AtomicBool::new(false)),
+    );
+    tokio::task::yield_now().await;
+
+    // 1. Positive: Runtime.executionContextCreated arrives BEFORE Page.frameAttached on same session.
+    msg_tx
+        .send(json!({
+            "sessionId": "main-sid",
+            "method": "Runtime.executionContextCreated",
+            "params": {
+                "context": {
+                    "id": 42,
+                    "auxData": { "isDefault": true, "frameId": "sub-early" }
+                }
+            }
+        }))
+        .unwrap();
+    msg_tx
+        .send(json!({
+            "sessionId": "main-sid",
+            "method": "Page.frameAttached",
+            "params": { "frameId": "sub-early", "parentFrameId": "main-frame" }
+        }))
+        .unwrap();
+
+    // 2. Negative: context is destroyed before Page.frameAttached -> must NOT adopt stale ctx_id.
+    msg_tx
+        .send(json!({
+            "sessionId": "main-sid",
+            "method": "Runtime.executionContextCreated",
+            "params": {
+                "context": {
+                    "id": 43,
+                    "auxData": { "isDefault": true, "frameId": "sub-destroyed" }
+                }
+            }
+        }))
+        .unwrap();
+    msg_tx
+        .send(json!({
+            "sessionId": "main-sid",
+            "method": "Runtime.executionContextDestroyed",
+            "params": { "executionContextId": 43 }
+        }))
+        .unwrap();
+    msg_tx
+        .send(json!({
+            "sessionId": "main-sid",
+            "method": "Page.frameAttached",
+            "params": { "frameId": "sub-destroyed", "parentFrameId": "main-frame" }
+        }))
+        .unwrap();
+
+    // 3. Negative: early context on main-sid followed by OOPIF session swap -> must NOT adopt
+    //    parent-session ctx_id across sessions.
+    msg_tx
+        .send(json!({
+            "sessionId": "main-sid",
+            "method": "Runtime.executionContextCreated",
+            "params": {
+                "context": {
+                    "id": 44,
+                    "auxData": { "isDefault": true, "frameId": "sub-oopif" }
+                }
+            }
+        }))
+        .unwrap();
+    msg_tx
+        .send(json!({
+            "sessionId": "main-sid",
+            "method": "Target.attachedToTarget",
+            "params": {
+                "sessionId": "oopif-sid",
+                "targetInfo": { "type": "iframe", "targetId": "sub-oopif", "url": "https://cross.test/" },
+                "waitingForDebugger": false
+            }
+        }))
+        .unwrap();
+    msg_tx
+        .send(json!({
+            "sessionId": "main-sid",
+            "method": "Page.frameAttached",
+            "params": { "frameId": "sub-oopif", "parentFrameId": "main-frame" }
+        }))
+        .unwrap();
+    // Sentinel event guarantees all prior main-sid events (including sub-oopif's frameAttached)
+    // have been processed in FIFO order before we assert on frame_tree.
+    msg_tx
+        .send(json!({
+            "sessionId": "main-sid",
+            "method": "Page.frameAttached",
+            "params": { "frameId": "sub-sentinel", "parentFrameId": "main-frame" }
+        }))
+        .unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
+    loop {
+        {
+            let g = telemetry.lock().await;
+            if g.frame_tree.contains_key("sub-sentinel") {
+                assert_eq!(g.frame_tree["sub-early"].execution_context_id, Some(42));
+                assert_eq!(g.frame_tree["sub-destroyed"].execution_context_id, None);
+                assert_eq!(g.frame_tree["sub-oopif"].cdp_session_id, "oopif-sid");
+                assert_eq!(g.frame_tree["sub-oopif"].execution_context_id, None);
+                break;
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for frame_tree entries"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+#[tokio::test]
+async fn apply_emulation_ignores_already_in_effect_locale_and_timezone_and_still_sets_accept_language() {
+    let (conn, mut cmd_rx, msg_tx) = CdpConnection::spawn_mock_for_test();
+    let seen_ua_override = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let seen_clone = Arc::clone(&seen_ua_override);
+
+    tokio::spawn(async move {
+        while let Some(cmd) = cmd_rx.recv().await {
+            let id = cmd["id"].as_u64().unwrap();
+            let method = cmd["method"].as_str().unwrap_or("");
+            let reply = match method {
+                "Emulation.setLocaleOverride" => {
+                    let loc = cmd["params"]["locale"].as_str().unwrap_or("");
+                    if loc == "invalid-locale!!!" {
+                        json!({ "id": id, "error": { "code": -32602, "message": "Invalid locale" } })
+                    } else {
+                        json!({ "id": id, "error": { "code": -32000, "message": "Another locale override is already in effect" } })
+                    }
+                }
+                "Emulation.setTimezoneOverride" => {
+                    let tz = cmd["params"]["timezoneId"].as_str().unwrap_or("");
+                    if tz == "Mars/Olympus" {
+                        json!({ "id": id, "error": { "code": -32602, "message": "Invalid timezone ID: Mars/Olympus" } })
+                    } else {
+                        json!({ "id": id, "error": { "code": -32000, "message": "Timezone override is already in effect" } })
+                    }
+                }
+                "Browser.getVersion" => json!({
+                    "id": id,
+                    "result": { "product": "Chrome/130.0.0.0", "userAgent": "Mozilla/5.0 Chrome/130.0.0.0" }
+                }),
+                "Runtime.evaluate" => json!({
+                    "id": id,
+                    "result": { "result": { "type": "string", "value": "Mozilla/5.0 Chrome/130.0.0.0" } }
+                }),
+                "Emulation.setUserAgentOverride" => {
+                    seen_clone.lock().await.push(cmd["params"].clone());
+                    json!({ "id": id, "result": {} })
+                }
+                _ => json!({ "id": id, "result": {} }),
+            };
+            let _ = msg_tx.send(reply);
+        }
+    });
+
+    let mut st = PageTelemetryState::new();
+    st.init_main_frame("t2".into(), "s2".into());
+    let page = make_test_page(&conn, "t2", "s2", Arc::new(Mutex::new(st)));
+
+    // Second tab sharing renderer process: both "already in effect" errors must be ignored AND
+    // Emulation.setUserAgentOverride MUST still be sent with acceptLanguage: "fr-FR".
+    page.apply_emulation(None, Some("fr-FR"), Some("Europe/Paris"))
+        .await
+        .expect("already-in-effect locale/timezone overrides must succeed");
+
+    let ua_calls = seen_ua_override.lock().await;
+    assert_eq!(ua_calls.len(), 1, "setUserAgentOverride must still run");
+    assert_eq!(ua_calls[0]["acceptLanguage"], "fr-FR");
+    drop(ua_calls);
+
+    // Invalid locale and invalid timezone must STILL be rejected with InvalidRequest.
+    let err_loc = page
+        .apply_emulation(None, Some("invalid-locale!!!"), None)
+        .await
+        .expect_err("invalid locale must fail");
+    assert!(matches!(
+        err_loc,
+        EngineError::Coded { code: ErrorCode::InvalidRequest, .. }
+    ));
+
+    let err_tz = page
+        .apply_emulation(None, None, Some("Mars/Olympus"))
+        .await
+        .expect_err("invalid timezone must fail");
+    assert!(matches!(
+        err_tz,
+        EngineError::Coded { code: ErrorCode::InvalidRequest, .. }
+    ));
+}
+
+#[tokio::test]
+async fn emulate_media_does_not_mutate_context_emulation_while_apply_emulation_records_color_scheme() {
+    let (conn, mut cmd_rx, msg_tx) = CdpConnection::spawn_mock_for_test();
+    tokio::spawn(async move {
+        while let Some(cmd) = cmd_rx.recv().await {
+            let id = cmd["id"].as_u64().unwrap();
+            let sid = cmd["sessionId"].as_str().map(ToString::to_string);
+            let _ = msg_tx.send(json!({ "id": id, "sessionId": sid, "result": {} }));
+        }
+    });
+
+    let mut st = PageTelemetryState::new();
+    st.init_main_frame("t1".into(), "s1".into());
+    let page = make_test_page(&conn, "t1", "s1", Arc::new(Mutex::new(st)));
+
+    // Per-page emulate_media must NOT leak into context_emulation (sibling tabs / popups).
+    page.emulate_media(
+        Some("print"),
+        Some("dark"),
+        Some("reduce"),
+        Some("active"),
+        Some("more"),
+    )
+    .await
+    .expect("per-page emulate_media");
+
+    assert!(
+        page.context_emulation.lock().await.color_scheme.is_none(),
+        "page.emulate_media must not mutate context_emulation.color_scheme"
+    );
+    {
+        let tel = page.telemetry.lock().await;
+        assert_eq!(tel.media_emulation.media.as_deref(), Some("print"));
+        assert_eq!(tel.media_emulation.color_scheme.as_deref(), Some("dark"));
+        assert_eq!(tel.media_emulation.reduced_motion.as_deref(), Some("reduce"));
+        assert_eq!(tel.media_emulation.forced_colors.as_deref(), Some("active"));
+        assert_eq!(tel.media_emulation.contrast.as_deref(), Some("more"));
+    }
+
+    // Context-wide apply_emulation records color_scheme, and a subsequent per-page
+    // emulate_media must not overwrite it.
+    page.apply_emulation(Some("dark"), None, None)
+        .await
+        .expect("context apply_emulation");
+    assert_eq!(
+        page.context_emulation.lock().await.color_scheme.as_deref(),
+        Some("dark")
+    );
+
+    page.emulate_media(Some("screen"), Some("light"), None, None, None)
+        .await
+        .expect("per-page override after apply_emulation");
+    assert_eq!(
+        page.context_emulation.lock().await.color_scheme.as_deref(),
+        Some("dark"),
+        "per-page emulate_media must not overwrite context_emulation.color_scheme"
+    );
+
+    page.apply_emulation(Some("null"), None, None)
+        .await
+        .expect("clear context color_scheme");
+    assert!(page.context_emulation.lock().await.color_scheme.is_none());
+}
+
+#[tokio::test]
+async fn target_crash_during_mouse_released_is_not_swallowed_as_ok() {
+    let (conn, mut cmd_rx, msg_tx) = CdpConnection::spawn_mock_for_test();
+    let msg_tx_resp = msg_tx.clone();
+
+    tokio::spawn(async move {
+        while let Some(cmd) = cmd_rx.recv().await {
+            let id = cmd["id"].as_u64().unwrap();
+            let sid = cmd["sessionId"].as_str().map(ToString::to_string);
+            let method = cmd["method"].as_str().unwrap_or_default();
+            if method == "Input.dispatchMouseEvent"
+                && cmd["params"]["type"].as_str() == Some("mouseReleased")
+            {
+                // Simulate a renderer crash during click: Inspector.targetCrashed must never
+                // be swallowed as Ok(()).
+                let _ = msg_tx_resp.send(json!({
+                    "sessionId": "crash-sid",
+                    "method": "Inspector.targetCrashed",
+                    "params": {}
+                }));
+                continue;
+            }
+            let _ = msg_tx_resp.send(json!({ "id": id, "sessionId": sid, "result": {} }));
+        }
+    });
+
+    let mut st = PageTelemetryState::new();
+    st.init_main_frame("crash-t".into(), "crash-sid".into());
+    let page = make_test_page(&conn, "crash-t", "crash-sid", Arc::new(Mutex::new(st)));
+
+    assert!(page.is_target_session_detached(&EngineError::Disconnected(
+        crate::transport::CDP_TARGET_DETACHED_REASON.to_string()
+    )));
+    assert!(!page.is_target_session_detached(&EngineError::Disconnected(
+        crate::transport::CDP_TARGET_CRASHED_REASON.to_string()
+    )));
+
+    let t0 = tokio::time::Instant::now();
+    let err = page
+        .mouse_click_with_delay_deadline(
+            10.0,
+            20.0,
+            MouseButton::Left,
+            1,
+            0,
+            t0 + Duration::from_secs(8),
+        )
+        .await
+        .expect_err("target crash during mouseReleased must propagate as an error");
+    assert!(
+        matches!(
+            err,
+            EngineError::Disconnected(ref msg)
+                if msg.contains(crate::transport::CDP_TARGET_CRASHED_REASON)
+        ),
+        "expected CDP target crashed Disconnected error, got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn recently_expired_extra_info_respects_ttl_and_clears_on_main_frame_navigation() {
+    let mut st = PageTelemetryState::new();
+    st.init_main_frame("MAIN".into(), "S1".into());
+    let now = tokio::time::Instant::now();
+    let make_pending = |hop_id: &str| PendingExtraInfoResponse {
+        cdp_session_id: "S1".to_string(),
+        method: "GET".to_string(),
+        url: format!("http://x/{hop_id}"),
+        status: 200,
+        hop_id: hop_id.to_string(),
+        detail: NetworkDetail::default(),
+        needs_post_data: false,
+        is_error: false,
+        got_request_extra: false,
+        got_response_extra: true,
+        pending_skipped_request_extra: 0,
+        pending_skipped_response_extra: 0,
+        headers_overridden_by_route: false,
+        deadline: now,
+    };
+
+    st.stash_pending_extra_info("req-1".to_string(), make_pending("hop-1"));
+    let expired = st.take_expired_pending_extra_info(now + Duration::from_millis(1));
+    assert_eq!(expired.len(), 1);
+    assert!(st.recently_expired_extra_info.contains_key("req-1"));
+
+    // Retained before the 5s TTL elapses.
+    st.prune_expired_recently_expired_extra_info(now + Duration::from_secs(1));
+    assert!(st.recently_expired_extra_info.contains_key("req-1"));
+
+    // Pruned once past the 5s TTL.
+    st.prune_expired_recently_expired_extra_info(
+        now + RECENTLY_EXPIRED_EXTRA_INFO_TTL + Duration::from_secs(1),
+    );
+    assert!(st.recently_expired_extra_info.is_empty());
+    assert!(st.recently_expired_extra_info_order.is_empty());
+
+    // Re-populate and verify main-frame navigation clears both map and order queue,
+    // while subframe navigation preserves unrelated entries.
+    st.stash_pending_extra_info("req-2".to_string(), make_pending("hop-2"));
+    let _ = st.take_expired_pending_extra_info(now + Duration::from_millis(1));
+    assert!(st.recently_expired_extra_info.contains_key("req-2"));
+
+    st.forget_requests_of_gone_documents("SUBFRAME", Some("L-sub"), false);
+    assert!(
+        st.recently_expired_extra_info.contains_key("req-2"),
+        "subframe navigation must not clear unrelated expired extra info"
+    );
+
+    st.forget_requests_of_gone_documents("MAIN", Some("L-new"), true);
+    assert!(st.recently_expired_extra_info.is_empty());
+    assert!(st.recently_expired_extra_info_order.is_empty());
+}
+
+#[tokio::test]
+async fn oopif_attach_propagates_bypass_csp_and_block_service_workers() {
+    let (conn, mut cmd_rx, msg_tx) = CdpConnection::spawn_mock_for_test();
+    let wire_log: Arc<std::sync::Mutex<Vec<Value>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let wire_clone = Arc::clone(&wire_log);
+    let msg_tx_responder = msg_tx.clone();
+
+    tokio::spawn(async move {
+        while let Some(cmd) = cmd_rx.recv().await {
+            let id = cmd["id"].as_u64().unwrap();
+            let sid = cmd["sessionId"].as_str().map(ToString::to_string);
+            wire_clone.lock().unwrap().push(cmd);
+            let _ = msg_tx_responder.send(json!({
+                "id": id,
+                "sessionId": sid,
+                "result": { "identifier": "script-sw" }
+            }));
+        }
+    });
+
+    let dispatchers: TelemetryMap = Arc::new(RwLock::new(HashMap::new()));
+    let download_notify = Arc::new(Notify::new());
+    let shutting_down = Arc::new(AtomicBool::new(false));
+
+    let ctx_scripts = Arc::new(Mutex::new(vec![
+        BLOCK_SERVICE_WORKERS_INIT_SCRIPT.to_string(),
+    ]));
+    let mut st = PageTelemetryState::new();
+    st.init_main_frame("main-frame".into(), "main-sid".into());
+    st.bypass_csp = true;
+    st.block_service_workers = true;
+    st.context_init_scripts = Some(ctx_scripts);
+    let telemetry = Arc::new(Mutex::new(st));
+    dispatchers
+        .write()
+        .await
+        .insert("main-sid".to_string(), Arc::clone(&telemetry));
+
+    let main_rx = conn.subscribe_session("main-sid");
+    spawn_cdp_session_event_router(
+        "main-sid".to_string(),
+        main_rx,
+        Arc::clone(&conn),
+        Arc::clone(&telemetry),
+        dispatchers.clone(),
+        Arc::clone(&download_notify),
+        Arc::clone(&shutting_down),
+    );
+
+    msg_tx
+        .send(json!({
+            "sessionId": "main-sid",
+            "method": "Target.attachedToTarget",
+            "params": {
+                "sessionId": "oopif-csp-sw",
+                "targetInfo": {
+                    "type": "iframe",
+                    "targetId": "frame-oopif-csp-sw",
+                    "url": "https://sub.example.test/strict"
+                },
+                "waitingForDebugger": true
+            }
+        }))
+        .unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let done = wire_log.lock().unwrap().iter().any(|c| {
+            c["sessionId"].as_str() == Some("oopif-csp-sw")
+                && c["method"].as_str() == Some("Runtime.runIfWaitingForDebugger")
+        });
+        if done {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for OOPIF initialization"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    {
+        let log = wire_log.lock().unwrap();
+        let oopif_cmds: Vec<&Value> = log
+            .iter()
+            .filter(|c| c["sessionId"].as_str() == Some("oopif-csp-sw"))
+            .collect();
+        let resume_pos = oopif_cmds
+            .iter()
+            .position(|c| c["method"].as_str() == Some("Runtime.runIfWaitingForDebugger"))
+            .expect("runIfWaitingForDebugger sent");
+
+        let csp_pos = oopif_cmds
+            .iter()
+            .position(|c| {
+                c["method"].as_str() == Some("Page.setBypassCSP")
+                    && c["params"]["enabled"] == json!(true)
+            })
+            .expect("Page.setBypassCSP({ enabled: true }) must be sent to OOPIF");
+        assert!(
+            csp_pos < resume_pos,
+            "Page.setBypassCSP must execute before Runtime.runIfWaitingForDebugger"
+        );
+
+        let sw_pos = oopif_cmds
+            .iter()
+            .position(|c| {
+                c["method"].as_str() == Some("Network.setBypassServiceWorker")
+                    && c["params"]["bypass"] == json!(true)
+            })
+            .expect("Network.setBypassServiceWorker({ bypass: true }) must be sent to OOPIF");
+        assert!(
+            sw_pos < resume_pos,
+            "Network.setBypassServiceWorker must execute before Runtime.runIfWaitingForDebugger"
+        );
+
+        let sw_script_pos = oopif_cmds
+            .iter()
+            .position(|c| {
+                c["method"].as_str() == Some("Page.addScriptToEvaluateOnNewDocument")
+                    && c["params"]["source"]
+                        .as_str()
+                        .is_some_and(|s| s.contains("ServiceWorkerContainer"))
+            })
+            .expect("BLOCK_SERVICE_WORKERS_INIT_SCRIPT must be registered on OOPIF");
+        assert!(
+            sw_script_pos < resume_pos,
+            "BLOCK_SERVICE_WORKERS_INIT_SCRIPT must execute before Runtime.runIfWaitingForDebugger"
+        );
+    }
+
+    // Verify default flags (both false) do NOT emit Page.setBypassCSP or Network.setBypassServiceWorker.
+    {
+        let mut guard = telemetry.lock().await;
+        guard.bypass_csp = false;
+        guard.block_service_workers = false;
+    }
+    msg_tx
+        .send(json!({
+            "sessionId": "main-sid",
+            "method": "Target.attachedToTarget",
+            "params": {
+                "sessionId": "oopif-default",
+                "targetInfo": {
+                    "type": "iframe",
+                    "targetId": "frame-oopif-default",
+                    "url": "https://sub.example.test/plain"
+                },
+                "waitingForDebugger": true
+            }
+        }))
+        .unwrap();
+
+    let deadline2 = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let done = wire_log.lock().unwrap().iter().any(|c| {
+            c["sessionId"].as_str() == Some("oopif-default")
+                && c["method"].as_str() == Some("Runtime.runIfWaitingForDebugger")
+        });
+        if done {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline2,
+            "timed out waiting for default OOPIF initialization"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    {
+        let log = wire_log.lock().unwrap();
+        let default_cmds: Vec<&Value> = log
+            .iter()
+            .filter(|c| c["sessionId"].as_str() == Some("oopif-default"))
+            .collect();
+        assert!(
+            !default_cmds
+                .iter()
+                .any(|c| c["method"].as_str() == Some("Page.setBypassCSP")),
+            "Page.setBypassCSP must NOT be sent when bypass_csp is false"
+        );
+        assert!(
+            !default_cmds
+                .iter()
+                .any(|c| c["method"].as_str() == Some("Network.setBypassServiceWorker")),
+            "Network.setBypassServiceWorker must NOT be sent when block_service_workers is false"
+        );
+    }
+}
+
+#[tokio::test]
+async fn default_context_omits_browser_context_id_and_uses_default_download_dir() {
+    assert_eq!(download_dir(""), download_root().join("default"));
+    assert_eq!(download_dir("bctx-9"), download_root().join("bctx-9"));
+
+    let (conn, mut cmd_rx, msg_tx) = CdpConnection::spawn_mock_for_test();
+    let wire_log: Arc<std::sync::Mutex<Vec<Value>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let wire_log_bg = Arc::clone(&wire_log);
+    tokio::spawn(async move {
+        while let Some(cmd) = cmd_rx.recv().await {
+            wire_log_bg.lock().unwrap().push(cmd.clone());
+            let id = cmd["id"].as_u64().unwrap_or(0);
+            let method = cmd["method"].as_str().unwrap_or("");
+            let result = match method {
+                "Storage.getCookies" => json!({ "cookies": [] }),
+                _ => json!({}),
+            };
+            let _ = msg_tx.send(json!({ "id": id, "result": result }));
+        }
+    });
+
+    let dispatchers: TelemetryMap = Arc::new(RwLock::new(HashMap::new()));
+    let mut st = PageTelemetryState::new();
+    st.init_main_frame("t-def".into(), "s-def".into());
+    st.browser_context_id = "DEFAULT-GUID".into();
+    st.is_default_context = true;
+    let st_arc = Arc::new(Mutex::new(st));
+    let events_tx = st_arc.lock().await.events_tx.clone();
+    dispatchers
+        .write()
+        .await
+        .insert("s-def".to_string(), Arc::clone(&st_arc));
+
+    let ctx = ChromiumContext {
+        conn: Arc::clone(&conn),
+        browser_context_id: "DEFAULT-GUID".to_string(),
+        target_id: "t-def".to_string(),
+        cdp_session_id: "s-def".to_string(),
+        telemetry: Arc::clone(&st_arc),
+        events_tx,
+        page_dispatchers: dispatchers,
+        download_retry_notify: Arc::new(Notify::new()),
+        shutting_down: Arc::new(AtomicBool::new(false)),
+        viewport: Arc::new(Mutex::new(ViewportConfig::default())),
+        owns_browser_context: false,
+        is_default_context: true,
+        is_external_attached: false,
+        no_viewport: true,
+        init_scripts: Arc::new(Mutex::new(Vec::new())),
+        extra_headers: Arc::new(Mutex::new(BTreeMap::new())),
+        known_targets: Arc::new(Mutex::new(HashSet::new())),
+        context_sessions: Arc::new(Mutex::new(HashSet::new())),
+        origin_seeds: Arc::new(Mutex::new(HashMap::new())),
+        target_create_lock: Arc::new(Mutex::new(())),
+        headless: true,
+        binary_path: Arc::from(Path::new("/usr/bin/chromium")),
+        permissions: Arc::new(Mutex::new(BTreeMap::new())),
+        ignore_https_errors: false,
+        offline: Arc::new(AtomicBool::new(false)),
+        geolocation: Arc::new(Mutex::new(None)),
+        is_mobile: false,
+        has_touch: false,
+        user_agent: None,
+        http_credentials: Arc::new(Mutex::new(None)),
+        proxy_credentials: None,
+        proxy_spec: None,
+        javascript_enabled: true,
+        bypass_csp: false,
+        block_service_workers: false,
+        emulation: Arc::new(Mutex::new(ContextEmulationState::default())),
+    };
+
+    ctx.set_cookies(vec![CookieRecord {
+        name: "k".into(),
+        value: "v".into(),
+        url: Some("http://127.0.0.1/".into()),
+        domain: String::new(),
+        path: "/".into(),
+        expires: None,
+        http_only: false,
+        secure: false,
+        same_site: None,
+    }])
+    .await
+    .unwrap();
+    let _ = ctx.get_cookies().await.unwrap();
+    ctx.clear_cookies().await.unwrap();
+    ctx.grant_permissions(&["geolocation".to_string()], None)
+        .await
+        .unwrap();
+    ctx.clear_permissions().await.unwrap();
+    let page = ctx.primary_page().await.unwrap();
+    page.cancel_download("dl-1").await.unwrap();
+
+    {
+        let log = wire_log.lock().unwrap();
+        for expected in [
+            "Storage.setCookies",
+            "Storage.getCookies",
+            "Storage.clearCookies",
+            "Browser.grantPermissions",
+            "Browser.resetPermissions",
+            "Browser.cancelDownload",
+        ] {
+            let call = log
+                .iter()
+                .find(|c| c["method"].as_str() == Some(expected))
+                .unwrap_or_else(|| panic!("missing CDP call {expected}"));
+            assert!(
+                call["params"].get("browserContextId").is_none(),
+                "{expected} must omit browserContextId for default context: {call:?}"
+            );
+        }
+    }
+
+    // Completed download on a default context with a non-empty Chromium GUID must resolve
+    // under `<download_root>/default/<guid>`, matching `attach_default_context_slot`.
+    let mut dl_rx = st_arc.lock().await.events_tx.subscribe();
+    let dl_dispatchers: TelemetryMap = Arc::new(RwLock::new(HashMap::new()));
+    dl_dispatchers
+        .write()
+        .await
+        .insert("s-def".to_string(), Arc::clone(&st_arc));
+    let mut owners: DownloadOwners = HashMap::new();
+    let begin = json!({
+        "frameId": "t-def",
+        "guid": "dl-default-1",
+        "url": "http://127.0.0.1/file.txt",
+        "suggestedFilename": "file.txt"
+    });
+    let done = json!({ "guid": "dl-default-1", "state": "completed" });
+    assert!(route_download_event(&dl_dispatchers, &mut owners, true, &begin).await);
+    assert!(route_download_event(&dl_dispatchers, &mut owners, false, &done).await);
+    let mut completed_path = None;
+    while let Ok(EngineRawEvent::Telemetry(TelemetryEventKind::Download { state, path, .. })) =
+        dl_rx.try_recv()
+    {
+        if state == "completed" {
+            completed_path = path;
+        }
+    }
+    assert_eq!(
+        completed_path,
+        Some(download_dir("").join("dl-default-1").to_string_lossy().to_string()),
+        "default-context download path must resolve under default/ even when browserContextId is non-empty"
+    );
+}
+
+#[tokio::test]
+async fn external_attached_dispose_detaches_on_shutdown_and_closes_on_explicit_close() {
+    let (conn, mut cmd_rx, msg_tx) = CdpConnection::spawn_mock_for_test();
+    let wire_log: Arc<std::sync::Mutex<Vec<Value>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let wire_log_bg = Arc::clone(&wire_log);
+    tokio::spawn(async move {
+        while let Some(cmd) = cmd_rx.recv().await {
+            wire_log_bg.lock().unwrap().push(cmd.clone());
+            let id = cmd["id"].as_u64().unwrap_or(0);
+            let _ = msg_tx.send(json!({ "id": id, "result": {} }));
+        }
+    });
+
+    let make_ctx = |tid: &str, sid: &str, shutting_down: Arc<AtomicBool>| {
+        let mut st = PageTelemetryState::new();
+        st.init_main_frame(tid.into(), sid.into());
+        let events_tx = st.events_tx.clone();
+        ChromiumContext {
+            conn: Arc::clone(&conn),
+            browser_context_id: String::new(),
+            target_id: tid.to_string(),
+            cdp_session_id: sid.to_string(),
+            telemetry: Arc::new(Mutex::new(st)),
+            events_tx,
+            page_dispatchers: Arc::new(RwLock::new(HashMap::new())),
+            download_retry_notify: Arc::new(Notify::new()),
+            shutting_down,
+            viewport: Arc::new(Mutex::new(ViewportConfig::default())),
+            owns_browser_context: false,
+            is_default_context: true,
+            is_external_attached: true,
+            no_viewport: true,
+            init_scripts: Arc::new(Mutex::new(Vec::new())),
+            extra_headers: Arc::new(Mutex::new(BTreeMap::new())),
+            known_targets: Arc::new(Mutex::new(HashSet::new())),
+            context_sessions: Arc::new(Mutex::new(HashSet::new())),
+            origin_seeds: Arc::new(Mutex::new(HashMap::new())),
+            target_create_lock: Arc::new(Mutex::new(())),
+            headless: true,
+            binary_path: Arc::from(Path::new("")),
+            permissions: Arc::new(Mutex::new(BTreeMap::new())),
+            ignore_https_errors: false,
+            offline: Arc::new(AtomicBool::new(false)),
+            geolocation: Arc::new(Mutex::new(None)),
+            is_mobile: false,
+            has_touch: false,
+            user_agent: None,
+            http_credentials: Arc::new(Mutex::new(None)),
+            proxy_credentials: None,
+            proxy_spec: None,
+            javascript_enabled: true,
+            bypass_csp: false,
+            block_service_workers: false,
+            emulation: Arc::new(Mutex::new(ContextEmulationState::default())),
+        }
+    };
+
+    // 1. Shutdown path: MUST detach only, NEVER closeTarget or disposeBrowserContext.
+    let ctx_shutdown = make_ctx("t-ext-1", "s-ext-1", Arc::new(AtomicBool::new(true)));
+    ctx_shutdown.dispose().await.unwrap();
+    {
+        let log = wire_log.lock().unwrap();
+        assert!(log.iter().any(|c| {
+            c["method"] == "Target.detachFromTarget" && c["params"]["sessionId"] == "s-ext-1"
+        }));
+        assert!(!log.iter().any(|c| {
+            c["method"] == "Target.closeTarget" && c["params"]["targetId"] == "t-ext-1"
+        }));
+        assert!(!log.iter().any(|c| c["method"] == "Target.disposeBrowserContext"));
+    }
+
+    // 2. Normal explicit page.close() path (shutting_down == false): MUST closeTarget.
+    let ctx_close = make_ctx("t-ext-2", "s-ext-2", Arc::new(AtomicBool::new(false)));
+    ctx_close.dispose().await.unwrap();
+    {
+        let log = wire_log.lock().unwrap();
+        assert!(log.iter().any(|c| {
+            c["method"] == "Target.closeTarget" && c["params"]["targetId"] == "t-ext-2"
+        }));
+        assert!(!log.iter().any(|c| c["method"] == "Target.disposeBrowserContext"));
+    }
+}
+
+#[tokio::test]
+async fn navigate_commit_wait_fails_on_disconnect_and_timeout() {
+    // 1. Timeout before commit must return NavigationTimeout (never Ok), and a stray
+    //    `Page.frameStoppedLoading` without `Page.frameStartedLoading` must be ignored.
+    {
+        let (conn, mut cmd_rx, msg_tx) = CdpConnection::spawn_mock_for_test();
+        let responder = tokio::spawn(async move {
+            while let Some(cmd) = cmd_rx.recv().await {
+                let id = cmd["id"].as_u64().unwrap_or(0);
+                let sid = cmd["sessionId"].as_str().map(ToString::to_string);
+                if cmd["method"].as_str() == Some("Page.navigate") {
+                    let _ = msg_tx.send(json!({
+                        "id": id,
+                        "sessionId": sid,
+                        "result": { "frameId": "t-timeout", "loaderId": "loader-new" }
+                    }));
+                    // Stale stop event without a preceding frameStartedLoading must NOT commit.
+                    let _ = msg_tx.send(json!({
+                        "sessionId": "s-timeout",
+                        "method": "Page.frameStoppedLoading",
+                        "params": { "frameId": "t-timeout" }
+                    }));
+                } else {
+                    let _ = msg_tx.send(json!({ "id": id, "sessionId": sid, "result": {} }));
+                }
+            }
+        });
+
+        let mut st = PageTelemetryState::new();
+        st.init_main_frame("t-timeout".into(), "s-timeout".into());
+        let page = make_test_page(&conn, "t-timeout", "s-timeout", Arc::new(Mutex::new(st)));
+        let err = page
+            .navigate_with_referer("http://127.0.0.1/hang", None, 120)
+            .await
+            .expect_err("uncommitted navigation must time out, never succeed");
+        assert_eq!(
+            err.code(),
+            ErrorCode::NavigationTimeout,
+            "expected NavigationTimeout, got {err:?}"
+        );
+        responder.abort();
+    }
+
+    // 2. Transport disconnect mid-commit (`nav_rx` closes -> Ok(None)) must immediately return
+    //    Disconnected without busy-spinning until the 10s deadline.
+    {
+        let (conn, mut cmd_rx, msg_tx) = CdpConnection::spawn_mock_for_test();
+        tokio::spawn(async move {
+            while let Some(cmd) = cmd_rx.recv().await {
+                let id = cmd["id"].as_u64().unwrap_or(0);
+                let sid = cmd["sessionId"].as_str().map(ToString::to_string);
+                if cmd["method"].as_str() == Some("Page.navigate") {
+                    let _ = msg_tx.send(json!({
+                        "id": id,
+                        "sessionId": sid,
+                        "result": { "frameId": "t-eof", "loaderId": "loader-eof" }
+                    }));
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    // Dropping `msg_tx` closes the mock server pipe write end -> reader EOF.
+                    break;
+                }
+            }
+        });
+
+        let mut st = PageTelemetryState::new();
+        st.init_main_frame("t-eof".into(), "s-eof".into());
+        let page = make_test_page(&conn, "t-eof", "s-eof", Arc::new(Mutex::new(st)));
+        let started = std::time::Instant::now();
+        let err = page
+            .navigate_with_referer("http://127.0.0.1/drop", None, 10_000)
+            .await
+            .expect_err("disconnected navigation must fail");
+        assert!(
+            matches!(err, EngineError::Disconnected(_)),
+            "expected Disconnected on EOF mid-commit, got {err:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "disconnect mid-commit took too long (possible spin): {:?}",
+            started.elapsed()
+        );
+    }
+
+    // 3. Target.detachedFromTarget mid-commit must immediately return Disconnected.
+    {
+        let (conn, mut cmd_rx, msg_tx) = CdpConnection::spawn_mock_for_test();
+        let responder = tokio::spawn(async move {
+            while let Some(cmd) = cmd_rx.recv().await {
+                let id = cmd["id"].as_u64().unwrap_or(0);
+                let sid = cmd["sessionId"].as_str().map(ToString::to_string);
+                if cmd["method"].as_str() == Some("Page.navigate") {
+                    let _ = msg_tx.send(json!({
+                        "id": id,
+                        "sessionId": sid,
+                        "result": { "frameId": "t-det", "loaderId": "loader-det" }
+                    }));
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    let _ = msg_tx.send(json!({
+                        "method": "Target.detachedFromTarget",
+                        "params": { "sessionId": "s-det" }
+                    }));
+                } else {
+                    let _ = msg_tx.send(json!({ "id": id, "sessionId": sid, "result": {} }));
+                }
+            }
+        });
+
+        let mut st = PageTelemetryState::new();
+        st.init_main_frame("t-det".into(), "s-det".into());
+        let page = make_test_page(&conn, "t-det", "s-det", Arc::new(Mutex::new(st)));
+        let started = std::time::Instant::now();
+        let err = page
+            .navigate_with_referer("http://127.0.0.1/detach", None, 10_000)
+            .await
+            .expect_err("detached target during navigation must fail");
+        assert!(
+            matches!(err, EngineError::Disconnected(_)),
+            "expected Disconnected on Target.detachedFromTarget, got {err:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "detach mid-commit took too long: {:?}",
+            started.elapsed()
+        );
+        responder.abort();
+    }
 }

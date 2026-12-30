@@ -2,6 +2,9 @@
 mod engine;
 pub mod ios_driver;
 pub mod ios_simulator;
+#[cfg(target_os = "linux")]
+mod linux;
+pub mod linux_pins;
 #[cfg(target_os = "macos")]
 mod proxy;
 #[cfg(target_os = "macos")]
@@ -16,6 +19,8 @@ use playright_protocol::ErrorCode;
 
 #[cfg(target_os = "macos")]
 pub use engine::WebKitEngine;
+#[cfg(target_os = "linux")]
+pub use linux::WebKitEngine;
 pub use ios_driver::IosSafariDriver;
 pub use ios_simulator::{
     boot_simulator, list_ios_simulators, open_url_in_simulator, parse_simctl_devices_json,
@@ -64,7 +69,7 @@ pub fn resolve_webkit_helper_binary() -> Result<PathBuf, EngineError> {
     ))
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 mod stub {
     use async_trait::async_trait;
     use playright_engine::{
@@ -131,5 +136,5 @@ mod stub {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub use stub::WebKitEngine;

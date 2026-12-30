@@ -86,6 +86,7 @@ pub fn start() {
 /// adopts it), so a tool that kills the owner's process tree by parent pid does not reach it.
 fn spawn() -> std::io::Result<ChildStdin> {
     let mut cmd = Command::new(std::env::current_exe()?);
+    strip_secret_env(&mut cmd);
     cmd.arg(SUBCOMMAND)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -129,6 +130,20 @@ fn spawn() -> std::io::Result<ChildStdin> {
         }
     }
     Ok(stdin)
+}
+
+/// Removes PlayRight daemon/CDP secret environment variables from helper subprocesses.
+fn strip_secret_env(cmd: &mut Command) {
+    for var in [
+        "PLAYRIGHT_DAEMON_TOKEN",
+        "PLAYRIGHT_DAEMON_TOKEN_FILE",
+        "PLAYRIGHT_REMOTE_TOKEN",
+        "PLAYRIGHT_REMOTE_TOKEN_FILE",
+        "PLAYRIGHT_CDP_HEADERS_JSON",
+        "PLAYRIGHT_CDP_ENDPOINT",
+    ] {
+        cmd.env_remove(var);
+    }
 }
 
 /// Fds the owner got from its own parent without close-on-exec (a jobserver, extra pipes)
@@ -189,6 +204,7 @@ pub fn main(args: &[std::ffi::OsString]) -> ! {
     use std::os::unix::process::CommandExt;
     let Ok(exe) = std::env::current_exe() else { std::process::exit(1) };
     let mut cmd = Command::new(exe);
+    strip_secret_env(&mut cmd);
     cmd.args([SUBCOMMAND, SERVE])
         .stdin(Stdio::inherit())
         .stdout(Stdio::null())

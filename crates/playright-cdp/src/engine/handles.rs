@@ -340,13 +340,43 @@ impl ChromiumPage {
             }
             target = lookup(&guard);
         }
-        let (cdp_sid, ctx_id, _is_root) = target.ok_or_else(|| {
+        let (mut cdp_sid, mut ctx_id, mut is_root) = target.ok_or_else(|| {
             EngineError::coded(
                 ErrorCode::InvalidRequest,
                 format!("frame '{fid}' was detached or not found"),
                 false,
             )
         })?;
+        // For a newly attached or navigating in-process iframe whose executionContextCreated
+        // hasn't arrived yet, wait briefly before rejecting (mirroring `eval_in_frame_inner`).
+        if !is_root && ctx_id.is_none() {
+            let wait_deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+            while tokio::time::Instant::now() < wait_deadline {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                let guard = self.telemetry.lock().await;
+                if let Some((sid, cid, root)) = lookup(&guard) {
+                    cdp_sid = sid;
+                    ctx_id = cid;
+                    is_root = root;
+                    if ctx_id.is_some() || is_root {
+                        break;
+                    }
+                } else {
+                    return Err(EngineError::coded(
+                        ErrorCode::InvalidRequest,
+                        format!("frame '{fid}' was detached or not found"),
+                        false,
+                    ));
+                }
+            }
+        }
+        if !is_root && ctx_id.is_none() {
+            return Err(EngineError::coded(
+                ErrorCode::InvalidRequest,
+                format!("frame '{fid}' was detached or execution context unavailable"),
+                false,
+            ));
+        }
         Ok((cdp_sid, ctx_id))
     }
 

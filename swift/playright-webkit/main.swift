@@ -353,7 +353,8 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
     var routePatterns: [String] = []
     var inFlight: [String: String] = [:]
     var pendingUploadURLs: [URL]?
-    var openPanelTriggered: Bool = false
+    var pendingUploadGen: UInt64 = 0
+    var triggeredUploadGen: UInt64? = nil
     var frozen: Bool = false
     var allowPopups: Bool = false
     var popupQueue: [(String, String)] = []
@@ -364,6 +365,10 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
     /// True when the in-flight navigation received a main-frame HTTPURLResponse (false for
     /// history boundary, same-document `#hash`/`pushState`, BFCache restore, or non-HTTP).
     var navReceivedHttpResponse: Bool = false
+    /// Active WKNavigation for the current `navCompletion`, so stale `NSURLErrorCancelled` (-999)
+    /// callbacks from a previously superseded load (e.g. after `waitUntil: 'commit'`) never fail
+    /// the newly started navigation.
+    var activeNavigation: WKNavigation? = nil
     /// True once `didCommit` fired for the in-flight navigation (false for same-document moves).
     var navDidCommit: Bool = false
     /// Last main-frame navigation request headers (for loopback/HTTPS telemetry enrichment).
@@ -2654,6 +2659,9 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
         }
         if urlStr == "about:blank" {
             completePendingNavigation(.failure(NSError(domain: "WebKitPage", code: 3, userInfo: [NSLocalizedDescriptionKey: "superseded navigation"])))
+            if webView.isLoading {
+                webView.stopLoading()
+            }
             mainNavGeneration &+= 1
             clearPendingDocTracking()
             navReceivedHttpResponse = false
@@ -2661,7 +2669,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
             pendingHistoryNav = false
             navCompletion = completion
             scheduleNavTimeout(timeoutMs)
-            webView.loadHTMLString("", baseURL: nil)
+            activeNavigation = webView.loadHTMLString("", baseURL: nil)
             return
         }
         guard let url = URL(string: urlStr) else {
@@ -2678,6 +2686,9 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
             req.setValue(ref, forHTTPHeaderField: "Referer")
         }
         completePendingNavigation(.failure(NSError(domain: "WebKitPage", code: 3, userInfo: [NSLocalizedDescriptionKey: "superseded navigation"])))
+        if webView.isLoading {
+            webView.stopLoading()
+        }
         mainNavGeneration &+= 1
         resetInFlight()
         navReceivedHttpResponse = false
@@ -2685,7 +2696,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
         pendingHistoryNav = false
         navCompletion = completion
         scheduleNavTimeout(timeoutMs)
-        webView.load(req)
+        activeNavigation = webView.load(req)
     }
 
     private func runHistoryMove(
@@ -2700,7 +2711,11 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
             return
         }
         completePendingNavigation(.failure(NSError(domain: "WebKitPage", code: 3, userInfo: [NSLocalizedDescriptionKey: "superseded"])))
+        if webView.isLoading {
+            webView.stopLoading()
+        }
         mainNavGeneration &+= 1
+        let navGen = mainNavGeneration
         let deadline = Date().addingTimeInterval(Double(max(100, timeoutMs)) / 1000.0)
         navReceivedHttpResponse = false
         navDidCommit = false
@@ -2738,7 +2753,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
                         }
                     }
                     self.scheduleNavTimeout(remMs)
-                    self.webView.reloadFromOrigin()
+                    self.activeNavigation = self.webView.reloadFromOrigin()
                     return
                 }
                 completion(.success((u, t, false)))
@@ -2748,10 +2763,11 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
         }
         scheduleNavTimeout(timeoutMs)
         let nav = invoke()
+        activeNavigation = nav
         if nav == nil {
             DispatchQueue.main.async { [weak self] in
                 MainActor.assumeIsolated {
-                    guard let self = self else { return }
+                    guard let self = self, self.pendingHistoryNav, self.mainNavGeneration == navGen else { return }
                     let u = self.webView.url?.absoluteString ?? "about:blank"
                     let t = self.webView.title ?? ""
                     self.trackedFrames["main"]?.url = u
@@ -2772,6 +2788,9 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
     func reload(timeoutMs: Int, completion: @escaping (Result<(String, String), Error>) -> Void) {
         clearPendingDialogs()
         completePendingNavigation(.failure(NSError(domain: "WebKitPage", code: 3, userInfo: [NSLocalizedDescriptionKey: "superseded"])))
+        if webView.isLoading {
+            webView.stopLoading()
+        }
         mainNavGeneration &+= 1
         clearPendingDocTracking()
         resetInFlight()
@@ -2780,7 +2799,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
         pendingHistoryNav = false
         navCompletion = completion
         scheduleNavTimeout(timeoutMs)
-        webView.reload()
+        activeNavigation = webView.reload()
     }
 
     private func scheduleNavTimeout(_ timeoutMs: Int) {
@@ -2796,6 +2815,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
         navTimeoutWorkItem?.cancel()
         navTimeoutWorkItem = nil
         pendingHistoryNav = false
+        activeNavigation = nil
         guard let cb = navCompletion else { return }
         navCompletion = nil
         cb(result)
@@ -2952,6 +2972,9 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        if let expected = activeNavigation, let nav = navigation, nav !== expected {
+            return
+        }
         provisionalNavigationInFlight = false
         clearPendingDocTracking()
         let finalUrl = webView.url?.absoluteString ?? "about:blank"
@@ -2973,6 +2996,16 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        let nsErr = error as NSError
+        let isCancelled = nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled
+        if isCancelled {
+            if pendingHistoryNav && activeNavigation == nil {
+                return
+            }
+            if let expected = activeNavigation, let nav = navigation, nav !== expected {
+                return
+            }
+        }
         provisionalNavigationInFlight = false
         clearPendingDocTracking()
         sawNavigationActivity = true
@@ -2980,9 +3013,17 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
-        provisionalNavigationInFlight = false
         let nsErr = error as NSError
         let isCancelled = nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled
+        if isCancelled {
+            if pendingHistoryNav && activeNavigation == nil {
+                return
+            }
+            if let expected = activeNavigation, let nav = navigation, nav !== expected {
+                return
+            }
+        }
+        provisionalNavigationInFlight = false
         clearPendingDocTracking(keepStaged: isCancelled)
         sawNavigationActivity = true
         // The page stays on its document: report its URL again before `navigation_ended` releases
@@ -3023,7 +3064,10 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
                 }
             } else {
                 server?.emitEvent(event: "navigation_requested", pageId: pageId, payload: [:])
-                webView.load(mutated)
+                let reissued = webView.load(mutated)
+                if navCompletion != nil {
+                    activeNavigation = reissued
+                }
             }
             return
         }
@@ -3340,9 +3384,11 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
     }
 
     func webView(_ webView: WKWebView, runOpenPanelWith parameters: WKOpenPanelParameters, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping @MainActor ([URL]?) -> Void) {
-        openPanelTriggered = true
         let urls = pendingUploadURLs
         pendingUploadURLs = nil
+        if urls != nil {
+            triggeredUploadGen = pendingUploadGen
+        }
         completionHandler(urls)
     }
 
@@ -6427,13 +6473,26 @@ final class WebKitServer {
         case "prepare_file_upload":
             guard let page = pageFor(params) else { sendErr(id: reqId, message: "page not found", to: clientFd); return }
             let files = params["files"] as? [String] ?? []
-            page.openPanelTriggered = false
+            let gen = (params["gen"] as? NSNumber)?.uint64Value ?? 0
+            page.pendingUploadGen = gen
+            page.triggeredUploadGen = nil
             page.pendingUploadURLs = files.isEmpty ? nil : files.map { URL(fileURLWithPath: $0) }
             sendOk(id: reqId, result: ["ok": true], to: clientFd)
 
         case "upload_panel_status":
             guard let page = pageFor(params) else { sendErr(id: reqId, message: "page not found", to: clientFd); return }
-            sendOk(id: reqId, result: ["triggered": page.openPanelTriggered], to: clientFd)
+            let expectedGen = (params["gen"] as? NSNumber)?.uint64Value
+            let triggered: Bool
+            if let expectedGen = expectedGen {
+                triggered = page.triggeredUploadGen == expectedGen
+            } else {
+                triggered = page.triggeredUploadGen != nil
+            }
+            var res: [String: Any] = ["triggered": triggered]
+            if let trigGen = page.triggeredUploadGen {
+                res["gen"] = trigGen
+            }
+            sendOk(id: reqId, result: res, to: clientFd)
 
         case "capture_rgba":
             guard let page = pageFor(params) else { sendErr(id: reqId, message: "page not found", to: clientFd); return }

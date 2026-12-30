@@ -203,17 +203,43 @@ pub fn is_headless_shell_binary(path: &Path) -> bool {
         .is_some_and(|s| s.contains("headless-shell") || s.contains("headless_shell"))
 }
 
+/// Returns `true` when user launch args request loading unpacked Chrome extensions
+/// (`--load-extension` / `--disable-extensions-except`).
+pub fn has_extension_args(args: &[String]) -> bool {
+    args.iter().any(|arg| {
+        arg == "--load-extension"
+            || arg.starts_with("--load-extension=")
+            || arg == "--disable-extensions-except"
+            || arg.starts_with("--disable-extensions-except=")
+    })
+}
+
 pub fn discover_chrome_binary_for_mode(
     runtime_dir: &Path,
     configured: &str,
     headless: bool,
 ) -> Result<PathBuf, EngineError> {
-    discover_chrome_binary_with_shared(
-        runtime_dir,
-        shared_browsers_dir().as_deref(),
-        configured,
-        headless,
-    )
+    discover_chrome_binary_for_options(runtime_dir, configured, headless, false)
+}
+
+/// Discovers a Chrome/Chromium binary, optionally preferring a full Chrome/Chromium build
+/// (run with `--headless=new` when headless) over `chrome-headless-shell` when features such as
+/// Chrome extensions require full browser support.
+pub fn discover_chrome_binary_for_options(
+    runtime_dir: &Path,
+    configured: &str,
+    headless: bool,
+    prefer_full_browser: bool,
+) -> Result<PathBuf, EngineError> {
+    let shared = shared_browsers_dir();
+    if prefer_full_browser {
+        if let Ok(full_bin) =
+            discover_chrome_binary_with_shared(runtime_dir, shared.as_deref(), configured, false)
+        {
+            return Ok(full_bin);
+        }
+    }
+    discover_chrome_binary_with_shared(runtime_dir, shared.as_deref(), configured, headless)
 }
 
 fn discover_chrome_binary_with_shared(
@@ -493,12 +519,17 @@ pub fn build_chromium_args(cfg: &ChromiumLaunchConfig) -> Vec<String> {
         format!("--user-data-dir={}", cfg.user_data_dir.display()),
     ];
 
+    let loading_extensions = has_extension_args(&cfg.extra_args);
     let mut default_args = vec![
         "--no-first-run".to_string(),
         "--no-default-browser-check".to_string(),
         "--disable-sync".to_string(),
-        "--disable-extensions".to_string(),
-        "--disable-component-extensions-with-background-pages".to_string(),
+    ];
+    if !loading_extensions {
+        default_args.push("--disable-extensions".to_string());
+        default_args.push("--disable-component-extensions-with-background-pages".to_string());
+    }
+    default_args.extend([
         "--disable-component-update".to_string(),
         "--disable-default-apps".to_string(),
         "--disable-background-networking".to_string(),
@@ -517,7 +548,7 @@ pub fn build_chromium_args(cfg: &ChromiumLaunchConfig) -> Vec<String> {
         format!("--js-flags=--max-old-space-size={}", cfg.js_max_old_space_mb),
         format!("--force-gpu-mem-available-mb={}", cfg.gpu_mem_available_mb),
         "--disable-features=Translate,OptimizationHints,MediaRouter,DialMediaRouteProvider,InterestFeedContentSuggestions,AutofillServerCommunication,WebUIOmniboxPopup,TopChromeWebUI,PreloadTopChromeWebUI,SpareRendererForSitePerProcess".to_string(),
-    ];
+    ]);
     if cfg.headless && !is_headless_shell_binary(&cfg.binary_path) {
         default_args.push("--headless=new".to_string());
     }
@@ -686,6 +717,36 @@ mod tests {
         assert!(args_all.iter().any(|a| a.starts_with("--user-data-dir=")));
         assert!(!args_all.iter().any(|a| a == "--no-first-run"));
         assert!(args_all.iter().any(|a| a == "--window-size=1024,768"));
+    }
+
+    #[test]
+    fn extension_args_strip_disable_extensions_and_preserve_user_flags() {
+        assert!(!has_extension_args(&[]));
+        assert!(has_extension_args(&["--load-extension=/tmp/ext".to_string()]));
+        assert!(has_extension_args(&["--load-extension".to_string(), "/tmp/ext".to_string()]));
+        assert!(has_extension_args(&["--disable-extensions-except=/tmp/ext".to_string()]));
+        assert!(has_extension_args(&["--disable-extensions-except".to_string()]));
+
+        let mut cfg = sample_launch_cfg();
+        let default_args = build_chromium_args(&cfg);
+        assert!(default_args.iter().any(|a| a == "--disable-extensions"));
+        assert!(default_args
+            .iter()
+            .any(|a| a == "--disable-component-extensions-with-background-pages"));
+
+        cfg.extra_args = vec![
+            "--disable-extensions-except=/tmp/my-ext".to_string(),
+            "--load-extension=/tmp/my-ext".to_string(),
+        ];
+        let ext_args = build_chromium_args(&cfg);
+        assert!(!ext_args.iter().any(|a| a == "--disable-extensions"));
+        assert!(!ext_args
+            .iter()
+            .any(|a| a == "--disable-component-extensions-with-background-pages"));
+        assert!(ext_args
+            .iter()
+            .any(|a| a == "--disable-extensions-except=/tmp/my-ext"));
+        assert!(ext_args.iter().any(|a| a == "--load-extension=/tmp/my-ext"));
     }
 
     #[test]

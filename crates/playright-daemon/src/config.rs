@@ -3,8 +3,18 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use playright_cdp::IgnoreDefaultArgs;
-use playright_protocol::ViewportConfig;
+use playright_protocol::{EngineKind, ViewportConfig};
 use serde::{Deserialize, Serialize};
+
+/// Wrapper around custom CDP upgrade headers that never prints secret header values in `Debug`.
+#[derive(Clone, Default)]
+pub struct RedactedHeaders(pub BTreeMap<String, String>);
+
+impl std::fmt::Debug for RedactedHeaders {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "<{} redacted header(s)>", self.0.len())
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct RuntimePaths {
@@ -97,6 +107,13 @@ pub struct DaemonConfig {
     /// (`PLAYRIGHT_RETENTION_IDLE_MS`). Defaults to 2000ms when `None`.
     #[serde(skip)]
     pub retention_idle_ms: Option<u64>,
+    /// When set (`PLAYRIGHT_TCP_READONLY_LIFECYCLE=1`), remote TCP connections cannot invoke
+    /// `Command::Shutdown` (only the private 0600 UDS socket or `SIGTERM` can shut down).
+    #[serde(skip)]
+    pub tcp_readonly_lifecycle: bool,
+    /// Engine served by a `browserType.launchServer()` daemon (`PLAYRIGHT_SERVER_ENGINE`).
+    #[serde(skip)]
+    pub server_engine: Option<EngineKind>,
 }
 
 impl Default for DaemonConfig {
@@ -109,6 +126,8 @@ impl Default for DaemonConfig {
             web_server_idle_secs: 30,
             frame_cache_max_mb: 256,
             retention_idle_ms: None,
+            tcp_readonly_lifecycle: false,
+            server_engine: None,
         }
     }
 }
@@ -221,6 +240,19 @@ pub struct ChromiumEngineConfig {
     pub proxy_server: Option<String>,
     pub proxy_bypass: Option<String>,
     pub launch_timeout_ms: Option<u64>,
+    /// Caller-managed persistent profile directory (`PLAYRIGHT_PERSISTENT_USER_DATA_DIR`).
+    /// Daemon shutdown never deletes this directory.
+    #[serde(skip)]
+    pub persistent_user_data_dir: Option<PathBuf>,
+    /// External CDP WebSocket URL (`PLAYRIGHT_CDP_ENDPOINT`, e.g. `ws://127.0.0.1:9222/devtools/browser/...`).
+    #[serde(skip)]
+    pub cdp_endpoint: Option<String>,
+    /// Custom WebSocket upgrade headers (`PLAYRIGHT_CDP_HEADERS_JSON`). Never logged or exposed in status.
+    #[serde(skip)]
+    pub cdp_headers: RedactedHeaders,
+    /// Validation error captured when `PLAYRIGHT_CDP_HEADERS_JSON` is malformed (without secret values).
+    #[serde(skip)]
+    pub cdp_headers_error: Option<String>,
 }
 
 impl Default for ChromiumEngineConfig {
@@ -241,6 +273,10 @@ impl Default for ChromiumEngineConfig {
             proxy_server: None,
             proxy_bypass: None,
             launch_timeout_ms: None,
+            persistent_user_data_dir: None,
+            cdp_endpoint: None,
+            cdp_headers: RedactedHeaders::default(),
+            cdp_headers_error: None,
         }
     }
 }
@@ -433,6 +469,51 @@ impl PlayRightConfig {
             Ok("1") | Ok("true") | Ok("TRUE")
         ) {
             cfg.engines.chromium.gpu = true;
+        }
+        if let Ok(dir) = std::env::var("PLAYRIGHT_PERSISTENT_USER_DATA_DIR") {
+            let trimmed = dir.trim();
+            if !trimmed.is_empty() {
+                cfg.engines.chromium.persistent_user_data_dir = Some(PathBuf::from(trimmed));
+                cfg.memory.prewarmed_contexts = 0;
+            }
+        }
+        if let Ok(ep) = std::env::var("PLAYRIGHT_CDP_ENDPOINT") {
+            let trimmed = ep.trim();
+            if !trimmed.is_empty() {
+                cfg.engines.chromium.cdp_endpoint = Some(trimmed.to_string());
+                cfg.memory.prewarmed_contexts = 0;
+            }
+        }
+        if let Ok(raw_headers) = std::env::var("PLAYRIGHT_CDP_HEADERS_JSON") {
+            let trimmed = raw_headers.trim();
+            if !trimmed.is_empty() {
+                match serde_json::from_str::<BTreeMap<String, String>>(trimmed) {
+                    Ok(map) => match playright_cdp::ws_client::validate_ws_headers(&map) {
+                        Ok(()) => cfg.engines.chromium.cdp_headers = RedactedHeaders(map),
+                        Err(msg) => cfg.engines.chromium.cdp_headers_error = Some(msg),
+                    },
+                    Err(_) => {
+                        cfg.engines.chromium.cdp_headers_error = Some(
+                            "PLAYRIGHT_CDP_HEADERS_JSON must be a JSON object mapping string header names to string values"
+                                .to_string(),
+                        );
+                    }
+                }
+            }
+        }
+        if matches!(
+            std::env::var("PLAYRIGHT_TCP_READONLY_LIFECYCLE").as_deref(),
+            Ok("1") | Ok("true") | Ok("TRUE")
+        ) {
+            cfg.daemon.tcp_readonly_lifecycle = true;
+        }
+        if let Ok(eng) = std::env::var("PLAYRIGHT_SERVER_ENGINE") {
+            match eng.trim().to_ascii_lowercase().as_str() {
+                "chromium" => cfg.daemon.server_engine = Some(EngineKind::Chromium),
+                "webkit" => cfg.daemon.server_engine = Some(EngineKind::WebKit),
+                "ios-safari" | "ios" => cfg.daemon.server_engine = Some(EngineKind::IosSafari),
+                _ => {}
+            }
         }
         cfg
     }

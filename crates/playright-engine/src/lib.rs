@@ -26,6 +26,7 @@ static URL_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new
 pub fn next_url_seq() -> u64 {
     URL_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
 }
+pub use playright_protocol::ServiceWorkersPolicy;
 use playright_protocol::{
     EngineKind, ErrorCode, GeolocationSpec, HandleArg, HandlePropertyEntry, HttpCredentialsSpec,
     InterceptedRequestPayload, LocatorAssertionKind, LocatorChain, LocatorQueryKind, MouseButton,
@@ -62,6 +63,142 @@ fn default_true() -> bool {
     true
 }
 
+/// Init script installed when `serviceWorkers: "block"` is enabled on a browser context.
+/// Captures core globals at init time, patches both `ServiceWorkerContainer.prototype.register`
+/// (non-configurable, non-writable) and `navigator.serviceWorker.register` to reject with a
+/// `SecurityError` `DOMException`, and wraps `HTMLIFrameElement.prototype.contentWindow` and
+/// `contentDocument` getters so synchronous `about:blank` iframes are patched before page JS can
+/// access their `ServiceWorkerContainer.prototype.register`. Safely no-ops in non-secure contexts
+/// where `navigator.serviceWorker` is undefined.
+pub const BLOCK_SERVICE_WORKERS_INIT_SCRIPT: &str = r#"(() => {
+  const defineProperty = Object.defineProperty;
+  const getOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+  const CapturedDOMException = typeof DOMException === 'function' ? DOMException : null;
+  const CapturedError = Error;
+  const rejectPromise = Promise.reject.bind(Promise);
+  const fnCall = Function.prototype.call;
+  const applyCall = fnCall.bind(fnCall);
+  const patchedWindows = typeof WeakSet === 'function' ? new WeakSet() : null;
+  const weakSetHas = patchedWindows ? WeakSet.prototype.has : null;
+  const weakSetAdd = patchedWindows ? WeakSet.prototype.add : null;
+
+  const msg = 'Failed to register a ServiceWorker: ServiceWorker registration is blocked by PlayRight (serviceWorkers: "block").';
+  const blockedRegister = function register() {
+    let err;
+    if (CapturedDOMException) {
+      err = new CapturedDOMException(msg, 'SecurityError');
+    } else {
+      err = new CapturedError(msg);
+      defineProperty(err, 'name', {
+        value: 'SecurityError',
+        writable: true,
+        enumerable: false,
+        configurable: true,
+      });
+    }
+    return rejectPromise(err);
+  };
+
+  const defineBlocked = (target) => {
+    if (!target) return false;
+    try {
+      defineProperty(target, 'register', {
+        value: blockedRegister,
+        writable: false,
+        enumerable: true,
+        configurable: false,
+      });
+      return true;
+    } catch (_) {
+      return false;
+    }
+  };
+
+  const wrapIframePrototype = (win) => {
+    try {
+      const IFrameCtor = win.HTMLIFrameElement;
+      const iframeProto = IFrameCtor && IFrameCtor.prototype;
+      if (!iframeProto) return;
+
+      const cwDesc = getOwnPropertyDescriptor(iframeProto, 'contentWindow');
+      if (cwDesc && typeof cwDesc.get === 'function') {
+        const origGetContentWindow = cwDesc.get;
+        defineProperty(iframeProto, 'contentWindow', {
+          get: function contentWindow() {
+            const childWin = applyCall(origGetContentWindow, this);
+            if (childWin) {
+              try {
+                patchWindow(childWin);
+              } catch (_) {}
+            }
+            return childWin;
+          },
+          set: cwDesc.set,
+          enumerable: cwDesc.enumerable,
+          configurable: cwDesc.configurable,
+        });
+      }
+
+      const cdDesc = getOwnPropertyDescriptor(iframeProto, 'contentDocument');
+      if (cdDesc && typeof cdDesc.get === 'function') {
+        const origGetContentDocument = cdDesc.get;
+        defineProperty(iframeProto, 'contentDocument', {
+          get: function contentDocument() {
+            const doc = applyCall(origGetContentDocument, this);
+            if (doc) {
+              try {
+                const childWin = doc.defaultView;
+                if (childWin) patchWindow(childWin);
+              } catch (_) {}
+            }
+            return doc;
+          },
+          set: cdDesc.set,
+          enumerable: cdDesc.enumerable,
+          configurable: cdDesc.configurable,
+        });
+      }
+    } catch (_) {}
+  };
+
+  const patchWindow = (win) => {
+    if (!win) return;
+    let key;
+    try {
+      void win.document;
+      const winObj = win.Object;
+      key = winObj && (typeof winObj === 'object' || typeof winObj === 'function') ? winObj : win;
+    } catch (_) {
+      return;
+    }
+    if (patchedWindows) {
+      try {
+        if (applyCall(weakSetHas, patchedWindows, key)) return;
+        applyCall(weakSetAdd, patchedWindows, key);
+      } catch (_) {}
+    }
+    try {
+      const SWC = win.ServiceWorkerContainer;
+      if (SWC && SWC.prototype) {
+        defineBlocked(SWC.prototype);
+      }
+    } catch (_) {}
+    try {
+      const nav = win.navigator;
+      if (nav && nav.serviceWorker) {
+        defineBlocked(nav.serviceWorker);
+      }
+    } catch (_) {}
+    wrapIframePrototype(win);
+  };
+
+  try {
+    if (typeof window !== 'undefined') {
+      patchWindow(window);
+    }
+  } catch (_) {}
+})();"#;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ContextOptions {
     pub viewport: ViewportConfig,
@@ -84,6 +221,14 @@ pub struct ContextOptions {
     pub offline: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy: Option<ProxySpec>,
+    #[serde(default)]
+    pub bypass_csp: bool,
+    #[serde(default)]
+    pub service_workers: ServiceWorkersPolicy,
+    #[serde(default)]
+    pub use_default_context: bool,
+    #[serde(default)]
+    pub no_viewport: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -529,12 +674,31 @@ impl EngineError {
     }
 }
 
+/// A browser context discovered on an externally connected CDP browser, along with its
+/// already-open pages attached as `(EngineContext, current_url)` pairs.
+pub struct DiscoveredEngineContext {
+    pub browser_context_id: String,
+    pub is_default: bool,
+    pub pages: Vec<(Box<dyn EngineContext>, String)>,
+}
+
 #[async_trait]
 pub trait BrowserEngine: Send + Sync {
     fn kind(&self) -> EngineKind;
     fn capabilities(&self) -> EngineCapabilities;
     fn browser_version(&self) -> Option<String> {
         None
+    }
+    fn is_external_cdp(&self) -> bool {
+        false
+    }
+    fn mark_shutting_down(&self) {}
+    async fn discover_existing_contexts(&self) -> Result<Vec<DiscoveredEngineContext>, EngineError> {
+        Err(EngineError::coded(
+            ErrorCode::UnsupportedByEngine,
+            "discovering existing browser contexts is only supported on Chromium CDP connections",
+            false,
+        ))
     }
     async fn health_check(&self) -> Result<EngineHealth, EngineError>;
     async fn claim_context(&self, opts: ContextOptions) -> Result<Box<dyn EngineContext>, EngineError>;

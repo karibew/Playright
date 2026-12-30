@@ -267,7 +267,10 @@ pub(super) async fn displayed_url(page: &dyn playright_engine::EnginePage, settl
             return Some(url);
         }
     }
-    page.current_url().await.ok()
+    match tokio::time::timeout(std::time::Duration::from_secs(2), page.current_url()).await {
+        Ok(Ok(url)) => Some(url),
+        _ => None,
+    }
 }
 
 /// The main-frame URL after the session's latest navigation, if it navigated at all. The

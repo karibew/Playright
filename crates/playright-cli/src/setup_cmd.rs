@@ -11,6 +11,11 @@ use playright_cdp::launcher::{
 use playright_daemon::config::{PlayRightConfig, RuntimePaths};
 use playright_daemon::retention;
 use playright_protocol::{Command as RpcCommand, ResponsePayload, ResponseStatus};
+use playright_webkit::linux_pins::{
+    detect_linux_webkit_platform, discover_linux_webkit_binary, linux_webkit_apt_packages,
+    pinned_webkit_sha256, webkit_download_urls, PINNED_WEBKIT_BROWSER_VERSION,
+    PINNED_WEBKIT_REVISION,
+};
 use serde::Serialize;
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -46,12 +51,18 @@ struct DoctorReport {
 struct InstallReport {
     browser: String,
     version: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    browser_version: Option<String>,
     platform: String,
     url: String,
     install_dir: String,
     binary_path: String,
     already_installed: bool,
     dry_run: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    missing_libs: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    deps_command: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -86,7 +97,25 @@ pub enum ChromiumChannel {
     LatestStable,
 }
 
-/// Record `target_dir` as the managed build the launcher should run, so a
+const ACTIVE_WEBKIT_BROWSER_FILE: &str = ".active-webkit";
+const WEBKIT_DIR_PREFIX: &str = "webkit-";
+const WEBKIT_ENTRY_BIN: &str = "pw_run.sh";
+const WEBKIT_MAX_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
+const WEBKIT_MAX_EXTRACTED_BYTES: u64 = 1024 * 1024 * 1024;
+
+fn write_atomic_text_file(target: &Path, content: &str) -> anyhow::Result<()> {
+    let name = target
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| anyhow::anyhow!("invalid target file {}", target.display()))?;
+    let tmp = target.with_file_name(format!(".{name}.tmp-{}", std::process::id()));
+    let _tmp_guard = RemoveOnDrop(tmp.clone());
+    std::fs::write(&tmp, content)?;
+    std::fs::rename(&tmp, target)?;
+    Ok(())
+}
+
+/// Record `target_dir` as the managed Chromium build the launcher should run, so a
 /// `--latest` install takes effect and a later default install switches back.
 fn set_active_managed_browser(browsers_root: &Path, target_dir: &Path) -> anyhow::Result<()> {
     let name = target_dir
@@ -94,22 +123,70 @@ fn set_active_managed_browser(browsers_root: &Path, target_dir: &Path) -> anyhow
         .and_then(|s| s.to_str())
         .ok_or_else(|| anyhow::anyhow!("invalid managed browser dir {}", target_dir.display()))?;
     let marker = browsers_root.join(ACTIVE_MANAGED_BROWSER_FILE);
-    let tmp = browsers_root.join(format!(
-        "{ACTIVE_MANAGED_BROWSER_FILE}.tmp-{}",
-        std::process::id()
-    ));
-    let _tmp_guard = RemoveOnDrop(tmp.clone());
-    std::fs::write(&tmp, format!("{name}\n"))?;
-    std::fs::rename(&tmp, &marker)?;
-    Ok(())
+    write_atomic_text_file(&marker, &format!("{name}\n"))
 }
 
+/// Record `target_dir` as the active Linux WebKit build without touching Chromium's `.active`.
+fn set_active_webkit_browser(browsers_root: &Path, target_dir: &Path) -> anyhow::Result<()> {
+    let name = target_dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| anyhow::anyhow!("invalid managed webkit dir {}", target_dir.display()))?;
+    let marker = browsers_root.join(ACTIVE_WEBKIT_BROWSER_FILE);
+    write_atomic_text_file(&marker, &format!("{name}\n"))
+}
+
+#[cfg(unix)]
+fn is_owned_and_private_dir(dir: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::symlink_metadata(dir).is_ok_and(|m| {
+        m.file_type().is_dir()
+            // SAFETY: geteuid has no preconditions.
+            && m.uid() == unsafe { libc::geteuid() }
+            && (m.mode() & 0o022) == 0
+    })
+}
+
+fn print_webkit_install_summary(rep: &InstallReport) {
+    let ver_str = match &rep.browser_version {
+        Some(bv) => format!("WebKit {bv} (rev {})", rep.version),
+        None => format!("WebKit rev {}", rep.version),
+    };
+    if rep.dry_run {
+        println!(
+            "[playright] dry-run: would install {ver_str} ({}) -> {}",
+            rep.platform, rep.binary_path
+        );
+        if let Some(ref cmd) = rep.deps_command {
+            println!("[playright] dry-run: would run `{cmd}`");
+        }
+    } else if rep.already_installed {
+        println!("[playright] {ver_str} already installed at {}", rep.binary_path);
+    } else {
+        println!(
+            "[playright] installed {ver_str} ({}) -> {}",
+            rep.platform, rep.binary_path
+        );
+    }
+    if !rep.missing_libs.is_empty() {
+        eprintln!(
+            "[playright] warning: Linux WebKit is missing shared libraries: {}",
+            rep.missing_libs.join(", ")
+        );
+        if let Some(ref cmd) = rep.deps_command {
+            eprintln!("[playright] install them with:\n  {cmd}");
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub fn run_install_browsers(
     paths: &RuntimePaths,
     browser: &str,
     channel: ChromiumChannel,
     force: bool,
     dry_run: bool,
+    with_deps: bool,
     json_out: bool,
     quiet: bool,
 ) -> anyhow::Result<()> {
@@ -118,6 +195,7 @@ pub fn run_install_browsers(
     let b_lower = browser.trim().to_ascii_lowercase();
     if b_lower == "all" {
         let chrom_rep = install_chromium_shell(paths, channel, force, dry_run)?;
+        let mut linux_wk_rep: Option<InstallReport> = None;
         let wk_val = if cfg!(target_os = "macos") {
             let detail = match playright_webkit::resolve_webkit_helper_binary() {
                 Ok(p) => format!("built-in macOS WKWebView helper ready at {}", p.display()),
@@ -128,6 +206,11 @@ pub fn run_install_browsers(
                 "builtIn": true,
                 "detail": detail,
             }))
+        } else if cfg!(target_os = "linux") {
+            let rep = install_linux_webkit(paths, force, dry_run, with_deps, json_out)?;
+            let val = serde_json::to_value(&rep)?;
+            linux_wk_rep = Some(rep);
+            Some(val)
         } else {
             None
         };
@@ -151,7 +234,9 @@ pub fn run_install_browsers(
                     chrom_rep.version, chrom_rep.platform, chrom_rep.binary_path
                 );
             }
-            if let Some(ref wk) = wk_val {
+            if let Some(ref rep) = linux_wk_rep {
+                print_webkit_install_summary(rep);
+            } else if let Some(ref wk) = wk_val {
                 println!(
                     "[playright] webkit: {} (0 MB external download required)",
                     wk["detail"].as_str().unwrap_or_default()
@@ -181,7 +266,18 @@ pub fn run_install_browsers(
             }
             return Ok(());
         }
-        anyhow::bail!("native WebKit engine is macOS-only; use `playright install chromium` on Linux");
+        if cfg!(target_os = "linux") {
+            let rep = install_linux_webkit(paths, force, dry_run, with_deps, json_out)?;
+            if json_out {
+                println!("{}", serde_json::to_string_pretty(&rep)?);
+            } else if !quiet {
+                print_webkit_install_summary(&rep);
+            }
+            return Ok(());
+        }
+        anyhow::bail!(
+            "WebKit engine is supported on macOS and Linux; use `playright install chromium` on this platform"
+        );
     }
 
     if b_lower != "chromium" && b_lower != "chrome-headless-shell" {
@@ -499,12 +595,15 @@ fn install_chromium_shell(
         return Ok(InstallReport {
             browser: "chrome-headless-shell".to_string(),
             version,
+            browser_version: None,
             platform: platform.to_string(),
             url,
             install_dir: target_dir.to_string_lossy().to_string(),
             binary_path: target_bin.to_string_lossy().to_string(),
             already_installed: target_bin.is_file(),
             dry_run: true,
+            missing_libs: Vec::new(),
+            deps_command: None,
         });
     }
 
@@ -527,12 +626,15 @@ fn install_chromium_shell(
         return Ok(InstallReport {
             browser: "chrome-headless-shell".to_string(),
             version,
+            browser_version: None,
             platform: platform.to_string(),
             url,
             install_dir: target_dir.to_string_lossy().to_string(),
             binary_path: target_bin.to_string_lossy().to_string(),
             already_installed: true,
             dry_run: false,
+            missing_libs: Vec::new(),
+            deps_command: None,
         });
     }
 
@@ -597,13 +699,486 @@ fn install_chromium_shell(
     Ok(InstallReport {
         browser: "chrome-headless-shell".to_string(),
         version,
+        browser_version: None,
         platform: platform.to_string(),
         url,
         install_dir: target_dir.to_string_lossy().to_string(),
         binary_path: target_bin.to_string_lossy().to_string(),
         already_installed: false,
         dry_run: false,
+        missing_libs: Vec::new(),
+        deps_command: None,
     })
+}
+
+fn expected_webkit_archive_sha256(
+    platform: &str,
+    allow_local_http: bool,
+    override_sha: Option<&str>,
+) -> anyhow::Result<String> {
+    if allow_local_http {
+        if let Some(raw) = override_sha {
+            let normalized = raw.trim().to_ascii_lowercase();
+            if normalized.len() != 64 || !normalized.chars().all(|c| c.is_ascii_hexdigit()) {
+                anyhow::bail!(
+                    "PLAYRIGHT_WEBKIT_EXPECTED_SHA256 must be a 64-character hex SHA-256 digest"
+                );
+            }
+            return Ok(normalized);
+        }
+    }
+    let pinned = pinned_webkit_sha256(platform).ok_or_else(|| {
+        anyhow::anyhow!("no pinned SHA-256 for Linux WebKit on platform '{platform}'")
+    })?;
+    if pinned.len() != 64
+        || !pinned.chars().all(|c| c.is_ascii_hexdigit())
+        || pinned.bytes().all(|b| b == b'0')
+    {
+        anyhow::bail!(
+            "Linux WebKit SHA-256 pin for '{platform}' is unpopulated; run `scripts/webkit-pins.py --update {PINNED_WEBKIT_REVISION}`"
+        );
+    }
+    Ok(pinned.to_ascii_lowercase())
+}
+
+fn format_linux_webkit_apt_command(platform: &str) -> Option<String> {
+    let pkgs = linux_webkit_apt_packages(platform);
+    if pkgs.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "sudo env DEBIAN_FRONTEND=noninteractive apt-get update && sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends {}",
+        pkgs.join(" ")
+    ))
+}
+
+fn install_linux_webkit_apt_deps(platform: &str, json_out: bool) -> anyhow::Result<()> {
+    let pkgs = linux_webkit_apt_packages(platform);
+    if pkgs.is_empty() {
+        return Ok(());
+    }
+    #[cfg(unix)]
+    let is_root = unsafe { libc::geteuid() } == 0;
+    #[cfg(not(unix))]
+    let is_root = false;
+
+    let run_apt = |apt_args: &[&str]| -> anyhow::Result<()> {
+        let mut cmd = if is_root {
+            let mut c = Command::new("apt-get");
+            c.args(apt_args);
+            c
+        } else {
+            let mut c = Command::new("sudo");
+            c.args(["env", "DEBIAN_FRONTEND=noninteractive", "apt-get"]);
+            c.args(apt_args);
+            c
+        };
+        cmd.env("DEBIAN_FRONTEND", "noninteractive");
+        if json_out {
+            cmd.stdout(std::process::Stdio::null());
+        }
+        let status = cmd
+            .status()
+            .map_err(|e| anyhow::anyhow!("failed to invoke apt-get: {e}"))?;
+        if !status.success() {
+            anyhow::bail!("apt-get {:?} failed with status {}", apt_args, status);
+        }
+        Ok(())
+    };
+
+    run_apt(&["update"])?;
+    let mut install_args = Vec::with_capacity(pkgs.len() + 3);
+    install_args.extend_from_slice(&["install", "-y", "--no-install-recommends"]);
+    install_args.extend_from_slice(pkgs);
+    run_apt(&install_args)?;
+    Ok(())
+}
+
+fn parse_ldd_missing_libs(stdout: &str) -> Vec<String> {
+    let mut missing = Vec::new();
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.ends_with("not found") {
+            if let Some((lib, _)) = trimmed.split_once("=>") {
+                let name = lib.trim();
+                if !name.is_empty() && !missing.iter().any(|m| m == name) {
+                    missing.push(name.to_string());
+                }
+            }
+        }
+    }
+    missing
+}
+
+fn has_verified_sha256_marker(install_dir: &Path) -> bool {
+    let marker = install_dir.join(VERIFIED_SHA256_FILE);
+    if !std::fs::symlink_metadata(&marker).is_ok_and(|m| m.file_type().is_file()) {
+        return false;
+    }
+    std::fs::read_to_string(&marker).is_ok_and(|raw| {
+        let sha = raw.trim();
+        sha.len() == 64
+            && sha.bytes().all(|b| b.is_ascii_hexdigit())
+            && !sha.bytes().all(|b| b == b'0')
+    })
+}
+
+fn is_verified_managed_webkit_install(runtime_dir: &Path, install_dir: &Path) -> bool {
+    let is_webkit_dir = install_dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|n| n.starts_with(WEBKIT_DIR_PREFIX));
+    if !is_webkit_dir || !has_verified_sha256_marker(install_dir) {
+        return false;
+    }
+    #[cfg(unix)]
+    if !is_owned_and_private_dir(install_dir) {
+        return false;
+    }
+    let Some(parent) = install_dir.parent() else {
+        return false;
+    };
+    #[cfg(unix)]
+    if !is_owned_and_private_dir(parent) {
+        return false;
+    }
+    let own_browsers = runtime_dir.join("browsers");
+    let shared_browsers = std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(|h| PathBuf::from(h).join(".playright").join("browsers"));
+    let matches_root = |root: &Path| -> bool {
+        if parent == root {
+            return true;
+        }
+        match (std::fs::canonicalize(parent), std::fs::canonicalize(root)) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
+        }
+    };
+    matches_root(&own_browsers) || shared_browsers.as_deref().is_some_and(matches_root)
+}
+
+fn check_linux_webkit_missing_libs(install_dir: &Path) -> Vec<String> {
+    if !has_verified_sha256_marker(install_dir) {
+        return Vec::new();
+    }
+    let wpe_dir = install_dir.join("minibrowser-wpe");
+    let mini_browser = wpe_dir.join("MiniBrowser");
+    if !mini_browser.is_file() {
+        return Vec::new();
+    }
+    let mut ld_paths: Vec<PathBuf> = Vec::new();
+    for candidate in [wpe_dir.join("sys").join("lib"), wpe_dir.join("lib"), wpe_dir] {
+        if candidate.is_dir() {
+            ld_paths.push(candidate);
+        }
+    }
+    let mut cmd = Command::new("ldd");
+    cmd.arg(&mini_browser);
+    if !ld_paths.is_empty() {
+        let mut joined = ld_paths
+            .iter()
+            .map(|p| p.to_string_lossy().to_string())
+            .collect::<Vec<_>>()
+            .join(":");
+        if let Ok(existing) = std::env::var("LD_LIBRARY_PATH") {
+            if !existing.is_empty() {
+                joined.push(':');
+                joined.push_str(&existing);
+            }
+        }
+        cmd.env("LD_LIBRARY_PATH", joined);
+    }
+    let Ok(out) = cmd.output() else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    parse_ldd_missing_libs(&String::from_utf8_lossy(&out.stdout))
+}
+
+fn install_linux_webkit(
+    paths: &RuntimePaths,
+    force: bool,
+    dry_run: bool,
+    with_deps: bool,
+    json_out: bool,
+) -> anyhow::Result<InstallReport> {
+    let platform = detect_linux_webkit_platform().ok_or_else(|| {
+        anyhow::anyhow!(
+            "unsupported Linux distribution/architecture for managed WebKit; supported: ubuntu24.04, ubuntu22.04, debian12, debian13 (x64, arm64). Set PLAYRIGHT_WEBKIT_PLATFORM to override."
+        )
+    })?;
+    let urls = webkit_download_urls(&platform).ok_or_else(|| {
+        anyhow::anyhow!("no WebKit download URLs configured for platform '{platform}'")
+    })?;
+    if urls.is_empty() {
+        anyhow::bail!("empty WebKit download URL list for platform '{platform}'");
+    }
+
+    let env_base = std::env::var("PLAYRIGHT_WEBKIT_BASE_URL")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let allow_local_http = env_base.as_deref().is_some_and(is_local_http_url);
+    for url in &urls {
+        validate_download_url(url, allow_local_http)?;
+    }
+
+    let env_sha = std::env::var("PLAYRIGHT_WEBKIT_EXPECTED_SHA256")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let expected_sha =
+        expected_webkit_archive_sha256(&platform, allow_local_http, env_sha.as_deref())?;
+
+    let browsers_root = paths.runtime_dir.join("browsers");
+    std::fs::create_dir_all(&browsers_root)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&browsers_root, std::fs::Permissions::from_mode(0o700));
+        if !is_owned_and_private_dir(&browsers_root) {
+            anyhow::bail!(
+                "browsers directory {} must be a private directory owned by the current user (mode 0700)",
+                browsers_root.display()
+            );
+        }
+    }
+
+    let target_dir = browsers_root.join(format!("{WEBKIT_DIR_PREFIX}{PINNED_WEBKIT_REVISION}"));
+    let target_bin = target_dir.join(WEBKIT_ENTRY_BIN);
+    let apt_cmd = format_linux_webkit_apt_command(&platform);
+
+    if dry_run {
+        return Ok(InstallReport {
+            browser: "webkit".to_string(),
+            version: PINNED_WEBKIT_REVISION.to_string(),
+            browser_version: Some(PINNED_WEBKIT_BROWSER_VERSION.to_string()),
+            platform,
+            url: urls[0].clone(),
+            install_dir: target_dir.to_string_lossy().to_string(),
+            binary_path: target_bin.to_string_lossy().to_string(),
+            already_installed: target_bin.is_file(),
+            dry_run: true,
+            missing_libs: Vec::new(),
+            deps_command: if with_deps { apt_cmd } else { None },
+        });
+    }
+
+    let _install_lock = lock_browsers_dir(&browsers_root)?;
+    let verified_file = target_dir.join(VERIFIED_SHA256_FILE);
+    let verified = std::fs::read_to_string(&verified_file)
+        .is_ok_and(|v| v.trim().eq_ignore_ascii_case(&expected_sha));
+    if !force && verified && target_bin.is_file() {
+        set_active_webkit_browser(&browsers_root, &target_dir)?;
+        if with_deps {
+            install_linux_webkit_apt_deps(&platform, json_out)?;
+        }
+        let missing_libs = check_linux_webkit_missing_libs(&target_dir);
+        let deps_command = if missing_libs.is_empty() {
+            None
+        } else {
+            apt_cmd
+        };
+        return Ok(InstallReport {
+            browser: "webkit".to_string(),
+            version: PINNED_WEBKIT_REVISION.to_string(),
+            browser_version: Some(PINNED_WEBKIT_BROWSER_VERSION.to_string()),
+            platform,
+            url: urls[0].clone(),
+            install_dir: target_dir.to_string_lossy().to_string(),
+            binary_path: target_bin.to_string_lossy().to_string(),
+            already_installed: true,
+            dry_run: false,
+            missing_libs,
+            deps_command,
+        });
+    }
+
+    let tmp_dir = retention::ScratchDir::new(paths, &browsers_root)?;
+    let tmp_zip = tmp_dir.path.join("webkit.zip");
+    let mut errors: Vec<String> = Vec::new();
+    let mut downloaded_url: Option<String> = None;
+
+    for url in &urls {
+        let _ = std::fs::remove_file(&tmp_zip);
+        match curl_download_file_limited(url, &tmp_zip, WEBKIT_MAX_ARCHIVE_BYTES) {
+            Ok(()) => {
+                let size = match std::fs::metadata(&tmp_zip) {
+                    Ok(m) => m.len(),
+                    Err(e) => {
+                        errors.push(format!("{url}: failed to stat download: {e}"));
+                        continue;
+                    }
+                };
+                if size == 0 || size > WEBKIT_MAX_ARCHIVE_BYTES {
+                    errors.push(format!(
+                        "{url}: archive size {size} bytes outside allowed limit (1..={WEBKIT_MAX_ARCHIVE_BYTES})"
+                    ));
+                    continue;
+                }
+                let mut header = [0u8; 4];
+                let magic_ok = std::fs::File::open(&tmp_zip)
+                    .and_then(|mut f| f.read_exact(&mut header))
+                    .is_ok()
+                    && &header == b"PK\x03\x04";
+                if !magic_ok {
+                    errors.push(format!(
+                        "{url}: downloaded file does not start with ZIP magic bytes"
+                    ));
+                    continue;
+                }
+                match sha256_file_hex(&tmp_zip) {
+                    Ok(actual) if actual == expected_sha => {
+                        downloaded_url = Some(url.clone());
+                        break;
+                    }
+                    Ok(actual) => {
+                        errors.push(format!(
+                            "{url}: SHA-256 mismatch (expected {expected_sha}, got {actual})"
+                        ));
+                    }
+                    Err(e) => {
+                        errors.push(format!("{url}: failed to hash download: {e}"));
+                    }
+                }
+            }
+            Err(e) => {
+                errors.push(format!("{url}: {e}"));
+            }
+        }
+    }
+
+    let used_url = downloaded_url.ok_or_else(|| {
+        anyhow::anyhow!(
+            "failed to download verified Linux WebKit archive for {platform}:\n  - {}",
+            errors.join("\n  - ")
+        )
+    })?;
+
+    let extract_dir = tmp_dir.path.join("extracted");
+    std::fs::create_dir_all(&extract_dir)?;
+    extract_webkit_zip(&tmp_zip, &extract_dir)?;
+
+    let source_inner_dir = find_dir_containing_bin(&extract_dir, WEBKIT_ENTRY_BIN).ok_or_else(
+        || anyhow::anyhow!("extracted WebKit archive did not contain '{WEBKIT_ENTRY_BIN}'"),
+    )?;
+
+    let backup_dir = tmp_dir.path.join("previous-webkit");
+    let had_existing = target_dir.exists();
+    if had_existing {
+        move_dir_preserving_symlinks(&target_dir, &backup_dir)?;
+    }
+    if let Err(e) = move_dir_preserving_symlinks(&source_inner_dir, &target_dir) {
+        let _ = std::fs::remove_dir_all(&target_dir);
+        if had_existing && backup_dir.exists() {
+            let _ = move_dir_preserving_symlinks(&backup_dir, &target_dir);
+        }
+        return Err(e);
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&target_bin, std::fs::Permissions::from_mode(0o755))?;
+        for rel in ["minibrowser-wpe/MiniBrowser", "minibrowser-gtk/MiniBrowser"] {
+            let p = target_dir.join(rel);
+            if p.is_file() {
+                let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755));
+            }
+        }
+    }
+
+    // Only this process writes the verification marker; never trust one shipped in the archive.
+    let _ = std::fs::remove_file(&verified_file);
+    write_atomic_text_file(&verified_file, &format!("{expected_sha}\n"))?;
+    set_active_webkit_browser(&browsers_root, &target_dir)?;
+
+    if with_deps {
+        install_linux_webkit_apt_deps(&platform, json_out)?;
+    }
+    let missing_libs = check_linux_webkit_missing_libs(&target_dir);
+    let deps_command = if missing_libs.is_empty() {
+        None
+    } else {
+        apt_cmd
+    };
+
+    Ok(InstallReport {
+        browser: "webkit".to_string(),
+        version: PINNED_WEBKIT_REVISION.to_string(),
+        browser_version: Some(PINNED_WEBKIT_BROWSER_VERSION.to_string()),
+        platform,
+        url: used_url,
+        install_dir: target_dir.to_string_lossy().to_string(),
+        binary_path: target_bin.to_string_lossy().to_string(),
+        already_installed: false,
+        dry_run: false,
+        missing_libs,
+        deps_command,
+    })
+}
+
+fn linux_webkit_doctor_check(runtime_dir: &Path) -> DoctorCheck {
+    let Some(pw_run) = discover_linux_webkit_binary(runtime_dir) else {
+        return DoctorCheck {
+            name: "webkit",
+            ok: true,
+            required: false,
+            detail:
+                "not installed (optional; run `playright install webkit` to enable Linux WebKit)"
+                    .to_string(),
+        };
+    };
+
+    let install_dir = pw_run.parent().unwrap_or(runtime_dir);
+    let installed_rev = install_dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .and_then(|n| n.strip_prefix(WEBKIT_DIR_PREFIX));
+    let rev_label = match installed_rev {
+        Some(rev) if rev == PINNED_WEBKIT_REVISION => {
+            format!("WebKit {PINNED_WEBKIT_BROWSER_VERSION} rev {rev}")
+        }
+        Some(rev) => format!(
+            "rev {rev}; pinned is {PINNED_WEBKIT_REVISION}, run `playright install webkit` to update"
+        ),
+        None => format!("custom binary; pinned is rev {PINNED_WEBKIT_REVISION}"),
+    };
+
+    let has_env_override = std::env::var("PLAYRIGHT_WEBKIT_BIN")
+        .ok()
+        .is_some_and(|s| !s.trim().is_empty());
+    let missing = if !has_env_override && is_verified_managed_webkit_install(runtime_dir, install_dir)
+    {
+        check_linux_webkit_missing_libs(install_dir)
+    } else {
+        Vec::new()
+    };
+    if missing.is_empty() {
+        DoctorCheck {
+            name: "webkit",
+            ok: true,
+            required: false,
+            detail: format!("{} ({rev_label})", pw_run.display()),
+        }
+    } else {
+        let apt_hint = detect_linux_webkit_platform()
+            .as_deref()
+            .and_then(format_linux_webkit_apt_command)
+            .map(|cmd| format!("; run `playright install webkit --with-deps` or `{cmd}`"))
+            .unwrap_or_else(|| "; run `playright install webkit --with-deps`".to_string());
+        DoctorCheck {
+            name: "webkit",
+            ok: false,
+            required: false,
+            detail: format!(
+                "{} ({rev_label}; missing shared libs: {}{apt_hint})",
+                pw_run.display(),
+                missing.join(", ")
+            ),
+        }
+    }
 }
 
 /// Doctor detail for the resolved Chromium binary; notes when a managed build other
@@ -798,7 +1373,7 @@ pub async fn run_doctor(
     };
     checks.push(chrom_check);
 
-    // 4. webkit (required on macOS)
+    // 4. webkit (required on macOS; optional on Linux)
     let wk_check = if cfg!(target_os = "macos") {
         match playright_webkit::resolve_webkit_helper_binary() {
             Ok(p) => DoctorCheck {
@@ -814,12 +1389,14 @@ pub async fn run_doctor(
                 detail: e.to_string(),
             },
         }
+    } else if cfg!(target_os = "linux") {
+        linux_webkit_doctor_check(&paths.runtime_dir)
     } else {
         DoctorCheck {
             name: "webkit",
             ok: true,
             required: false,
-            detail: "skipped (native WKWebView is macOS-only)".to_string(),
+            detail: "skipped (WebKit is supported on macOS and Linux)".to_string(),
         }
     };
     checks.push(wk_check);
@@ -1272,7 +1849,11 @@ fn run_curl_command(
     let mut cmd = Command::new("curl");
     cmd.arg("-q");
     cmd.arg("-fsSL");
-    if url.starts_with("https://") {
+    if url
+        .as_bytes()
+        .get(..8)
+        .is_some_and(|b| b.eq_ignore_ascii_case(b"https://"))
+    {
         cmd.args(["--proto", "=https", "--proto-redir", "=https", "--tlsv1.2"]);
     } else {
         cmd.args(["--proto", "=http,https", "--proto-redir", "=http,https"]);
@@ -1336,6 +1917,27 @@ fn curl_fetch_bytes(url: &str) -> anyhow::Result<Vec<u8>> {
 fn curl_download_file(url: &str, dest: &Path) -> anyhow::Result<()> {
     let dest_str = dest.to_string_lossy().to_string();
     run_curl_command(url, &["--connect-timeout", "20", "--max-time", "300", "-o", &dest_str], None, None)?;
+    Ok(())
+}
+
+fn curl_download_file_limited(url: &str, dest: &Path, max_bytes: u64) -> anyhow::Result<()> {
+    let dest_str = dest.to_string_lossy().to_string();
+    let max_str = max_bytes.to_string();
+    run_curl_command(
+        url,
+        &[
+            "--connect-timeout",
+            "20",
+            "--max-time",
+            "300",
+            "--max-filesize",
+            &max_str,
+            "-o",
+            &dest_str,
+        ],
+        None,
+        None,
+    )?;
     Ok(())
 }
 
@@ -1462,6 +2064,281 @@ with zipfile.ZipFile(zip_path, 'r') as zf:
         .map_err(|e| anyhow::anyhow!("neither `python3` nor `unzip` could extract ZIP: {e}"))?;
     if !status.success() {
         anyhow::bail!("unzip failed extracting {}", zip_path.display());
+    }
+    Ok(())
+}
+
+/// Extract a Linux WebKit ZIP archive safely: prevents Zip Slip (`..`, absolute paths,
+/// symlinks escaping `dest_dir`, chained symlink escapes), enforces an uncompressed size
+/// ceiling, preserves executable bits, and preserves internal shared-library symlinks.
+fn extract_webkit_zip(zip_path: &Path, dest_dir: &Path) -> anyhow::Result<()> {
+    let py_script = r#"import os, stat, sys, zipfile
+zip_path, dest = sys.argv[1], os.path.realpath(sys.argv[2])
+max_total = int(sys.argv[3])
+os.makedirs(dest, exist_ok=True)
+total_written = 0
+symlinks = []
+
+def safe_norm(raw_name):
+    name = raw_name
+    while name.startswith('./'):
+        name = name[2:]
+    if not name or name == '.':
+        return None
+    if '\x00' in name or '\\' in name:
+        raise RuntimeError(f'unsafe ZIP entry name: {raw_name}')
+    if os.path.isabs(name):
+        raise RuntimeError(f'absolute ZIP entry path: {raw_name}')
+    norm = os.path.normpath(name)
+    if norm == '.' or norm == '..' or norm.startswith('..' + os.sep) or os.path.isabs(norm):
+        raise RuntimeError(f'unsafe ZIP entry path: {raw_name}')
+    return norm
+
+with zipfile.ZipFile(zip_path, 'r') as zf:
+    for info in zf.infolist():
+        unix_mode = (info.external_attr >> 16)
+        norm = safe_norm(info.filename)
+        if norm is None:
+            continue
+        if stat.S_ISLNK(unix_mode):
+            if info.file_size > 4096:
+                raise RuntimeError(f'symlink entry too large ({info.file_size} bytes): {info.filename}')
+            with zf.open(info, 'r') as src:
+                raw = src.read(4097)
+            if len(raw) > 4096:
+                raise RuntimeError(f'symlink entry exceeded 4096 bytes: {info.filename}')
+            total_written += len(raw)
+            if total_written > max_total:
+                raise RuntimeError(f'ZIP extraction exceeded size limit ({max_total} bytes)')
+            link_target = raw.decode('utf-8')
+            symlinks.append((norm, link_target))
+            continue
+        target = os.path.join(dest, norm)
+        if info.is_dir():
+            os.makedirs(target, exist_ok=True)
+            real_t = os.path.realpath(target)
+            if real_t != dest and not real_t.startswith(dest + os.sep):
+                raise RuntimeError(f'ZIP slip dir escaped target: {info.filename}')
+            continue
+        parent = os.path.dirname(target)
+        if parent:
+            os.makedirs(parent, exist_ok=True)
+            real_p = os.path.realpath(parent)
+            if real_p != dest and not real_p.startswith(dest + os.sep):
+                raise RuntimeError(f'ZIP slip parent escaped target: {info.filename}')
+        real_t = os.path.realpath(target)
+        if real_t != dest and not real_t.startswith(dest + os.sep):
+            raise RuntimeError(f'ZIP slip path escaped target: {info.filename}')
+        with zf.open(info, 'r') as src, open(target, 'wb') as out:
+            while True:
+                chunk = src.read(65536)
+                if not chunk:
+                    break
+                total_written += len(chunk)
+                if total_written > max_total:
+                    raise RuntimeError(f'ZIP extraction exceeded size limit ({max_total} bytes)')
+                out.write(chunk)
+        perm = unix_mode & 0o755
+        if perm:
+            os.chmod(target, perm | 0o600)
+
+created_links = []
+for norm, link_target in symlinks:
+    if not link_target or '\x00' in link_target or os.path.isabs(link_target):
+        raise RuntimeError(f'unsafe symlink target in ZIP: {norm} -> {link_target!r}')
+    link_path = os.path.join(dest, norm)
+    parent = os.path.dirname(link_path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    real_p = os.path.realpath(parent)
+    if real_p != dest and not real_p.startswith(dest + os.sep):
+        raise RuntimeError(f'symlink parent escaped target: {norm}')
+    resolved = os.path.normpath(os.path.join(real_p, link_target))
+    if resolved != dest and not resolved.startswith(dest + os.sep):
+        raise RuntimeError(f'symlink target escaped extract dir: {norm} -> {link_target}')
+    if os.path.lexists(link_path):
+        os.unlink(link_path)
+    os.symlink(link_target, link_path)
+    created_links.append((norm, link_path))
+
+for norm, link_path in created_links:
+    real_target = os.path.realpath(link_path)
+    if real_target != dest and not real_target.startswith(dest + os.sep):
+        raise RuntimeError(f'chained symlink escaped extract dir: {norm}')
+"#;
+    let zip_path = std::path::absolute(zip_path)?;
+    let dest_dir = std::path::absolute(dest_dir)?;
+    std::fs::create_dir_all(&dest_dir)?;
+    let max_bytes_str = WEBKIT_MAX_EXTRACTED_BYTES.to_string();
+    match Command::new("python3")
+        .args([
+            "-I",
+            "-c",
+            py_script,
+            &zip_path.to_string_lossy(),
+            &dest_dir.to_string_lossy(),
+            &max_bytes_str,
+        ])
+        .current_dir(&dest_dir)
+        .output()
+    {
+        Ok(out) => {
+            if out.status.success() {
+                return Ok(());
+            }
+            anyhow::bail!(
+                "WebKit ZIP extraction failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            anyhow::bail!("failed to invoke `python3` for WebKit ZIP extraction: {e}");
+        }
+    }
+
+    // Fallback when python3 is absent: enforce total size cap and reject symlinks,
+    // setuid/setgid entries, special files, and unsafe paths before invoking `unzip`.
+    let totals_out = Command::new("unzip")
+        .args(["-Zt", &zip_path.to_string_lossy()])
+        .output()
+        .map_err(|e| anyhow::anyhow!("neither `python3` nor `unzip` could inspect ZIP: {e}"))?;
+    if !totals_out.status.success() {
+        anyhow::bail!(
+            "unzip size inspection failed for {}: {}",
+            zip_path.display(),
+            String::from_utf8_lossy(&totals_out.stderr)
+        );
+    }
+    let uncompressed_bytes =
+        parse_unzip_totals_uncompressed_bytes(&String::from_utf8_lossy(&totals_out.stdout))?;
+    if uncompressed_bytes > WEBKIT_MAX_EXTRACTED_BYTES {
+        anyhow::bail!(
+            "WebKit ZIP uncompressed size ({uncompressed_bytes} bytes) exceeds limit ({WEBKIT_MAX_EXTRACTED_BYTES} bytes)"
+        );
+    }
+
+    let verbose_out = Command::new("unzip")
+        .args(["-Z", &zip_path.to_string_lossy()])
+        .output()
+        .map_err(|e| anyhow::anyhow!("failed to invoke `unzip -Z`: {e}"))?;
+    if !verbose_out.status.success() {
+        anyhow::bail!(
+            "unzip verbose listing failed for {}: {}",
+            zip_path.display(),
+            String::from_utf8_lossy(&verbose_out.stderr)
+        );
+    }
+    validate_unzip_verbose_listing(&String::from_utf8_lossy(&verbose_out.stdout))?;
+
+    let list_out = Command::new("unzip")
+        .args(["-Z1", &zip_path.to_string_lossy()])
+        .output()
+        .map_err(|e| anyhow::anyhow!("failed to invoke `unzip -Z1`: {e}"))?;
+    if !list_out.status.success() {
+        anyhow::bail!(
+            "unzip listing failed for {}: {}",
+            zip_path.display(),
+            String::from_utf8_lossy(&list_out.stderr)
+        );
+    }
+    for entry in String::from_utf8_lossy(&list_out.stdout).lines() {
+        let mut cleaned = entry.trim();
+        while let Some(stripped) = cleaned.strip_prefix("./") {
+            cleaned = stripped;
+        }
+        if cleaned.contains('\0')
+            || cleaned.contains('\\')
+            || cleaned.starts_with('/')
+            || cleaned.split('/').any(|seg| seg == "..")
+        {
+            anyhow::bail!("unsafe ZIP entry path '{entry}'");
+        }
+    }
+    let status = Command::new("unzip")
+        .current_dir(&dest_dir)
+        .args([
+            "-q",
+            &zip_path.to_string_lossy(),
+            "-d",
+            &dest_dir.to_string_lossy(),
+        ])
+        .stdout(std::process::Stdio::null())
+        .status()
+        .map_err(|e| anyhow::anyhow!("failed to invoke `unzip`: {e}"))?;
+    if !status.success() {
+        anyhow::bail!("unzip failed extracting {}", zip_path.display());
+    }
+    Ok(())
+}
+
+fn parse_unzip_totals_uncompressed_bytes(stdout: &str) -> anyhow::Result<u64> {
+    for line in stdout.lines().rev() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        for segment in trimmed.split(',') {
+            let parts: Vec<&str> = segment.split_whitespace().collect();
+            if parts.len() == 3
+                && matches!(parts[1], "byte" | "bytes")
+                && parts[2] == "uncompressed"
+            {
+                let bytes = parts[0].parse::<u64>().map_err(|e| {
+                    anyhow::anyhow!(
+                        "invalid uncompressed byte count '{}' in `unzip -Zt` output: {e}",
+                        parts[0]
+                    )
+                })?;
+                return Ok(bytes);
+            }
+        }
+    }
+    anyhow::bail!(
+        "failed to parse uncompressed ZIP size from `unzip -Zt` output; install `python3` for safe Linux WebKit extraction"
+    )
+}
+
+fn validate_unzip_verbose_listing(stdout: &str) -> anyhow::Result<()> {
+    let mut entry_count = 0usize;
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with("Archive:")
+            || trimmed.starts_with("Zip file size:")
+            || (trimmed.starts_with(|c: char| c.is_ascii_digit())
+                && trimmed.contains("uncompressed,")
+                && trimmed.contains("compressed:"))
+        {
+            continue;
+        }
+        let Some(mode) = trimmed.split_whitespace().next() else {
+            continue;
+        };
+        let Some(type_char) = mode.chars().next() else {
+            continue;
+        };
+        if type_char == 'l' {
+            anyhow::bail!(
+                "ZIP archive contains symlink entry ({trimmed}); install `python3` for safe Linux WebKit symlink extraction"
+            );
+        }
+        if !matches!(type_char, '-' | 'd' | '?') || mode.len() < 7 || mode.len() > 10 {
+            anyhow::bail!(
+                "ZIP archive contains unsafe or unrecognized entry ({trimmed}); install `python3` for safe Linux WebKit extraction"
+            );
+        }
+        if mode[1..].contains(['s', 'S']) {
+            anyhow::bail!(
+                "ZIP archive contains setuid/setgid entry ({trimmed}); install `python3` for safe Linux WebKit extraction"
+            );
+        }
+        entry_count += 1;
+    }
+    if entry_count == 0 {
+        anyhow::bail!(
+            "failed to inspect ZIP entries from `unzip -Z` output; install `python3` for safe Linux WebKit extraction"
+        );
     }
     Ok(())
 }
@@ -2230,6 +3107,42 @@ fn move_dir_robust(src: &Path, dst: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn move_dir_preserving_symlinks(src: &Path, dst: &Path) -> anyhow::Result<()> {
+    if std::fs::rename(src, dst).is_ok() {
+        return Ok(());
+    }
+    copy_dir_recursive_preserving_symlinks(src, dst)?;
+    std::fs::remove_dir_all(src)?;
+    Ok(())
+}
+
+fn copy_dir_recursive_preserving_symlinks(src: &Path, dst: &Path) -> anyhow::Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let ft = entry.file_type()?;
+        let p = entry.path();
+        let target = dst.join(entry.file_name());
+        if ft.is_symlink() {
+            #[cfg(unix)]
+            {
+                let link_target = std::fs::read_link(&p)?;
+                std::os::unix::fs::symlink(link_target, &target)?;
+            }
+        } else if ft.is_dir() {
+            copy_dir_recursive_preserving_symlinks(&p, &target)?;
+        } else if ft.is_file() {
+            std::fs::copy(&p, &target)?;
+            #[cfg(unix)]
+            {
+                let perms = std::fs::metadata(&p)?.permissions();
+                let _ = std::fs::set_permissions(&target, perms);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn copy_dir_recursive(src: &Path, dst: &Path) -> anyhow::Result<()> {
     std::fs::create_dir_all(dst)?;
     for entry in std::fs::read_dir(src)? {
@@ -2353,5 +3266,245 @@ mod tests {
             expected_archive_sha256(ChromiumChannel::LatestStable, false, "mac-arm64", None).unwrap(),
             None
         );
+    }
+
+    #[test]
+    fn parse_ldd_missing_libs_extracts_and_deduplicates_missing_entries() {
+        let sample = "\
+\tlinux-vdso.so.1 (0x00007fff12345000)\n\
+\tlibWPEWebKit-2.0.so.1 => /opt/webkit/sys/lib/libWPEWebKit-2.0.so.1 (0x00007f000000)\n\
+\tlibgstreamer-gl-1.0.so.0 => not found\n\
+\tlibmanette-0.2.so.0 => not found\n\
+\tlibgstreamer-gl-1.0.so.0 => not found\n\
+\tlibc.so.6 => /lib/x86_64-linux-gnu/libc.so.6 (0x00007f000100)\n";
+        assert_eq!(
+            parse_ldd_missing_libs(sample),
+            vec![
+                "libgstreamer-gl-1.0.so.0".to_string(),
+                "libmanette-0.2.so.0".to_string(),
+            ]
+        );
+        assert!(parse_ldd_missing_libs("\tlibc.so.6 => /lib/libc.so.6 (0x0)\n").is_empty());
+    }
+
+    #[test]
+    fn expected_webkit_sha256_enforces_pin_and_local_override_rules() {
+        let fake_sha = "a".repeat(64);
+        // Local HTTP test mirror accepts a valid 64-hex override.
+        assert_eq!(
+            expected_webkit_archive_sha256("ubuntu24.04-x64", true, Some(&fake_sha)).unwrap(),
+            fake_sha
+        );
+        // Local HTTP mirror rejects malformed override.
+        assert!(expected_webkit_archive_sha256("ubuntu24.04-x64", true, Some("not-hex")).is_err());
+        // Unknown platform fails on HTTPS even if an override string is passed.
+        assert!(expected_webkit_archive_sha256("plan9-x64", false, Some(&fake_sha)).is_err());
+    }
+
+    #[test]
+    fn active_webkit_marker_never_touches_chromium_active_marker() {
+        let root = std::env::temp_dir().join(format!("pr-wk-active-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let chromium_marker = root.join(ACTIVE_MANAGED_BROWSER_FILE);
+        std::fs::write(&chromium_marker, "chrome-headless-shell-160.0.8195.19\n").unwrap();
+
+        let wk_dir = root.join("webkit-2215");
+        set_active_webkit_browser(&root, &wk_dir).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(&chromium_marker).unwrap(),
+            "chrome-headless-shell-160.0.8195.19\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join(ACTIVE_WEBKIT_BROWSER_FILE)).unwrap(),
+            "webkit-2215\n"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn extract_webkit_zip_preserves_exec_and_internal_symlinks_and_blocks_escapes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!("pr-wk-zip-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let good_zip = root.join("good.zip");
+        let evil_slip = root.join("slip.zip");
+        let evil_symlink = root.join("evil-sym.zip");
+        let make_zips = r#"import sys, zipfile
+good, slip, esym = sys.argv[1], sys.argv[2], sys.argv[3]
+with zipfile.ZipFile(good, 'w') as zf:
+    zi = zipfile.ZipInfo('pw_run.sh')
+    zi.external_attr = (0o100755 << 16)
+    zf.writestr(zi, '#!/bin/sh\necho ok\n')
+    lib = zipfile.ZipInfo('minibrowser-wpe/sys/lib/libdemo.so.1.0')
+    lib.external_attr = (0o100644 << 16)
+    zf.writestr(lib, b'ELF')
+    sym = zipfile.ZipInfo('minibrowser-wpe/sys/lib/libdemo.so.1')
+    sym.external_attr = (0o120777 << 16)
+    zf.writestr(sym, 'libdemo.so.1.0')
+with zipfile.ZipFile(slip, 'w') as zf:
+    zf.writestr('../escape.txt', 'nope')
+with zipfile.ZipFile(esym, 'w') as zf:
+    sym = zipfile.ZipInfo('minibrowser-wpe/escape')
+    sym.external_attr = (0o120777 << 16)
+    zf.writestr(sym, '../../../etc/passwd')
+"#;
+        let status = Command::new("python3")
+            .args([
+                "-I",
+                "-c",
+                make_zips,
+                good_zip.to_str().unwrap(),
+                evil_slip.to_str().unwrap(),
+                evil_symlink.to_str().unwrap(),
+            ])
+            .status()
+            .expect("python3 available for zip test");
+        assert!(status.success());
+
+        let good_out = root.join("out-good");
+        extract_webkit_zip(&good_zip, &good_out).expect("valid webkit zip extracts");
+        let pw_run = good_out.join("pw_run.sh");
+        assert!(pw_run.is_file());
+        assert_ne!(std::fs::metadata(&pw_run).unwrap().permissions().mode() & 0o111, 0);
+        let link = good_out.join("minibrowser-wpe/sys/lib/libdemo.so.1");
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert_eq!(
+            std::fs::read_link(&link).unwrap(),
+            PathBuf::from("libdemo.so.1.0")
+        );
+
+        let slip_out = root.join("out-slip");
+        assert!(extract_webkit_zip(&evil_slip, &slip_out).is_err());
+
+        let esym_out = root.join("out-esym");
+        assert!(extract_webkit_zip(&evil_symlink, &esym_out).is_err());
+
+        let huge_symlink = root.join("huge-sym.zip");
+        let make_huge_sym = r#"import sys, zipfile
+with zipfile.ZipFile(sys.argv[1], 'w') as zf:
+    sym = zipfile.ZipInfo('minibrowser-wpe/huge')
+    sym.external_attr = (0o120777 << 16)
+    zf.writestr(sym, 'a' * 5000)
+"#;
+        let status = Command::new("python3")
+            .args(["-I", "-c", make_huge_sym, huge_symlink.to_str().unwrap()])
+            .status()
+            .expect("python3 available for huge symlink zip test");
+        assert!(status.success());
+        assert!(extract_webkit_zip(&huge_symlink, &root.join("out-huge-sym")).is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unzip_fallback_helpers_enforce_size_and_reject_symlinks_and_setuid() {
+        assert_eq!(
+            parse_unzip_totals_uncompressed_bytes(
+                "5 files, 28 bytes uncompressed, 28 bytes compressed:  0.0%\n"
+            )
+            .unwrap(),
+            28
+        );
+        assert_eq!(
+            parse_unzip_totals_uncompressed_bytes(
+                "1 file, 1 byte uncompressed, 1 byte compressed:  0.0%\n"
+            )
+            .unwrap(),
+            1
+        );
+        assert!(parse_unzip_totals_uncompressed_bytes("Empty zipfile.\n").is_err());
+        assert!(parse_unzip_totals_uncompressed_bytes("garbage\n").is_err());
+
+        let safe_listing = "\
+Archive:  /tmp/safe.zip\n\
+Zip file size: 200 bytes, number of entries: 2\n\
+-rwxr-xr-x  2.0 unx       18 b- stor 80-Jan-01 00:00 pw_run.sh\n\
+drwxr-xr-x  2.0 unx        0 b- stor 80-Jan-01 00:00 sub/\n\
+?rw-------  2.0 unx        2 b- stor 80-Jan-01 00:00 sub/plain.txt\n\
+3 files, 20 bytes uncompressed, 20 bytes compressed:  0.0%\n";
+        assert!(validate_unzip_verbose_listing(safe_listing).is_ok());
+
+        let symlink_listing = "\
+Archive:  /tmp/sym.zip\n\
+Zip file size: 200 bytes, number of entries: 1\n\
+lrwxrwxrwx  2.0 unx        8 b- stor 80-Jan-01 00:00 sub/lib.so\n\
+1 file, 8 bytes uncompressed, 8 bytes compressed:  0.0%\n";
+        let err = validate_unzip_verbose_listing(symlink_listing)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("symlink"));
+        assert!(err.contains("python3"));
+
+        let suid_listing = "\
+Archive:  /tmp/suid.zip\n\
+Zip file size: 200 bytes, number of entries: 1\n\
+-rwsr-xr-x  2.0 unx        1 b- stor 80-Jan-01 00:00 sub/suid\n\
+1 file, 1 byte uncompressed, 1 byte compressed:  0.0%\n";
+        assert!(validate_unzip_verbose_listing(suid_listing).is_err());
+
+        let sgid_listing = "\
+Archive:  /tmp/sgid.zip\n\
+Zip file size: 200 bytes, number of entries: 1\n\
+-rwxr-Sr-x  2.0 unx        1 b- stor 80-Jan-01 00:00 sub/sgid\n\
+1 file, 1 byte uncompressed, 1 byte compressed:  0.0%\n";
+        assert!(validate_unzip_verbose_listing(sgid_listing).is_err());
+
+        let fifo_listing = "\
+Archive:  /tmp/fifo.zip\n\
+Zip file size: 200 bytes, number of entries: 1\n\
+prw-r--r--  2.0 unx        0 b- stor 80-Jan-01 00:00 sub/pipe\n\
+1 file, 0 bytes uncompressed, 0 bytes compressed:  0.0%\n";
+        assert!(validate_unzip_verbose_listing(fifo_listing).is_err());
+
+        assert!(validate_unzip_verbose_listing("").is_err());
+    }
+
+    #[test]
+    fn format_linux_webkit_apt_command_preserves_noninteractive_and_libsoup() {
+        let cmd = format_linux_webkit_apt_command("ubuntu24.04-x64").unwrap();
+        assert!(cmd.contains("sudo env DEBIAN_FRONTEND=noninteractive apt-get update"));
+        assert!(cmd.contains("sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends"));
+        assert!(cmd.contains("libsoup-3.0-0"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verified_managed_webkit_install_gates_ldd_on_marker_and_location() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!("pr-wk-ldd-gate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let browsers = root.join("browsers");
+        let managed = browsers.join("webkit-2420");
+        std::fs::create_dir_all(&managed).unwrap();
+        std::fs::set_permissions(&browsers, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&managed, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        // Missing .verified-sha256 marker -> rejected.
+        assert!(!has_verified_sha256_marker(&managed));
+        assert!(!is_verified_managed_webkit_install(&root, &managed));
+
+        // Valid .verified-sha256 marker inside managed browsers dir -> accepted.
+        let sha = "a".repeat(64);
+        std::fs::write(managed.join(VERIFIED_SHA256_FILE), format!("{sha}\n")).unwrap();
+        assert!(has_verified_sha256_marker(&managed));
+        assert!(is_verified_managed_webkit_install(&root, &managed));
+
+        // Arbitrary unverified custom directory outside browsers/ -> rejected even with marker.
+        let custom = root.join("custom").join("webkit-2420");
+        std::fs::create_dir_all(&custom).unwrap();
+        std::fs::set_permissions(custom.parent().unwrap(), std::fs::Permissions::from_mode(0o700))
+            .unwrap();
+        std::fs::set_permissions(&custom, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(custom.join(VERIFIED_SHA256_FILE), format!("{sha}\n")).unwrap();
+        assert!(!is_verified_managed_webkit_install(&root, &custom));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

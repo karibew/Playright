@@ -168,7 +168,7 @@ test('context.setOffline toggles offline mode', async ({ page, context, browserN
 });
 
 test('context.setGeolocation sets, updates, validates, and clears coordinates', async ({ page, context, browserName }) => {
-  if (browserName === 'webkit') {
+  if (browserName === 'webkit' && process.platform === 'darwin') {
     await expectRejects(
       context.setGeolocation({ latitude: 48.8566, longitude: 2.3522 }),
       /not supported by the WebKit engine/i

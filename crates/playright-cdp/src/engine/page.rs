@@ -200,6 +200,7 @@ pub struct ChromiumPage {
     /// moves the pointer (as Playwright's `Mouse` does).
     pub(super) mouse: std::sync::Mutex<MouseState>,
     pub(super) browser_context_id: String,
+    pub(super) is_default_context: bool,
     /// Raw sessions a test attached to this page (`browserContext.newCDPSession`), by id.
     pub(super) raw_sessions: Mutex<HashMap<String, Arc<RawCdpSession>>>,
     pub(super) is_mobile: bool,
@@ -211,6 +212,7 @@ pub struct ChromiumPage {
     pub(super) screencast_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// Tracked CDP remote object handles (`objectId` -> owning session/frame), bounded to `MAX_TRACKED_HANDLES`.
     pub(super) handles: Mutex<CdpHandleRegistry>,
+    pub(super) context_emulation: Arc<Mutex<ContextEmulationState>>,
 }
 
 /// CDP modifier bits: Alt 1, Control 2, Meta 4, Shift 8 (canonical names, see
@@ -405,6 +407,27 @@ impl ChromiumPage {
         call_res
             .and_then(|v| v["result"]["value"].as_str().map(ToString::to_string))
             .filter(|s| !s.is_empty())
+    }
+
+    /// Returns `true` when `err` indicates this page's CDP target session detached while the
+    /// underlying Chromium browser process connection is still alive (e.g. a popup calling
+    /// `window.close()` inside a click handler). Never matches a full Chromium crash or a
+    /// renderer target crash (`Inspector.targetCrashed`).
+    pub(super) fn is_target_session_detached(&self, err: &EngineError) -> bool {
+        if !self.conn.is_alive() {
+            return false;
+        }
+        match err {
+            EngineError::Disconnected(msg) => {
+                msg.contains(crate::transport::CDP_TARGET_DETACHED_REASON)
+            }
+            EngineError::Internal(msg) => {
+                msg.contains("-32001") || msg.contains("Session with given id not found")
+            }
+            EngineError::Coded { message, .. } => {
+                message.contains("-32001") || message.contains("Session with given id not found")
+            }
+        }
     }
 
     /// Time one CDP round-trip may take given the action deadline: never below 250ms (a call
@@ -989,6 +1012,16 @@ impl EnginePage for ChromiumPage {
             params["referrer"] = json!(r);
             params["referrerPolicy"] = json!("unsafeUrl");
         }
+        let (prev_loader_id, prev_url) = {
+            let guard = self.telemetry.lock().await;
+            guard
+                .frame_tree
+                .get(&self.target_id)
+                .map(|f| (f.loader_id.clone(), f.url.clone()))
+                .unwrap_or((None, String::new()))
+        };
+        let mut nav_rx = self.conn.subscribe_session(&self.cdp_session_id);
+        let nav_deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
         let res = tokio::time::timeout(
             Duration::from_millis(timeout_ms),
             self.conn.call_with_timeout(
@@ -1015,7 +1048,81 @@ impl EnginePage for ChromiumPage {
             ));
         }
 
-        self.wait_load_event(timeout_ms).await?;
+        // Wait for the new document to commit (matching `loaderId` or URL change) before polling
+        // `document.readyState`, so we do not return early on the outgoing `about:blank` document's
+        // "complete" state (especially on non-prewarmed or WebSocket-attached CDP targets).
+        // Also exit promptly on `Page.frameStoppedLoading` (e.g. HTTP 204 No Content).
+        let expected_loader = res["loaderId"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        if expected_loader.is_some() && expected_loader != prev_loader_id {
+            let mut saw_started_loading = false;
+            loop {
+                let committed = {
+                    let guard = self.telemetry.lock().await;
+                    guard.frame_tree.get(&self.target_id).is_some_and(|f| {
+                        f.loader_id == expected_loader
+                            || (f.loader_id.is_some() && f.loader_id != prev_loader_id)
+                            || (!f.url.is_empty() && f.url != prev_url)
+                    })
+                };
+                if committed {
+                    break;
+                }
+                let now = tokio::time::Instant::now();
+                if now >= nav_deadline {
+                    return Err(EngineError::coded(
+                        ErrorCode::NavigationTimeout,
+                        format!("navigation to {url} timed out after {timeout_ms}ms"),
+                        true,
+                    ));
+                }
+                let step = (nav_deadline - now).min(Duration::from_millis(25));
+                match tokio::time::timeout(step, nav_rx.recv()).await {
+                    Ok(None) => {
+                        return Err(EngineError::Disconnected(
+                            "CDP session disconnected during navigation".to_string(),
+                        ));
+                    }
+                    Ok(Some(ev)) => {
+                        if (ev.method == "Target.detachedFromTarget"
+                            && ev.params["sessionId"].as_str() == Some(self.cdp_session_id.as_str()))
+                            || matches!(
+                                ev.method.as_str(),
+                                "Inspector.detached" | "Inspector.targetCrashed"
+                            )
+                        {
+                            return Err(EngineError::Disconnected(format!(
+                                "CDP session disconnected during navigation ({})",
+                                ev.method
+                            )));
+                        }
+                        if ev.method == "Page.frameStartedLoading"
+                            && ev.params["frameId"].as_str() == Some(&self.target_id)
+                        {
+                            saw_started_loading = true;
+                        } else if (ev.method == "Page.frameStoppedLoading"
+                            && ev.params["frameId"].as_str() == Some(&self.target_id)
+                            && saw_started_loading)
+                            || (ev.method == "Page.frameNavigated"
+                                && ev.params["frame"]["id"].as_str() == Some(&self.target_id)
+                                && ev.params["frame"]["loaderId"].as_str()
+                                    == expected_loader.as_deref())
+                        {
+                            break;
+                        }
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+        drop(nav_rx);
+
+        let remaining_ms = nav_deadline
+            .saturating_duration_since(tokio::time::Instant::now())
+            .as_millis() as u64;
+        self.wait_load_event(remaining_ms.max(100)).await?;
         let (final_url_res, title_res) = tokio::join!(self.current_url(), self.current_title());
         let final_url = final_url_res.unwrap_or_else(|_| url.to_string());
         let title = title_res.unwrap_or_default();
@@ -1498,12 +1605,10 @@ impl EnginePage for ChromiumPage {
     }
 
     async fn cancel_download(&self, download_id: &str) -> Result<(), EngineError> {
+        let mut params = json!({ "guid": download_id });
+        maybe_insert_bctx(&mut params, &self.browser_context_id, self.is_default_context);
         self.conn
-            .call(
-                None,
-                "Browser.cancelDownload",
-                Some(json!({ "guid": download_id, "browserContextId": self.browser_context_id })),
-            )
+            .call(None, "Browser.cancelDownload", Some(params))
             .await?;
         Ok(())
     }
@@ -1638,7 +1743,8 @@ impl EnginePage for ChromiumPage {
             if delay_ms > 0 {
                 tokio::time::sleep(Duration::from_millis(delay_ms)).await;
             }
-            self.conn
+            let up_res = self
+                .conn
                 .call(
                     Some(&self.cdp_session_id),
                     "Input.dispatchMouseEvent",
@@ -1651,7 +1757,12 @@ impl EnginePage for ChromiumPage {
                         "clickCount": count,
                     })),
                 )
-                .await?;
+                .await;
+            match up_res {
+                Ok(_) => {}
+                Err(err) if self.is_target_session_detached(&err) => return Ok(()),
+                Err(err) => return Err(err),
+            }
         }
         Ok(())
     }
@@ -1666,9 +1777,6 @@ impl EnginePage for ChromiumPage {
         deadline: tokio::time::Instant,
     ) -> Result<(), EngineError> {
         let delay_ms = delay_ms.min(playright_engine::MAX_CLICK_DELAY_MS);
-        if delay_ms == 0 {
-            return self.mouse_click(x, y, button, click_count).await;
-        }
         let btn = match button {
             MouseButton::Left => "left",
             MouseButton::Right => "right",
@@ -1686,7 +1794,7 @@ impl EnginePage for ChromiumPage {
                 ));
             }
             self.conn
-                .call(
+                .call_with_timeout(
                     Some(&self.cdp_session_id),
                     "Input.dispatchMouseEvent",
                     Some(json!({
@@ -1697,19 +1805,24 @@ impl EnginePage for ChromiumPage {
                         "modifiers": modifiers,
                         "clickCount": count,
                     })),
+                    Self::call_budget(deadline),
                 )
                 .await?;
-            let hold_end = now + Duration::from_millis(delay_ms);
-            let timed_out = if hold_end > deadline {
-                tokio::time::sleep_until(deadline).await;
-                true
+            let timed_out = if delay_ms > 0 {
+                let hold_end = now + Duration::from_millis(delay_ms);
+                if hold_end > deadline {
+                    tokio::time::sleep_until(deadline).await;
+                    true
+                } else {
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    false
+                }
             } else {
-                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                 false
             };
             let up_res = self
                 .conn
-                .call(
+                .call_with_timeout(
                     Some(&self.cdp_session_id),
                     "Input.dispatchMouseEvent",
                     Some(json!({
@@ -1720,6 +1833,7 @@ impl EnginePage for ChromiumPage {
                         "modifiers": modifiers,
                         "clickCount": count,
                     })),
+                    Self::call_budget(deadline),
                 )
                 .await;
             if timed_out {
@@ -1729,7 +1843,11 @@ impl EnginePage for ChromiumPage {
                     true,
                 ));
             }
-            up_res?;
+            match up_res {
+                Ok(_) => {}
+                Err(err) if self.is_target_session_detached(&err) => return Ok(()),
+                Err(err) => return Err(err),
+            }
         }
         Ok(())
     }
@@ -2547,31 +2665,54 @@ impl EnginePage for ChromiumPage {
     ) -> Result<(), EngineError> {
         if let Some(cs) = color_scheme {
             self.emulate_media(None, Some(cs), None, None, None).await?;
+            self.context_emulation.lock().await.color_scheme = if cs == "null" {
+                None
+            } else {
+                Some(cs.to_string())
+            };
         }
         if let Some(loc) = locale {
             // `setLocaleOverride` only drives Intl/ICU formatting. `navigator.language(s)` and
             // the Accept-Language header follow the user-agent override's `acceptLanguage`.
-            self.conn
+            // Chromium enforces ICU locale overrides per renderer process and returns
+            // `CDP -32000: Another locale override is already in effect` when a second tab shares
+            // a renderer process with an already-configured tab (or when emulation was applied at
+            // target-attach time). Ignore that specific benign error so `setUserAgentOverride`
+            // (which is per-page) still runs — matching upstream Playwright's `crPage.ts`.
+            if let Err(e) = self
+                .conn
                 .call(
                     Some(&self.cdp_session_id),
                     "Emulation.setLocaleOverride",
                     Some(json!({ "locale": loc })),
                 )
                 .await
-                .map_err(|e| {
-                    EngineError::coded(
+            {
+                if !e.to_string().contains("Another locale override is already in effect") {
+                    return Err(EngineError::coded(
                         ErrorCode::InvalidRequest,
                         format!("locale '{loc}' was rejected by the browser: {e}"),
                         false,
-                    )
-                })?;
+                    ));
+                }
+            }
+            let cached_ua_params = {
+                let guard = self.context_emulation.lock().await;
+                if guard.locale.as_deref() == Some(loc) {
+                    guard.ua_override.clone()
+                } else {
+                    None
+                }
+            };
             let ua_params = if let Some(ref custom_ua) = self.user_agent {
                 json!({
                     "userAgent": custom_ua,
                     "acceptLanguage": loc,
                 })
+            } else if let Some(cached) = cached_ua_params {
+                cached
             } else {
-                let user_agent = self
+                let mut user_agent = self
                     .eval_json("navigator.userAgent", false)
                     .await
                     .ok()
@@ -2579,24 +2720,35 @@ impl EnginePage for ChromiumPage {
                     .filter(|ua| !ua.is_empty());
                 // Overriding the user agent drops the client hints (`navigator.userAgentData`,
                 // `Sec-CH-UA*`) unless they are passed back: read them and send them along.
-                let mut ua_metadata = self
-                    .eval_json(UA_METADATA_JS, true)
-                    .await
-                    .ok()
-                    .filter(|v| v.is_object());
-                // The page is often still `about:blank` here, where the hints are not exposed
-                // (not a secure context): rebuild them from the browser's own version.
-                if ua_metadata.is_none() {
-                    if let (Some(ua), Ok(version)) = (
-                        user_agent.as_deref(),
-                        self.conn.call(None, "Browser.getVersion", None).await,
-                    ) {
-                        ua_metadata = derive_ua_metadata(
-                            ua,
-                            version["product"].as_str().unwrap_or_default(),
-                            Some(self.binary_path.as_ref()),
-                            host_os_version(),
-                        );
+                let mut ua_metadata = if user_agent.is_some() {
+                    self.eval_json(UA_METADATA_JS, true)
+                        .await
+                        .ok()
+                        .filter(|v| v.is_object())
+                } else {
+                    None
+                };
+                // The page is often still `about:blank` (where hints are not exposed) or its
+                // initial execution context isn't ready yet (so `eval_json("navigator.userAgent")`
+                // fails): fall back to `Browser.getVersion` for both `userAgent` and client hints.
+                if user_agent.is_none() || ua_metadata.is_none() {
+                    if let Ok(version) = self.conn.call(None, "Browser.getVersion", None).await {
+                        if user_agent.is_none() {
+                            user_agent = version["userAgent"]
+                                .as_str()
+                                .map(ToString::to_string)
+                                .filter(|ua| !ua.is_empty());
+                        }
+                        if ua_metadata.is_none() {
+                            if let Some(ua) = user_agent.as_deref() {
+                                ua_metadata = derive_ua_metadata(
+                                    ua,
+                                    version["product"].as_str().unwrap_or_default(),
+                                    Some(self.binary_path.as_ref()),
+                                    host_os_version(),
+                                );
+                            }
+                        }
                     }
                 }
                 let Some(user_agent) = user_agent else {
@@ -2615,6 +2767,11 @@ impl EnginePage for ChromiumPage {
                     Some(ua_params.clone()),
                 )
                 .await?;
+            {
+                let mut emu = self.context_emulation.lock().await;
+                emu.locale = Some(loc.to_string());
+                emu.ua_override = Some(ua_params.clone());
+            }
             let oopifs: Vec<String> = {
                 let mut guard = self.telemetry.lock().await;
                 guard.worker_locale = Some(loc.to_string());
@@ -2641,20 +2798,24 @@ impl EnginePage for ChromiumPage {
             }
         }
         if let Some(tz) = timezone_id {
-            self.conn
+            if let Err(e) = self
+                .conn
                 .call(
                     Some(&self.cdp_session_id),
                     "Emulation.setTimezoneOverride",
                     Some(json!({ "timezoneId": tz })),
                 )
                 .await
-                .map_err(|e| {
-                    EngineError::coded(
+            {
+                if !e.to_string().contains("Timezone override is already in effect") {
+                    return Err(EngineError::coded(
                         ErrorCode::InvalidRequest,
                         format!("timezone '{tz}' was rejected by the browser: {e}"),
                         false,
-                    )
-                })?;
+                    ));
+                }
+            }
+            self.context_emulation.lock().await.timezone_id = Some(tz.to_string());
             let oopifs: Vec<String> = {
                 let mut guard = self.telemetry.lock().await;
                 guard.worker_timezone = Some(tz.to_string());
@@ -4050,10 +4211,34 @@ impl EnginePage for ChromiumPage {
     }
 
     async fn list_service_workers(&self) -> Result<Vec<WorkerTargetInfo>, EngineError> {
-        let browser_context_id = { self.telemetry.lock().await.browser_context_id.clone() };
-        if browser_context_id.is_empty() {
+        let (browser_context_id, is_default_context) = {
+            let g = self.telemetry.lock().await;
+            (g.browser_context_id.clone(), g.is_default_context)
+        };
+        if !is_default_context && browser_context_id.is_empty() {
             return Ok(Vec::new());
         }
+        let non_default_contexts: HashSet<String> = if is_default_context {
+            self.conn
+                .call_with_timeout(
+                    None,
+                    "Target.getBrowserContexts",
+                    None,
+                    Duration::from_secs(5),
+                )
+                .await
+                .ok()
+                .and_then(|v| {
+                    v["browserContextIds"].as_array().map(|arr| {
+                        arr.iter()
+                            .filter_map(|x| x.as_str().map(ToString::to_string))
+                            .collect()
+                    })
+                })
+                .unwrap_or_default()
+        } else {
+            HashSet::new()
+        };
         let res = self
             .conn
             .call_with_timeout(None, "Target.getTargets", None, Duration::from_secs(5))
@@ -4062,9 +4247,19 @@ impl EnginePage for ChromiumPage {
         let mut live_ids = HashSet::new();
         if let Some(list) = res["targetInfos"].as_array() {
             for info in list {
-                if info["type"].as_str() == Some("service_worker")
-                    && info["browserContextId"].as_str() == Some(browser_context_id.as_str())
-                {
+                let target_bctx = info["browserContextId"].as_str();
+                let matches_ctx = if is_default_context {
+                    match target_bctx {
+                        None | Some("") => true,
+                        Some(id) => {
+                            (!browser_context_id.is_empty() && id == browser_context_id)
+                                || !non_default_contexts.contains(id)
+                        }
+                    }
+                } else {
+                    target_bctx == Some(browser_context_id.as_str())
+                };
+                if info["type"].as_str() == Some("service_worker") && matches_ctx {
                     if let Some(tid) = info["targetId"].as_str().filter(|s| !s.is_empty()) {
                         live_ids.insert(tid.to_string());
                         out.push(WorkerTargetInfo {
@@ -4089,11 +4284,16 @@ impl EnginePage for ChromiumPage {
         expression: &str,
         await_promise: bool,
     ) -> Result<Value, EngineError> {
-        let (is_dedicated, existing_sw_sid, browser_context_id) = {
+        let (is_dedicated, existing_sw_sid, browser_context_id, is_default_context) = {
             let guard = self.telemetry.lock().await;
             let dedicated = guard.workers.iter().any(|w| w.worker_id == worker_id);
             let sw_sid = guard.service_worker_sessions.get(worker_id).cloned();
-            (dedicated, sw_sid, guard.browser_context_id.clone())
+            (
+                dedicated,
+                sw_sid,
+                guard.browser_context_id.clone(),
+                guard.is_default_context,
+            )
         };
 
         let target_sid = if is_dedicated {
@@ -4102,21 +4302,51 @@ impl EnginePage for ChromiumPage {
             sid
         } else {
             // Check if `worker_id` is a live service_worker target in this context and attach.
+            let non_default_contexts: HashSet<String> = if is_default_context {
+                self.conn
+                    .call_with_timeout(
+                        None,
+                        "Target.getBrowserContexts",
+                        None,
+                        Duration::from_secs(5),
+                    )
+                    .await
+                    .ok()
+                    .and_then(|v| {
+                        v["browserContextIds"].as_array().map(|arr| {
+                            arr.iter()
+                                .filter_map(|x| x.as_str().map(ToString::to_string))
+                                .collect()
+                        })
+                    })
+                    .unwrap_or_default()
+            } else {
+                HashSet::new()
+            };
             let res = self
                 .conn
                 .call_with_timeout(None, "Target.getTargets", None, Duration::from_secs(5))
                 .await?;
-            let is_sw = res["targetInfos"]
-                .as_array()
-                .is_some_and(|list| {
-                    list.iter().any(|info| {
-                        info["type"].as_str() == Some("service_worker")
-                            && info["targetId"].as_str() == Some(worker_id)
-                            && (browser_context_id.is_empty()
-                                || info["browserContextId"].as_str()
-                                    == Some(browser_context_id.as_str()))
-                    })
-                });
+            let is_sw = res["targetInfos"].as_array().is_some_and(|list| {
+                list.iter().any(|info| {
+                    let target_bctx = info["browserContextId"].as_str();
+                    let matches_ctx = if is_default_context {
+                        match target_bctx {
+                            None | Some("") => true,
+                            Some(id) => {
+                                (!browser_context_id.is_empty() && id == browser_context_id)
+                                    || !non_default_contexts.contains(id)
+                            }
+                        }
+                    } else {
+                        browser_context_id.is_empty()
+                            || target_bctx == Some(browser_context_id.as_str())
+                    };
+                    info["type"].as_str() == Some("service_worker")
+                        && info["targetId"].as_str() == Some(worker_id)
+                        && matches_ctx
+                })
+            });
             if !is_sw {
                 return Err(EngineError::coded(
                     ErrorCode::InvalidRequest,
@@ -4888,7 +5118,11 @@ impl ChromiumPage {
                         break;
                     }
                 } else {
-                    break;
+                    return Err(EngineError::coded(
+                        ErrorCode::InvalidRequest,
+                        format!("frame '{frame_id}' was detached or not found"),
+                        false,
+                    ));
                 }
             }
         }
@@ -4902,7 +5136,7 @@ impl ChromiumPage {
                 ));
             }
             // Last resort for an in-process subframe without a default contextId: create an isolated world.
-            if let Ok(world_res) = self
+            let world_res = self
                 .conn
                 .call_with_timeout(
                     Some(&cdp_sid),
@@ -4912,12 +5146,36 @@ impl ChromiumPage {
                         "worldName": "playright_frame_eval",
                         "grantUniveralAccess": false,
                     })),
-                    Duration::from_secs(2).min(total_budget.saturating_sub(eval_start.elapsed()).max(Duration::from_millis(1))),
+                    Duration::from_secs(2).min(
+                        total_budget
+                            .saturating_sub(eval_start.elapsed())
+                            .max(Duration::from_millis(1)),
+                    ),
                 )
                 .await
-            {
-                ctx_id = world_res["executionContextId"].as_i64();
+                .map_err(|_| {
+                    EngineError::coded(
+                        ErrorCode::InvalidRequest,
+                        format!("frame '{frame_id}' was detached or execution context unavailable"),
+                        false,
+                    )
+                })?;
+            ctx_id = world_res["executionContextId"].as_i64();
+            if ctx_id.is_none() {
+                return Err(EngineError::coded(
+                    ErrorCode::InvalidRequest,
+                    format!("frame '{frame_id}' was detached or execution context unavailable"),
+                    false,
+                ));
             }
+        }
+
+        if ctx_id.is_none() && !is_session_root {
+            return Err(EngineError::coded(
+                ErrorCode::InvalidRequest,
+                format!("frame '{frame_id}' was detached or execution context unavailable"),
+                false,
+            ));
         }
 
         let remaining = total_budget.saturating_sub(eval_start.elapsed());

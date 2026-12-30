@@ -184,7 +184,7 @@ test('page.bringToFront and page.opener', async ({ page, context, browserName })
   await second.goto('/popup');
   expect(await second.opener()).toBeNull();
 
-  if (browserName === 'chromium') {
+  if (browserName === 'chromium' || process.platform === 'linux') {
     await page.bringToFront();
     await second.bringToFront();
     await page.bringToFront();

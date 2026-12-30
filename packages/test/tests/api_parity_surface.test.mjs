@@ -23,7 +23,7 @@ const pwTestDtsPath = path.join(repoRoot, 'bench/upstream/node_modules/playwrigh
  * Extracts top-level public member names from a TypeScript `export interface <Name>` block.
  */
 function extractInterfaceMembers(dtsSource, interfaceName) {
-  const re = new RegExp(`export\\s+(?:declare\\s+)?interface\\s+${interfaceName}(?:<[^>]*>)?(?:\\s+extends\\s+[^{]+)?\\s*\\{`);
+  const re = new RegExp(`(?:^|\\n)\\s*(?:export\\s+)?(?:declare\\s+)?interface\\s+${interfaceName}(?:<[^>]*>)?(?:\\s+extends\\s+[^{]+)?\\s*\\{`);
   const m = re.exec(dtsSource);
   assert.ok(m, `Could not find interface ${interfaceName}`);
   let idx = m.index + m[0].length;
@@ -191,9 +191,23 @@ const REQUIRED_PARITY_MEMBERS = {
   BrowserType: [
     'name',
     'launch',
+    'launchPersistentContext',
+    'launchServer',
     'connect',
     'connectOverCDP',
     'executablePath',
+  ],
+  BrowserServer: [
+    'wsEndpoint',
+    'process',
+    'close',
+    'kill',
+    'on',
+    'once',
+    'off',
+    'addListener',
+    'removeListener',
+    'prependListener',
   ],
   Locator: [
     'locator',
@@ -220,6 +234,7 @@ test('Public API parity surface: all required Klarteq batch-1 members are declar
   }
   assert.match(prDts, /export declare class TimeoutError extends Error/);
   assert.match(prDts, /export declare const errors:/);
+  assert.match(prDts, /export interface ClientCertificate \{/);
 });
 
 test('Public API parity surface vs installed Playwright types (coverage report & regression guard)', (t) => {
@@ -292,8 +307,8 @@ function extractPlaywrightMethodOptionKeys(dtsSource, interfaceName, methodName)
     .replace(/\/\/[^\n]*/g, '');
 
   const keys = new Set();
-  // 1. Inline object literal options: `method(..., options?: { ... })`
-  const sigRe = new RegExp(`\\b${methodName}\\s*\\(([^;]*?)options\\??\\s*:\\s*\\{`, 'g');
+  // 1. Inline object literal options: `method<T>(..., options?: { ... })`
+  const sigRe = new RegExp(`\\b${methodName}(?:<[^>()]*>)?\\s*\\(([^;]*?)options\\??\\s*:\\s*\\{`, 'g');
   let m;
   while ((m = sigRe.exec(stripped)) !== null) {
     let i = m.index + m[0].length;
@@ -324,8 +339,8 @@ function extractPlaywrightMethodOptionKeys(dtsSource, interfaceName, methodName)
       }
     }
   }
-  // 2. Named interface options: `method(..., options?: BrowserContextOptions)`
-  const namedRe = new RegExp(`\\b${methodName}\\s*\\(([^;]*?)options\\??\\s*:\\s*([A-Z][A-Za-z0-9_$]*)`, 'g');
+  // 2. Named interface options: `method<T>(..., options?: BrowserContextOptions)`
+  const namedRe = new RegExp(`\\b${methodName}(?:<[^>()]*>)?\\s*\\(([^;]*?)options\\??\\s*:\\s*([A-Z][A-Za-z0-9_$]*)`, 'g');
   while ((m = namedRe.exec(stripped)) !== null) {
     const typeName = m[2];
     try {
@@ -395,9 +410,13 @@ test('Method options parity vs Playwright types & strict unsupported-option reje
 
   const optionChecks = [
     ['browserType.launch', pwCoreDts, 'BrowserType', 'launch', 15],
-    ['request.newContext', pwCoreDts, 'APIRequest', 'newContext', 15],
+    ['browserType.launchPersistentContext', pwCoreDts, 'BrowserType', 'launchPersistentContext', 15],
+    ['browserType.launchServer', pwCoreDts, 'BrowserType', 'launchServer', 8],
+    ['browserType.connect', pwCoreDts, 'BrowserType', 'connect', 2],
+    ['browserType.connectOverCDP', pwCoreDts, 'BrowserType', 'connectOverCDP', 1],
+    ['request.newContext', pwCoreDts, 'APIRequest', 'newContext', 3],
     ['clock.install', pwCoreDts, 'Clock', 'install', 0],
-    ['browser.newContext', pwCoreDts, 'Browser', 'newContext', 20],
+    ['browser.newContext', pwCoreDts, 'Browser', 'newContext', 17],
     ['context.clearCookies', pwCoreDts, 'BrowserContext', 'clearCookies', 0],
     ['context.grantPermissions', pwCoreDts, 'BrowserContext', 'grantPermissions', 0],
     ['context.storageState', pwCoreDts, 'BrowserContext', 'storageState', 0],
@@ -405,6 +424,9 @@ test('Method options parity vs Playwright types & strict unsupported-option reje
     ['context.routeFromHAR', pwCoreDts, 'BrowserContext', 'routeFromHAR', 0],
     ['page.route', pwCoreDts, 'Page', 'route', 0],
     ['page.emulateMedia', pwCoreDts, 'Page', 'emulateMedia', 0],
+    ['page.waitForURL', pwCoreDts, 'Page', 'waitForURL', 0],
+    ['page.waitForSelector', pwCoreDts, 'Page', 'waitForSelector', 0],
+    ['frame.waitForSelector', pwCoreDts, 'Frame', 'waitForSelector', 0],
     ['page.screenshot', pwCoreDts, 'Page', 'screenshot', 1],
     ['locator.filter', pwCoreDts, 'Locator', 'filter', 0],
     ['locator.getByRole', pwCoreDts, 'Locator', 'getByRole', 0],

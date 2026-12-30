@@ -8,11 +8,12 @@ use async_trait::async_trait;
 use playright_engine::{
     parse_png_dimensions, parse_webp_dimensions, shared as engine_shared, ActionPointResult,
     AssertionOutcome, BrowserEngine, CachedPatternMatcher, CaptureOptions, CapturedFrame,
-    ContextOptions, CookieRecord, EngineCapabilities, EngineContext, EngineError, EngineHealth,
-    EnginePage, EngineRawEvent, FormFieldDraft, GlobSetMatcher, HitGuard, HitTarget,
-    InteractiveElementRaw, LifecycleState, LocatorMode, MediaEmulationState as MediaEmulation,
-    NavigationOutcome, NavigationSignal, NavigationSignals, OriginStorageSnapshot, ScreencastFrame,
-    SettleStateSnapshot,
+    ContextOptions, CookieRecord, DiscoveredEngineContext, EngineCapabilities, EngineContext,
+    EngineError, EngineHealth, EnginePage, EngineRawEvent, FormFieldDraft, GlobSetMatcher,
+    HitGuard, HitTarget, InteractiveElementRaw, LifecycleState, LocatorMode,
+    MediaEmulationState as MediaEmulation, NavigationOutcome, NavigationSignal, NavigationSignals,
+    OriginStorageSnapshot, ScreencastFrame, SettleStateSnapshot,
+    BLOCK_SERVICE_WORKERS_INIT_SCRIPT,
 };
 use playright_protocol::{
     ConsoleLocation, EngineKind, ErrorCode, ExposedBindingCallPayload,
@@ -20,13 +21,14 @@ use playright_protocol::{
     HttpCredentialsSpec, InterceptedDialogPayload, InterceptedFileChooserPayload,
     InterceptedRequestPayload, LocatorAssertionKind, LocatorChain, LocatorQueryKind, LocatorStep,
     MouseButton, NetworkDetail, PageAssertionKind, ProxySpec, RemoteHandleDescriptor,
-    RouteResolution, SelectOptionSpec, TelemetryEventKind, ViewportConfig, WorkerTargetInfo,
+    RouteResolution, SelectOptionSpec, ServiceWorkersPolicy, TelemetryEventKind, ViewportConfig,
+    WorkerTargetInfo,
 };
 use serde_json::{json, Value};
 use tokio::sync::{broadcast, mpsc, oneshot, Mutex, Notify, RwLock};
 use tracing::warn;
 
-use crate::launcher::{process_tree_rss_bytes_async, ChromiumLaunchConfig};
+use crate::launcher::{process_tree_rss_bytes_async, ChromiumLaunchConfig, IgnoreDefaultArgs};
 use crate::locator_js::{
     build_assert_locator_js, build_collect_evaluate_all_targets_stub_js, build_query_chain_all_js,
     build_query_chain_all_stub_js, build_query_chain_first_js, build_query_chain_first_stub_js,
@@ -95,6 +97,8 @@ pub struct ChromiumEngine {
     browser_version: Option<String>,
     prewarmed: Arc<Mutex<VecDeque<PrewarmedSlot>>>,
     prewarmed_target: usize,
+    persistent_mode: bool,
+    external_cdp: bool,
     inflight_replenishing: Arc<AtomicUsize>,
     page_dispatchers: TelemetryMap,
     download_retry_notify: Arc<Notify>,
@@ -108,7 +112,19 @@ pub struct ChromiumEngine {
 
 impl ChromiumEngine {
     pub fn browser_pid(&self) -> Option<u32> {
-        self.conn.is_alive().then(|| self.conn.pid())
+        let pid = self.conn.pid();
+        (self.conn.is_alive() && pid > 0).then_some(pid)
+    }
+
+    /// Cheap in-process liveness check that works for both spawned Chromium (`pid > 0`)
+    /// and external CDP WebSocket connections (`pid == 0`, e.g. `connectOverCDP`).
+    pub fn is_alive(&self) -> bool {
+        self.conn.health_check()
+    }
+
+    /// Resolves once the underlying CDP transport disconnects (e.g. external Chromium exited).
+    pub async fn wait_disconnected(&self) {
+        self.conn.wait_disconnected().await;
     }
 
     /// Headless shell can use the same executable name for every process role.
@@ -125,16 +141,34 @@ impl ChromiumEngine {
         launch_cfg: ChromiumLaunchConfig,
         prewarmed_target: usize,
     ) -> Result<Arc<Self>, EngineError> {
+        Self::launch_with_mode(launch_cfg, prewarmed_target, false).await
+    }
+
+    /// Launches Chromium bound to a caller-managed persistent `user_data_dir` with zero
+    /// prewarmed incognito contexts and a 3-second graceful shutdown flush window.
+    pub async fn launch_persistent(
+        launch_cfg: ChromiumLaunchConfig,
+    ) -> Result<Arc<Self>, EngineError> {
+        Self::launch_with_mode(launch_cfg, 0, true).await
+    }
+
+    async fn launch_with_mode(
+        launch_cfg: ChromiumLaunchConfig,
+        prewarmed_target: usize,
+        persistent_mode: bool,
+    ) -> Result<Arc<Self>, EngineError> {
         let backoffs_ms = [50u64, 100, 200, 400];
         let mut last_err = None;
         for attempt in 0..=backoffs_ms.len() {
             if attempt > 0 {
-                for lock_name in ["SingletonLock", "SingletonSocket", "SingletonCookie"] {
-                    let _ = std::fs::remove_file(launch_cfg.user_data_dir.join(lock_name));
+                if !persistent_mode {
+                    for lock_name in ["SingletonLock", "SingletonSocket", "SingletonCookie"] {
+                        let _ = std::fs::remove_file(launch_cfg.user_data_dir.join(lock_name));
+                    }
                 }
                 tokio::time::sleep(Duration::from_millis(backoffs_ms[attempt - 1])).await;
             }
-            match Self::launch_once(launch_cfg.clone(), prewarmed_target).await {
+            match Self::launch_once(launch_cfg.clone(), prewarmed_target, persistent_mode).await {
                 Ok(eng) => return Ok(eng),
                 Err(err)
                     if matches!(err, EngineError::Disconnected(_))
@@ -153,6 +187,7 @@ impl ChromiumEngine {
     async fn launch_once(
         launch_cfg: ChromiumLaunchConfig,
         prewarmed_target: usize,
+        persistent_mode: bool,
     ) -> Result<Arc<Self>, EngineError> {
         let conn = CdpConnection::spawn(&launch_cfg)?;
         let handshake_timeout = launch_cfg
@@ -180,12 +215,20 @@ impl ChromiumEngine {
         let shutting_down = Arc::new(AtomicBool::new(false));
         let browser_rx = conn.subscribe_browser_events();
 
+        let effective_prewarm = if persistent_mode {
+            0
+        } else {
+            prewarmed_target.max(1)
+        };
+
         let engine = Arc::new(Self {
             launch_cfg,
             conn: conn.clone(),
             browser_version,
             prewarmed: Arc::new(Mutex::new(VecDeque::new())),
-            prewarmed_target: prewarmed_target.max(1),
+            prewarmed_target: effective_prewarm,
+            persistent_mode,
+            external_cdp: false,
             inflight_replenishing: Arc::new(AtomicUsize::new(0)),
             page_dispatchers: page_dispatchers.clone(),
             download_retry_notify: Arc::clone(&download_retry_notify),
@@ -201,6 +244,9 @@ impl ChromiumEngine {
             download_retry_notify,
             shutting_down,
         ));
+        if effective_prewarm == 0 {
+            return Ok(engine);
+        }
         match tokio::time::timeout(
             Duration::from_secs(15),
             engine.replenish_prewarmed_sync(),
@@ -219,6 +265,79 @@ impl ChromiumEngine {
                 ))
             }
         }
+    }
+
+    /// Connects to an existing external Chromium browser over CDP WebSocket (`ws://...`).
+    /// Never prewarms incognito contexts and never sends `Browser.close` on shutdown.
+    pub async fn connect_cdp(
+        ws_url: &str,
+        headers: &BTreeMap<String, String>,
+        timeout: Duration,
+    ) -> Result<Arc<Self>, EngineError> {
+        let conn = CdpConnection::connect_ws(ws_url, headers, timeout).await?;
+        let version_res = match conn
+            .call_with_timeout(None, "Browser.getVersion", None, timeout)
+            .await
+        {
+            Ok(v) => v,
+            Err(err) => {
+                conn.shutdown_graceful(Duration::from_millis(200)).await;
+                return Err(err);
+            }
+        };
+        let browser_version = version_res["product"]
+            .as_str()
+            .and_then(|p| p.split('/').nth(1).or(Some(p)))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let page_dispatchers: TelemetryMap = Arc::new(RwLock::new(HashMap::new()));
+        let download_retry_notify = Arc::new(Notify::new());
+        let shutting_down = Arc::new(AtomicBool::new(false));
+        let browser_rx = conn.subscribe_browser_events();
+
+        let launch_cfg = ChromiumLaunchConfig {
+            binary_path: PathBuf::new(),
+            user_data_dir: PathBuf::new(),
+            headless: true,
+            renderer_process_limit: 0,
+            js_max_old_space_mb: 0,
+            gpu_mem_available_mb: 0,
+            gpu: false,
+            extra_args: Vec::new(),
+            ignore_default_args: IgnoreDefaultArgs::None,
+            devtools: false,
+            env: BTreeMap::new(),
+            proxy_server: None,
+            proxy_bypass: None,
+            launch_timeout_ms: Some(timeout.as_millis() as u64),
+        };
+
+        let engine = Arc::new(Self {
+            launch_cfg,
+            conn,
+            browser_version,
+            prewarmed: Arc::new(Mutex::new(VecDeque::new())),
+            prewarmed_target: 0,
+            persistent_mode: false,
+            external_cdp: true,
+            inflight_replenishing: Arc::new(AtomicUsize::new(0)),
+            page_dispatchers: page_dispatchers.clone(),
+            download_retry_notify: Arc::clone(&download_retry_notify),
+            shutting_down: shutting_down.clone(),
+            browser_raw_sessions: Mutex::new(HashMap::new()),
+            next_browser_cdp_id: AtomicU64::new(1),
+            active_trace: Mutex::new(None),
+        });
+
+        tokio::spawn(cdp_browser_event_router(
+            browser_rx,
+            page_dispatchers,
+            download_retry_notify,
+            shutting_down,
+        ));
+
+        Ok(engine)
     }
 
     pub fn launch_config(&self) -> &ChromiumLaunchConfig {
@@ -269,11 +388,177 @@ impl BrowserEngine for ChromiumEngine {
         self.browser_version.clone()
     }
 
+    fn is_external_cdp(&self) -> bool {
+        self.external_cdp
+    }
+
+    fn mark_shutting_down(&self) {
+        self.shutting_down.store(true, Ordering::Release);
+    }
+
+    async fn discover_existing_contexts(&self) -> Result<Vec<DiscoveredEngineContext>, EngineError> {
+        let non_default_ids: Vec<String> = self
+            .conn
+            .call_with_timeout(None, "Target.getBrowserContexts", None, Duration::from_secs(5))
+            .await?["browserContextIds"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().filter(|s| !s.is_empty()).map(ToString::to_string))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let non_default_set: HashSet<&str> = non_default_ids.iter().map(String::as_str).collect();
+
+        let targets_res = self
+            .conn
+            .call_with_timeout(None, "Target.getTargets", None, Duration::from_secs(5))
+            .await?;
+
+        let mut default_bctx_id = String::new();
+        let mut default_targets: Vec<(String, String)> = Vec::new();
+        let mut per_ctx_targets: HashMap<String, Vec<(String, String)>> = HashMap::new();
+
+        if let Some(list) = targets_res["targetInfos"].as_array() {
+            for info in list {
+                if info["type"].as_str() != Some("page") {
+                    continue;
+                }
+                let tid = info["targetId"].as_str().unwrap_or_default();
+                if tid.is_empty() {
+                    continue;
+                }
+                let url = info["url"].as_str().unwrap_or("about:blank").to_string();
+                let bctx = info["browserContextId"].as_str().unwrap_or_default();
+                if !bctx.is_empty() && non_default_set.contains(bctx) {
+                    per_ctx_targets
+                        .entry(bctx.to_string())
+                        .or_default()
+                        .push((tid.to_string(), url));
+                } else {
+                    if default_bctx_id.is_empty() && !bctx.is_empty() {
+                        default_bctx_id = bctx.to_string();
+                    }
+                    default_targets.push((tid.to_string(), url));
+                }
+            }
+        }
+
+        drop(non_default_set);
+
+        let mut ordered_groups: Vec<(String, bool, Vec<(String, String)>)> =
+            Vec::with_capacity(1 + non_default_ids.len());
+        ordered_groups.push((default_bctx_id, true, default_targets));
+        for ctx_id in non_default_ids {
+            let pages = per_ctx_targets.remove(&ctx_id).unwrap_or_default();
+            ordered_groups.push((ctx_id, false, pages));
+        }
+
+        let mut out = Vec::with_capacity(ordered_groups.len());
+        for (bctx_id, is_default, targets) in ordered_groups {
+            let known_targets: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(
+                targets.iter().map(|(tid, _)| tid.clone()).collect(),
+            ));
+            let context_sessions = Arc::new(Mutex::new(HashSet::new()));
+            let init_scripts = Arc::new(Mutex::new(Vec::new()));
+            let extra_headers = Arc::new(Mutex::new(BTreeMap::new()));
+            let origin_seeds: OriginSeedMap = Arc::new(Mutex::new(HashMap::new()));
+            let target_create_lock = Arc::new(Mutex::new(()));
+            let permissions = Arc::new(Mutex::new(BTreeMap::new()));
+            let offline = Arc::new(AtomicBool::new(false));
+            let geolocation = Arc::new(Mutex::new(None));
+            let http_credentials = Arc::new(Mutex::new(None));
+            let emulation = Arc::new(Mutex::new(ContextEmulationState::default()));
+
+            let mut attached_pages: Vec<(Box<dyn EngineContext>, String)> =
+                Vec::with_capacity(targets.len());
+            for (target_id, url) in targets {
+                match attach_target_to_slot(
+                    &self.conn,
+                    &self.page_dispatchers,
+                    &self.download_retry_notify,
+                    &self.shutting_down,
+                    bctx_id.clone(),
+                    target_id,
+                    is_default,
+                )
+                .await
+                {
+                    Ok(slot) => {
+                        context_sessions
+                            .lock()
+                            .await
+                            .insert(slot.cdp_session_id.clone());
+                        {
+                            let mut tel = slot.telemetry.lock().await;
+                            tel.origin_seeds = Some(Arc::clone(&origin_seeds));
+                            tel.context_init_scripts = Some(Arc::clone(&init_scripts));
+                            tel.context_extra_headers = Some(Arc::clone(&extra_headers));
+                            tel.context_offline = Some(Arc::clone(&offline));
+                            tel.context_geolocation = Some(Arc::clone(&geolocation));
+                        }
+                        let ctx = ChromiumContext {
+                            conn: self.conn.clone(),
+                            browser_context_id: slot.browser_context_id,
+                            target_id: slot.target_id,
+                            cdp_session_id: slot.cdp_session_id,
+                            telemetry: slot.telemetry,
+                            events_tx: slot.events_tx,
+                            page_dispatchers: self.page_dispatchers.clone(),
+                            download_retry_notify: Arc::clone(&self.download_retry_notify),
+                            shutting_down: Arc::clone(&self.shutting_down),
+                            viewport: Arc::new(Mutex::new(ViewportConfig::default())),
+                            owns_browser_context: false,
+                            is_default_context: is_default,
+                            is_external_attached: true,
+                            no_viewport: true,
+                            init_scripts: Arc::clone(&init_scripts),
+                            extra_headers: Arc::clone(&extra_headers),
+                            known_targets: Arc::clone(&known_targets),
+                            context_sessions: Arc::clone(&context_sessions),
+                            origin_seeds: Arc::clone(&origin_seeds),
+                            target_create_lock: Arc::clone(&target_create_lock),
+                            headless: self.launch_cfg.headless,
+                            binary_path: Arc::from(self.launch_cfg.binary_path.as_path()),
+                            permissions: Arc::clone(&permissions),
+                            ignore_https_errors: false,
+                            offline: Arc::clone(&offline),
+                            geolocation: Arc::clone(&geolocation),
+                            is_mobile: false,
+                            has_touch: false,
+                            user_agent: None,
+                            http_credentials: Arc::clone(&http_credentials),
+                            proxy_credentials: None,
+                            proxy_spec: None,
+                            javascript_enabled: true,
+                            bypass_csp: false,
+                            block_service_workers: false,
+                            emulation: Arc::clone(&emulation),
+                        };
+                        attached_pages.push((Box::new(ctx), url));
+                    }
+                    Err(err) => {
+                        warn!("skipping discovered CDP page target during attach: {err}");
+                    }
+                }
+            }
+
+            out.push(DiscoveredEngineContext {
+                browser_context_id: bctx_id,
+                is_default,
+                pages: attached_pages,
+            });
+        }
+
+        Ok(out)
+    }
+
     async fn health_check(&self) -> Result<EngineHealth, EngineError> {
         let alive = self.conn.health_check();
-        let pid = Some(self.conn.pid());
-        let tree_rss_bytes = if alive {
-            process_tree_rss_bytes_async(self.conn.pid()).await
+        let raw_pid = self.conn.pid();
+        let pid = (raw_pid > 0).then_some(raw_pid);
+        let tree_rss_bytes = if alive && raw_pid > 0 {
+            process_tree_rss_bytes_async(raw_pid).await
         } else {
             0
         };
@@ -290,10 +575,20 @@ impl BrowserEngine for ChromiumEngine {
         &self,
         opts: ContextOptions,
     ) -> Result<Box<dyn EngineContext>, EngineError> {
-        // Per-context `proxy` (`Target.createBrowserContext` params) and `accept_downloads: false`
-        // MUST bypass `self.prewarmed` so the browser context is created with exact isolation settings.
-        let use_prewarmed = opts.proxy.is_none() && opts.accept_downloads;
-        let slot = if use_prewarmed {
+        // Default-context claims (`launchPersistentContext`), per-context `proxy`, and
+        // `accept_downloads: false` MUST bypass `self.prewarmed`.
+        let use_prewarmed =
+            !opts.use_default_context && opts.proxy.is_none() && opts.accept_downloads;
+        let slot = if opts.use_default_context {
+            attach_default_context_slot(
+                &self.conn,
+                &self.page_dispatchers,
+                &self.download_retry_notify,
+                &self.shutting_down,
+                opts.accept_downloads,
+            )
+            .await?
+        } else if use_prewarmed {
             let cached = {
                 let mut guard = self.prewarmed.lock().await;
                 guard.pop_front()
@@ -360,12 +655,18 @@ impl BrowserEngine for ChromiumEngine {
             }
         }
 
+        let block_sw = opts.service_workers == ServiceWorkersPolicy::Block;
         let mut known = HashSet::new();
         known.insert(slot.target_id.clone());
         let mut sessions = HashSet::new();
         sessions.insert(slot.cdp_session_id.clone());
         let origin_seeds: OriginSeedMap = Arc::new(Mutex::new(HashMap::new()));
-        let init_scripts = Arc::new(Mutex::new(Vec::new()));
+        let initial_scripts = if block_sw {
+            vec![BLOCK_SERVICE_WORKERS_INIT_SCRIPT.to_string()]
+        } else {
+            Vec::new()
+        };
+        let init_scripts = Arc::new(Mutex::new(initial_scripts));
         let extra_headers = Arc::new(Mutex::new(opts.extra_headers.clone()));
         let offline = Arc::new(AtomicBool::new(false));
         let geolocation = Arc::new(Mutex::new(None));
@@ -391,6 +692,8 @@ impl BrowserEngine for ChromiumEngine {
             tel.ignore_https_errors = opts.ignore_https_errors;
             tel.user_agent = opts.user_agent.clone();
             tel.javascript_enabled = opts.javascript_enabled;
+            tel.bypass_csp = opts.bypass_csp;
+            tel.block_service_workers = block_sw;
         }
         let ctx = ChromiumContext {
             conn: self.conn.clone(),
@@ -403,7 +706,10 @@ impl BrowserEngine for ChromiumEngine {
             download_retry_notify: Arc::clone(&self.download_retry_notify),
             shutting_down: Arc::clone(&self.shutting_down),
             viewport: Arc::new(Mutex::new(opts.viewport.clone())),
-            owns_browser_context: true,
+            owns_browser_context: !opts.use_default_context,
+            is_default_context: opts.use_default_context,
+            is_external_attached: false,
+            no_viewport: opts.no_viewport,
             init_scripts,
             extra_headers,
             known_targets: Arc::new(Mutex::new(known)),
@@ -423,6 +729,9 @@ impl BrowserEngine for ChromiumEngine {
             proxy_credentials,
             proxy_spec,
             javascript_enabled: opts.javascript_enabled,
+            bypass_csp: opts.bypass_csp,
+            block_service_workers: block_sw,
+            emulation: Arc::new(Mutex::new(ContextEmulationState::default())),
         };
 
         let effective_headers =
@@ -431,14 +740,32 @@ impl BrowserEngine for ChromiumEngine {
         let extra_headers_arg = opts.extra_headers;
         let ignore_https_errors = opts.ignore_https_errors;
         let disable_js = !opts.javascript_enabled;
+        let bypass_csp = opts.bypass_csp;
         if disable_js {
             ctx.telemetry.lock().await.javascript_enabled = false;
         }
 
         // Pipeline independent context setup CDP calls in one coalesced burst.
         let sid = Some(ctx.cdp_session_id.as_str());
-        let (vp_res, touch_res, ua_res, headers_res, fetch_res, tls_res, js_res) = tokio::join!(
-            ctx.apply_viewport(&opts.viewport),
+        let (
+            vp_res,
+            touch_res,
+            ua_res,
+            headers_res,
+            fetch_res,
+            tls_res,
+            js_res,
+            bypass_csp_res,
+            bypass_sw_res,
+            block_sw_script_res,
+        ) = tokio::join!(
+            async {
+                if opts.no_viewport {
+                    Ok(())
+                } else {
+                    ctx.apply_viewport(&opts.viewport).await
+                }
+            },
             async {
                 if ctx.has_touch {
                     // Advertise touch support without converting mouse input to touch.
@@ -514,6 +841,44 @@ impl BrowserEngine for ChromiumEngine {
                     Ok(())
                 }
             },
+            async {
+                if bypass_csp {
+                    ctx.conn
+                        .call(sid, "Page.setBypassCSP", Some(json!({ "enabled": true })))
+                        .await
+                        .map(|_| ())
+                } else {
+                    Ok(())
+                }
+            },
+            async {
+                if block_sw {
+                    ctx.conn
+                        .call(
+                            sid,
+                            "Network.setBypassServiceWorker",
+                            Some(json!({ "bypass": true })),
+                        )
+                        .await
+                        .map(|_| ())
+                } else {
+                    Ok(())
+                }
+            },
+            async {
+                if block_sw {
+                    ctx.conn
+                        .call(
+                            sid,
+                            "Page.addScriptToEvaluateOnNewDocument",
+                            Some(json!({ "source": BLOCK_SERVICE_WORKERS_INIT_SCRIPT })),
+                        )
+                        .await
+                        .map(|_| ())
+                } else {
+                    Ok(())
+                }
+            },
         );
         vp_res?;
         touch_res?;
@@ -522,22 +887,34 @@ impl BrowserEngine for ChromiumEngine {
         fetch_res?;
         tls_res?;
         js_res?;
+        bypass_csp_res?;
+        bypass_sw_res?;
+        block_sw_script_res?;
 
         Ok(Box::new(ctx))
     }
 
     async fn shutdown(&self) -> Result<(), EngineError> {
-        self.shutting_down.store(true, Ordering::Relaxed);
+        self.shutting_down.store(true, Ordering::Release);
         if let Some(trace) = self.active_trace.lock().await.take() {
             let _ = trace.cancel_tx.send(());
             trace.collector.abort();
         }
         self.browser_raw_sessions.lock().await.clear();
+        if self.external_cdp {
+            self.conn.shutdown_graceful(Duration::from_millis(200)).await;
+            return Ok(());
+        }
         let _ = self
             .conn
             .call_with_timeout(None, "Browser.close", None, Duration::from_secs(2))
             .await;
-        self.conn.shutdown().await;
+        let grace = if self.persistent_mode {
+            Duration::from_secs(3)
+        } else {
+            Duration::from_millis(500)
+        };
+        self.conn.shutdown_graceful(grace).await;
         let _ = std::fs::remove_dir_all(download_root());
         Ok(())
     }
@@ -828,6 +1205,114 @@ async fn create_slot_standalone(
         .ok_or_else(|| EngineError::Internal("missing targetId".into()))?
         .to_string();
 
+    attach_target_to_slot(
+        conn,
+        dispatchers,
+        download_retry_notify,
+        shutting_down,
+        browser_context_id,
+        target_id,
+        false,
+    )
+    .await
+}
+
+async fn attach_default_context_slot(
+    conn: &Arc<CdpConnection>,
+    dispatchers: &TelemetryMap,
+    download_retry_notify: &Arc<Notify>,
+    shutting_down: &Arc<AtomicBool>,
+    accept_downloads: bool,
+) -> Result<PrewarmedSlot, EngineError> {
+    let download_params = if accept_downloads {
+        let dir = download_dir("");
+        let _ = std::fs::create_dir_all(&dir);
+        json!({
+            "behavior": "allowAndName",
+            "downloadPath": dir.to_string_lossy(),
+            "eventsEnabled": true,
+        })
+    } else {
+        json!({
+            "behavior": "deny",
+            "eventsEnabled": false,
+        })
+    };
+    let _ = conn
+        .call(None, "Browser.setDownloadBehavior", Some(download_params))
+        .await;
+
+    let non_default_ids: HashSet<String> = conn
+        .call_with_timeout(None, "Target.getBrowserContexts", None, Duration::from_secs(5))
+        .await
+        .ok()
+        .and_then(|v| {
+            v["browserContextIds"].as_array().map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str().filter(|s| !s.is_empty()).map(ToString::to_string))
+                    .collect()
+            })
+        })
+        .unwrap_or_default();
+
+    let mut existing_page: Option<(String, String)> = None;
+    if let Ok(targets) = conn
+        .call_with_timeout(None, "Target.getTargets", None, Duration::from_secs(5))
+        .await
+    {
+        if let Some(list) = targets["targetInfos"].as_array() {
+            for info in list {
+                if info["type"].as_str() != Some("page") {
+                    continue;
+                }
+                let tid = info["targetId"].as_str().unwrap_or_default();
+                if tid.is_empty() {
+                    continue;
+                }
+                let bctx = info["browserContextId"].as_str().unwrap_or_default();
+                if bctx.is_empty() || !non_default_ids.contains(bctx) {
+                    existing_page = Some((bctx.to_string(), tid.to_string()));
+                    break;
+                }
+            }
+        }
+    }
+
+    let (browser_context_id, target_id) = match existing_page {
+        Some(found) => found,
+        None => {
+            let target_res = conn
+                .call(None, "Target.createTarget", Some(json!({ "url": "about:blank" })))
+                .await?;
+            let tid = target_res["targetId"]
+                .as_str()
+                .ok_or_else(|| EngineError::Internal("missing targetId".into()))?
+                .to_string();
+            (String::new(), tid)
+        }
+    };
+
+    attach_target_to_slot(
+        conn,
+        dispatchers,
+        download_retry_notify,
+        shutting_down,
+        browser_context_id,
+        target_id,
+        true,
+    )
+    .await
+}
+
+async fn attach_target_to_slot(
+    conn: &Arc<CdpConnection>,
+    dispatchers: &TelemetryMap,
+    download_retry_notify: &Arc<Notify>,
+    shutting_down: &Arc<AtomicBool>,
+    browser_context_id: String,
+    target_id: String,
+    is_default_context: bool,
+) -> Result<PrewarmedSlot, EngineError> {
     let attach_res = conn
         .call(
             None,
@@ -846,6 +1331,7 @@ async fn create_slot_standalone(
     let mut telemetry_state = PageTelemetryState::new();
     telemetry_state.init_main_frame(target_id.clone(), cdp_session_id.clone());
     telemetry_state.browser_context_id = browser_context_id.clone();
+    telemetry_state.is_default_context = is_default_context;
     let events_tx = telemetry_state.events_tx.clone();
     let telemetry = Arc::new(Mutex::new(telemetry_state));
     dispatchers

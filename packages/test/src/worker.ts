@@ -10,6 +10,7 @@ import { pathToFileURL } from 'node:url';
 import { API_CALL_SITE, pendingApiCall, runInApiCallScope } from './apiCall.ts';
 import {
   APIRequestContextImpl,
+  buildRequestContextInit,
   contextCookieStore,
   jarCookieStore,
 } from './apiRequest.ts';
@@ -55,7 +56,7 @@ import {
   type TestScopeHooks,
   type RegisteredFixture,
 } from './runner.ts';
-import { getTestIdAttribute, selectors } from './selectors.ts';
+import { getTestIdAttribute, getTestIdAttributeSeq, selectors } from './selectors.ts';
 import { sanitizeForFilePath, SimpleEventEmitter } from './utils.ts';
 import type {
   AddCookieInput,
@@ -521,6 +522,10 @@ const CONTEXT_OPTION_KEYS = [
   'acceptDownloads',
   'proxy',
   'recordHar',
+  'bypassCSP',
+  'serviceWorkers',
+  'strictSelectors',
+  'clientCertificates',
   'actionTimeout',
   'navigationTimeout',
   'trace',
@@ -1164,7 +1169,12 @@ async function collectTests(job: WorkerJob, config: PlayRightConfig): Promise<vo
     const absFile = path.resolve(file);
     const reg = resetRegistry(absFile);
     try {
-      await import(`${pathToFileURL(absFile).href}?t=${Date.now()}`);
+      const preImportAttr = getTestIdAttribute();
+      try {
+        await import(`${pathToFileURL(absFile).href}?t=${Date.now()}`);
+      } finally {
+        selectors.setTestIdAttribute(preImportAttr);
+      }
       const errors = validateFixtureSignatures(reg);
       if (errors.length) throw new Error(errors.join('\n'));
       const selected = selectTests(job, config, reg, absFile, file);
@@ -1304,19 +1314,8 @@ function createScopedResources(args: {
   const requests: APIRequestContextImpl[] = [];
   const newContext = async (o: APIRequestNewContextOptions = {}) => {
     assertSupportedOptions('request.newContext', o);
-    const jar = new CookieJar();
-    const state = await loadStorageState(
-      ('storageState' in o ? o.storageState : use.storageState) as string | StorageStateLike | undefined,
-      configDir
-    );
-    jar.add(state?.cookies);
-    const rc = new APIRequestContextImpl({
-      baseURL: 'baseURL' in o ? o.baseURL : use.baseURL,
-      extraHTTPHeaders: 'extraHTTPHeaders' in o ? o.extraHTTPHeaders : use.extraHTTPHeaders,
-      ignoreHTTPSErrors: 'ignoreHTTPSErrors' in o ? o.ignoreHTTPSErrors : use.ignoreHTTPSErrors,
-      cookies: jarCookieStore(jar),
-      timeout: o.timeout,
-    });
+    const init = await buildRequestContextInit(o, use, configDir);
+    const rc = new APIRequestContextImpl(init);
     requests.push(rc);
     return rc;
   };
@@ -1600,16 +1599,31 @@ async function executeJob(
   }
   const workerFixtures = runtime.workerFixtures;
 
-  const loadedSuites: Array<{ absFile: string; rawFile: string; reg: SuiteRegistry }> = [];
+  const loadedSuites: Array<{
+    absFile: string;
+    rawFile: string;
+    reg: SuiteRegistry;
+    topLevelTestIdAttr?: string;
+  }> = [];
   for (const file of job.specFiles) {
     const absFile = path.resolve(file);
     // Always import each spec file fresh per job (unique monotonic bust query) so
     // module-level state resets cleanly across retries / `--repeat-each` / persistent jobs,
     // while shared fixture modules imported by specs remain cached in ESM module graph.
     const reg = resetRegistry(absFile);
+    let topLevelTestIdAttr: string | undefined;
     try {
       evictSpecModuleCache(absFile);
-      await import(`${pathToFileURL(absFile).href}?t=${Date.now()}-${++runtime.importSeq}`);
+      const preImportAttr = getTestIdAttribute();
+      const preImportSeq = getTestIdAttributeSeq();
+      try {
+        await import(`${pathToFileURL(absFile).href}?t=${Date.now()}-${++runtime.importSeq}`);
+        if (getTestIdAttributeSeq() !== preImportSeq) {
+          topLevelTestIdAttr = getTestIdAttribute();
+        }
+      } finally {
+        selectors.setTestIdAttribute(preImportAttr);
+      }
     } catch (loadErr) {
       hadFailure = true;
       // A file that cannot load fails on its own; the other files still run.
@@ -1651,13 +1665,16 @@ async function executeJob(
         `forbidOnly is enabled in configuration, but test.only / describe.only was found in ${absFile}`
       );
     }
-    loadedSuites.push({ absFile, rawFile: file, reg });
+    loadedSuites.push({ absFile, rawFile: file, reg, topLevelTestIdAttr });
     // Should the worker die before its first test, the coordinator blames the first file
     // that had not loaded.
     emitEvent({ type: 'file_loaded', file });
   }
 
-  for (const [suiteIndex, { absFile, rawFile: file, reg }] of loadedSuites.entries()) {
+  for (const [
+    suiteIndex,
+    { absFile, rawFile: file, reg, topLevelTestIdAttr },
+  ] of loadedSuites.entries()) {
     const selected = selectTests(job, config, reg, absFile, file);
 
     if (selected.length === 0) {
@@ -1723,6 +1740,10 @@ async function executeJob(
       acceptDownloads: fileUse.acceptDownloads,
       proxy: fileUse.proxy,
       recordHar: fileUse.recordHar,
+      bypassCSP: fileUse.bypassCSP,
+      serviceWorkers: fileUse.serviceWorkers,
+      strictSelectors: fileUse.strictSelectors,
+      clientCertificates: fileUse.clientCertificates,
     };
     const workerInfo: WorkerInfo = {
       project: { name: job.projectName ?? '', use: { ...fileUse } },
@@ -1975,6 +1996,9 @@ async function executeJob(
       try {
         if (fileUse.testIdAttribute !== undefined) {
           selectors.setTestIdAttribute(fileUse.testIdAttribute);
+        }
+        if (topLevelTestIdAttr !== undefined) {
+          selectors.setTestIdAttribute(topLevelTestIdAttr);
         }
         for (const [testIndex, t] of selected.entries()) {
           const useOpts: PlayRightUseOptions = {
@@ -2391,22 +2415,8 @@ async function executeJob(
               const requestContexts: APIRequestContextImpl[] = [];
               const newRequestContext = async (o: APIRequestNewContextOptions = {}) => {
                 assertSupportedOptions('request.newContext', o);
-                const merged = {
-                  baseURL: 'baseURL' in o ? o.baseURL : effectiveUse.baseURL,
-                  extraHTTPHeaders: 'extraHTTPHeaders' in o ? o.extraHTTPHeaders : effectiveUse.extraHTTPHeaders,
-                  ignoreHTTPSErrors: 'ignoreHTTPSErrors' in o ? o.ignoreHTTPSErrors : effectiveUse.ignoreHTTPSErrors,
-                  storageState: 'storageState' in o ? o.storageState : effectiveUse.storageState,
-                };
-                const jar = new CookieJar();
-                const state = await loadStorageState(merged.storageState, configDir);
-                jar.add(state?.cookies);
-                const rc = new APIRequestContextImpl({
-                  baseURL: merged.baseURL,
-                  extraHTTPHeaders: merged.extraHTTPHeaders,
-                  ignoreHTTPSErrors: merged.ignoreHTTPSErrors,
-                  cookies: jarCookieStore(jar),
-                  timeout: o.timeout,
-                });
+                const init = await buildRequestContextInit(o, effectiveUse, configDir);
+                const rc = new APIRequestContextImpl(init);
                 requestContexts.push(rc);
                 return rc;
               };
@@ -2590,6 +2600,10 @@ async function executeJob(
                   acceptDownloads: useOpts.acceptDownloads,
                   proxy: useOpts.proxy,
                   recordHar: useOpts.recordHar,
+                  bypassCSP: useOpts.bypassCSP,
+                  serviceWorkers: useOpts.serviceWorkers,
+                  strictSelectors: useOpts.strictSelectors,
+                  clientCertificates: useOpts.clientCertificates,
                   trace: useOpts.trace,
                   video: useOpts.video,
                   mock: useOpts.mock,

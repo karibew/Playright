@@ -3,7 +3,7 @@ use std::sync::Arc;
 use playright_engine::EngineError;
 use playright_protocol::{Command, EngineKind, ErrorCode, ResponsePayload, TelemetryEventKind};
 
-use crate::session::{CodedAppError, DaemonState};
+use crate::session::{CodedAppError, DaemonState, TouchOnDropGuard};
 
 use super::helpers::{
     cdp_session_page, cookie_matches_urls, cookie_to_pw_json, is_known_permission,
@@ -77,7 +77,7 @@ pub(super) async fn dispatch(
                 .map_err(CodedAppError::from_engine)
         } else {
             let arc = state.get_or_create_session(&session_id).await;
-            let mut entry = arc.lock().await;
+            let mut entry = TouchOnDropGuard(arc.lock().await);
             async {
                 let _ = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
                 let live = entry.live.as_ref().unwrap();
@@ -129,7 +129,7 @@ pub(super) async fn dispatch(
         let arc = state.get_or_create_session(&session_id).await;
         let res = async {
             let page = {
-                let mut entry = arc.lock().await;
+                let mut entry = TouchOnDropGuard(arc.lock().await);
                 let _ = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
                 Arc::clone(&entry.live.as_ref().unwrap().page)
             };
@@ -341,7 +341,7 @@ pub(super) async fn dispatch(
                 .map_err(CodedAppError::from_engine)
         } else {
             let arc = state.get_or_create_session(&session_id).await;
-            let mut entry = arc.lock().await;
+            let mut entry = TouchOnDropGuard(arc.lock().await);
             async {
                 let _ = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
                 let live = entry.live.as_ref().unwrap();
@@ -409,7 +409,7 @@ pub(super) async fn dispatch(
         } else {
             let arc = state.get_or_create_session(&session_id).await;
             let page_res = {
-                let mut entry = arc.lock().await;
+                let mut entry = TouchOnDropGuard(arc.lock().await);
                 state
                     .ensure_session_hot(&mut entry, None, None, None, false)
                     .await
@@ -476,7 +476,7 @@ pub(super) async fn dispatch(
         let arc = state.get_or_create_session(&session_id).await;
         let res = async {
             let page = {
-                let mut entry = arc.lock().await;
+                let mut entry = TouchOnDropGuard(arc.lock().await);
                 let _ = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
                 Arc::clone(&entry.live.as_ref().unwrap().page)
             };
@@ -550,7 +550,7 @@ pub(super) async fn dispatch(
             Ok(page)
         } else {
             let arc = state.get_or_create_session(&session_id).await;
-            let mut entry = arc.lock().await;
+            let mut entry = TouchOnDropGuard(arc.lock().await);
             state
                 .ensure_session_hot(&mut entry, None, None, None, false)
                 .await
@@ -604,7 +604,7 @@ pub(super) async fn dispatch(
             Ok(page)
         } else {
             let arc = state.get_or_create_session(&session_id).await;
-            let mut entry = arc.lock().await;
+            let mut entry = TouchOnDropGuard(arc.lock().await);
             state
                 .ensure_session_hot(&mut entry, None, None, None, false)
                 .await
@@ -646,7 +646,7 @@ pub(super) async fn dispatch(
             Ok(page)
         } else {
             let arc = state.get_or_create_session(&session_id).await;
-            let mut entry = arc.lock().await;
+            let mut entry = TouchOnDropGuard(arc.lock().await);
             state
                 .ensure_session_hot(&mut entry, None, None, None, false)
                 .await
@@ -680,7 +680,7 @@ pub(super) async fn dispatch(
             Ok(page)
         } else {
             let arc = state.get_or_create_session(&session_id).await;
-            let mut entry = arc.lock().await;
+            let mut entry = TouchOnDropGuard(arc.lock().await);
             state
                 .ensure_session_hot(&mut entry, None, None, None, false)
                 .await
@@ -701,14 +701,15 @@ pub(super) async fn dispatch(
     Command::ContextNewPage => {
         let arc = state.get_or_create_session(&session_id).await;
         let res = async {
-            let (engine, vp, prof, ctx) = {
-                let mut entry = arc.lock().await;
+            let (engine, vp, prof, no_viewport, ctx) = {
+                let mut entry = TouchOnDropGuard(arc.lock().await);
                 let _ = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
                 let live = entry.live.as_ref().unwrap();
                 (
                     entry.engine_kind,
                     entry.viewport.clone(),
                     entry.auth_profile.clone(),
+                    entry.no_viewport,
                     Arc::clone(&live.context),
                 )
             };
@@ -717,12 +718,13 @@ pub(super) async fn dispatch(
                 .await
                 .map_err(CodedAppError::from_engine)?;
             let child_sid = state
-                .install_child_context(&session_id, engine, vp.clone(), prof, child_ctx)
+                .install_child_context_strict(&session_id, engine, vp.clone(), prof, child_ctx)
                 .await?;
             let video_path = {
                 let opt = { state.sessions.read().await.get(&child_sid).cloned() };
                 if let Some(child_arc) = opt {
-                    let child_entry = child_arc.lock().await;
+                    let mut child_entry = child_arc.lock().await;
+                    child_entry.no_viewport = no_viewport;
                     child_entry
                         .video_recorder
                         .as_ref()
@@ -734,7 +736,7 @@ pub(super) async fn dispatch(
             let browser_version = state.browser_version_for(engine).await;
             Ok(ResponsePayload::LeaseCreated {
                 session_id: child_sid,
-                viewport: Some(vp),
+                viewport: if no_viewport { None } else { Some(vp) },
                 video_path,
                 browser_version,
             })
@@ -822,7 +824,7 @@ pub(super) async fn dispatch(
                 })
         } else {
             let arc = state.get_or_create_session(&session_id).await;
-            let mut entry = arc.lock().await;
+            let mut entry = TouchOnDropGuard(arc.lock().await);
             async {
                 let _ = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
                 let live = entry.live.as_ref().unwrap();
@@ -844,7 +846,7 @@ pub(super) async fn dispatch(
     }
     Command::ContextAddCookies { cookies } => {
         let arc = state.get_or_create_session(&session_id).await;
-        let mut entry = arc.lock().await;
+        let mut entry = TouchOnDropGuard(arc.lock().await);
         let res = async {
             let _ = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
             let records = parse_cookie_inputs(cookies).map_err(|e| *e)?;
@@ -862,7 +864,7 @@ pub(super) async fn dispatch(
     }
     Command::ContextClearCookies => {
         let arc = state.get_or_create_session(&session_id).await;
-        let mut entry = arc.lock().await;
+        let mut entry = TouchOnDropGuard(arc.lock().await);
         let res = async {
             let _ = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
             let live = entry.live.as_ref().unwrap();
@@ -879,7 +881,7 @@ pub(super) async fn dispatch(
     }
     Command::ContextDeleteCookies { cookies } => {
         let arc = state.get_or_create_session(&session_id).await;
-        let mut entry = arc.lock().await;
+        let mut entry = TouchOnDropGuard(arc.lock().await);
         let res = async {
             let _ = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
             let live = entry.live.as_ref().unwrap();
@@ -896,7 +898,7 @@ pub(super) async fn dispatch(
     }
     Command::ContextGrantPermissions { permissions, origin } => {
         let arc = state.get_or_create_session(&session_id).await;
-        let mut entry = arc.lock().await;
+        let mut entry = TouchOnDropGuard(arc.lock().await);
         let res = async {
             if let Some(bad) = permissions.iter().find(|p| !is_known_permission(p)) {
                 return Err(CodedAppError::from_engine(EngineError::coded(
@@ -931,7 +933,7 @@ pub(super) async fn dispatch(
     }
     Command::ContextClearPermissions => {
         let arc = state.get_or_create_session(&session_id).await;
-        let mut entry = arc.lock().await;
+        let mut entry = TouchOnDropGuard(arc.lock().await);
         let res = async {
             let _ = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
             let live = entry.live.as_ref().unwrap();
@@ -948,7 +950,7 @@ pub(super) async fn dispatch(
     }
     Command::ContextSetOffline { offline } => {
         let arc = state.get_or_create_session(&session_id).await;
-        let mut entry = arc.lock().await;
+        let mut entry = TouchOnDropGuard(arc.lock().await);
         let res = async {
             let _ = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
             let live = entry.live.as_ref().unwrap();
@@ -965,7 +967,7 @@ pub(super) async fn dispatch(
     }
     Command::ContextSetGeolocation { geolocation } => {
         let arc = state.get_or_create_session(&session_id).await;
-        let mut entry = arc.lock().await;
+        let mut entry = TouchOnDropGuard(arc.lock().await);
         let res = async {
             if let Some(ref geo) = geolocation {
                 validate_geolocation(geo)?;
@@ -987,7 +989,7 @@ pub(super) async fn dispatch(
         mut http_credentials,
     } => {
         let arc = state.get_or_create_session(&session_id).await;
-        let mut entry = arc.lock().await;
+        let mut entry = TouchOnDropGuard(arc.lock().await);
         let res = async {
             if let Some(ref mut creds) = http_credentials {
                 validate_http_credentials(creds)?;
@@ -1014,7 +1016,7 @@ pub(super) async fn dispatch(
             );
         }
         let arc = state.get_or_create_session(&session_id).await;
-        let mut entry = arc.lock().await;
+        let mut entry = TouchOnDropGuard(arc.lock().await);
         let res = async {
             let _ = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
             let live = entry.live.as_ref().unwrap();
@@ -1037,7 +1039,7 @@ pub(super) async fn dispatch(
             );
         }
         let arc = state.get_or_create_session(&session_id).await;
-        let mut entry = arc.lock().await;
+        let mut entry = TouchOnDropGuard(arc.lock().await);
         let res = async {
             let _ = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
             let live = entry.live.as_ref().unwrap();
@@ -1055,7 +1057,7 @@ pub(super) async fn dispatch(
     Command::ContextAddInitScript { script, page_only } => {
         let arc = state.get_or_create_session(&session_id).await;
         let (root_sid, ctx, page) = {
-            let mut entry = arc.lock().await;
+            let mut entry = TouchOnDropGuard(arc.lock().await);
             if let Err(e) = state
                 .ensure_session_hot(&mut entry, None, None, None, false)
                 .await
@@ -1105,7 +1107,7 @@ pub(super) async fn dispatch(
     Command::ContextSeedStorageOrigins { origins } => {
         let arc = state.get_or_create_session(&session_id).await;
         let (root_sid, ctx) = {
-            let mut entry = arc.lock().await;
+            let mut entry = TouchOnDropGuard(arc.lock().await);
             if let Err(e) = state
                 .ensure_session_hot(&mut entry, None, None, None, false)
                 .await
@@ -1171,7 +1173,7 @@ pub(super) async fn dispatch(
     Command::ContextStorageState { indexed_db } => {
         let arc = state.get_or_create_session(&session_id).await;
         let (root_sid, ctx, initial_page) = {
-            let mut entry = arc.lock().await;
+            let mut entry = TouchOnDropGuard(arc.lock().await);
             if let Err(e) = state
                 .ensure_session_hot(&mut entry, None, None, None, false)
                 .await

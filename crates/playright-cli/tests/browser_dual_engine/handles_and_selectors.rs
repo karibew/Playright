@@ -321,6 +321,9 @@ fn assert_all_passed(report: &Value) {
 
 #[test]
 fn test_handles_and_selectors_chromium() {
+    if !crate::common::engines().contains(&"chromium") {
+        return;
+    }
     let base = start_server();
     let env = new_env("chromium", "chromium", &base);
     env.write("tests/handles.spec.ts", SPEC);
@@ -328,9 +331,12 @@ fn test_handles_and_selectors_chromium() {
     assert_all_passed(&report);
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[test]
 fn test_handles_and_selectors_webkit() {
+    if !crate::common::engines().contains(&"webkit") {
+        return;
+    }
     let base = start_server();
     let env = new_env("webkit", "webkit", &base);
     env.write("tests/handles.spec.ts", SPEC);

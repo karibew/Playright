@@ -257,6 +257,11 @@ export class WorkerImpl implements Worker {
   private readonly onListen?: () => void;
   private closed = false;
   private readonly emitter = new SimpleEventEmitter();
+  private readonly activeWaitForEventCancelers = new Set<{
+    event: string;
+    cancel: (err: Error) => void;
+    inFlight?: () => boolean;
+  }>();
 
   constructor(
     client: DaemonSocketClient,
@@ -364,23 +369,40 @@ export class WorkerImpl implements Worker {
     optionsOrPredicate?: WaitForEventOptions<any>
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
   ): Promise<any> {
-    if (event === 'close' && this.closed) {
-      return this;
-    }
     const predicate =
       typeof optionsOrPredicate === 'function'
         ? optionsOrPredicate
         : optionsOrPredicate?.predicate;
+    if (this.closed) {
+      if (event !== 'close') {
+        throw new Error('Target page, context or browser has been closed');
+      }
+      if (!predicate) {
+        return this;
+      }
+      const matched = await Promise.resolve(predicate(this));
+      if (matched) {
+        return this;
+      }
+      throw new Error('Target page, context or browser has been closed');
+    }
     const rawTimeout =
       typeof optionsOrPredicate === 'function' ? undefined : optionsOrPredicate?.timeout;
     const timeout = rawTimeout ?? this.defaultTimeout();
     return await raceTestAbort(
       new Promise<unknown>((resolve, reject) => {
         let settled = false;
+        let predicateInFlight = false;
+        let cancelerEntry: {
+          event: string;
+          cancel: (err: Error) => void;
+          inFlight?: () => boolean;
+        } | null = null;
         const finish = (val: unknown) => {
           if (settled) return;
           settled = true;
           if (timer) clearTimeout(timer);
+          if (cancelerEntry) this.activeWaitForEventCancelers.delete(cancelerEntry);
           this.off(event, handler);
           resolve(val);
         };
@@ -388,20 +410,39 @@ export class WorkerImpl implements Worker {
           if (settled) return;
           settled = true;
           if (timer) clearTimeout(timer);
+          if (cancelerEntry) this.activeWaitForEventCancelers.delete(cancelerEntry);
           this.off(event, handler);
           reject(err);
         };
         const handler = (...args: unknown[]) => {
+          if (settled) return;
           const val = args.length <= 1 ? args[0] : args;
           if (!predicate) {
             finish(val);
             return;
           }
-          Promise.resolve(predicate(val))
-            .then((matched) => {
-              if (matched) finish(val);
-            })
-            .catch((err) => fail(err));
+          try {
+            const res = predicate(val);
+            if (res && typeof (res as PromiseLike<unknown>).then === 'function') {
+              predicateInFlight = true;
+              Promise.resolve(res)
+                .then((matched) => {
+                  predicateInFlight = false;
+                  if (matched) finish(val);
+                  else if (event === 'close' && this.closed) {
+                    fail(new Error('Target page, context or browser has been closed'));
+                  }
+                })
+                .catch((err) => {
+                  predicateInFlight = false;
+                  fail(err);
+                });
+            } else if (res) {
+              finish(val);
+            }
+          } catch (err) {
+            fail(err);
+          }
         };
         const timer =
           timeout === 0
@@ -409,6 +450,8 @@ export class WorkerImpl implements Worker {
             : setTimeout(() => {
                 fail(new TimeoutError(`worker.waitForEvent('${event}') timed out after ${timeout}ms`));
               }, timeout);
+        cancelerEntry = { event, cancel: fail, inFlight: () => predicateInFlight };
+        this.activeWaitForEventCancelers.add(cancelerEntry);
         this.on(event, handler);
       })
     );
@@ -417,7 +460,20 @@ export class WorkerImpl implements Worker {
   markClosed(): void {
     if (this.closed) return;
     this.closed = true;
+    const cancelWaiters = (includeClose: boolean) => {
+      if (this.activeWaitForEventCancelers.size === 0) return;
+      const closedErr = new Error('Target page, context or browser has been closed');
+      for (const entry of [...this.activeWaitForEventCancelers]) {
+        if (!includeClose && entry.event === 'close') continue;
+        if (includeClose && entry.event === 'close' && entry.inFlight?.()) continue;
+        this.activeWaitForEventCancelers.delete(entry);
+        entry.cancel(closedErr);
+      }
+    };
+    cancelWaiters(false);
     this.emitter.emitEvent('close', [this]);
+    cancelWaiters(true);
+    this.emitter.clearAll();
   }
 }
 

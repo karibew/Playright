@@ -1659,6 +1659,10 @@ mod tests {
                 accept_downloads: true,
                 offline: false,
                 proxy: None,
+                bypass_csp: false,
+                service_workers: playright_engine::ServiceWorkersPolicy::Allow,
+                use_default_context: false,
+                no_viewport: false,
             })
             .await
             .expect("claim context");

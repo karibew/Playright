@@ -8,7 +8,7 @@ use playright_protocol::{
 use crate::recorder::RecordedActionKind;
 use crate::session::{
     focused_field_is_secret, focused_field_is_secret_after_press, is_character_key,
-    typed_field_is_secret, CodedAppError, DaemonState,
+    typed_field_is_secret, CodedAppError, DaemonState, TouchOnDropGuard,
 };
 use crate::settle::wait_for_smart_settle;
 
@@ -22,7 +22,7 @@ pub(super) async fn handle_click(
     started: Instant,
 ) -> DispatchResult {
     let arc = state.get_or_create_session(&session_id).await;
-    let mut entry = arc.lock().await;
+    let mut entry = TouchOnDropGuard(arc.lock().await);
     let res = async {
         let rehydrated = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
         let timeout = opts
@@ -53,11 +53,14 @@ pub(super) async fn handle_click(
             )
             .await
             .map_err(CodedAppError::from_engine)?;
-            let url_after = live
-                .page
-                .current_url()
-                .await
-                .unwrap_or_else(|_| url_before.clone());
+            let url_after = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                live.page.current_url(),
+            )
+            .await
+            .ok()
+            .and_then(|r| r.ok())
+            .unwrap_or_else(|| url_before.clone());
             (settle, url_after)
         };
         entry.url = url_after.clone();
@@ -97,7 +100,7 @@ pub(super) async fn handle_fill(
     started: Instant,
 ) -> DispatchResult {
     let arc = state.get_or_create_session(&session_id).await;
-    let mut entry = arc.lock().await;
+    let mut entry = TouchOnDropGuard(arc.lock().await);
     let res = async {
         let rehydrated = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
         let timeout = opts
@@ -166,7 +169,7 @@ pub(super) async fn dispatch_other(
             Ok(a) => a,
             Err(e) => return (Err(e), None),
         };
-        let mut entry = arc.lock().await;
+        let mut entry = TouchOnDropGuard(arc.lock().await);
         let res = async {
             let rehydrated = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
             let timeout = opts
@@ -233,7 +236,7 @@ pub(super) async fn dispatch_other(
             Ok(a) => a,
             Err(e) => return (Err(e), None),
         };
-        let mut entry = arc.lock().await;
+        let mut entry = TouchOnDropGuard(arc.lock().await);
         let res = async {
             let rehydrated = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
             let timeout = opts
@@ -344,7 +347,7 @@ pub(super) async fn dispatch_other(
             Ok(a) => a,
             Err(e) => return (Err(e), None),
         };
-        let mut entry = arc.lock().await;
+        let mut entry = TouchOnDropGuard(arc.lock().await);
         let res = async {
             let rehydrated = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
             let timeout = opts
@@ -402,7 +405,7 @@ pub(super) async fn dispatch_other(
             Ok(a) => a,
             Err(e) => return (Err(e), None),
         };
-        let mut entry = arc.lock().await;
+        let mut entry = TouchOnDropGuard(arc.lock().await);
         let res = async {
             let rehydrated = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
             let timeout = opts
@@ -454,7 +457,7 @@ pub(super) async fn dispatch_other(
     }
     Command::Hover(opts) => {
         let arc = state.get_or_create_session(&session_id).await;
-        let mut entry = arc.lock().await;
+        let mut entry = TouchOnDropGuard(arc.lock().await);
         let res = async {
             let rehydrated = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
             let timeout = opts
@@ -494,7 +497,7 @@ pub(super) async fn dispatch_other(
     }
     Command::Scroll(opts) => {
         let arc = state.get_or_create_session(&session_id).await;
-        let mut entry = arc.lock().await;
+        let mut entry = TouchOnDropGuard(arc.lock().await);
         let res = async {
             let rehydrated = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
             let timeout = opts
@@ -544,7 +547,7 @@ pub(super) async fn dispatch_other(
             Ok(a) => a,
             Err(e) => return (Err(e), None),
         };
-        let mut entry = arc.lock().await;
+        let mut entry = TouchOnDropGuard(arc.lock().await);
         let res = async {
             let rehydrated = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
             let timeout = opts
@@ -597,7 +600,7 @@ pub(super) async fn dispatch_other(
     }
     Command::Wait(opts) => {
         let arc = state.get_or_create_session(&session_id).await;
-        let mut entry = arc.lock().await;
+        let mut entry = TouchOnDropGuard(arc.lock().await);
         let res = async {
             let rehydrated = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
             let timeout = opts
@@ -657,7 +660,7 @@ pub(super) async fn dispatch_other(
         timeout_ms,
     } => {
         let arc = state.get_or_create_session(&session_id).await;
-        let mut entry = arc.lock().await;
+        let mut entry = TouchOnDropGuard(arc.lock().await);
         let timeout = timeout_ms.unwrap_or(state.config.settle.default_timeout_ms);
         let first_engine = match steps.first() {
             Some(playright_protocol::BatchStep::Open(o)) => o.engine,
@@ -833,7 +836,7 @@ pub(super) async fn dispatch_other(
             Ok(a) => a,
             Err(e) => return (Err(e), None),
         };
-        let mut entry = arc.lock().await;
+        let mut entry = TouchOnDropGuard(arc.lock().await);
         let res = async {
             let _ = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
             let live = entry.live.as_ref().unwrap();
@@ -855,7 +858,7 @@ pub(super) async fn dispatch_other(
             Ok(a) => a,
             Err(e) => return (Err(e), None),
         };
-        let mut entry = arc.lock().await;
+        let mut entry = TouchOnDropGuard(arc.lock().await);
         let res = async {
             let _ = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
             let live = entry.live.as_ref().unwrap();
@@ -877,7 +880,7 @@ pub(super) async fn dispatch_other(
             Ok(a) => a,
             Err(e) => return (Err(e), None),
         };
-        let mut entry = arc.lock().await;
+        let mut entry = TouchOnDropGuard(arc.lock().await);
         let res = async {
             let _ = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
             let live = entry.live.as_ref().unwrap();
@@ -899,7 +902,7 @@ pub(super) async fn dispatch_other(
             Ok(a) => a,
             Err(e) => return (Err(e), None),
         };
-        let mut entry = arc.lock().await;
+        let mut entry = TouchOnDropGuard(arc.lock().await);
         let res = async {
             let _ = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
             let live = entry.live.as_ref().unwrap();
@@ -926,7 +929,7 @@ pub(super) async fn dispatch_other(
             Ok(a) => a,
             Err(e) => return (Err(e), None),
         };
-        let mut entry = arc.lock().await;
+        let mut entry = TouchOnDropGuard(arc.lock().await);
         let res = async {
             let _ = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
             let live = entry.live.as_ref().unwrap();
@@ -952,7 +955,7 @@ pub(super) async fn dispatch_other(
             Ok(a) => a,
             Err(e) => return (Err(e), None),
         };
-        let mut entry = arc.lock().await;
+        let mut entry = TouchOnDropGuard(arc.lock().await);
         let res = async {
             if !entry.has_touch {
                 return Err(CodedAppError::simple(
@@ -985,7 +988,7 @@ pub(super) async fn dispatch_other(
             Ok(a) => a,
             Err(e) => return (Err(e), None),
         };
-        let mut entry = arc.lock().await;
+        let mut entry = TouchOnDropGuard(arc.lock().await);
         let res = async {
             let _ = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
             let live = entry.live.as_ref().unwrap();
@@ -1021,7 +1024,7 @@ pub(super) async fn dispatch_other(
             Ok(a) => a,
             Err(e) => return (Err(e), None),
         };
-        let mut entry = arc.lock().await;
+        let mut entry = TouchOnDropGuard(arc.lock().await);
         let res = async {
             let _ = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
             let live = entry.live.as_ref().unwrap();
@@ -1043,7 +1046,7 @@ pub(super) async fn dispatch_other(
             Ok(a) => a,
             Err(e) => return (Err(e), None),
         };
-        let mut entry = arc.lock().await;
+        let mut entry = TouchOnDropGuard(arc.lock().await);
         let res = async {
             let _ = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
             let live = entry.live.as_ref().unwrap();
@@ -1065,7 +1068,7 @@ pub(super) async fn dispatch_other(
             Ok(a) => a,
             Err(e) => return (Err(e), None),
         };
-        let mut entry = arc.lock().await;
+        let mut entry = TouchOnDropGuard(arc.lock().await);
         let res = async {
             let _ = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
             let live = entry.live.as_ref().unwrap();

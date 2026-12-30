@@ -26,6 +26,7 @@ import {
   PAGE_BRAND,
   PollingFeed,
   SimpleEventEmitter,
+  withoutStrict,
   type SelectorShorthandMethods,
 } from './utils.ts';
 import {
@@ -165,6 +166,8 @@ export interface PageInitOptions {
   settleMode?: string;
   ownsClient?: boolean;
   isPrimary?: boolean;
+  /** Whether `page.close()` sends `close_session` even when `isPrimary` is true (e.g. discovered CDP tabs). */
+  closeSessionOnClose?: boolean;
   /** The viewport the daemon reported for the session. */
   viewport?: ViewportSize | null;
   /** The page that opened this popup, if any. */
@@ -173,6 +176,8 @@ export interface PageInitOptions {
   videoPath?: string | null;
   /** Per-action slowMo delay in milliseconds (`launchOptions.slowMo`). */
   slowMo?: number;
+  /** Whether selector shorthands & handle queries enforce strict mode by default. */
+  strictSelectors?: boolean;
 }
 
 interface LocatorHandlerEntry {
@@ -198,6 +203,7 @@ export class PageImpl implements Page {
   readonly initOptions: PageInitOptions;
   private readonly ownsClient: boolean;
   readonly isPrimary: boolean;
+  readonly closeSessionOnClose: boolean;
   private currentUrl = 'about:blank';
   /** Sequence of the latest `page_url` stamp applied (see `onPageUrl`). */
   private pageUrlSeq = 0;
@@ -288,6 +294,7 @@ export class PageImpl implements Page {
       navigationTimeout: options.navigationTimeout,
       settleMode: options.settleMode,
       slowMo: options.slowMo,
+      strictSelectors: options.strictSelectors,
     };
     if (options.slowMo && options.slowMo > 0) {
       this.client.setSessionSlowMo(sessionId, options.slowMo);
@@ -299,6 +306,7 @@ export class PageImpl implements Page {
     this.settleMode = options.settleMode ?? 'navigation';
     this.ownsClient = !!options.ownsClient;
     this.isPrimary = options.isPrimary !== false;
+    this.closeSessionOnClose = options.closeSessionOnClose ?? !this.isPrimary;
     this.openerPage = options.opener ?? null;
     this.viewport = viewportOf(options.viewport);
     this.videoImpl = options.videoPath ? new VideoImpl(options.videoPath) : null;
@@ -640,12 +648,17 @@ export class PageImpl implements Page {
 
   private cachedHandleHost: HandleHost | null = null;
 
+  isStrictSelectors(): boolean {
+    return !!this.initOptions.strictSelectors;
+  }
+
   private handleHost(): HandleHost {
     this.cachedHandleHost ??= {
       client: this.client,
       sessionId: this.sessionId,
       page: () => this,
       defaultTimeout: () => this.defaultTimeout,
+      strictSelectors: () => this.isStrictSelectors(),
       waitDialogReady: () => this.waitDialogReady(),
       syncUrlBestEffort: async () => {
         try {
@@ -1747,8 +1760,11 @@ export class PageImpl implements Page {
     return evalHandleOnHost<R, Arg>(this.handleHost(), pageFunction, arg);
   }
 
-  async $(selector: string): Promise<ElementHandle | null> {
-    return queryHandleOnHost(this.handleHost(), selector);
+  async $(selector: string, options?: { strict?: boolean }): Promise<ElementHandle | null> {
+    const host = this.handleHost();
+    return queryHandleOnHost(host, selector, {
+      strict: options?.strict ?? host.strictSelectors?.() ?? false,
+    });
   }
 
   async $$(selector: string): Promise<ElementHandle[]> {
@@ -2323,9 +2339,23 @@ ${rawExpr}
 
   async waitForURL(
     url: string | RegExp | ((url: URL) => boolean),
-    options?: TimeoutOption
+    options?: {
+      timeout?: number;
+      waitUntil?: 'load' | 'domcontentloaded' | 'networkidle' | 'commit';
+    }
   ): Promise<void> {
     assertSupportedOptions('page.waitForURL', options);
+    const waitUntil = options?.waitUntil ?? 'load';
+    if (
+      waitUntil !== 'load' &&
+      waitUntil !== 'domcontentloaded' &&
+      waitUntil !== 'networkidle' &&
+      waitUntil !== 'commit'
+    ) {
+      throw new Error(
+        `page.waitForURL: expected waitUntil to be one of "load", "domcontentloaded", "networkidle", "commit"; got ${JSON.stringify(waitUntil)}`
+      );
+    }
     const timeout = this.resolveNavTimeout(options?.timeout);
     const matcher =
       typeof url === 'function'
@@ -2361,13 +2391,26 @@ ${rawExpr}
         const cur = String(resp.data?.payload ?? '');
         this.currentUrl = cur;
         lastUrl = cur;
-        if (matcher(cur)) return;
+        if (matcher(cur)) {
+          if (waitUntil === 'commit') return;
+          const loadRemaining = Math.max(1, timeout - (Date.now() - start));
+          await this.waitForLoadState(waitUntil, { timeout: loadRemaining });
+          const afterRemaining = Math.max(1, timeout - (Date.now() - start));
+          const afterResp = await this.client.send(this.sessionId, 'locator_query', {
+            query: { query: 'page_url' },
+            timeout_ms: Math.min(5000, afterRemaining),
+          });
+          const afterUrl = String(afterResp.data?.payload ?? '');
+          this.currentUrl = afterUrl;
+          lastUrl = afterUrl;
+          if (matcher(afterUrl)) return;
+        }
       } catch (err) {
-        if (this.isFatalPollError(err)) throw err;
+        if (isTestAbortedError(err) || this.isFatalPollError(err)) throw err;
       }
       const left = timeout - (Date.now() - start);
       if (left <= 0) {
-        throw new Error(`waitForURL timed out after ${timeout}ms (last URL: ${lastUrl})`);
+        throw new TimeoutError(`waitForURL timed out after ${timeout}ms (last URL: ${lastUrl})`);
       }
       await abortableDelay(Math.min(30, left));
     }
@@ -2388,8 +2431,7 @@ ${rawExpr}
       }
     };
     if (options?.url !== undefined) {
-      await this.waitForURL(options.url, { timeout });
-      await awaitLoadIfNeeded();
+      await this.waitForURL(options.url, { timeout, waitUntil });
       return null;
     }
     // Snapshot currentUrl synchronously before yielding so `Promise.all([page.waitForNavigation(), click()])`
@@ -2430,7 +2472,7 @@ ${rawExpr}
       }
       const left = timeout - (Date.now() - start);
       if (left <= 0) {
-        throw new Error(`waitForNavigation timed out after ${timeout}ms`);
+        throw new TimeoutError(`waitForNavigation timed out after ${timeout}ms`);
       }
       await abortableDelay(Math.min(30, left));
     }
@@ -2858,9 +2900,11 @@ ${rawExpr}
     if (this.closed) return null;
     const targetUrl = this.stripUrlHash(opts.url);
     const includeStarted = opts.field === 'request_headers';
-    const filterByStartedSince = opts.requestId === undefined && opts.sinceSeq !== undefined;
+    let targetRequestId = opts.requestId;
     const deadline = Date.now() + (opts.maxWaitMs ?? 500);
+    let fallbackHeaders: Record<string, string> | null = null;
     while (!this.closed) {
+      const filterByStartedSince = targetRequestId === undefined && opts.sinceSeq !== undefined;
       try {
         const resp = await this.client.send(
           this.sessionId,
@@ -2898,9 +2942,12 @@ ${rawExpr}
             evType === 'request_started' &&
             evKind.request_headers_complete === true;
           if (!isTerminal && !isCompleteStarted) continue;
-          const evRid = typeof evKind.request_id === 'string' ? evKind.request_id : undefined;
-          if (opts.requestId !== undefined) {
-            if (evRid !== opts.requestId) continue;
+          const evRid =
+            typeof evKind.request_id === 'string' && evKind.request_id
+              ? evKind.request_id
+              : undefined;
+          if (targetRequestId !== undefined) {
+            if (evRid !== targetRequestId) continue;
           } else {
             if (startedIdsSince && evRid && !startedIdsSince.has(evRid)) continue;
             const matchUrl =
@@ -2908,15 +2955,29 @@ ${rawExpr}
               String(evKind.method ?? 'GET') === opts.method;
             if (!matchUrl) continue;
           }
-          return headerRecord(evKind[opts.field]);
+          const hdrs = headerRecord(evKind[opts.field]);
+          if (
+            opts.field === 'request_headers' &&
+            (evType === 'http_request' || evType === 'http_failure') &&
+            evKind.request_headers_complete === false
+          ) {
+            if (fallbackHeaders === null || Object.keys(hdrs).length > 0) {
+              fallbackHeaders = hdrs;
+            }
+            if (targetRequestId === undefined && evRid !== undefined) {
+              targetRequestId = evRid;
+            }
+            break;
+          }
+          return hdrs;
         }
       } catch {
-        return null;
+        return fallbackHeaders;
       }
       if (Date.now() >= deadline) break;
       await abortableDelay(Math.min(15, Math.max(1, deadline - Date.now())));
     }
-    return null;
+    return fallbackHeaders;
   }
 
   /**
@@ -3069,10 +3130,17 @@ ${rawExpr}
     options?: TimeoutOption
   ): Promise<Response> {
     assertSupportedOptions('page.waitForResponse', options);
+    if (this.closed || Boolean(this.browserContext?.isClosed())) {
+      throw new Error('Target page, context or browser has been closed');
+    }
     const timeout = this.resolveActionTimeout(options?.timeout, 15000);
     const startSeq = this.lastWaitResponseSeq;
     const start = Date.now();
-    while (!this.closed && (timeout === 0 || Date.now() - start < timeout)) {
+    while (
+      !this.closed &&
+      !this.browserContext?.isClosed() &&
+      (timeout === 0 || Date.now() - start < timeout)
+    ) {
       const resp = await this.client.send(this.sessionId, 'get_network', {
         errors_only: false,
         clear: false,
@@ -3111,6 +3179,9 @@ ${rawExpr}
       }
       await this.waitForTimeout(30);
     }
+    if (this.closed || Boolean(this.browserContext?.isClosed())) {
+      throw new Error('Target page, context or browser has been closed');
+    }
     throw new TimeoutError(`waitForResponse timed out after ${timeout}ms`);
   }
 
@@ -3119,10 +3190,17 @@ ${rawExpr}
     options?: TimeoutOption
   ): Promise<Request> {
     assertSupportedOptions('page.waitForRequest', options);
+    if (this.closed || Boolean(this.browserContext?.isClosed())) {
+      throw new Error('Target page, context or browser has been closed');
+    }
     const timeout = this.resolveActionTimeout(options?.timeout, 15000);
     const startSeq = this.lastWaitRequestSeq;
     const start = Date.now();
-    while (!this.closed && (timeout === 0 || Date.now() - start < timeout)) {
+    while (
+      !this.closed &&
+      !this.browserContext?.isClosed() &&
+      (timeout === 0 || Date.now() - start < timeout)
+    ) {
       const resp = await this.client.send(this.sessionId, 'get_network', {
         errors_only: false,
         clear: false,
@@ -3155,6 +3233,9 @@ ${rawExpr}
         }
       }
       await this.waitForTimeout(30);
+    }
+    if (this.closed || Boolean(this.browserContext?.isClosed())) {
+      throw new Error('Target page, context or browser has been closed');
     }
     throw new TimeoutError(`waitForRequest timed out after ${timeout}ms`);
   }
@@ -3597,7 +3678,8 @@ ${rawExpr}
     this.stopDownloadFeed();
     this.ownedByNewPageClose = null;
     this.browserContext?.unregisterPage(this);
-    this.emit('close');
+    this.cancelWaitForEventWaiters(false);
+    this.emit('close', this);
     this.cancelWaitForEventWaiters(true);
   }
 
@@ -3615,7 +3697,7 @@ ${rawExpr}
     onPageUrl(this.sessionId, null);
     this.browserContext?.unregisterPage(this);
     await this.cleanup();
-    if (!this.isPrimary) {
+    if (this.closeSessionOnClose) {
       const closeClient = new DaemonSocketClient(this.socketPath);
       try {
         await this.raceWithTimeout(
@@ -3629,12 +3711,12 @@ ${rawExpr}
           undefined
         );
       } catch {
-        // Best-effort close of child tab session
+        // Best-effort close of tab session
       } finally {
         closeClient.close();
       }
     }
-    this.emit('close');
+    this.emit('close', this);
     this.cancelWaitForEventWaiters(true);
   }
 
@@ -4058,6 +4140,20 @@ ${rawExpr}
       typeof optionsOrPredicate === 'function'
         ? optionsOrPredicate
         : optionsOrPredicate?.predicate;
+    const alreadyClosed = this.closed || Boolean(this.browserContext?.isClosed());
+    if (alreadyClosed) {
+      if (event !== 'close') {
+        throw new Error('Target page, context or browser has been closed');
+      }
+      if (!predicate) {
+        return this;
+      }
+      const matched = await Promise.resolve(predicate(this));
+      if (matched) {
+        return this;
+      }
+      throw new Error('Target page, context or browser has been closed');
+    }
     const rawTimeout =
       typeof optionsOrPredicate === 'function' ? undefined : optionsOrPredicate?.timeout;
     const timeout = this.resolveActionTimeout(rawTimeout);
@@ -4403,9 +4499,12 @@ ${rawExpr}
   async dragAndDrop(
     source: string,
     target: string,
-    options?: DragToOptions
+    options?: DragToOptions & { strict?: boolean }
   ): Promise<void> {
-    await this.locator(source).dragTo(this.locator(target), options);
+    const strict = options?.strict ?? this.isStrictSelectors();
+    const srcLoc = strict ? this.locator(source) : this.locator(source).first();
+    const dstLoc = strict ? this.locator(target) : this.locator(target).first();
+    await srcLoc.dragTo(dstLoc, withoutStrict(options));
   }
 
   locator(selector: string, options?: LocatorFilterOptions): Locator {

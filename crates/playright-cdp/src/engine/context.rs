@@ -12,6 +12,9 @@ pub struct ChromiumContext {
     pub(super) shutting_down: Arc<AtomicBool>,
     pub(super) viewport: Arc<Mutex<ViewportConfig>>,
     pub(super) owns_browser_context: bool,
+    pub(super) is_default_context: bool,
+    pub(super) is_external_attached: bool,
+    pub(super) no_viewport: bool,
     pub(super) init_scripts: Arc<Mutex<Vec<String>>>,
     pub(super) extra_headers: Arc<Mutex<BTreeMap<String, String>>>,
     pub(super) known_targets: Arc<Mutex<HashSet<String>>>,
@@ -33,6 +36,9 @@ pub struct ChromiumContext {
     pub(super) proxy_credentials: Option<Arc<(String, String)>>,
     pub(super) proxy_spec: Option<Arc<ProxySpec>>,
     pub(super) javascript_enabled: bool,
+    pub(super) bypass_csp: bool,
+    pub(super) block_service_workers: bool,
+    pub(super) emulation: Arc<Mutex<ContextEmulationState>>,
 }
 
 /// Playwright permission name to the CDP `PermissionType`s it grants (Playwright 1.65).
@@ -123,6 +129,35 @@ impl ChromiumContext {
             .to_string();
 
         let cur_http_credentials = self.http_credentials.lock().await.clone();
+        let emu = self.emulation.lock().await.clone();
+        let effective_media = MediaEmulation {
+            color_scheme: emu.color_scheme.clone(),
+            ..MediaEmulation::default()
+        };
+        let effective_ua_override = match (&self.user_agent, &emu.locale, &emu.ua_override) {
+            (Some(ua), Some(loc), _) => Some(json!({
+                "userAgent": ua,
+                "acceptLanguage": loc,
+            })),
+            (_, _, Some(ua_ovr)) => Some(ua_ovr.clone()),
+            (Some(ua), None, None) => Some(json!({ "userAgent": ua })),
+            (None, Some(loc), None) => self
+                .conn
+                .call(None, "Browser.getVersion", None)
+                .await
+                .ok()
+                .and_then(|v| {
+                    let ua = v["userAgent"].as_str().filter(|s| !s.is_empty())?;
+                    let meta = derive_ua_metadata(
+                        ua,
+                        v["product"].as_str().unwrap_or_default(),
+                        Some(self.binary_path.as_ref()),
+                        host_os_version(),
+                    );
+                    Some(ua_override_params(ua, loc, meta))
+                }),
+            (None, None, None) => None,
+        };
         let initial_fetch_params = compute_fetch_enable_params(
             &[],
             cur_http_credentials.as_ref(),
@@ -132,6 +167,7 @@ impl ChromiumContext {
         telemetry_state.origin_seeds = Some(Arc::clone(&self.origin_seeds));
         telemetry_state.init_main_frame(target_id.clone(), cdp_session_id.clone());
         telemetry_state.browser_context_id = self.browser_context_id.clone();
+        telemetry_state.is_default_context = self.is_default_context;
         telemetry_state.http_credentials = cur_http_credentials.clone();
         telemetry_state.proxy_credentials = self.proxy_credentials.clone();
         telemetry_state.proxy_spec = self.proxy_spec.clone();
@@ -143,7 +179,13 @@ impl ChromiumContext {
         telemetry_state.has_touch = self.has_touch;
         telemetry_state.ignore_https_errors = self.ignore_https_errors;
         telemetry_state.user_agent = self.user_agent.clone();
+        telemetry_state.worker_locale = emu.locale.clone();
+        telemetry_state.worker_timezone = emu.timezone_id.clone();
+        telemetry_state.worker_ua_override = effective_ua_override.clone();
+        telemetry_state.media_emulation = effective_media.clone();
         telemetry_state.javascript_enabled = self.javascript_enabled;
+        telemetry_state.bypass_csp = self.bypass_csp;
+        telemetry_state.block_service_workers = self.block_service_workers;
         let events_tx = telemetry_state.events_tx.clone();
         let telemetry = Arc::new(Mutex::new(telemetry_state));
         self.page_dispatchers
@@ -291,13 +333,43 @@ impl ChromiumContext {
                 )
                 .await;
         }
-        if let Some(ref ua) = self.user_agent {
+        if let Some(ref loc) = emu.locale {
+            let _ = self
+                .conn
+                .call(
+                    Some(&cdp_session_id),
+                    "Emulation.setLocaleOverride",
+                    Some(json!({ "locale": loc })),
+                )
+                .await;
+        }
+        if let Some(ref ua_params) = effective_ua_override {
             let _ = self
                 .conn
                 .call(
                     Some(&cdp_session_id),
                     "Emulation.setUserAgentOverride",
-                    Some(json!({ "userAgent": ua })),
+                    Some(ua_params.clone()),
+                )
+                .await;
+        }
+        if let Some(ref tz) = emu.timezone_id {
+            let _ = self
+                .conn
+                .call(
+                    Some(&cdp_session_id),
+                    "Emulation.setTimezoneOverride",
+                    Some(json!({ "timezoneId": tz })),
+                )
+                .await;
+        }
+        if effective_media.is_active() {
+            let _ = self
+                .conn
+                .call(
+                    Some(&cdp_session_id),
+                    "Emulation.setEmulatedMedia",
+                    Some(effective_media.cdp_params()),
                 )
                 .await;
         }
@@ -331,6 +403,26 @@ impl ChromiumContext {
                 )
                 .await;
         }
+        if self.bypass_csp {
+            let _ = self
+                .conn
+                .call(
+                    Some(&cdp_session_id),
+                    "Page.setBypassCSP",
+                    Some(json!({ "enabled": true })),
+                )
+                .await;
+        }
+        if self.block_service_workers {
+            let _ = self
+                .conn
+                .call(
+                    Some(&cdp_session_id),
+                    "Network.setBypassServiceWorker",
+                    Some(json!({ "bypass": true })),
+                )
+                .await;
+        }
 
         let vp = self.viewport.lock().await.clone();
         let child = ChromiumContext {
@@ -345,6 +437,9 @@ impl ChromiumContext {
             shutting_down: Arc::clone(&self.shutting_down),
             viewport: Arc::new(Mutex::new(vp.clone())),
             owns_browser_context: false,
+            is_default_context: self.is_default_context,
+            is_external_attached: false,
+            no_viewport: self.no_viewport,
             init_scripts: Arc::clone(&self.init_scripts),
             extra_headers: Arc::clone(&self.extra_headers),
             known_targets: Arc::clone(&self.known_targets),
@@ -364,8 +459,13 @@ impl ChromiumContext {
             proxy_credentials: self.proxy_credentials.clone(),
             proxy_spec: self.proxy_spec.clone(),
             javascript_enabled: self.javascript_enabled,
+            bypass_csp: self.bypass_csp,
+            block_service_workers: self.block_service_workers,
+            emulation: Arc::clone(&self.emulation),
         };
-        let _ = child.apply_viewport(&vp).await;
+        if !self.no_viewport {
+            let _ = child.apply_viewport(&vp).await;
+        }
         Ok(child)
     }
 
@@ -542,6 +642,7 @@ impl EngineContext for ChromiumContext {
             binary_path: Arc::clone(&self.binary_path),
             mouse: std::sync::Mutex::new(MouseState::default()),
             browser_context_id: self.browser_context_id.clone(),
+            is_default_context: self.is_default_context,
             raw_sessions: Mutex::new(HashMap::new()),
             is_mobile: self.is_mobile,
             user_agent: self.user_agent.clone(),
@@ -551,6 +652,7 @@ impl EngineContext for ChromiumContext {
             javascript_enabled: self.javascript_enabled,
             screencast_task: Mutex::new(None),
             handles: Mutex::new(CdpHandleRegistry::default()),
+            context_emulation: Arc::clone(&self.emulation),
         }))
     }
 
@@ -585,27 +687,22 @@ impl EngineContext for ChromiumContext {
             })
             .collect();
 
+        let mut params = json!({
+            "cookies": cdp_cookies,
+        });
+        maybe_insert_bctx(&mut params, &self.browser_context_id, self.is_default_context);
         self.conn
-            .call(
-                None,
-                "Storage.setCookies",
-                Some(json!({
-                    "browserContextId": self.browser_context_id,
-                    "cookies": cdp_cookies,
-                })),
-            )
+            .call(None, "Storage.setCookies", Some(params))
             .await?;
         Ok(())
     }
 
     async fn get_cookies(&self) -> Result<Vec<CookieRecord>, EngineError> {
+        let mut params = json!({});
+        maybe_insert_bctx(&mut params, &self.browser_context_id, self.is_default_context);
         let res = self
             .conn
-            .call(
-                None,
-                "Storage.getCookies",
-                Some(json!({ "browserContextId": self.browser_context_id })),
-            )
+            .call(None, "Storage.getCookies", Some(params))
             .await?;
         let Some(arr) = res["cookies"].as_array() else {
             return Ok(Vec::new());
@@ -927,9 +1024,9 @@ impl EngineContext for ChromiumContext {
             protocol.extend_from_slice(types);
         }
         let mut params = json!({
-            "browserContextId": self.browser_context_id,
             "permissions": protocol,
         });
+        maybe_insert_bctx(&mut params, &self.browser_context_id, self.is_default_context);
         if origin.is_some() {
             params["origin"] = json!(key);
         }
@@ -960,24 +1057,20 @@ impl EngineContext for ChromiumContext {
     }
 
     async fn clear_permissions(&self) -> Result<(), EngineError> {
+        let mut params = json!({});
+        maybe_insert_bctx(&mut params, &self.browser_context_id, self.is_default_context);
         self.conn
-            .call(
-                None,
-                "Browser.resetPermissions",
-                Some(json!({ "browserContextId": self.browser_context_id })),
-            )
+            .call(None, "Browser.resetPermissions", Some(params))
             .await?;
         self.permissions.lock().await.clear();
         Ok(())
     }
 
     async fn clear_cookies(&self) -> Result<(), EngineError> {
+        let mut params = json!({});
+        maybe_insert_bctx(&mut params, &self.browser_context_id, self.is_default_context);
         self.conn
-            .call(
-                None,
-                "Storage.clearCookies",
-                Some(json!({ "browserContextId": self.browser_context_id })),
-            )
+            .call(None, "Storage.clearCookies", Some(params))
             .await?;
         Ok(())
     }
@@ -1004,16 +1097,13 @@ impl EngineContext for ChromiumContext {
 
     async fn new_page_context(&self) -> Result<Box<dyn EngineContext>, EngineError> {
         let _create_guard = self.target_create_lock.lock().await;
+        let mut params = json!({
+            "url": "about:blank",
+        });
+        maybe_insert_bctx(&mut params, &self.browser_context_id, self.is_default_context);
         let target_res = self
             .conn
-            .call(
-                None,
-                "Target.createTarget",
-                Some(json!({
-                    "url": "about:blank",
-                    "browserContextId": self.browser_context_id,
-                })),
-            )
+            .call(None, "Target.createTarget", Some(params))
             .await?;
         let target_id = target_res["targetId"]
             .as_str()
@@ -1036,6 +1126,27 @@ impl EngineContext for ChromiumContext {
                     .conn
                     .call_with_timeout(None, "Target.getTargets", None, Duration::from_secs(5))
                     .await?;
+                let non_default_contexts: HashSet<String> = if self.is_default_context {
+                    self.conn
+                        .call_with_timeout(
+                            None,
+                            "Target.getBrowserContexts",
+                            None,
+                            Duration::from_secs(5),
+                        )
+                        .await
+                        .ok()
+                        .and_then(|v| {
+                            v["browserContextIds"].as_array().map(|arr| {
+                                arr.iter()
+                                    .filter_map(|x| x.as_str().map(ToString::to_string))
+                                    .collect()
+                            })
+                        })
+                        .unwrap_or_default()
+                } else {
+                    HashSet::new()
+                };
                 if let Some(list) = res["targetInfos"].as_array() {
                     let mut known = self.known_targets.lock().await;
                     let mut opener_match: Option<(String, String)> = None;
@@ -1045,8 +1156,16 @@ impl EngineContext for ChromiumContext {
                         let bctx = info["browserContextId"].as_str().unwrap_or("");
                         let tid = info["targetId"].as_str().unwrap_or("");
                         let turl = info["url"].as_str().unwrap_or("");
+                        let matches_ctx = if self.is_default_context {
+                            bctx.is_empty()
+                                || (!self.browser_context_id.is_empty()
+                                    && bctx == self.browser_context_id)
+                                || !non_default_contexts.contains(bctx)
+                        } else {
+                            bctx == self.browser_context_id
+                        };
                         if ttype == "page"
-                            && bctx == self.browser_context_id
+                            && matches_ctx
                             && !tid.is_empty()
                             && !known.contains(tid)
                         {
@@ -1143,15 +1262,27 @@ impl EngineContext for ChromiumContext {
         for sid in oopif_sids.iter().chain(worker_sids.iter()) {
             self.conn.remove_session(sid);
         }
-        let _ = self
-            .conn
-            .call_with_timeout(
-                None,
-                "Target.closeTarget",
-                Some(json!({ "targetId": self.target_id })),
-                dispose_timeout,
-            )
-            .await;
+        if self.is_external_attached && self.shutting_down.load(Ordering::Acquire) {
+            let _ = self
+                .conn
+                .call_with_timeout(
+                    None,
+                    "Target.detachFromTarget",
+                    Some(json!({ "sessionId": self.cdp_session_id })),
+                    dispose_timeout,
+                )
+                .await;
+        } else {
+            let _ = self
+                .conn
+                .call_with_timeout(
+                    None,
+                    "Target.closeTarget",
+                    Some(json!({ "targetId": self.target_id })),
+                    dispose_timeout,
+                )
+                .await;
+        }
         if self.owns_browser_context {
             let _ = std::fs::remove_dir_all(download_dir(&self.browser_context_id));
             let _ = std::fs::remove_dir(download_root());

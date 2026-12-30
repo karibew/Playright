@@ -74,13 +74,14 @@ pub async fn handle_connection(stream: UnixStream, state: Arc<DaemonState>) {
         }
     };
 
-    Box::pin(handle_rpc_loop(reader, writer, state, peer_pid, fmt)).await;
+    Box::pin(handle_rpc_loop(reader, writer, state, peer_pid, fmt, false)).await;
 }
 
 pub async fn handle_tcp_connection(
     stream: TcpStream,
     state: Arc<DaemonState>,
     expected_token: Arc<String>,
+    readonly_lifecycle: bool,
 ) {
     let _ = stream.set_nodelay(true);
     let (mut reader, mut writer) = stream.into_split();
@@ -98,7 +99,15 @@ pub async fn handle_tcp_connection(
         }
     };
 
-    Box::pin(handle_rpc_loop(reader, writer, state, None, fmt)).await;
+    Box::pin(handle_rpc_loop(
+        reader,
+        writer,
+        state,
+        None,
+        fmt,
+        readonly_lifecycle,
+    ))
+    .await;
 }
 
 async fn handle_rpc_loop<R, W>(
@@ -107,6 +116,7 @@ async fn handle_rpc_loop<R, W>(
     state: Arc<DaemonState>,
     peer_pid: Option<u32>,
     fmt: WireFormat,
+    readonly_lifecycle: bool,
 ) where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
@@ -206,6 +216,43 @@ async fn handle_rpc_loop<R, W>(
         }
 
         let is_shutdown = matches!(req.command, Command::Shutdown);
+        if readonly_lifecycle {
+            let blocked_msg: Option<String> = match &req.command {
+                Command::Shutdown => Some(
+                    "shutdown is disabled over remote TCP connections (PLAYRIGHT_TCP_READONLY_LIFECYCLE=1)"
+                        .to_string(),
+                ),
+                Command::DiscoverCdpContexts => Some(
+                    "discover_cdp_contexts is disabled over remote TCP connections (PLAYRIGHT_TCP_READONLY_LIFECYCLE=1)"
+                        .to_string(),
+                ),
+                Command::BrowserCdpSessionSend { method, .. }
+                | Command::CdpSessionSend { method, .. }
+                    if matches!(
+                        method.as_str(),
+                        "Browser.close" | "Browser.crash" | "Browser.crashGpuProcess"
+                    ) =>
+                {
+                    Some(format!(
+                        "CDP method '{method}' is disabled over remote TCP connections (PLAYRIGHT_TCP_READONLY_LIFECYCLE=1)"
+                    ))
+                }
+                _ => None,
+            };
+            if let Some(msg) = blocked_msg {
+                send_rpc_decode_error(
+                    &mut writer,
+                    fmt,
+                    &mut write_buf,
+                    req_id,
+                    session_id,
+                    ErrorCode::InvalidRequest,
+                    msg,
+                )
+                .await;
+                continue;
+            }
+        }
         let is_lease = matches!(req.command, Command::LeaseTestContext(_));
         let target_for_access = match &req.command {
             Command::Ping
@@ -215,7 +262,8 @@ async fn handle_rpc_loop<R, W>(
             | Command::CloseSession { all: true, .. }
             | Command::AuthList
             | Command::AuthRemove { .. }
-            | Command::LeaseTestContext(_) => None,
+            | Command::LeaseTestContext(_)
+            | Command::DiscoverCdpContexts => None,
             Command::CloseSession {
                 target_session: Some(t),
                 all: false,
@@ -440,6 +488,7 @@ async fn dispatch_command(
             | Command::AuthList
             | Command::AuthRemove { .. }
             | Command::LeaseTestContext(_)
+            | Command::DiscoverCdpContexts
             | Command::BrowserCdpSessionAttach { .. }
             | Command::BrowserCdpSessionSend { .. }
             | Command::BrowserCdpSessionPoll { .. }
@@ -468,6 +517,13 @@ async fn dispatch_command(
             }),
             None,
         ),
+        Command::DiscoverCdpContexts => {
+            let res = state
+                .discover_cdp_contexts(client_pid, peer_pid)
+                .await
+                .map(ResponsePayload::QueryResult);
+            (res, None)
+        }
         Command::AuthList => {
             let res = list_profiles(&state.paths.profiles_dir)
                 .map(ResponsePayload::AuthList)
@@ -627,5 +683,196 @@ async fn dispatch_command(
             | Command::ContextStorageState { .. }) => {
             Box::pin(network_cmds::dispatch(state, session_id, cmd)).await
         }
+    }
+}
+
+#[cfg(test)]
+mod tcp_readonly_tests {
+    use super::*;
+    use playright_protocol::framing::{
+        read_frame, send_handshake, write_frame, AuthHandshake, AuthHandshakeResponse,
+    };
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn tcp_readonly_lifecycle_rejects_shutdown_and_allows_ping_status() {
+        let dir = std::env::temp_dir().join(format!(
+            "pr-tcp-ro-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let paths = crate::config::RuntimePaths::from_root(dir.clone());
+        paths.ensure_dirs().unwrap();
+        let mut cfg = crate::config::PlayRightConfig::default();
+        cfg.daemon.tcp_readonly_lifecycle = true;
+        let state = Arc::new(DaemonState::new(paths, cfg));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let token = Arc::new("0123456789abcdef".repeat(4));
+
+        let srv_state = Arc::clone(&state);
+        let srv_token = Arc::clone(&token);
+        let srv = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            handle_tcp_connection(stream, srv_state, srv_token, true).await;
+        });
+
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        send_handshake(&mut client, WireFormat::MsgPack)
+            .await
+            .unwrap();
+        write_frame(
+            &mut client,
+            WireFormat::MsgPack,
+            &AuthHandshake {
+                token: (*token).clone(),
+            },
+        )
+        .await
+        .unwrap();
+        let auth_resp: AuthHandshakeResponse = read_frame(&mut client, WireFormat::MsgPack)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(auth_resp.ok);
+
+        // 1. Command::Shutdown must be rejected with InvalidRequest
+        write_frame(
+            &mut client,
+            WireFormat::MsgPack,
+            &RpcRequest {
+                protocol_version: PROTOCOL_VERSION,
+                request_id: 1,
+                session_id: "default".to_string(),
+                client_pid: None,
+                command: Command::Shutdown,
+            },
+        )
+        .await
+        .unwrap();
+        let shutdown_resp: RpcResponse = read_frame(&mut client, WireFormat::MsgPack)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(shutdown_resp.status, ResponseStatus::Error);
+        assert_eq!(
+            shutdown_resp.error.as_ref().map(|e| e.code),
+            Some(ErrorCode::InvalidRequest)
+        );
+
+        // 2. Command::DiscoverCdpContexts must be rejected with InvalidRequest
+        write_frame(
+            &mut client,
+            WireFormat::MsgPack,
+            &RpcRequest {
+                protocol_version: PROTOCOL_VERSION,
+                request_id: 2,
+                session_id: "default".to_string(),
+                client_pid: None,
+                command: Command::DiscoverCdpContexts,
+            },
+        )
+        .await
+        .unwrap();
+        let discover_resp: RpcResponse = read_frame(&mut client, WireFormat::MsgPack)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(discover_resp.status, ResponseStatus::Error);
+        assert_eq!(
+            discover_resp.error.as_ref().map(|e| e.code),
+            Some(ErrorCode::InvalidRequest)
+        );
+
+        // 3. Browser-terminating CDP methods via BrowserCdpSessionSend must be rejected
+        for (idx, bad_method) in [
+            "Browser.close",
+            "Browser.crash",
+            "Browser.crashGpuProcess",
+        ]
+        .iter()
+        .enumerate()
+        {
+            write_frame(
+                &mut client,
+                WireFormat::MsgPack,
+                &RpcRequest {
+                    protocol_version: PROTOCOL_VERSION,
+                    request_id: 10 + idx as u64,
+                    session_id: "default".to_string(),
+                    client_pid: None,
+                    command: Command::BrowserCdpSessionSend {
+                        engine: playright_protocol::EngineKind::Chromium,
+                        cdp_session_id: "browser-cdp-1".to_string(),
+                        method: (*bad_method).to_string(),
+                        params: None,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+            let cdp_resp: RpcResponse = read_frame(&mut client, WireFormat::MsgPack)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                cdp_resp.status,
+                ResponseStatus::Error,
+                "{bad_method} must be rejected over readonly_lifecycle TCP"
+            );
+            assert_eq!(
+                cdp_resp.error.as_ref().map(|e| e.code),
+                Some(ErrorCode::InvalidRequest)
+            );
+        }
+
+        // 4. Command::Ping and Command::Status still succeed on the same connection
+        write_frame(
+            &mut client,
+            WireFormat::MsgPack,
+            &RpcRequest {
+                protocol_version: PROTOCOL_VERSION,
+                request_id: 20,
+                session_id: "default".to_string(),
+                client_pid: None,
+                command: Command::Ping,
+            },
+        )
+        .await
+        .unwrap();
+        let ping_resp: RpcResponse = read_frame(&mut client, WireFormat::MsgPack)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ping_resp.status, ResponseStatus::Ok);
+        assert!(matches!(ping_resp.data, Some(ResponsePayload::Pong)));
+
+        write_frame(
+            &mut client,
+            WireFormat::MsgPack,
+            &RpcRequest {
+                protocol_version: PROTOCOL_VERSION,
+                request_id: 21,
+                session_id: "default".to_string(),
+                client_pid: None,
+                command: Command::Status,
+            },
+        )
+        .await
+        .unwrap();
+        let status_resp: RpcResponse = read_frame(&mut client, WireFormat::MsgPack)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(status_resp.status, ResponseStatus::Ok);
+        assert!(matches!(status_resp.data, Some(ResponsePayload::Status(_))));
+
+        drop(client);
+        srv.await.unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
