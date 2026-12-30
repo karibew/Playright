@@ -318,6 +318,7 @@ struct PageInnerState {
     provisional_main_frame_id: Option<String>,
     main_frame_id: String,
     last_url: String,
+    last_document_status: Option<u16>,
     last_provisional_error: Option<String>,
     active_nav_loader_id: Option<String>,
     nav_counter: u64,
@@ -2006,6 +2007,18 @@ async fn run_page_event_loop(
                             ev.params["timestamp"].as_f64(),
                         ));
                         let status = ev.params["response"]["status"].as_u64().unwrap_or(0);
+                        if tracked.resource_type == "document"
+                            && (tracked.frame_id.as_deref() == Some(st.main_frame_id.as_str())
+                                || tracked.frame_id.is_none()
+                                || st.provisional_main_frame_id.as_deref()
+                                    == tracked.frame_id.as_deref())
+                        {
+                            if let Ok(code) = u16::try_from(status) {
+                                if code > 0 {
+                                    st.last_document_status = Some(code);
+                                }
+                            }
+                        }
                         if status == 204 && tracked.resource_type == "document" {
                             st.network.in_flight.remove(request_id);
                         }
@@ -3048,6 +3061,7 @@ impl EnginePage for LinuxWebKitPage {
             let mut st = self.shared.state.lock().await;
             st.last_provisional_error = None;
             st.active_nav_loader_id = None;
+            st.last_document_status = None;
             (st.nav_counter, st.last_url.clone())
         };
 
@@ -3149,6 +3163,7 @@ impl EnginePage for LinuxWebKitPage {
             let mut st = self.shared.state.lock().await;
             st.last_provisional_error = None;
             st.active_nav_loader_id = None;
+            st.last_document_status = None;
             st.nav_counter
         };
         let deadline = tokio::time::Instant::now() + nav_timeout_duration(timeout_ms);
@@ -3180,6 +3195,7 @@ impl EnginePage for LinuxWebKitPage {
             let mut st = self.shared.state.lock().await;
             st.last_provisional_error = None;
             st.active_nav_loader_id = None;
+            st.last_document_status = None;
             st.nav_counter
         };
         let deadline = tokio::time::Instant::now() + nav_timeout_duration(timeout_ms);
@@ -3211,6 +3227,7 @@ impl EnginePage for LinuxWebKitPage {
             let mut st = self.shared.state.lock().await;
             st.last_provisional_error = None;
             st.active_nav_loader_id = None;
+            st.last_document_status = None;
             st.nav_counter
         };
         let deadline = tokio::time::Instant::now() + nav_timeout_duration(timeout_ms);
@@ -4273,6 +4290,10 @@ impl EnginePage for LinuxWebKitPage {
         Ok(val.as_bool().unwrap_or(true))
     }
 
+    async fn document_http_status(&self) -> Option<u16> {
+        self.shared.state.lock().await.last_document_status
+    }
+
     async fn response_body(&self, request_id: &str) -> Result<(String, bool), EngineError> {
         let tid = {
             let st = self.shared.state.lock().await;
@@ -5191,6 +5212,7 @@ impl EnginePage for LinuxWebKitPage {
             if is_main {
                 st.last_provisional_error = None;
                 st.active_nav_loader_id = None;
+                st.last_document_status = None;
             }
             let cur_url = st
                 .frame_tree
