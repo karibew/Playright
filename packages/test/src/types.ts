@@ -141,6 +141,25 @@ export type BrowserChannel =
   | 'chromium'
   | 'chromium-headless-shell';
 
+export interface ClientCertificate {
+  /** Exact `https:` origin for which this certificate is valid (e.g. `'https://example.com'`). */
+  origin: string;
+  /** Path to the file with the certificate in PEM format. */
+  certPath?: string;
+  /** Direct value of the certificate in PEM format. */
+  cert?: BinaryBuffer;
+  /** Path to the file with the private key in PEM format. */
+  keyPath?: string;
+  /** Direct value of the private key in PEM format. */
+  key?: BinaryBuffer;
+  /** Path to the PFX or PKCS12 encoded private key and certificate chain. */
+  pfxPath?: string;
+  /** Direct value of the PFX or PKCS12 encoded private key and certificate chain. */
+  pfx?: BinaryBuffer;
+  /** Passphrase for the private key (PEM or PFX). */
+  passphrase?: string;
+}
+
 export interface ProxySettings {
   server: string;
   bypass?: string;
@@ -225,6 +244,14 @@ export interface PlayRightUseOptions {
   testIdAttribute?: string;
   /** Whether to ignore HTTPS errors when sending network requests (defaults to `false`). */
   ignoreHTTPSErrors?: boolean;
+  /** Toggles bypassing page's Content-Security-Policy (Chromium only; WebKit rejects with `UnsupportedByEngine`). */
+  bypassCSP?: boolean;
+  /** Whether to allow sites to register Service workers (`'allow'` default, or `'block'`). */
+  serviceWorkers?: 'allow' | 'block';
+  /** If set to `true`, enables strict selectors mode for this context. */
+  strictSelectors?: boolean;
+  /** TLS client certificates for `request.newContext` / `request` fixture; non-empty values on browser contexts reject with `UnsupportedByEngine`. */
+  clientCertificates?: ClientCertificate[];
   actionTimeout?: number;
   navigationTimeout?: number;
   storageState?: string | StorageState;
@@ -747,7 +774,7 @@ export interface JSHandle<T = unknown> {
 
 /** A handle to an in-page DOM element. */
 export interface ElementHandle<T = any> extends JSHandle<T> {
-  $(selector: string): Promise<ElementHandle | null>;
+  $(selector: string, options?: { strict?: boolean }): Promise<ElementHandle | null>;
   $$(selector: string): Promise<ElementHandle[]>;
   $eval<R, Arg = unknown>(
     selector: string,
@@ -1155,7 +1182,7 @@ export interface Frame {
     pageFunction: ((arg: Arg) => R | Promise<R>) | string,
     arg?: Arg
   ): Promise<JSHandle<Awaited<R>>>;
-  $(selector: string): Promise<ElementHandle | null>;
+  $(selector: string, options?: { strict?: boolean }): Promise<ElementHandle | null>;
   $$(selector: string): Promise<ElementHandle[]>;
   $eval<R, Arg = unknown>(
     selector: string,
@@ -1715,7 +1742,7 @@ export interface Page {
     pageFunction: ((arg: Arg) => R | Promise<R>) | string,
     arg?: Arg
   ): Promise<JSHandle<Awaited<R>>>;
-  $(selector: string): Promise<ElementHandle | null>;
+  $(selector: string, options?: { strict?: boolean }): Promise<ElementHandle | null>;
   $$(selector: string): Promise<ElementHandle[]>;
   $eval<R, Arg = unknown>(
     selector: string,
@@ -1765,7 +1792,10 @@ export interface Page {
   setDefaultNavigationTimeout(timeout: number): void;
   waitForURL(
     url: string | RegExp | ((url: URL) => boolean),
-    options?: TimeoutOption
+    options?: {
+      timeout?: number;
+      waitUntil?: 'load' | 'domcontentloaded' | 'networkidle' | 'commit';
+    }
   ): Promise<void>;
   waitForTimeout(timeout: number): Promise<void>;
   /**
@@ -1958,7 +1988,11 @@ export interface Page {
   frame(selector: string | { name?: string; url?: string | RegExp | ((url: URL) => boolean) }): Frame | null;
 
   frameLocator(selector: string): FrameLocator;
-  dragAndDrop(source: string, target: string, options?: DragToOptions): Promise<void>;
+  dragAndDrop(
+    source: string,
+    target: string,
+    options?: DragToOptions & { strict?: boolean }
+  ): Promise<void>;
 
   locator(selector: string, options?: LocatorFilterOptions): Locator;
   getByRole(role: AriaRole, options?: ByRoleOptions): Locator;
@@ -2233,6 +2267,12 @@ export interface APIRequestNewContextOptions {
   ignoreHTTPSErrors?: boolean;
   storageState?: string | StorageState;
   timeout?: number;
+  proxy?: ProxySettings;
+  httpCredentials?: HttpCredentials;
+  userAgent?: string;
+  maxRedirects?: number;
+  failOnStatusCode?: boolean;
+  clientCertificates?: ClientCertificate[];
 }
 
 /** Metadata describing the active matrix cell when running under `playright test --matrix`. */
@@ -2353,6 +2393,14 @@ export interface NewContextOptions {
   permissions?: string[];
   acceptDownloads?: boolean;
   proxy?: ProxySettings;
+  /** Toggles bypassing page's Content-Security-Policy (Chromium only; WebKit rejects with `UnsupportedByEngine`). */
+  bypassCSP?: boolean;
+  /** Whether to allow sites to register Service workers (`'allow'` default, or `'block'`). */
+  serviceWorkers?: 'allow' | 'block';
+  /** If set to `true`, enables strict selectors mode for this context. */
+  strictSelectors?: boolean;
+  /** Non-empty values on browser contexts reject fail-closed with `UnsupportedByEngine`. */
+  clientCertificates?: ClientCertificate[];
   /** Enables video recording for all pages in this context into the specified directory. */
   recordVideo?: RecordVideoOptions;
   /** Record a HAR archive of network traffic for this context. */
@@ -2449,6 +2497,10 @@ export interface BuiltinFixtures {
   acceptDownloads: boolean | undefined;
   proxy: ProxySettings | undefined;
   recordHar: RecordHarOptions | undefined;
+  bypassCSP: boolean | undefined;
+  serviceWorkers: 'allow' | 'block' | undefined;
+  strictSelectors: boolean | undefined;
+  clientCertificates: ClientCertificate[] | undefined;
 }
 
 /** Resolved configuration handed to `globalSetup` / `globalTeardown`. */

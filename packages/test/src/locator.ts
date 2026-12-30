@@ -1067,6 +1067,7 @@ export class LocatorImpl implements Locator {
         const iframeEl = await queryHandleOnHost(this.handleHost, '', {
           frameId: currentFrameId,
           locator: { steps: segment },
+          strict: false,
         });
         if (!iframeEl) return null;
         try {
@@ -1092,7 +1093,7 @@ export class LocatorImpl implements Locator {
     const hasEnterFrame = this.chain.steps.some((s) => s.kind === 'enter_frame');
     if (!hasEnterFrame) {
       await this.waitFor({ state: 'attached', timeout: options?.timeout });
-      return queryHandleOnHost(this.handleHost, '', { locator: this.chain });
+      return queryHandleOnHost(this.handleHost, '', { locator: this.chain, strict: false });
     }
     const rawTimeout = options?.timeout ?? this.defaultTimeout;
     const timeoutMs = rawTimeout === 0 ? 300_000 : rawTimeout;
@@ -1103,6 +1104,7 @@ export class LocatorImpl implements Locator {
         const el = await queryHandleOnHost(this.handleHost, '', {
           frameId: resolved.frameId,
           locator: resolved.locator,
+          strict: false,
         });
         if (el) return el;
       }

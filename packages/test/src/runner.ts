@@ -352,14 +352,14 @@ const builtinNames = {
   offline: true, geolocation: true, userAgent: true, isMobile: true, hasTouch: true,
   httpCredentials: true, javaScriptEnabled: true, permissions: true, acceptDownloads: true,
   proxy: true, recordHar: true,
+  bypassCSP: true, serviceWorkers: true, strictSelectors: true, clientCertificates: true,
 } satisfies Record<keyof BuiltinFixtures, true>;
 // A valid Playwright option is not a misspelled custom fixture, even when
 // a particular engine does not implement its behavior.
 const builtinKeys = new Set([
   ...Object.keys(builtinNames), 'trace', 'video', 'mock', 'screenshot',
   'defaultBrowserType', 'headless', 'channel', 'launchOptions', 'connectOptions',
-  'bypassCSP', 'clientCertificates',
-  'actionTimeout', 'testIdAttribute', 'navigationTimeout', 'serviceWorkers', 'contextOptions',
+  'actionTimeout', 'testIdAttribute', 'navigationTimeout', 'contextOptions',
 ]);
 const testResources = new Set(['page', 'context', 'request']);
 

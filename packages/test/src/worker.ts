@@ -10,6 +10,7 @@ import { pathToFileURL } from 'node:url';
 import { API_CALL_SITE, pendingApiCall, runInApiCallScope } from './apiCall.ts';
 import {
   APIRequestContextImpl,
+  buildRequestContextInit,
   contextCookieStore,
   jarCookieStore,
 } from './apiRequest.ts';
@@ -521,6 +522,10 @@ const CONTEXT_OPTION_KEYS = [
   'acceptDownloads',
   'proxy',
   'recordHar',
+  'bypassCSP',
+  'serviceWorkers',
+  'strictSelectors',
+  'clientCertificates',
   'actionTimeout',
   'navigationTimeout',
   'trace',
@@ -1309,19 +1314,8 @@ function createScopedResources(args: {
   const requests: APIRequestContextImpl[] = [];
   const newContext = async (o: APIRequestNewContextOptions = {}) => {
     assertSupportedOptions('request.newContext', o);
-    const jar = new CookieJar();
-    const state = await loadStorageState(
-      ('storageState' in o ? o.storageState : use.storageState) as string | StorageStateLike | undefined,
-      configDir
-    );
-    jar.add(state?.cookies);
-    const rc = new APIRequestContextImpl({
-      baseURL: 'baseURL' in o ? o.baseURL : use.baseURL,
-      extraHTTPHeaders: 'extraHTTPHeaders' in o ? o.extraHTTPHeaders : use.extraHTTPHeaders,
-      ignoreHTTPSErrors: 'ignoreHTTPSErrors' in o ? o.ignoreHTTPSErrors : use.ignoreHTTPSErrors,
-      cookies: jarCookieStore(jar),
-      timeout: o.timeout,
-    });
+    const init = await buildRequestContextInit(o, use, configDir);
+    const rc = new APIRequestContextImpl(init);
     requests.push(rc);
     return rc;
   };
@@ -1746,6 +1740,10 @@ async function executeJob(
       acceptDownloads: fileUse.acceptDownloads,
       proxy: fileUse.proxy,
       recordHar: fileUse.recordHar,
+      bypassCSP: fileUse.bypassCSP,
+      serviceWorkers: fileUse.serviceWorkers,
+      strictSelectors: fileUse.strictSelectors,
+      clientCertificates: fileUse.clientCertificates,
     };
     const workerInfo: WorkerInfo = {
       project: { name: job.projectName ?? '', use: { ...fileUse } },
@@ -2417,22 +2415,8 @@ async function executeJob(
               const requestContexts: APIRequestContextImpl[] = [];
               const newRequestContext = async (o: APIRequestNewContextOptions = {}) => {
                 assertSupportedOptions('request.newContext', o);
-                const merged = {
-                  baseURL: 'baseURL' in o ? o.baseURL : effectiveUse.baseURL,
-                  extraHTTPHeaders: 'extraHTTPHeaders' in o ? o.extraHTTPHeaders : effectiveUse.extraHTTPHeaders,
-                  ignoreHTTPSErrors: 'ignoreHTTPSErrors' in o ? o.ignoreHTTPSErrors : effectiveUse.ignoreHTTPSErrors,
-                  storageState: 'storageState' in o ? o.storageState : effectiveUse.storageState,
-                };
-                const jar = new CookieJar();
-                const state = await loadStorageState(merged.storageState, configDir);
-                jar.add(state?.cookies);
-                const rc = new APIRequestContextImpl({
-                  baseURL: merged.baseURL,
-                  extraHTTPHeaders: merged.extraHTTPHeaders,
-                  ignoreHTTPSErrors: merged.ignoreHTTPSErrors,
-                  cookies: jarCookieStore(jar),
-                  timeout: o.timeout,
-                });
+                const init = await buildRequestContextInit(o, effectiveUse, configDir);
+                const rc = new APIRequestContextImpl(init);
                 requestContexts.push(rc);
                 return rc;
               };
@@ -2616,6 +2600,10 @@ async function executeJob(
                   acceptDownloads: useOpts.acceptDownloads,
                   proxy: useOpts.proxy,
                   recordHar: useOpts.recordHar,
+                  bypassCSP: useOpts.bypassCSP,
+                  serviceWorkers: useOpts.serviceWorkers,
+                  strictSelectors: useOpts.strictSelectors,
+                  clientCertificates: useOpts.clientCertificates,
                   trace: useOpts.trace,
                   video: useOpts.video,
                   mock: useOpts.mock,

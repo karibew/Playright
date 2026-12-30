@@ -26,6 +26,7 @@ import {
   PAGE_BRAND,
   PollingFeed,
   SimpleEventEmitter,
+  withoutStrict,
   type SelectorShorthandMethods,
 } from './utils.ts';
 import {
@@ -173,6 +174,8 @@ export interface PageInitOptions {
   videoPath?: string | null;
   /** Per-action slowMo delay in milliseconds (`launchOptions.slowMo`). */
   slowMo?: number;
+  /** Whether selector shorthands & handle queries enforce strict mode by default. */
+  strictSelectors?: boolean;
 }
 
 interface LocatorHandlerEntry {
@@ -288,6 +291,7 @@ export class PageImpl implements Page {
       navigationTimeout: options.navigationTimeout,
       settleMode: options.settleMode,
       slowMo: options.slowMo,
+      strictSelectors: options.strictSelectors,
     };
     if (options.slowMo && options.slowMo > 0) {
       this.client.setSessionSlowMo(sessionId, options.slowMo);
@@ -640,12 +644,17 @@ export class PageImpl implements Page {
 
   private cachedHandleHost: HandleHost | null = null;
 
+  isStrictSelectors(): boolean {
+    return !!this.initOptions.strictSelectors;
+  }
+
   private handleHost(): HandleHost {
     this.cachedHandleHost ??= {
       client: this.client,
       sessionId: this.sessionId,
       page: () => this,
       defaultTimeout: () => this.defaultTimeout,
+      strictSelectors: () => this.isStrictSelectors(),
       waitDialogReady: () => this.waitDialogReady(),
       syncUrlBestEffort: async () => {
         try {
@@ -1747,8 +1756,11 @@ export class PageImpl implements Page {
     return evalHandleOnHost<R, Arg>(this.handleHost(), pageFunction, arg);
   }
 
-  async $(selector: string): Promise<ElementHandle | null> {
-    return queryHandleOnHost(this.handleHost(), selector);
+  async $(selector: string, options?: { strict?: boolean }): Promise<ElementHandle | null> {
+    const host = this.handleHost();
+    return queryHandleOnHost(host, selector, {
+      strict: options?.strict ?? host.strictSelectors?.() ?? false,
+    });
   }
 
   async $$(selector: string): Promise<ElementHandle[]> {
@@ -2323,9 +2335,23 @@ ${rawExpr}
 
   async waitForURL(
     url: string | RegExp | ((url: URL) => boolean),
-    options?: TimeoutOption
+    options?: {
+      timeout?: number;
+      waitUntil?: 'load' | 'domcontentloaded' | 'networkidle' | 'commit';
+    }
   ): Promise<void> {
     assertSupportedOptions('page.waitForURL', options);
+    const waitUntil = options?.waitUntil ?? 'load';
+    if (
+      waitUntil !== 'load' &&
+      waitUntil !== 'domcontentloaded' &&
+      waitUntil !== 'networkidle' &&
+      waitUntil !== 'commit'
+    ) {
+      throw new Error(
+        `page.waitForURL: expected waitUntil to be one of "load", "domcontentloaded", "networkidle", "commit"; got ${JSON.stringify(waitUntil)}`
+      );
+    }
     const timeout = this.resolveNavTimeout(options?.timeout);
     const matcher =
       typeof url === 'function'
@@ -2361,9 +2387,22 @@ ${rawExpr}
         const cur = String(resp.data?.payload ?? '');
         this.currentUrl = cur;
         lastUrl = cur;
-        if (matcher(cur)) return;
+        if (matcher(cur)) {
+          if (waitUntil === 'commit') return;
+          const loadRemaining = Math.max(1, timeout - (Date.now() - start));
+          await this.waitForLoadState(waitUntil, { timeout: loadRemaining });
+          const afterRemaining = Math.max(1, timeout - (Date.now() - start));
+          const afterResp = await this.client.send(this.sessionId, 'locator_query', {
+            query: { query: 'page_url' },
+            timeout_ms: Math.min(5000, afterRemaining),
+          });
+          const afterUrl = String(afterResp.data?.payload ?? '');
+          this.currentUrl = afterUrl;
+          lastUrl = afterUrl;
+          if (matcher(afterUrl)) return;
+        }
       } catch (err) {
-        if (this.isFatalPollError(err)) throw err;
+        if (isTestAbortedError(err) || this.isFatalPollError(err)) throw err;
       }
       const left = timeout - (Date.now() - start);
       if (left <= 0) {
@@ -2388,8 +2427,7 @@ ${rawExpr}
       }
     };
     if (options?.url !== undefined) {
-      await this.waitForURL(options.url, { timeout });
-      await awaitLoadIfNeeded();
+      await this.waitForURL(options.url, { timeout, waitUntil });
       return null;
     }
     // Snapshot currentUrl synchronously before yielding so `Promise.all([page.waitForNavigation(), click()])`
@@ -4457,9 +4495,12 @@ ${rawExpr}
   async dragAndDrop(
     source: string,
     target: string,
-    options?: DragToOptions
+    options?: DragToOptions & { strict?: boolean }
   ): Promise<void> {
-    await this.locator(source).dragTo(this.locator(target), options);
+    const strict = options?.strict ?? this.isStrictSelectors();
+    const srcLoc = strict ? this.locator(source) : this.locator(source).first();
+    const dstLoc = strict ? this.locator(target) : this.locator(target).first();
+    await srcLoc.dragTo(dstLoc, withoutStrict(options));
   }
 
   locator(selector: string, options?: LocatorFilterOptions): Locator {

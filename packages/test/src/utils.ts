@@ -363,6 +363,7 @@ export class PollingFeed {
 
 export interface SelectorShorthandHost {
   locator(selector: string): Locator;
+  isStrictSelectors?(): boolean;
 }
 
 export interface SelectorShorthandMethods {
@@ -412,7 +413,8 @@ export interface SelectorShorthandMethods {
 
 function targetLoc(host: SelectorShorthandHost, selector: string, options?: { strict?: boolean }): Locator {
   const loc = host.locator(selector);
-  return options?.strict ? loc : loc.first();
+  const strict = options?.strict ?? host.isStrictSelectors?.() ?? false;
+  return strict ? loc : loc.first();
 }
 
 /**
@@ -420,7 +422,7 @@ function targetLoc(host: SelectorShorthandHost, selector: string, options?: { st
  * properties (including own `__proto__`) so downstream `assertSupportedOptions()` still catches
  * unsupported keys.
  */
-function withoutStrict<T extends { strict?: boolean }>(options?: T): Omit<T, 'strict'> | undefined {
+export function withoutStrict<T extends { strict?: boolean }>(options?: T): Omit<T, 'strict'> | undefined {
   if (!options || typeof options !== 'object') return options;
   if (!('strict' in options)) return options;
   const copy: Record<string, unknown> = {};

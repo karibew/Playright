@@ -220,6 +220,7 @@ test('Public API parity surface: all required Klarteq batch-1 members are declar
   }
   assert.match(prDts, /export declare class TimeoutError extends Error/);
   assert.match(prDts, /export declare const errors:/);
+  assert.match(prDts, /export interface ClientCertificate \{/);
 });
 
 test('Public API parity surface vs installed Playwright types (coverage report & regression guard)', (t) => {
@@ -395,9 +396,9 @@ test('Method options parity vs Playwright types & strict unsupported-option reje
 
   const optionChecks = [
     ['browserType.launch', pwCoreDts, 'BrowserType', 'launch', 15],
-    ['request.newContext', pwCoreDts, 'APIRequest', 'newContext', 15],
+    ['request.newContext', pwCoreDts, 'APIRequest', 'newContext', 3],
     ['clock.install', pwCoreDts, 'Clock', 'install', 0],
-    ['browser.newContext', pwCoreDts, 'Browser', 'newContext', 20],
+    ['browser.newContext', pwCoreDts, 'Browser', 'newContext', 17],
     ['context.clearCookies', pwCoreDts, 'BrowserContext', 'clearCookies', 0],
     ['context.grantPermissions', pwCoreDts, 'BrowserContext', 'grantPermissions', 0],
     ['context.storageState', pwCoreDts, 'BrowserContext', 'storageState', 0],
@@ -405,6 +406,9 @@ test('Method options parity vs Playwright types & strict unsupported-option reje
     ['context.routeFromHAR', pwCoreDts, 'BrowserContext', 'routeFromHAR', 0],
     ['page.route', pwCoreDts, 'Page', 'route', 0],
     ['page.emulateMedia', pwCoreDts, 'Page', 'emulateMedia', 0],
+    ['page.waitForURL', pwCoreDts, 'Page', 'waitForURL', 0],
+    ['page.waitForSelector', pwCoreDts, 'Page', 'waitForSelector', 0],
+    ['frame.waitForSelector', pwCoreDts, 'Frame', 'waitForSelector', 0],
     ['page.screenshot', pwCoreDts, 'Page', 'screenshot', 1],
     ['locator.filter', pwCoreDts, 'Locator', 'filter', 0],
     ['locator.getByRole', pwCoreDts, 'Locator', 'getByRole', 0],

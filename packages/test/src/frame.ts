@@ -147,6 +147,10 @@ export class FrameImpl implements Frame {
     return this.detached;
   }
 
+  isStrictSelectors(): boolean {
+    return this.tree.host.handleHost().strictSelectors?.() ?? false;
+  }
+
   private assertAttached(action: string): void {
     if (this.detached) {
       throw new Error(`frame.${action}: Frame was detached`);
@@ -228,10 +232,12 @@ export class FrameImpl implements Frame {
     );
   }
 
-  async $(selector: string): Promise<ElementHandle | null> {
+  async $(selector: string, options?: { strict?: boolean }): Promise<ElementHandle | null> {
     this.assertAttached('$');
-    return queryHandleOnHost(this.tree.host.handleHost(), selector, {
+    const host = this.tree.host.handleHost();
+    return queryHandleOnHost(host, selector, {
       frameId: this.isMain ? undefined : this.frameId,
+      strict: options?.strict ?? host.strictSelectors?.() ?? false,
     });
   }
 

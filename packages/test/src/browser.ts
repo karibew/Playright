@@ -4,7 +4,11 @@ import fsSync from 'node:fs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { APIRequestContextImpl, contextCookieStore } from './apiRequest.ts';
+import {
+  APIRequestContextImpl,
+  buildRequestContextInit,
+  contextCookieStore,
+} from './apiRequest.ts';
 import { BrowserContextImpl } from './browserContext.ts';
 import { BrowserCDPSessionImpl } from './cdpSession.ts';
 import { SimpleEventEmitter } from './utils.ts';
@@ -94,6 +98,23 @@ export function resolveEngine(
   return resolveContextEngine('chromium', useOpts);
 }
 
+function assertNoBrowserClientCertificates(clientCertificates: unknown): void {
+  if (clientCertificates === undefined) return;
+  if (!Array.isArray(clientCertificates)) {
+    throw new Error('browser.newContext: clientCertificates must be an array');
+  }
+  if (clientCertificates.length > 0) {
+    throw new PlayRightRpcError({
+      code: 'UnsupportedByEngine',
+      message:
+        'UnsupportedByEngine: clientCertificates is not supported for browser contexts on Chromium ' +
+        '(stock CDP has no per-context mTLS API) or WebKit (macOS WKWebView requires OS Keychain). ' +
+        'Use request.newContext({ clientCertificates }) for API mTLS tests.',
+      retryable: false,
+    });
+  }
+}
+
 /** Leases a browser context from the daemon with the test's options and seeds its storage. */
 export async function leaseBrowserContext(
   client: DaemonSocketClient,
@@ -103,6 +124,7 @@ export async function leaseBrowserContext(
   configDir: string,
   recordVideo?: RecordVideoOptions
 ): Promise<{ sessionId: string; page: PageImpl; context: BrowserContextImpl }> {
+  assertNoBrowserClientCertificates(useOpts.clientCertificates);
   const rawLease = client.send(
     'default',
     'lease_test_context',
@@ -125,6 +147,10 @@ export async function leaseBrowserContext(
       extra_headers: useOpts.extraHTTPHeaders ?? {},
       as_profile: useOpts.as,
       ignore_https_errors: !!useOpts.ignoreHTTPSErrors,
+      bypass_csp: !!useOpts.bypassCSP,
+      ...(useOpts.serviceWorkers !== undefined
+        ? { service_workers: useOpts.serviceWorkers }
+        : {}),
       offline: !!useOpts.offline,
       geolocation: useOpts.geolocation ?? undefined,
       user_agent: useOpts.userAgent,
@@ -180,20 +206,22 @@ export async function leaseBrowserContext(
     settleMode: useOpts.settleMode,
     videoPath: leased.video_path ?? null,
     slowMo: useOpts.launchOptions?.slowMo,
+    strictSelectors: !!useOpts.strictSelectors,
   });
   const context = new BrowserContextImpl(page);
   context.engineName = engine;
-  // `context.request` / `page.request`: the context's own cookies, as in Playwright.
-  context.request = new APIRequestContextImpl({
-    baseURL: useOpts.baseURL,
-    extraHTTPHeaders: useOpts.extraHTTPHeaders,
-    ignoreHTTPSErrors: useOpts.ignoreHTTPSErrors,
-    cookies: contextCookieStore(context),
-  });
-  if (useOpts.recordHar) {
-    await context.startHarRecording(useOpts.recordHar, configDir);
-  }
   try {
+    // `context.request` / `page.request`: the context's own cookies, as in Playwright.
+    const requestInit = await buildRequestContextInit(
+      {},
+      useOpts,
+      configDir,
+      contextCookieStore(context)
+    );
+    context.request = new APIRequestContextImpl(requestInit);
+    if (useOpts.recordHar) {
+      await context.startHarRecording(useOpts.recordHar, configDir);
+    }
     const rawState = await loadStorageState(
       useOpts.storageState as string | StorageStateLike | undefined,
       configDir
@@ -288,7 +316,29 @@ export function makeBrowser(args: {
 
   const browser: Browser = {
     newContext: async (o: NewContextOptions = {}) => {
-      assertSupportedOptions('browser.newContext', o);
+      if (o && typeof o === 'object' && 'clientCertificates' in o) {
+        assertNoBrowserClientCertificates(o.clientCertificates);
+      }
+      const guardOpts =
+        o && typeof o === 'object' && 'clientCertificates' in o
+          ? (() => {
+              const copy: Record<string, unknown> = {};
+              const rec = o as Record<string, unknown>;
+              const keys = new Set<string>(Object.keys(rec));
+              for (const k in rec) keys.add(k);
+              for (const k of keys) {
+                if (k === 'clientCertificates') continue;
+                Object.defineProperty(copy, k, {
+                  value: rec[k],
+                  enumerable: true,
+                  configurable: true,
+                  writable: true,
+                });
+              }
+              return copy;
+            })()
+          : o;
+      assertSupportedOptions('browser.newContext', guardOpts);
       if (!connected || closingPromise) {
         throw new Error('browser.newContext: Target page, context or browser has been closed');
       }

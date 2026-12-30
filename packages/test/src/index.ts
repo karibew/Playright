@@ -94,6 +94,7 @@ export type {
   CDPSession,
   CheckOptions,
   ClickOptions,
+  ClientCertificate,
   DragToOptions,
   FillOptions,
   HoverOptions,

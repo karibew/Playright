@@ -57,6 +57,7 @@ export interface HandleHost {
   readonly sessionId: string;
   page(): Page;
   defaultTimeout(): number;
+  strictSelectors?(): boolean;
   waitDialogReady(): Promise<void>;
   syncUrlBestEffort(): Promise<void>;
   resolveFrameById(frameId?: string | null): Frame | null;
@@ -632,9 +633,12 @@ export class ElementHandleImpl<T = any> extends RemoteJSHandleImpl<T> implements
     return unwrapReturnByValue<R>(resp.data?.payload);
   }
 
-  async $(selector: string): Promise<ElementHandle | null> {
+  async $(selector: string, options?: { strict?: boolean }): Promise<ElementHandle | null> {
     const { host, handleId } = this.requireHost('$');
-    return queryHandleOnHost(host, selector, { parentHandleId: handleId });
+    return queryHandleOnHost(host, selector, {
+      parentHandleId: handleId,
+      strict: options?.strict ?? host.strictSelectors?.() ?? false,
+    });
   }
 
   async $$(selector: string): Promise<ElementHandle[]> {
@@ -1293,8 +1297,16 @@ export async function evalHandleOnHost<R, Arg = unknown>(
 export async function queryHandleOnHost(
   host: HandleHost,
   selector: string,
-  opts?: { parentHandleId?: string; frameId?: string; locator?: LocatorChainPayload }
+  opts?: { parentHandleId?: string; frameId?: string; locator?: LocatorChainPayload; strict?: boolean }
 ): Promise<ElementHandle | null> {
+  if (opts?.strict === true) {
+    const handles = await queryHandlesOnHost(host, selector, opts);
+    if (handles.length > 1) {
+      await Promise.all(handles.map((h) => h.dispose().catch(() => {})));
+      throw new Error(`strict mode violation: "${selector}" resolved to ${handles.length} elements`);
+    }
+    return handles[0] ?? null;
+  }
   const effectiveLocator =
     opts?.locator ?? (!opts?.parentHandleId && selector ? { steps: selectorToSteps(selector) } : undefined);
   const resp = await host.client.send(host.sessionId, 'query_handle', {
@@ -1339,9 +1351,10 @@ export async function dollarEvalOnHost<R, Arg = unknown>(
   selector: string,
   pageFunction: ((element: any, arg: Arg) => R | Promise<R>) | string,
   arg?: Arg,
-  opts?: { parentHandleId?: string; frameId?: string }
+  opts?: { parentHandleId?: string; frameId?: string; strict?: boolean }
 ): Promise<R> {
-  const handle = await queryHandleOnHost(host, selector, opts);
+  const strict = opts?.strict ?? host.strictSelectors?.() ?? false;
+  const handle = await queryHandleOnHost(host, selector, { ...opts, strict });
   if (!handle) {
     throw new Error(`Failed to find element matching selector "${selector}"`);
   }
@@ -1409,13 +1422,24 @@ export async function waitForSelectorOnHost(
       `waitForSelector: state must be one of "attached", "detached", "visible", "hidden"; got ${JSON.stringify(state)}`
     );
   }
+  const strict = options?.strict ?? host.strictSelectors?.() ?? false;
   const rawTimeout = options?.timeout ?? host.defaultTimeout();
   const timeout = rawTimeout === 0 ? 300_000 : rawTimeout;
   const deadline = rawTimeout === 0 ? Infinity : Date.now() + timeout;
 
   while (true) {
     try {
-      const handle = await queryHandleOnHost(host, selector, opts);
+      let handle: ElementHandle | null;
+      if (strict) {
+        const handles = await queryHandlesOnHost(host, selector, opts);
+        if (handles.length > 1) {
+          await Promise.all(handles.map((h) => h.dispose().catch(() => {})));
+          throw new Error(`strict mode violation: "${selector}" resolved to ${handles.length} elements`);
+        }
+        handle = handles[0] ?? null;
+      } else {
+        handle = await queryHandleOnHost(host, selector, { ...opts, strict: false });
+      }
       if (state === 'detached') {
         if (!handle) return null;
         await handle.dispose();
@@ -1434,7 +1458,12 @@ export async function waitForSelectorOnHost(
         }
       }
     } catch (err) {
-      if (isTestAbortedError(err)) throw err;
+      if (
+        isTestAbortedError(err) ||
+        (err instanceof Error && err.message.startsWith('strict mode violation:'))
+      ) {
+        throw err;
+      }
     }
     if (Date.now() >= deadline) {
       throw new TimeoutError(
