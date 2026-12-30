@@ -2106,6 +2106,16 @@ impl JsLauncher {
     fn command(&self) -> TokioCommand {
         let mut cmd = TokioCommand::new(&self.runtime_bin);
         cmd.env("NODE_PATH", build_node_path_env(&self.node_modules_root));
+        if std::env::var_os("PLAYRIGHT_BINARY_PATH").is_none()
+            && !self
+                .extra_env
+                .iter()
+                .any(|(k, _)| k == "PLAYRIGHT_BINARY_PATH")
+        {
+            if let Ok(exe) = std::env::current_exe() {
+                cmd.env("PLAYRIGHT_BINARY_PATH", exe);
+            }
+        }
         cmd.envs(&self.extra_env);
         if self.is_bun {
             cmd.arg("--no-install");
