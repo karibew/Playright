@@ -10,14 +10,16 @@ permissions:
   contents: read
 
 jobs:
-  # The pinned chrome-headless-shell hashes (crates/playright-cdp/src/launcher.rs) must match
-  # the real archives, or every user's automatic install fails its integrity check.
+  # The pinned chrome-headless-shell and Linux WebKit archive hashes must match the real
+  # archives, or every user's install fails its integrity check.
   verify-browser-pins:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - name: Check pinned chrome-headless-shell archive hashes
         run: python3 -I scripts/chrome-headless-shell-pins.py --check
+      - name: Check pinned Linux WebKit archive hashes
+        run: python3 -I scripts/webkit-pins.py --check
 
   build-release:
     strategy:

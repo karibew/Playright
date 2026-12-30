@@ -149,9 +149,15 @@ fn start_server() -> (String, Arc<Mutex<ServerLog>>) {
         }
     });
 
-    // RFC 6761 `*.localhost` resolves to 127.0.0.1 locally while still routing through
-    // macOS `WKWebsiteDataStore.proxyConfigurations` (which hard-bypasses bare `127.0.0.1`).
-    (format!("http://playright-test.localhost:{}", addr.port()), log)
+    // On macOS, RFC 6761 `*.localhost` resolves to 127.0.0.1 locally while still routing through
+    // `WKWebsiteDataStore.proxyConfigurations` (which hard-bypasses bare `127.0.0.1`).
+    // On Linux, WebKit intercepts loopback requests natively over the protocol pipe.
+    let host = if cfg!(target_os = "macos") {
+        "playright-test.localhost"
+    } else {
+        "127.0.0.1"
+    };
+    (format!("http://{host}:{}", addr.port()), log)
 }
 
 fn new_env(name: &str, base: &str) -> RunnerEnv {
@@ -285,6 +291,9 @@ test('emits non-duplicated network events and honors extraHTTPHeaders and offlin
 
 #[test]
 fn test_webkit_native_network_layer() {
+    if !crate::common::engines().contains(&"webkit") {
+        return;
+    }
     let (base, log) = start_server();
     let env = new_env("native-net", &base);
     env.write("tests/webkit-native-network.spec.ts", SPEC);

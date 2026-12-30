@@ -47,16 +47,16 @@ pub fn engines() -> &'static [&'static str] {
             .collect();
         let wants_chromium = tokens.iter().any(|t| t == "chromium");
         let wants_webkit = tokens.iter().any(|t| t == "webkit");
-        #[cfg(target_os = "macos")]
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
         {
             match (wants_chromium, wants_webkit) {
-                (true, true) => PROJECTS,
+                (true, true) => &["chromium", "webkit"],
                 (true, false) => &["chromium"],
                 (false, true) => &["webkit"],
                 (false, false) => PROJECTS,
             }
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(not(any(target_os = "macos", target_os = "linux")))]
         {
             let _ = (wants_chromium, wants_webkit);
             PROJECTS

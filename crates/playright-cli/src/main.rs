@@ -764,7 +764,7 @@ enum Subcommands {
         #[arg(long)]
         keep_playwright: bool,
     },
-    /// Download managed Chromium headless shell under ~/.playright/browsers/
+    /// Download managed Chromium headless shell or Linux WebKit under ~/.playright/browsers/
     Install {
         #[arg(default_value = "chromium")]
         browser: String,
@@ -775,6 +775,9 @@ enum Subcommands {
         /// Install Chrome for Testing's current Stable instead of the build pinned by this release
         #[arg(long)]
         latest: bool,
+        /// On Linux, also install OS runtime libraries via apt-get (requires sudo/root)
+        #[arg(long)]
+        with_deps: bool,
     },
     /// Upgrade playright binary, playright-webkit helper, @crewkit/playright SDK, and agent skill
     Upgrade {
@@ -1236,6 +1239,7 @@ fn dispatch_cli() -> anyhow::Result<()> {
             force,
             dry_run,
             latest,
+            with_deps,
         } => {
             let channel = if latest {
                 setup_cmd::ChromiumChannel::LatestStable
@@ -1248,6 +1252,7 @@ fn dispatch_cli() -> anyhow::Result<()> {
                 channel,
                 force,
                 dry_run,
+                with_deps,
                 cli.json,
                 cli.quiet,
             )
@@ -1873,6 +1878,7 @@ async fn real_main(cli: Cli, paths: RuntimePaths, effective_headed: bool) -> any
         explore_cmd::parse_explore_engines(
             effective_engines.as_deref(),
             engine,
+            cfg!(any(target_os = "macos", target_os = "linux")),
             cfg!(target_os = "macos"),
         )?;
         let code = explore_cmd::run_explore_command(

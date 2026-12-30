@@ -50,6 +50,9 @@ mod v036_perf;
 mod video_recording;
 #[path = "browser_dual_engine/wave2_options.rs"]
 mod wave2_options;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+#[path = "browser_dual_engine/webkit_linux_smoke.rs"]
+mod webkit_linux_smoke;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[path = "browser_dual_engine/webkit_native_network.rs"]
 mod webkit_native_network;

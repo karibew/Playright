@@ -753,7 +753,45 @@ async fn test_retina_snapshot_strict_35ms_budget() {
     );
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn phase3_linux_webkit_missing_binary_returns_unavailable_cleanly() {
+    let env = Phase3Env::new("linux-wk-missing");
+    let missing_bin = env.runtime_dir.join("missing-pw_run.sh");
+    let out = StdCommand::new(Phase3Env::bin())
+        .args(["--json", "--engine", "webkit", "open", "http://127.0.0.1:9"])
+        .current_dir(&env.project_dir)
+        .env("HOME", &env.runtime_dir)
+        .env("PLAYRIGHT_RUNTIME_DIR", &env.runtime_dir)
+        .env("PLAYRIGHT_WEBKIT_BIN", &missing_bin)
+        .env("PLAYRIGHT_MAX_HOT_TABS", "4")
+        .env("PLAYRIGHT_FREEZE_SECS", "15")
+        .env("PLAYRIGHT_HIBERNATE_SECS", "600")
+        .env_remove("PLAYRIGHT_SESSION")
+        .env_remove("AGENT_SESSION_ID")
+        .env_remove("CLAUDE_SESSION_ID")
+        .env_remove("CODEX_THREAD_ID")
+        .output()
+        .expect("failed to execute playright");
+    assert!(
+        !out.status.success(),
+        "expected --engine webkit without installed binary to fail cleanly on Linux"
+    );
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let json_val: Value = serde_json::from_str(String::from_utf8_lossy(&out.stdout).trim())
+        .unwrap_or_else(|e| panic!("expected JSON error output ({e}):\n{combined}"));
+    assert_eq!(
+        json_val["error"]["code"].as_str(),
+        Some("ENGINE_UNAVAILABLE"),
+        "expected ENGINE_UNAVAILABLE error code:\n{combined}"
+    );
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 #[tokio::test]
 async fn phase3_non_macos_webkit_returns_unsupported_cleanly() {
     let env = Phase3Env::new("nonmac-wk");
@@ -766,7 +804,7 @@ async fn phase3_non_macos_webkit_returns_unsupported_cleanly() {
     ]);
     assert!(
         !out.status.success(),
-        "expected --engine webkit to fail cleanly on non-macOS"
+        "expected --engine webkit to fail cleanly on unsupported OS"
     );
     let combined = format!(
         "{}\n{}",

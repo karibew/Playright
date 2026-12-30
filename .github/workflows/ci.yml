@@ -665,6 +665,161 @@ jobs:
           run_suite hardening_acceptance 3
           exit "$FAILED"
 
+  linux-e2e-webkit:
+    needs: [linux-build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      PLAYRIGHT_TEST_DAEMON_SLOTS: "2"
+      PLAYRIGHT_TEST_SPEC_WORKERS: "2"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: oven-sh/setup-bun@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Cache Bun package install cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.bun/install/cache
+          key: bun-install-cache-${{ runner.os }}-${{ runner.arch }}-typescript-7.1.2
+      - name: Download prebuilt Linux binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: prebuilt-linux
+          path: .prebuilt
+      - name: Extract prebuilt Linux binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -f .prebuilt/prebuilt-linux.tar.zst ]; then
+            tar -I zstd -xf .prebuilt/prebuilt-linux.tar.zst
+          elif [ -f .prebuilt/prebuilt-linux.tar.gz ]; then
+            tar -xzf .prebuilt/prebuilt-linux.tar.gz
+          else
+            echo "::error::Missing prebuilt-linux archive"
+            exit 1
+          fi
+          rm -rf .prebuilt
+          python3 - <<'PY'
+          import json, os
+          m = json.load(open("target/debug/test-bins.json", encoding="utf-8"))
+          for p in list(m["bins"].values()) + [e["path"] for e in m["integration"].values()]:
+              if os.path.isfile(p):
+                  os.chmod(p, os.stat(p).st_mode | 0o111)
+          PY
+      - name: Read pinned Linux WebKit revision
+        id: webkit-pin
+        shell: bash
+        run: |
+          REV="$(sed -nE 's/^pub const PINNED_WEBKIT_REVISION: &str = "([^"]+)";/\1/p' crates/playright-webkit/src/linux_pins.rs)"
+          test -n "$REV"
+          echo "revision=$REV" >> "$GITHUB_OUTPUT"
+      - name: Install Ubuntu 24.04 WPE WebKit runtime libraries
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            gstreamer1.0-libav \
+            gstreamer1.0-plugins-bad \
+            gstreamer1.0-plugins-base \
+            gstreamer1.0-plugins-good \
+            libatomic1 \
+            libatk-bridge2.0-0t64 \
+            libatk1.0-0t64 \
+            libavif16 \
+            libcairo-gobject2 \
+            libcairo2 \
+            libdbus-1-3 \
+            libdrm2 \
+            libenchant-2-2 \
+            libepoxy0 \
+            libevent-2.1-7t64 \
+            libflite1 \
+            libfontconfig1 \
+            libfreetype6 \
+            libgbm1 \
+            libgdk-pixbuf-2.0-0 \
+            libgles2 \
+            libglib2.0-0t64 \
+            libgstreamer-gl1.0-0 \
+            libgstreamer-plugins-bad1.0-0 \
+            libgstreamer-plugins-base1.0-0 \
+            libgstreamer1.0-0 \
+            libgtk-4-1 \
+            libharfbuzz-icu0 \
+            libharfbuzz0b \
+            libhyphen0 \
+            libicu74 \
+            libjpeg-turbo8 \
+            liblcms2-2 \
+            libmanette-0.2-0 \
+            libopus0 \
+            libpango-1.0-0 \
+            libpangocairo-1.0-0 \
+            libpng16-16t64 \
+            libsecret-1-0 \
+            libsoup-3.0-0 \
+            libvpx9 \
+            libwayland-client0 \
+            libwayland-egl1 \
+            libwayland-server0 \
+            libwebp7 \
+            libwebpdemux2 \
+            libwoff1 \
+            libx11-6 \
+            libx264-164 \
+            libxkbcommon0 \
+            libxml2 \
+            libxslt1.1
+      - name: Cache pinned Linux WebKit
+        id: webkit-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.playright/browsers
+          key: playright-webkit-${{ runner.os }}-${{ runner.arch }}-${{ steps.webkit-pin.outputs.revision }}
+      - name: Install pinned Linux WebKit and verify doctor
+        shell: bash
+        env:
+          PINNED_WEBKIT_REV: ${{ steps.webkit-pin.outputs.revision }}
+        run: |
+          set -euo pipefail
+          EXPECTED="webkit-$PINNED_WEBKIT_REV"
+          ACTIVE="$(cat "$HOME/.playright/browsers/.active-webkit" 2>/dev/null || true)"
+          WK_BIN="$HOME/.playright/browsers/$ACTIVE/pw_run.sh"
+          VERIFIED_MARKER="$HOME/.playright/browsers/$ACTIVE/.verified-sha256"
+          if [ "$ACTIVE" != "$EXPECTED" ] || [ ! -x "$WK_BIN" ] || [ ! -s "$VERIFIED_MARKER" ]; then
+            ./target/debug/playright install webkit
+            ACTIVE="$(cat "$HOME/.playright/browsers/.active-webkit")"
+            WK_BIN="$HOME/.playright/browsers/$ACTIVE/pw_run.sh"
+            VERIFIED_MARKER="$HOME/.playright/browsers/$ACTIVE/.verified-sha256"
+          fi
+          test "$ACTIVE" = "$EXPECTED"
+          test -x "$WK_BIN"
+          test -s "$VERIFIED_MARKER"
+          ./target/debug/playright doctor
+      - name: Run browser_dual_engine on Linux WebKit
+        shell: bash
+        run: |
+          set -euo pipefail
+          REPO_ROOT="$PWD"
+          BIN_REL="$(python3 -c 'import json; print(json.load(open("target/debug/test-bins.json"))["integration"]["browser_dual_engine"]["path"])')"
+          MANIFEST_DIR="$(python3 -c 'import json; print(json.load(open("target/debug/test-bins.json"))["integration"]["browser_dual_engine"]["manifest_dir"])')"
+          BIN_ABS="$REPO_ROOT/$BIN_REL"
+          test -x "$BIN_ABS"
+          LIST_OUT="$(cd "$REPO_ROOT/$MANIFEST_DIR" && "$BIN_ABS" --list --skip handles_and_selectors::test_handles_and_selectors_chromium)"
+          MATCHED="$(printf '%s\n' "$LIST_OUT" | grep -c ': test$' || true)"
+          if [ "$MATCHED" -eq 0 ]; then
+            echo "::error::browser_dual_engine (linux webkit) matched 0 tests"
+            exit 1
+          fi
+          echo "Running $MATCHED test(s) in browser_dual_engine on Linux WebKit (--test-threads=2)"
+          cd "$REPO_ROOT/$MANIFEST_DIR"
+          CARGO_MANIFEST_DIR="$REPO_ROOT/$MANIFEST_DIR" \
+            PLAYRIGHT_TEST_PROJECTS=webkit \
+            xvfb-run -a "$BIN_ABS" --skip handles_and_selectors::test_handles_and_selectors_chromium --test-threads=2
+
   linux-e2e-lifecycle:
     needs: [linux-build]
     runs-on: ubuntu-latest

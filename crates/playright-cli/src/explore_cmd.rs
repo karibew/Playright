@@ -100,11 +100,12 @@ fn engine_kind_label(e: EngineKind) -> &'static str {
     }
 }
 
-/// Parse `--engines <list>` (with graceful non-macOS WebKit/iOS skip).
+/// Parse `--engines <list>` (with graceful platform skip for unsupported engines).
 pub fn parse_explore_engines(
     raw: Option<&str>,
     single_engine: Option<EngineKind>,
-    is_macos: bool,
+    webkit_supported: bool,
+    ios_supported: bool,
 ) -> Result<ParsedExploreEngines> {
     let mut requested: Vec<EngineKind> = Vec::new();
     match raw {
@@ -156,7 +157,15 @@ pub fn parse_explore_engines(
     let mut engines = Vec::new();
     let mut warnings = Vec::new();
     for eng in requested {
-        if !is_macos && matches!(eng, EngineKind::WebKit | EngineKind::IosSafari) {
+        if !webkit_supported && eng == EngineKind::WebKit {
+            warnings.push(format!(
+                "[playright] explore: skipping {} on {} (requires macOS or Linux)",
+                engine_kind_label(eng),
+                std::env::consts::OS
+            ));
+            continue;
+        }
+        if !ios_supported && eng == EngineKind::IosSafari {
             warnings.push(format!(
                 "[playright] explore: skipping {} on {} (requires macOS)",
                 engine_kind_label(eng),
@@ -168,7 +177,7 @@ pub fn parse_explore_engines(
     }
     if engines.is_empty() {
         anyhow::bail!(
-            "--engines produced 0 runnable engines on {} (webkit/ios-safari require macOS)",
+            "--engines produced 0 runnable engines on {} (webkit requires macOS or Linux; ios-safari requires macOS)",
             std::env::consts::OS
         );
     }
@@ -1010,6 +1019,7 @@ pub async fn run_explore_command(paths: &RuntimePaths, opts: ExploreOpts) -> Res
     let parsed_engines = parse_explore_engines(
         opts.engines.as_deref(),
         opts.engine,
+        cfg!(any(target_os = "macos", target_os = "linux")),
         cfg!(target_os = "macos"),
     )?;
     for w in &parsed_engines.warnings {
@@ -1831,19 +1841,28 @@ mod tests {
         assert!(parse_explore_audit_gates("bogus").is_err());
         assert!(parse_explore_audit_gates(" , ").is_err());
 
-        let mac = parse_explore_engines(Some("chromium,webkit"), None, true)
+        let mac = parse_explore_engines(Some("chromium,webkit"), None, true, true)
             .expect("dual engine on macOS");
         assert_eq!(mac.engines, vec![EngineKind::Chromium, EngineKind::WebKit]);
         assert!(mac.warnings.is_empty());
 
-        let linux = parse_explore_engines(Some("both"), None, false)
-            .expect("graceful webkit skip on non-macOS");
-        assert_eq!(linux.engines, vec![EngineKind::Chromium]);
+        let linux = parse_explore_engines(Some("chromium,webkit,ios-safari"), None, true, false)
+            .expect("chromium+webkit runnable on Linux, ios-safari skipped");
+        assert_eq!(linux.engines, vec![EngineKind::Chromium, EngineKind::WebKit]);
         assert_eq!(linux.warnings.len(), 1);
-        assert!(linux.warnings[0].contains("skipping webkit"));
+        assert!(linux.warnings[0].contains("skipping ios-safari"));
+        assert!(parse_explore_engines(Some("ios-safari"), None, true, false).is_err());
 
-        assert!(parse_explore_engines(Some("webkit"), None, false).is_err());
-        assert!(parse_explore_engines(Some("chromium"), Some(EngineKind::Chromium), true).is_err());
+        let unsupported = parse_explore_engines(Some("both"), None, false, false)
+            .expect("graceful webkit skip on unsupported OS");
+        assert_eq!(unsupported.engines, vec![EngineKind::Chromium]);
+        assert_eq!(unsupported.warnings.len(), 1);
+        assert!(unsupported.warnings[0].contains("skipping webkit"));
+
+        assert!(parse_explore_engines(Some("webkit"), None, false, false).is_err());
+        assert!(
+            parse_explore_engines(Some("chromium"), Some(EngineKind::Chromium), true, true).is_err()
+        );
     }
 
     #[test]
