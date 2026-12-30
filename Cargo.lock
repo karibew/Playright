@@ -444,7 +444,7 @@ checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "playright-cdp"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "async-trait",
  "base64",
@@ -459,7 +459,7 @@ dependencies = [
 
 [[package]]
 name = "playright-cli"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "anyhow",
  "base64",
@@ -481,7 +481,7 @@ dependencies = [
 
 [[package]]
 name = "playright-daemon"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "anyhow",
  "base64",
@@ -503,7 +503,7 @@ dependencies = [
 
 [[package]]
 name = "playright-engine"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "async-trait",
  "libc",
@@ -516,7 +516,7 @@ dependencies = [
 
 [[package]]
 name = "playright-protocol"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "rmp-serde",
  "serde",
@@ -527,7 +527,7 @@ dependencies = [
 
 [[package]]
 name = "playright-vision"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "image",
  "playright-engine",
@@ -536,7 +536,7 @@ dependencies = [
 
 [[package]]
 name = "playright-webkit"
-version = "1.8.0"
+version = "1.9.0"
 dependencies = [
  "async-trait",
  "base64",
