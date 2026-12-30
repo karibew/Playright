@@ -27,7 +27,19 @@ import type {
 const REDIRECT_STATUSES = [301, 302, 303, 307, 308];
 const MAX_PROXY_BYPASS_BYTES = 4096;
 const MAX_SOCKS5_CRED_BYTES = 255;
+const MAX_HTTP_HEADER_BYTES = 128 * 1024;
+const MAX_HTTP_BODY_BYTES = 100 * 1024 * 1024;
+const MAX_CONTENT_ENCODINGS = 5;
+const MAX_INTERIM_RESPONSES = 16;
+const PFX_DECODE_TIMEOUT_MS = 10_000;
+const PFX_DECODE_MAX_STDOUT_BYTES = 10 * 1024 * 1024;
 const RESOLVED_SYM = Symbol('playright.apiRequest.resolved');
+
+const HTTP_TOKEN_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+// eslint-disable-next-line no-control-regex
+const HTTP_HEADER_VALUE_RE = /^[\t\x20-\x7e\x80-\xff]*$/;
+// eslint-disable-next-line no-control-regex
+const INVALID_REQUEST_TARGET_RE = /[\x00-\x20\x7f\u0100-\uffff]/;
 
 function removeHeader(headers: Record<string, string>, name: string): void {
   const lower = name.toLowerCase();
@@ -45,10 +57,43 @@ function assertNoHeaderControlChars(value: unknown, label: string): string {
   if (typeof value !== 'string') {
     throw new Error(`request.newContext: ${label} must be a string`);
   }
-  if (/[\r\n\0]/.test(value)) {
-    throw new Error(`request.newContext: ${label} must not contain CR, LF, or NUL characters`);
+  if (!HTTP_HEADER_VALUE_RE.test(value)) {
+    throw new Error(
+      `request.newContext: ${label} must not contain CR, LF, or NUL control characters or non-Latin-1 characters`
+    );
   }
   return value;
+}
+
+function assertValidHttpMethod(method: string): void {
+  if (!HTTP_TOKEN_RE.test(method)) {
+    throw new Error(`Invalid HTTP method: ${JSON.stringify(method)}`);
+  }
+}
+
+function assertValidHttpHeader(name: string, value: string): void {
+  if (!HTTP_TOKEN_RE.test(name)) {
+    throw new Error(`Invalid HTTP header name: ${JSON.stringify(name)}`);
+  }
+  if (!HTTP_HEADER_VALUE_RE.test(value)) {
+    throw new Error(`Invalid HTTP header value for "${name}"`);
+  }
+}
+
+function assertValidHttpTargetUrl(targetUrl: URL): number {
+  if (targetUrl.protocol !== 'http:' && targetUrl.protocol !== 'https:') {
+    throw new Error(
+      `Unsupported URL protocol "${targetUrl.protocol}" (expected http: or https:)`
+    );
+  }
+  if (targetUrl.port !== '') {
+    const port = Number(targetUrl.port);
+    if (!Number.isInteger(port) || port < 1 || port > 65535) {
+      throw new Error(`Invalid URL port "${targetUrl.port}" (must be between 1 and 65535)`);
+    }
+    return port;
+  }
+  return targetUrl.protocol === 'https:' ? 443 : 80;
 }
 
 function validateMaxRedirects(value: unknown): number {
@@ -72,8 +117,31 @@ function formatHostForAuthority(hostname: string): string {
   return hostname;
 }
 
-function escapeRegExp(s: string): string {
-  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+function matchGlobLinear(pattern: string, value: string): boolean {
+  let p = 0;
+  let v = 0;
+  let starIdx = -1;
+  let matchIdx = 0;
+  while (v < value.length) {
+    if (p < pattern.length && pattern[p] === '*') {
+      starIdx = p;
+      matchIdx = v;
+      p++;
+    } else if (p < pattern.length && pattern[p] === value[v]) {
+      p++;
+      v++;
+    } else if (starIdx !== -1) {
+      p = starIdx + 1;
+      matchIdx++;
+      v = matchIdx;
+    } else {
+      return false;
+    }
+  }
+  while (p < pattern.length && pattern[p] === '*') {
+    p++;
+  }
+  return p === pattern.length;
 }
 
 export interface ResolvedHttpCredentials {
@@ -237,7 +305,7 @@ export function shouldBypassProxy(targetUrl: URL, bypass?: string): boolean {
     if (rule === '*') return true;
     if (rule === '<local>') {
       if (
-        !targetHost.includes('.') ||
+        (!targetHost.includes('.') && !targetHost.includes(':')) ||
         targetHost === '127.0.0.1' ||
         targetHost === '::1' ||
         targetHost === 'localhost'
@@ -289,8 +357,7 @@ export function shouldBypassProxy(targetUrl: URL, bypass?: string): boolean {
       continue;
     }
     if (ruleHost.includes('*')) {
-      const rx = new RegExp(`^${escapeRegExp(ruleHost).replace(/\\\*/g, '.*')}$`);
-      if (rx.test(targetHost)) return true;
+      if (matchGlobLinear(ruleHost, targetHost)) return true;
     }
   }
   return false;
@@ -304,6 +371,18 @@ export interface ResolvedClientCertificate {
   passphrase?: string;
 }
 
+function zeroResolvedClientCertificates(certs: ResolvedClientCertificate[]): void {
+  for (const cert of certs) {
+    cert.cert?.fill(0);
+    cert.key?.fill(0);
+    cert.pfx?.fill(0);
+    cert.cert = undefined;
+    cert.key = undefined;
+    cert.pfx = undefined;
+    cert.passphrase = undefined;
+  }
+}
+
 async function resolveClientCertificates(
   entries: ClientCertificate[] | undefined,
   configDir: string
@@ -313,137 +392,177 @@ async function resolveClientCertificates(
     throw new Error('request.newContext: clientCertificates must be an array');
   }
   const resolved: ResolvedClientCertificate[] = [];
-  for (let i = 0; i < entries.length; i++) {
-    const entry = entries[i];
-    if (!entry || typeof entry !== 'object') {
-      throw new Error(`request.newContext: clientCertificates[${i}] must be an object`);
-    }
-    if (typeof entry.origin !== 'string' || !entry.origin.trim()) {
-      throw new Error(`request.newContext: clientCertificates[${i}].origin must be a non-empty https: URL`);
-    }
-    let parsedOrigin: URL;
-    try {
-      parsedOrigin = new URL(entry.origin);
-    } catch {
-      throw new Error(`request.newContext: clientCertificates[${i}].origin is not a valid URL`);
-    }
-    if (parsedOrigin.protocol !== 'https:') {
-      throw new Error(
-        `request.newContext: clientCertificates[${i}].origin must use https: protocol, got "${parsedOrigin.protocol}"`
-      );
-    }
-
-    const hasCertPath = entry.certPath !== undefined;
-    const hasCert = entry.cert !== undefined;
-    const hasKeyPath = entry.keyPath !== undefined;
-    const hasKey = entry.key !== undefined;
-    const hasPfxPath = entry.pfxPath !== undefined;
-    const hasPfx = entry.pfx !== undefined;
-
-    const hasPem = hasCertPath || hasCert || hasKeyPath || hasKey;
-    const hasPfxAny = hasPfxPath || hasPfx;
-
-    if (hasPem && hasPfxAny) {
-      throw new Error(
-        `request.newContext: clientCertificates[${i}] cannot specify both PEM (cert/key) and PFX (pfx/pfxPath)`
-      );
-    }
-    if (!hasPem && !hasPfxAny) {
-      throw new Error(
-        `request.newContext: clientCertificates[${i}] must specify either PEM (cert/certPath + key/keyPath) or PFX (pfx/pfxPath)`
-      );
-    }
-    if (hasCertPath && hasCert) {
-      throw new Error(
-        `request.newContext: clientCertificates[${i}] cannot specify both cert and certPath`
-      );
-    }
-    if (hasKeyPath && hasKey) {
-      throw new Error(
-        `request.newContext: clientCertificates[${i}] cannot specify both key and keyPath`
-      );
-    }
-    if (hasPfxPath && hasPfx) {
-      throw new Error(
-        `request.newContext: clientCertificates[${i}] cannot specify both pfx and pfxPath`
-      );
-    }
-    if (entry.passphrase !== undefined && typeof entry.passphrase !== 'string') {
-      throw new Error(`request.newContext: clientCertificates[${i}].passphrase must be a string`);
-    }
-
-    const toBuffer = (val: unknown, field: string): Buffer => {
-      if (val instanceof Uint8Array) {
-        // Copy so `dispose()` zeroing never mutates the caller's buffer.
-        return Buffer.from(val);
+  try {
+    for (let i = 0; i < entries.length; i++) {
+      const entry = entries[i];
+      if (!entry || typeof entry !== 'object') {
+        throw new Error(`request.newContext: clientCertificates[${i}] must be an object`);
       }
-      throw new Error(
-        `request.newContext: clientCertificates[${i}].${field} must be a Buffer or Uint8Array`
-      );
-    };
-
-    const readSecretFile = async (filePath: unknown, field: string): Promise<Buffer> => {
-      if (typeof filePath !== 'string' || !filePath.trim()) {
-        throw new Error(`request.newContext: clientCertificates[${i}].${field} must be a non-empty string path`);
+      if (typeof entry.origin !== 'string' || !entry.origin.trim()) {
+        throw new Error(`request.newContext: clientCertificates[${i}].origin must be a non-empty https: URL`);
       }
-      const abs = path.resolve(configDir, filePath);
+      let parsedOrigin: URL;
       try {
-        return Buffer.from(await fs.readFile(abs));
-      } catch (err) {
-        const code = (err as NodeJS.ErrnoException)?.code;
+        parsedOrigin = new URL(entry.origin);
+      } catch {
+        throw new Error(`request.newContext: clientCertificates[${i}].origin is not a valid URL`);
+      }
+      if (parsedOrigin.protocol !== 'https:') {
         throw new Error(
-          `request.newContext: failed to read clientCertificates[${i}].${field} "${abs}"${code ? ` (${code})` : ''}`
+          `request.newContext: clientCertificates[${i}].origin must use https: protocol, got "${parsedOrigin.protocol}"`
         );
       }
-    };
 
-    if (hasPem) {
-      if (!hasCert && !hasCertPath) {
+      const hasCertPath = entry.certPath !== undefined;
+      const hasCert = entry.cert !== undefined;
+      const hasKeyPath = entry.keyPath !== undefined;
+      const hasKey = entry.key !== undefined;
+      const hasPfxPath = entry.pfxPath !== undefined;
+      const hasPfx = entry.pfx !== undefined;
+
+      const hasPem = hasCertPath || hasCert || hasKeyPath || hasKey;
+      const hasPfxAny = hasPfxPath || hasPfx;
+
+      if (hasPem && hasPfxAny) {
         throw new Error(
-          `request.newContext: clientCertificates[${i}] PEM entry requires cert or certPath`
+          `request.newContext: clientCertificates[${i}] cannot specify both PEM (cert/key) and PFX (pfx/pfxPath)`
         );
       }
-      if (!hasKey && !hasKeyPath) {
+      if (!hasPem && !hasPfxAny) {
         throw new Error(
-          `request.newContext: clientCertificates[${i}] PEM entry requires key or keyPath`
+          `request.newContext: clientCertificates[${i}] must specify either PEM (cert/certPath + key/keyPath) or PFX (pfx/pfxPath)`
         );
       }
-      const cert = hasCert
-        ? toBuffer(entry.cert, 'cert')
-        : await readSecretFile(entry.certPath, 'certPath');
-      const key = hasKey
-        ? toBuffer(entry.key, 'key')
-        : await readSecretFile(entry.keyPath, 'keyPath');
-      resolved.push({
-        origin: parsedOrigin.origin,
-        cert,
-        key,
-        ...(entry.passphrase !== undefined ? { passphrase: entry.passphrase } : {}),
-      });
-    } else {
-      const pfx = hasPfx
-        ? toBuffer(entry.pfx, 'pfx')
-        : await readSecretFile(entry.pfxPath, 'pfxPath');
-      if ('Bun' in globalThis) {
-        // Bun's `node:tls` currently ignores `pfx` options; decode PKCS#12 to PEM in memory
-        // via `openssl pkcs12 -nodes -passin fd:3` (no secrets in argv, env, or disk).
-        const { cert, key } = await decodePfxForBun(pfx, entry.passphrase ?? '', i);
-        pfx.fill(0);
+      if (hasCertPath && hasCert) {
+        throw new Error(
+          `request.newContext: clientCertificates[${i}] cannot specify both cert and certPath`
+        );
+      }
+      if (hasKeyPath && hasKey) {
+        throw new Error(
+          `request.newContext: clientCertificates[${i}] cannot specify both key and keyPath`
+        );
+      }
+      if (hasPfxPath && hasPfx) {
+        throw new Error(
+          `request.newContext: clientCertificates[${i}] cannot specify both pfx and pfxPath`
+        );
+      }
+      if (entry.passphrase !== undefined && typeof entry.passphrase !== 'string') {
+        throw new Error(`request.newContext: clientCertificates[${i}].passphrase must be a string`);
+      }
+
+      const toBuffer = (val: unknown, field: string): Buffer => {
+        if (val instanceof Uint8Array) {
+          // Copy so `dispose()` zeroing never mutates the caller's buffer.
+          return Buffer.from(val);
+        }
+        throw new Error(
+          `request.newContext: clientCertificates[${i}].${field} must be a Buffer or Uint8Array`
+        );
+      };
+
+      const readSecretFile = async (filePath: unknown, field: string): Promise<Buffer> => {
+        if (typeof filePath !== 'string' || !filePath.trim()) {
+          throw new Error(`request.newContext: clientCertificates[${i}].${field} must be a non-empty string path`);
+        }
+        const abs = path.resolve(configDir, filePath);
+        try {
+          return Buffer.from(await fs.readFile(abs));
+        } catch (err) {
+          const code = (err as NodeJS.ErrnoException)?.code;
+          throw new Error(
+            `request.newContext: failed to read clientCertificates[${i}].${field} "${abs}"${code ? ` (${code})` : ''}`
+          );
+        }
+      };
+
+      if (hasPem) {
+        if (!hasCert && !hasCertPath) {
+          throw new Error(
+            `request.newContext: clientCertificates[${i}] PEM entry requires cert or certPath`
+          );
+        }
+        if (!hasKey && !hasKeyPath) {
+          throw new Error(
+            `request.newContext: clientCertificates[${i}] PEM entry requires key or keyPath`
+          );
+        }
+        const cert = hasCert
+          ? toBuffer(entry.cert, 'cert')
+          : await readSecretFile(entry.certPath, 'certPath');
+        let key: Buffer;
+        try {
+          key = hasKey
+            ? toBuffer(entry.key, 'key')
+            : await readSecretFile(entry.keyPath, 'keyPath');
+        } catch (err) {
+          cert.fill(0);
+          throw err;
+        }
         resolved.push({
           origin: parsedOrigin.origin,
           cert,
           key,
-        });
-      } else {
-        resolved.push({
-          origin: parsedOrigin.origin,
-          pfx,
           ...(entry.passphrase !== undefined ? { passphrase: entry.passphrase } : {}),
         });
+      } else {
+        const pfx = hasPfx
+          ? toBuffer(entry.pfx, 'pfx')
+          : await readSecretFile(entry.pfxPath, 'pfxPath');
+        if ('Bun' in globalThis) {
+          // Bun's `node:tls` currently ignores `pfx` options; decode PKCS#12 to PEM in memory
+          // via `openssl pkcs12 -nodes -passin fd:3` (no secrets in argv, env, or disk).
+          let decoded: { cert: Buffer; key: Buffer };
+          try {
+            decoded = await decodePfxForBun(pfx, entry.passphrase ?? '', i);
+          } finally {
+            pfx.fill(0);
+          }
+          resolved.push({
+            origin: parsedOrigin.origin,
+            cert: decoded.cert,
+            key: decoded.key,
+          });
+        } else {
+          resolved.push({
+            origin: parsedOrigin.origin,
+            pfx,
+            ...(entry.passphrase !== undefined ? { passphrase: entry.passphrase } : {}),
+          });
+        }
       }
     }
+    return resolved;
+  } catch (err) {
+    zeroResolvedClientCertificates(resolved);
+    throw err;
   }
-  return resolved;
+}
+
+function orderCertChainForKey(certs: string[], keyPem: string): string[] {
+  if (certs.length <= 1) return certs;
+  try {
+    const keyPubDer = crypto
+      .createPublicKey(keyPem)
+      .export({ type: 'spki', format: 'der' });
+    const leafIdx = certs.findIndex((c) => {
+      try {
+        const certPubDer = crypto
+          .createPublicKey(c)
+          .export({ type: 'spki', format: 'der' });
+        return Buffer.compare(keyPubDer, certPubDer) === 0;
+      } catch {
+        return false;
+      }
+    });
+    if (leafIdx > 0) {
+      return [certs[leafIdx], ...certs.slice(0, leafIdx), ...certs.slice(leafIdx + 1)];
+    }
+  } catch {
+    // Fall back to existing order if public key comparison is unavailable.
+  }
+  return certs;
 }
 
 async function decodePfxForBun(
@@ -451,6 +570,11 @@ async function decodePfxForBun(
   passphrase: string,
   index: number
 ): Promise<{ cert: Buffer; key: Buffer }> {
+  if (/[\r\n\0]/.test(passphrase)) {
+    throw new Error(
+      `request.newContext: clientCertificates[${index}].passphrase must not contain CR, LF, or NUL characters`
+    );
+  }
   return new Promise<{ cert: Buffer; key: Buffer }>((resolve, reject) => {
     let child;
     try {
@@ -466,13 +590,50 @@ async function decodePfxForBun(
       return;
     }
     const outChunks: Buffer[] = [];
+    let totalStdoutBytes = 0;
     let settled = false;
+    const zeroOutChunks = () => {
+      for (const c of outChunks) c.fill(0);
+      outChunks.length = 0;
+    };
+    const timer = setTimeout(() => {
+      try {
+        child.kill('SIGKILL');
+      } catch {
+        // Ignore kill failures on already-exited child.
+      }
+      fail(
+        `request.newContext: timed out decoding PKCS#12 clientCertificates[${index}] after ${PFX_DECODE_TIMEOUT_MS}ms`
+      );
+    }, PFX_DECODE_TIMEOUT_MS);
     const fail = (msg: string) => {
       if (settled) return;
       settled = true;
+      clearTimeout(timer);
+      zeroOutChunks();
       reject(new Error(msg));
     };
-    child.stdout?.on('data', (c: Buffer) => outChunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+    child.stdout?.on('data', (c: Buffer) => {
+      const buf = Buffer.isBuffer(c) ? c : Buffer.from(c);
+      if (settled) {
+        buf.fill(0);
+        return;
+      }
+      totalStdoutBytes += buf.length;
+      if (totalStdoutBytes > PFX_DECODE_MAX_STDOUT_BYTES) {
+        buf.fill(0);
+        try {
+          child.kill('SIGKILL');
+        } catch {
+          // Ignore kill failures.
+        }
+        fail(
+          `request.newContext: PKCS#12 clientCertificates[${index}] decoded output exceeded ${PFX_DECODE_MAX_STDOUT_BYTES} bytes`
+        );
+        return;
+      }
+      outChunks.push(buf);
+    });
     child.stderr?.resume();
     child.once('error', () =>
       fail(
@@ -480,29 +641,42 @@ async function decodePfxForBun(
       )
     );
     child.once('close', (code) => {
-      if (settled) return;
+      clearTimeout(timer);
+      if (settled) {
+        zeroOutChunks();
+        return;
+      }
       if (code !== 0) {
         fail(
           `request.newContext: failed to decode PKCS#12 clientCertificates[${index}] (invalid PFX data or passphrase)`
         );
         return;
       }
-      const pemText = Buffer.concat(outChunks).toString('utf8');
-      const certs = pemText.match(/-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/g);
-      const keys = pemText.match(
-        /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g
-      );
-      if (!certs || certs.length === 0 || !keys || keys.length === 0) {
-        fail(
-          `request.newContext: PKCS#12 clientCertificates[${index}] did not contain both a certificate and private key`
+      let combined: Buffer | null = null;
+      try {
+        combined = Buffer.concat(outChunks);
+        zeroOutChunks();
+        const pemText = combined.toString('utf8');
+        const certs = pemText.match(/-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/g);
+        const keys = pemText.match(
+          /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g
         );
-        return;
+        if (!certs || certs.length === 0 || !keys || keys.length === 0) {
+          fail(
+            `request.newContext: PKCS#12 clientCertificates[${index}] did not contain both a certificate and private key`
+          );
+          return;
+        }
+        const orderedCerts = orderCertChainForKey(certs, keys[0]);
+        settled = true;
+        resolve({
+          cert: Buffer.from(orderedCerts.join('\n') + '\n', 'utf8'),
+          key: Buffer.from(keys[0] + '\n', 'utf8'),
+        });
+      } finally {
+        combined?.fill(0);
+        zeroOutChunks();
       }
-      settled = true;
-      resolve({
-        cert: Buffer.from(certs.join('\n') + '\n', 'utf8'),
-        key: Buffer.from(keys[0] + '\n', 'utf8'),
-      });
     });
     const passStream = child.stdio[3] as NodeJS.WritableStream | null | undefined;
     if (!passStream) {
@@ -596,9 +770,22 @@ function computeDigestAuthHeader(
   } else if (rawAlg === 'SHA-256-SESS' || rawAlg === 'SHA256-SESS') {
     hashAlg = 'sha256';
     isSess = true;
+  } else if (rawAlg === 'SHA-512-256' || rawAlg === 'SHA512-256') {
+    hashAlg = 'sha512-256';
+  } else if (rawAlg === 'SHA-512-256-SESS' || rawAlg === 'SHA512-256-SESS') {
+    hashAlg = 'sha512-256';
+    isSess = true;
   } else {
     return undefined;
   }
+
+  let hashProbeOk = true;
+  try {
+    crypto.createHash(hashAlg);
+  } catch {
+    hashProbeOk = false;
+  }
+  if (!hashProbeOk) return undefined;
 
   const h = (data: string | Buffer): string =>
     crypto.createHash(hashAlg).update(data).digest('hex');
@@ -653,15 +840,17 @@ function computeDigestAuthHeader(
     parts.push(`qop=${selectedQop}`);
     parts.push(`nc=${nc}`);
     parts.push(`cnonce="${cnonce}"`);
+  } else if (isSess) {
+    parts.push(`cnonce="${cnonce}"`);
   }
   return `Digest ${parts.join(', ')}`;
 }
 
-function findAuthChallengeOffset(wwwAuth: string, scheme: string): number {
+function findAuthChallengeOffset(wwwAuth: string, scheme: string, fromIndex = 0): number {
   const lower = wwwAuth.toLowerCase();
   const target = scheme.toLowerCase();
   let inQuotes = false;
-  for (let i = 0; i < lower.length; i++) {
+  for (let i = fromIndex; i < lower.length; i++) {
     const ch = lower[i];
     if (inQuotes) {
       if (ch === '\\') {
@@ -702,11 +891,14 @@ function computeAuthHeaderForChallenge(
   skipBasic: boolean
 ): string | undefined {
   if (!wwwAuth) return undefined;
-  const digestOffset = findAuthChallengeOffset(wwwAuth, 'digest');
-  if (digestOffset >= 0) {
+  let searchFrom = 0;
+  while (true) {
+    const digestOffset = findAuthChallengeOffset(wwwAuth, 'digest', searchFrom);
+    if (digestOffset < 0) break;
     const params = parseDigestParams(wwwAuth.slice(digestOffset));
     const digestHeader = computeDigestAuthHeader(params, creds, method, targetUrl, bodyBuf);
     if (digestHeader) return digestHeader;
+    searchFrom = digestOffset;
   }
   if (!skipBasic && findAuthChallengeOffset(wwwAuth, 'basic') >= 0) {
     return makeBasicAuthHeader(creds.username, creds.password);
@@ -714,9 +906,13 @@ function computeAuthHeaderForChallenge(
   return undefined;
 }
 
-function matchesCredentialOrigin(creds: ResolvedHttpCredentials, targetUrl: URL): boolean {
-  if (!creds.origin) return true;
-  return targetUrl.origin === creds.origin;
+function matchesCredentialOrigin(
+  creds: ResolvedHttpCredentials,
+  targetUrl: URL,
+  crossedOrigin: boolean
+): boolean {
+  if (creds.origin) return targetUrl.origin === creds.origin;
+  return !crossedOrigin;
 }
 
 /** Every `Set-Cookie` of a response (one per header line). */
@@ -884,15 +1080,7 @@ export class APIRequestContextImpl implements APIRequestContext {
 
   async dispose(options?: { reason?: string }): Promise<void> {
     this.disposed = options?.reason ?? 'Request context disposed.';
-    for (const cert of this.clientCertificates) {
-      cert.cert?.fill(0);
-      cert.key?.fill(0);
-      cert.pfx?.fill(0);
-      cert.cert = undefined;
-      cert.key = undefined;
-      cert.pfx = undefined;
-      cert.passphrase = undefined;
-    }
+    zeroResolvedClientCertificates(this.clientCertificates);
     this.clientCertificates = [];
     this.httpCredentials = undefined;
     this.proxy = undefined;
@@ -1004,6 +1192,10 @@ export class APIRequestContextImpl implements APIRequestContext {
     }
 
     const method = (options?.method ?? inherited.method ?? 'GET').toUpperCase();
+    assertValidHttpMethod(method);
+    for (const [k, v] of Object.entries(headers)) {
+      assertValidHttpHeader(k, v);
+    }
     // Redirects are followed here, one hop at a time, so that cookies set on the way are kept
     // and sent, as Playwright's request context does. `maxRedirects: 0` returns the 3xx
     // response itself; `N` follows at most N redirects and throws beyond (default 20).
@@ -1017,9 +1209,11 @@ export class APIRequestContextImpl implements APIRequestContext {
     let target = u.toString();
     let currentMethod = method;
     let currentPayload = payloadBuf;
+    let crossedOrigin = false;
     let res: globalThis.Response;
     for (let hops = 0; ; hops++) {
       const targetUrl = new URL(target);
+      assertValidHttpTargetUrl(targetUrl);
       const activeProxy =
         this.proxy && !shouldBypassProxy(targetUrl, this.proxy.bypass) ? this.proxy : undefined;
       const clientCert = findClientCertificate(this.clientCertificates, targetUrl);
@@ -1035,7 +1229,7 @@ export class APIRequestContextImpl implements APIRequestContext {
         this.httpCredentials &&
         this.httpCredentials.send === 'always' &&
         !hasHeaderIn(headers, 'authorization') &&
-        matchesCredentialOrigin(this.httpCredentials, targetUrl)
+        matchesCredentialOrigin(this.httpCredentials, targetUrl, crossedOrigin)
       ) {
         authHeaderForHop = makeBasicAuthHeader(
           this.httpCredentials.username,
@@ -1087,7 +1281,7 @@ export class APIRequestContextImpl implements APIRequestContext {
           !authRetried &&
           this.httpCredentials &&
           !hasHeaderIn(headers, 'authorization') &&
-          matchesCredentialOrigin(this.httpCredentials, targetUrl)
+          matchesCredentialOrigin(this.httpCredentials, targetUrl, crossedOrigin)
         ) {
           const wwwAuth = res.headers.get('www-authenticate');
           const computed = computeAuthHeaderForChallenge(
@@ -1116,11 +1310,13 @@ export class APIRequestContextImpl implements APIRequestContext {
       }
       await res.body?.cancel();
       const next = new URL(location, target);
-      // The cookies of the next hop come from the jar; credentials do not go to another origin.
+      // The cookies of the next hop come from the jar; credentials and Host do not go to another origin.
       removeHeader(headers, 'cookie');
       if (next.origin !== targetUrl.origin) {
         removeHeader(headers, 'authorization');
         removeHeader(headers, 'proxy-authorization');
+        removeHeader(headers, 'host');
+        crossedOrigin = true;
       }
       target = next.toString();
       // As Playwright: 301/302 after a POST, and 303 after anything but GET/HEAD, continue as
@@ -1222,6 +1418,41 @@ function createAbortError(signal?: AbortSignal): Error {
   return reason instanceof Error ? reason : new Error('The operation was aborted');
 }
 
+const noopSocketError = () => {};
+
+interface SocketHandoffGuard {
+  err: Error | null;
+  listener: (err: Error) => void;
+}
+
+const socketHandoffGuards = new WeakMap<net.Socket, SocketHandoffGuard>();
+
+function attachSocketHandoffGuard(socket: net.Socket): void {
+  if (socketHandoffGuards.has(socket)) return;
+  const guard: SocketHandoffGuard = {
+    err: null,
+    listener: (err: Error) => {
+      if (!guard.err) guard.err = err;
+    },
+  };
+  socketHandoffGuards.set(socket, guard);
+  socket.on('error', guard.listener);
+}
+
+function consumeSocketHandoffGuard(socket: net.Socket): Error | null {
+  const guard = socketHandoffGuards.get(socket);
+  if (!guard) return null;
+  socketHandoffGuards.delete(socket);
+  socket.removeListener('error', guard.listener);
+  return guard.err;
+}
+
+function destroySocketSafely(socket: net.Socket): void {
+  socket.on('error', noopSocketError);
+  consumeSocketHandoffGuard(socket);
+  socket.destroy();
+}
+
 function connectTcpSocket(
   host: string,
   port: number,
@@ -1237,6 +1468,8 @@ function connectTcpSocket(
     const onAbort = () => {
       if (settled) return;
       settled = true;
+      socket.on('error', noopSocketError);
+      cleanup();
       socket.destroy();
       reject(createAbortError(signal));
     };
@@ -1248,6 +1481,7 @@ function connectTcpSocket(
     const onError = (err: Error) => {
       if (settled) return;
       settled = true;
+      socket.on('error', noopSocketError);
       cleanup();
       socket.destroy();
       reject(err);
@@ -1255,11 +1489,12 @@ function connectTcpSocket(
     const onConnect = () => {
       if (settled) return;
       settled = true;
+      attachSocketHandoffGuard(socket);
       cleanup();
       resolve(socket);
     };
     signal?.addEventListener('abort', onAbort, { once: true });
-    socket.once('error', onError);
+    socket.on('error', onError);
     socket.once('connect', onConnect);
   });
 }
@@ -1270,16 +1505,26 @@ function upgradeToTls(
   signal?: AbortSignal
 ): Promise<tls.TLSSocket> {
   return new Promise<tls.TLSSocket>((resolve, reject) => {
+    const priorErr = consumeSocketHandoffGuard(socket);
+    if (priorErr) {
+      destroySocketSafely(socket);
+      reject(priorErr);
+      return;
+    }
     if (signal?.aborted) {
-      socket.destroy();
+      destroySocketSafely(socket);
       reject(createAbortError(signal));
       return;
     }
+    // Keep underlying socket protected against late/raw errors while TLS owns it.
+    socket.on('error', noopSocketError);
     const tlsSocket = tls.connect({ ...tlsOpts, socket });
     let settled = false;
     const onAbort = () => {
       if (settled) return;
       settled = true;
+      tlsSocket.on('error', noopSocketError);
+      cleanup();
       tlsSocket.destroy();
       socket.destroy();
       reject(createAbortError(signal));
@@ -1292,6 +1537,7 @@ function upgradeToTls(
     const onError = (err: Error) => {
       if (settled) return;
       settled = true;
+      tlsSocket.on('error', noopSocketError);
       cleanup();
       tlsSocket.destroy();
       socket.destroy();
@@ -1300,11 +1546,12 @@ function upgradeToTls(
     const onSecureConnect = () => {
       if (settled) return;
       settled = true;
+      attachSocketHandoffGuard(tlsSocket);
       cleanup();
       resolve(tlsSocket);
     };
     signal?.addEventListener('abort', onAbort, { once: true });
-    tlsSocket.once('error', onError);
+    tlsSocket.on('error', onError);
     tlsSocket.once('secureConnect', onSecureConnect);
   });
 }
@@ -1325,6 +1572,8 @@ function connectTlsSocket(
     const onAbort = () => {
       if (settled) return;
       settled = true;
+      tlsSocket.on('error', noopSocketError);
+      cleanup();
       tlsSocket.destroy();
       reject(createAbortError(signal));
     };
@@ -1336,6 +1585,7 @@ function connectTlsSocket(
     const onError = (err: Error) => {
       if (settled) return;
       settled = true;
+      tlsSocket.on('error', noopSocketError);
       cleanup();
       tlsSocket.destroy();
       reject(err);
@@ -1343,11 +1593,12 @@ function connectTlsSocket(
     const onSecureConnect = () => {
       if (settled) return;
       settled = true;
+      attachSocketHandoffGuard(tlsSocket);
       cleanup();
       resolve(tlsSocket);
     };
     signal?.addEventListener('abort', onAbort, { once: true });
-    tlsSocket.once('error', onError);
+    tlsSocket.on('error', onError);
     tlsSocket.once('secureConnect', onSecureConnect);
   });
 }
@@ -1355,7 +1606,10 @@ function connectTlsSocket(
 class SocketByteReader {
   private readonly socket: net.Socket;
   private readonly signal?: AbortSignal;
-  private buf: Buffer<ArrayBufferLike> = Buffer.alloc(0);
+  private chunks: Buffer[] = [];
+  private headIdx = 0;
+  private headOffset = 0;
+  private bufferedBytes = 0;
   private pendingResolve: (() => void) | null = null;
   private pendingReject: ((err: Error) => void) | null = null;
   private ended = false;
@@ -1364,7 +1618,10 @@ class SocketByteReader {
 
   private readonly onData = (chunk: Buffer) => {
     const b = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-    this.buf = this.buf.length === 0 ? b : Buffer.concat([this.buf, b]);
+    if (b.length > 0) {
+      this.chunks.push(b);
+      this.bufferedBytes += b.length;
+    }
     this.wake();
   };
   private readonly onEnd = () => {
@@ -1389,15 +1646,126 @@ class SocketByteReader {
   constructor(socket: net.Socket, signal?: AbortSignal) {
     this.socket = socket;
     this.signal = signal;
+    socket.on('error', this.onError);
+    const priorErr = consumeSocketHandoffGuard(socket);
+    if (priorErr) {
+      this.closedErr = priorErr;
+    }
     socket.on('data', this.onData);
     socket.once('end', this.onEnd);
-    socket.once('error', this.onError);
     socket.once('close', this.onClose);
     socket.resume();
     signal?.addEventListener('abort', this.onAbort, { once: true });
     if (signal?.aborted) {
       this.onAbort();
     }
+  }
+
+  private advanceHead(): void {
+    this.headIdx++;
+    this.headOffset = 0;
+    if (this.headIdx >= this.chunks.length) {
+      this.chunks.length = 0;
+      this.headIdx = 0;
+    } else if (this.headIdx >= 64 && this.headIdx * 2 >= this.chunks.length) {
+      this.chunks = this.chunks.slice(this.headIdx);
+      this.headIdx = 0;
+    }
+  }
+
+  private consumeBytes(n: number): Buffer {
+    if (n === 0) return Buffer.alloc(0);
+    const first = this.chunks[this.headIdx];
+    const firstAvail = first.length - this.headOffset;
+    if (n <= firstAvail) {
+      const out = first.subarray(this.headOffset, this.headOffset + n);
+      this.headOffset += n;
+      this.bufferedBytes -= n;
+      if (this.headOffset === first.length) {
+        this.advanceHead();
+      }
+      return out;
+    }
+    const out = Buffer.allocUnsafe(n);
+    let written = 0;
+    while (written < n) {
+      const cur = this.chunks[this.headIdx];
+      const avail = cur.length - this.headOffset;
+      const take = Math.min(avail, n - written);
+      cur.copy(out, written, this.headOffset, this.headOffset + take);
+      written += take;
+      this.headOffset += take;
+      this.bufferedBytes -= take;
+      if (this.headOffset === cur.length) {
+        this.advanceHead();
+      }
+    }
+    return out;
+  }
+
+  private drainAll(): Buffer {
+    if (this.bufferedBytes === 0) return Buffer.alloc(0);
+    return this.consumeBytes(this.bufferedBytes);
+  }
+
+  private byteAt(chunkIndex: number, offset: number): number | undefined {
+    let ci = chunkIndex;
+    let off = offset;
+    while (ci < this.chunks.length) {
+      const c = this.chunks[ci];
+      if (off < c.length) return c[off];
+      off -= c.length;
+      ci++;
+    }
+    return undefined;
+  }
+
+  private indexOfDelimiter(delimiter: Buffer, fromLogicalOffset: number): number {
+    const dLen = delimiter.length;
+    if (dLen === 0) return fromLogicalOffset;
+    if (this.bufferedBytes - fromLogicalOffset < dLen) return -1;
+
+    let logicalBase = 0;
+    for (let ci = this.headIdx; ci < this.chunks.length; ci++) {
+      const chunk = this.chunks[ci];
+      const chunkStart = ci === this.headIdx ? this.headOffset : 0;
+      const chunkAvail = chunk.length - chunkStart;
+      const chunkEndLogical = logicalBase + chunkAvail;
+
+      if (chunkEndLogical > fromLogicalOffset) {
+        const localStart =
+          fromLogicalOffset > logicalBase
+            ? chunkStart + (fromLogicalOffset - logicalBase)
+            : chunkStart;
+
+        // Fast intra-chunk scan when the entire delimiter fits inside this chunk.
+        if (chunk.length - localStart >= dLen) {
+          const hit = chunk.indexOf(delimiter, localStart);
+          if (hit >= 0) {
+            return logicalBase + (hit - chunkStart);
+          }
+        }
+
+        // Cross-boundary scan for the last (dLen - 1) start positions of this chunk.
+        const boundaryStart = Math.max(localStart, chunk.length - (dLen - 1));
+        for (let pos = boundaryStart; pos < chunk.length; pos++) {
+          if (chunk[pos] !== delimiter[0]) continue;
+          let matched = true;
+          for (let j = 1; j < dLen; j++) {
+            const b = this.byteAt(ci, pos + j);
+            if (b !== delimiter[j]) {
+              matched = false;
+              break;
+            }
+          }
+          if (matched) {
+            return logicalBase + (pos - chunkStart);
+          }
+        }
+      }
+      logicalBase = chunkEndLogical;
+    }
+    return -1;
   }
 
   private wake(): void {
@@ -1428,29 +1796,40 @@ class SocketByteReader {
     });
   }
 
-  async readExact(n: number, eofMessage = 'Unexpected EOF while reading from socket'): Promise<Buffer> {
-    while (this.buf.length < n) {
+  async readExact(
+    n: number,
+    eofMessage = 'Unexpected EOF while reading from socket',
+    maxBytes: number = MAX_HTTP_BODY_BYTES
+  ): Promise<Buffer> {
+    if (n > maxBytes) {
+      throw new Error(`HTTP response body exceeded maximum size of ${maxBytes} bytes`);
+    }
+    while (this.bufferedBytes < n) {
       if (this.signal?.aborted) throw createAbortError(this.signal);
       if (this.closedErr) throw this.closedErr;
       if (this.ended) throw new Error(eofMessage);
       await this.waitMore();
     }
-    const out = this.buf.subarray(0, n);
-    this.buf = this.buf.subarray(n);
-    return out;
+    return this.consumeBytes(n);
   }
 
   async readUntil(delimiter: Buffer, maxBytes: number, eofMessage: string): Promise<Buffer> {
+    let searchFrom = 0;
+    const overlap = Math.max(0, delimiter.length - 1);
     while (true) {
-      const idx = this.buf.indexOf(delimiter);
+      const idx = this.indexOfDelimiter(delimiter, searchFrom);
       if (idx >= 0) {
-        const out = this.buf.subarray(0, idx);
-        this.buf = this.buf.subarray(idx + delimiter.length);
+        if (idx > maxBytes) {
+          throw new Error(`HTTP header block exceeded maximum size of ${maxBytes} bytes`);
+        }
+        const out = this.consumeBytes(idx);
+        this.consumeBytes(delimiter.length);
         return out;
       }
-      if (this.buf.length > maxBytes) {
+      if (this.bufferedBytes > maxBytes + overlap) {
         throw new Error(`HTTP header block exceeded maximum size of ${maxBytes} bytes`);
       }
+      searchFrom = Math.max(0, this.bufferedBytes - overlap);
       if (this.signal?.aborted) throw createAbortError(this.signal);
       if (this.closedErr) throw this.closedErr;
       if (this.ended) throw new Error(eofMessage);
@@ -1458,22 +1837,31 @@ class SocketByteReader {
     }
   }
 
-  async readToEof(): Promise<Buffer> {
+  async readToEof(maxBytes: number = MAX_HTTP_BODY_BYTES): Promise<Buffer> {
     while (!this.ended) {
+      if (this.bufferedBytes > maxBytes) {
+        throw new Error(`HTTP response body exceeded maximum size of ${maxBytes} bytes`);
+      }
       if (this.signal?.aborted) throw createAbortError(this.signal);
       if (this.closedErr) throw this.closedErr;
       await this.waitMore();
     }
+    if (this.bufferedBytes > maxBytes) {
+      throw new Error(`HTTP response body exceeded maximum size of ${maxBytes} bytes`);
+    }
     if (this.signal?.aborted) throw createAbortError(this.signal);
     if (this.closedErr) throw this.closedErr;
-    const out = this.buf;
-    this.buf = Buffer.alloc(0);
-    return out;
+    return this.drainAll();
   }
 
   detach(preserveBuffered: boolean): void {
     if (this.detached) return;
     this.detached = true;
+    if (preserveBuffered) {
+      attachSocketHandoffGuard(this.socket);
+    } else {
+      this.socket.on('error', noopSocketError);
+    }
     this.socket.removeListener('data', this.onData);
     this.socket.removeListener('end', this.onEnd);
     this.socket.removeListener('error', this.onError);
@@ -1481,17 +1869,21 @@ class SocketByteReader {
     this.signal?.removeEventListener('abort', this.onAbort);
     if (preserveBuffered) {
       this.socket.pause();
-      if (this.buf.length > 0) {
-        this.socket.unshift(this.buf);
-        this.buf = Buffer.alloc(0);
+      const remaining = this.drainAll();
+      if (remaining.length > 0) {
+        this.socket.unshift(remaining);
       }
+    } else {
+      this.chunks.length = 0;
+      this.headIdx = 0;
+      this.headOffset = 0;
+      this.bufferedBytes = 0;
     }
   }
 }
 
 const CRLF = Buffer.from('\r\n');
 const CRLF_CRLF = Buffer.from('\r\n\r\n');
-const MAX_HTTP_HEADER_BYTES = 128 * 1024;
 
 async function openHttpConnectTunnel(
   proxy: ResolvedProxySettings,
@@ -1499,8 +1891,11 @@ async function openHttpConnectTunnel(
   ignoreHTTPSErrors: boolean,
   signal?: AbortSignal
 ): Promise<net.Socket> {
-  const targetPort = Number(targetUrl.port) || 443;
+  const targetPort = assertValidHttpTargetUrl(targetUrl);
   const connectAuthority = `${formatHostForAuthority(targetUrl.hostname)}:${targetPort}`;
+  if (INVALID_REQUEST_TARGET_RE.test(connectAuthority)) {
+    throw new Error('Invalid proxy CONNECT authority');
+  }
   const socket: net.Socket =
     proxy.protocol === 'https:'
       ? await connectTlsSocket(
@@ -1544,7 +1939,7 @@ async function openHttpConnectTunnel(
     return socket;
   } catch (err) {
     reader.detach(false);
-    socket.destroy();
+    destroySocketSafely(socket);
     throw err;
   }
 }
@@ -1627,13 +2022,17 @@ async function openSocks5Tunnel(
     return socket;
   } catch (err) {
     reader.detach(false);
-    socket.destroy();
+    destroySocketSafely(socket);
     throw err;
   }
 }
 
-async function readChunkedBody(reader: SocketByteReader): Promise<Buffer> {
+async function readChunkedBody(
+  reader: SocketByteReader,
+  maxBytes: number = MAX_HTTP_BODY_BYTES
+): Promise<Buffer> {
   const chunks: Buffer[] = [];
+  let totalBodyBytes = 0;
   while (true) {
     const sizeLineBuf = await reader.readUntil(
       CRLF,
@@ -1641,23 +2040,38 @@ async function readChunkedBody(reader: SocketByteReader): Promise<Buffer> {
       'Unexpected EOF while reading chunked HTTP response'
     );
     const sizeToken = sizeLineBuf.toString('latin1').split(';')[0].trim();
+    if (!/^[0-9a-fA-F]+$/.test(sizeToken)) {
+      throw new Error(`Invalid HTTP chunk size: ${JSON.stringify(sizeToken)}`);
+    }
     const size = Number.parseInt(sizeToken, 16);
-    if (!Number.isFinite(size) || size < 0) {
+    if (!Number.isSafeInteger(size) || size < 0) {
       throw new Error(`Invalid HTTP chunk size: ${JSON.stringify(sizeToken)}`);
     }
     if (size === 0) {
-      // Consume trailing headers until empty line.
+      // Consume trailing headers until empty line, capping total trailer bytes.
+      let totalTrailerBytes = 0;
       while (true) {
+        const remaining = MAX_HTTP_HEADER_BYTES - totalTrailerBytes;
         const trailer = await reader.readUntil(
           CRLF,
-          MAX_HTTP_HEADER_BYTES,
+          remaining,
           'Unexpected EOF in chunked HTTP trailers'
         );
         if (trailer.length === 0) break;
+        totalTrailerBytes += trailer.length + 2;
+        if (totalTrailerBytes > MAX_HTTP_HEADER_BYTES) {
+          throw new Error(
+            `HTTP chunked trailers exceeded maximum size of ${MAX_HTTP_HEADER_BYTES} bytes`
+          );
+        }
       }
       return Buffer.concat(chunks);
     }
-    const data = await reader.readExact(size, 'Unexpected EOF inside HTTP chunk payload');
+    if (size > maxBytes - totalBodyBytes) {
+      throw new Error(`HTTP response body exceeded maximum size of ${maxBytes} bytes`);
+    }
+    totalBodyBytes += size;
+    const data = await reader.readExact(size, 'Unexpected EOF inside HTTP chunk payload', maxBytes);
     chunks.push(data);
     const sep = await reader.readExact(2, 'Unexpected EOF after HTTP chunk payload');
     if (sep[0] !== 0x0d || sep[1] !== 0x0a) {
@@ -1666,7 +2080,11 @@ async function readChunkedBody(reader: SocketByteReader): Promise<Buffer> {
   }
 }
 
-function decompressResponseBody(raw: Buffer, contentEncoding: string | null): Buffer {
+function decompressResponseBody(
+  raw: Buffer,
+  contentEncoding: string | null,
+  maxOutputLength: number = MAX_HTTP_BODY_BYTES
+): Buffer {
   if (!contentEncoding || raw.length === 0) return raw;
   let out = raw;
   const encodings = contentEncoding
@@ -1674,19 +2092,36 @@ function decompressResponseBody(raw: Buffer, contentEncoding: string | null): Bu
     .map((s) => s.trim().toLowerCase())
     .filter(Boolean)
     .reverse();
+  if (encodings.length > MAX_CONTENT_ENCODINGS) {
+    throw new Error(
+      `HTTP response Content-Encoding chain exceeds maximum of ${MAX_CONTENT_ENCODINGS} encodings`
+    );
+  }
+  const zlibOpts = { maxOutputLength };
   for (const enc of encodings) {
     if (enc === 'gzip' || enc === 'x-gzip') {
-      out = zlib.gunzipSync(out);
+      out = zlib.gunzipSync(out, zlibOpts);
     } else if (enc === 'deflate') {
       try {
-        out = zlib.inflateSync(out);
-      } catch {
-        out = zlib.inflateRawSync(out);
+        out = zlib.inflateSync(out, zlibOpts);
+      } catch (err) {
+        if (
+          err instanceof RangeError ||
+          (err as NodeJS.ErrnoException)?.code === 'ERR_BUFFER_TOO_LARGE'
+        ) {
+          throw err;
+        }
+        out = zlib.inflateRawSync(out, zlibOpts);
       }
     } else if (enc === 'br') {
-      out = zlib.brotliDecompressSync(out);
+      out = zlib.brotliDecompressSync(out, zlibOpts);
     } else if (enc === 'identity') {
       // no-op
+    }
+    if (out.length > maxOutputLength) {
+      throw new Error(
+        `Decompressed HTTP response body exceeded maximum size of ${maxOutputLength} bytes`
+      );
     }
   }
   return out;
@@ -1702,14 +2137,13 @@ async function sendHttp1OverSocket(
 ): Promise<globalThis.Response> {
   const reader = new SocketByteReader(socket, signal);
   try {
-    if (/[\r\n\0]/.test(method) || /[\r\n\0]/.test(requestTarget)) {
-      throw new Error('Invalid HTTP request line characters');
+    assertValidHttpMethod(method);
+    if (!requestTarget || INVALID_REQUEST_TARGET_RE.test(requestTarget)) {
+      throw new Error('Invalid HTTP request target characters');
     }
     let reqHead = `${method} ${requestTarget} HTTP/1.1\r\n`;
     for (const [k, v] of Object.entries(headers)) {
-      if (/[\r\n\0:]/.test(k) || /[\r\n\0]/.test(v)) {
-        throw new Error(`Invalid HTTP header "${k}"`);
-      }
+      assertValidHttpHeader(k, v);
       reqHead += `${k}: ${v}\r\n`;
     }
     reqHead += '\r\n';
@@ -1722,6 +2156,7 @@ async function sendHttp1OverSocket(
     let status = 200;
     let statusText = '';
     let hdrs = new Headers();
+    let interimCount = 0;
     while (true) {
       const headBuf = await reader.readUntil(
         CRLF_CRLF,
@@ -1745,7 +2180,16 @@ async function sendHttp1OverSocket(
         const val = line.slice(colon + 1).trim();
         hdrs.append(name, val);
       }
-      if (status >= 100 && status < 200 && status !== 101) {
+      if (status === 101) {
+        throw new Error('HTTP 101 Switching Protocols is not supported by APIRequestContext');
+      }
+      if (status >= 100 && status < 200) {
+        interimCount++;
+        if (interimCount > MAX_INTERIM_RESPONSES) {
+          throw new Error(
+            `Exceeded maximum of ${MAX_INTERIM_RESPONSES} interim 1xx HTTP responses`
+          );
+        }
         continue;
       }
       break;
@@ -1756,22 +2200,54 @@ async function sendHttp1OverSocket(
       return new globalThis.Response(null, { status, statusText, headers: hdrs });
     }
 
-    const te = hdrs.get('transfer-encoding')?.toLowerCase() ?? '';
+    const teHeader = hdrs.get('transfer-encoding');
     const clHeader = hdrs.get('content-length');
-    let raw: Buffer;
-    if (te.includes('chunked')) {
-      raw = await readChunkedBody(reader);
-    } else if (clHeader !== null) {
-      const cl = Number(clHeader.split(',')[0].trim());
-      if (!Number.isInteger(cl) || cl < 0) {
-        throw new Error(`Invalid Content-Length header: ${clHeader}`);
-      }
-      raw = cl === 0 ? Buffer.alloc(0) : await reader.readExact(cl, 'Truncated HTTP response body');
-    } else {
-      raw = await reader.readToEof();
+    if (teHeader !== null && clHeader !== null) {
+      throw new Error(
+        'HTTP response must not contain both Transfer-Encoding and Content-Length headers'
+      );
     }
 
-    raw = decompressResponseBody(raw, hdrs.get('content-encoding'));
+    let raw: Buffer;
+    if (teHeader !== null) {
+      const teTokens = teHeader
+        .split(',')
+        .map((t) => t.trim().toLowerCase())
+        .filter(Boolean);
+      if (
+        teTokens.length === 0 ||
+        teTokens[teTokens.length - 1] !== 'chunked' ||
+        teTokens.indexOf('chunked') !== teTokens.length - 1 ||
+        teTokens.some((tok) => !HTTP_TOKEN_RE.test(tok))
+      ) {
+        throw new Error(`Invalid Transfer-Encoding header: ${teHeader}`);
+      }
+      raw = await readChunkedBody(reader, MAX_HTTP_BODY_BYTES);
+    } else if (clHeader !== null) {
+      const rawParts = clHeader.split(',').map((p) => p.trim());
+      if (rawParts.length === 0 || rawParts.some((p) => !/^\d+$/.test(p))) {
+        throw new Error(`Invalid Content-Length header: ${clHeader}`);
+      }
+      const parsedLengths = rawParts.map((p) => Number(p));
+      if (
+        parsedLengths.some((v) => !Number.isSafeInteger(v) || v < 0) ||
+        new Set(rawParts).size !== 1
+      ) {
+        throw new Error(`Invalid Content-Length header: ${clHeader}`);
+      }
+      const cl = parsedLengths[0];
+      if (cl > MAX_HTTP_BODY_BYTES) {
+        throw new Error(`HTTP response body exceeded maximum size of ${MAX_HTTP_BODY_BYTES} bytes`);
+      }
+      raw =
+        cl === 0
+          ? Buffer.alloc(0)
+          : await reader.readExact(cl, 'Truncated HTTP response body', MAX_HTTP_BODY_BYTES);
+    } else {
+      raw = await reader.readToEof(MAX_HTTP_BODY_BYTES);
+    }
+
+    raw = decompressResponseBody(raw, hdrs.get('content-encoding'), MAX_HTTP_BODY_BYTES);
     return new globalThis.Response(new Uint8Array(raw.buffer, raw.byteOffset, raw.byteLength), {
       status,
       statusText,
@@ -1779,30 +2255,30 @@ async function sendHttp1OverSocket(
     });
   } finally {
     reader.detach(false);
-    socket.destroy();
+    destroySocketSafely(socket);
   }
 }
 
 async function nodeTransportFetch(params: NodeTransportFetchParams): Promise<globalThis.Response> {
   const { targetUrl, method, headers, bodyBuf, ignoreHTTPSErrors, proxy, clientCert, signal } =
     params;
+  const targetPort = assertValidHttpTargetUrl(targetUrl);
   const rawTargetHost = stripIpv6Brackets(targetUrl.hostname);
-  const targetPort = Number(targetUrl.port) || (targetUrl.protocol === 'https:' ? 443 : 80);
   const originHeaders: Record<string, string> = { ...headers };
   // Never forward Proxy-Authorization to origin servers or bypassed direct requests.
   removeHeader(originHeaders, 'proxy-authorization');
+  // Strip caller-supplied framing and connection headers to prevent CL/TE smuggling or keep-alive stalls.
+  removeHeader(originHeaders, 'content-length');
+  removeHeader(originHeaders, 'transfer-encoding');
+  removeHeader(originHeaders, 'connection');
   if (!hasHeaderIn(originHeaders, 'host')) {
     originHeaders.host = targetUrl.host;
   }
-  if (!hasHeaderIn(originHeaders, 'connection')) {
-    originHeaders.connection = 'close';
-  }
-  if (
-    bodyBuf !== undefined &&
-    !hasHeaderIn(originHeaders, 'content-length') &&
-    !hasHeaderIn(originHeaders, 'transfer-encoding')
-  ) {
+  originHeaders.connection = 'close';
+  if (bodyBuf !== undefined) {
     originHeaders['content-length'] = String(bodyBuf.length);
+  } else if (method === 'POST' || method === 'PUT' || method === 'PATCH') {
+    originHeaders['content-length'] = '0';
   }
   const requestPath = `${targetUrl.pathname}${targetUrl.search}`;
 
@@ -1904,8 +2380,8 @@ export async function buildRequestContextInit(
   const failOnStatusCode = Boolean(options.failOnStatusCode);
   const httpCredentials = resolveHttpCredentials(rawHttpCredentials);
   const proxy = resolveProxySettings(rawProxy);
-  const clientCertificates = await resolveClientCertificates(rawClientCertificates, configDir);
 
+  // Resolve storageState before clientCertificates so any file/JSON error occurs before secret buffers are allocated.
   let cookieStore = cookies;
   if (!cookieStore) {
     const jar = new CookieJar();
@@ -1923,6 +2399,8 @@ export async function buildRequestContextInit(
     }
     cookieStore = jarCookieStore(jar);
   }
+
+  const clientCertificates = await resolveClientCertificates(rawClientCertificates, configDir);
 
   return {
     baseURL,

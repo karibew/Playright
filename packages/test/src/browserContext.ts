@@ -1246,6 +1246,9 @@ export class BrowserContextImpl implements BrowserContext {
     };
     cancelWaiters(false);
     this.tracingImpl?.dispose();
+    if (this.request && typeof this.request.dispose === 'function') {
+      await this.request.dispose({ reason: 'Browser context closed.' }).catch(() => {});
+    }
     this.stopServiceWorkerFeed();
     for (const sw of this.knownServiceWorkers.values()) {
       sw.markClosed();

@@ -1249,3 +1249,370 @@ test('strictSelectors: Page, Frame, ElementHandle, dragAndDrop, waitForSelector,
   await childPage.close().catch(() => {});
   await ctx.close().catch(() => {});
 });
+
+test('security & review regressions: header/method validation (CVE-2018-12116), strict HTTP/1.1 framing, zip-bomb cap, and bodyless POST', async () => {
+  // 1. Unicode-to-Latin1 CRLF injection (\u010d\u010a) rejected in context options and request headers/methods.
+  await assert.rejects(
+    () => createStandaloneRequestContext({ userAgent: 'Agent\u010d\u010aX-Inject: 1' }),
+    /CR, LF, or NUL/
+  );
+  await assert.rejects(
+    () => createStandaloneRequestContext({ httpCredentials: { username: 'u\u010d', password: 'p' } }),
+    /CR, LF, or NUL/
+  );
+
+  // Raw TCP server acting as a local HTTP proxy so requests go through nodeTransportFetch / sendHttp1OverSocket.
+  let nextRawResponse = () => Buffer.from('HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok', 'latin1');
+  const seenRequests = [];
+  const rawSockets = new Set();
+  const rawServer = net.createServer((sock) => {
+    rawSockets.add(sock);
+    sock.once('close', () => rawSockets.delete(sock));
+    let reqData = '';
+    sock.on('data', (chunk) => {
+      reqData += chunk.toString('latin1');
+      const hdrEnd = reqData.indexOf('\r\n\r\n');
+      if (hdrEnd < 0) return;
+      seenRequests.push(reqData.slice(0, hdrEnd));
+      const reply = nextRawResponse(reqData.slice(0, hdrEnd));
+      sock.end(reply);
+    });
+    sock.on('error', () => {});
+  });
+  const { port: rawPort } = await listenServer(rawServer);
+
+  const ctx = await createStandaloneRequestContext({
+    proxy: { server: `http://127.0.0.1:${rawPort}` },
+  });
+
+  try {
+    // Reject Unicode \u010d\u010a header value, invalid header name, and invalid method.
+    await assert.rejects(
+      () => ctx.get('http://example.test/ok', { headers: { 'X-Test': 'val\u010d\u010aInjected: 1' } }),
+      /Invalid HTTP header value/
+    );
+    await assert.rejects(
+      () => ctx.get('http://example.test/ok', { headers: { 'Bad Header': 'val' } }),
+      /Invalid HTTP header name/
+    );
+    await assert.rejects(
+      () => ctx.fetch('http://example.test/ok', { method: 'GET /evil HTTP/1.1' }),
+      /Invalid HTTP method/
+    );
+
+    // 2. Conflicting Content-Length headers rejected.
+    nextRawResponse = () =>
+      Buffer.from(
+        'HTTP/1.1 200 OK\r\nContent-Length: 5\r\nContent-Length: 10\r\n\r\nhello',
+        'latin1'
+      );
+    await assert.rejects(
+      () => ctx.get('http://example.test/conflict-cl'),
+      /Invalid Content-Length header/
+    );
+
+    // 3. Both Transfer-Encoding and Content-Length rejected.
+    nextRawResponse = () =>
+      Buffer.from(
+        'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\n5\r\nhello\r\n0\r\n\r\n',
+        'latin1'
+      );
+    await assert.rejects(
+      () => ctx.get('http://example.test/te-and-cl'),
+      /Transfer-Encoding and Content-Length/
+    );
+
+    // 4. Bogus Transfer-Encoding values rejected.
+    for (const badTe of ['notchunked', 'chunked, gzip', 'chunked, chunked']) {
+      nextRawResponse = () =>
+        Buffer.from(`HTTP/1.1 200 OK\r\nTransfer-Encoding: ${badTe}\r\n\r\n0\r\n\r\n`, 'latin1');
+      await assert.rejects(
+        () => ctx.get('http://example.test/bad-te'),
+        /Invalid Transfer-Encoding/
+      );
+    }
+
+    // 5. Invalid chunk size token "10xyz" rejected (parseInt used to silently parse 0x10).
+    nextRawResponse = () =>
+      Buffer.from(
+        'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n10xyz\r\n0123456789abcdef\r\n0\r\n\r\n',
+        'latin1'
+      );
+    await assert.rejects(
+      () => ctx.get('http://example.test/bad-chunk'),
+      /Invalid HTTP chunk size/
+    );
+
+    // 6. 101 Switching Protocols rejected cleanly with descriptive error.
+    nextRawResponse = () =>
+      Buffer.from(
+        'HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n',
+        'latin1'
+      );
+    await assert.rejects(
+      () => ctx.get('http://example.test/upgrade'),
+      /101 Switching Protocols/
+    );
+
+    // 7. Excessive 1xx interim responses (>16) rejected.
+    nextRawResponse = () =>
+      Buffer.from(
+        'HTTP/1.1 100 Continue\r\n\r\n'.repeat(17) + 'HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok',
+        'latin1'
+      );
+    await assert.rejects(
+      () => ctx.get('http://example.test/too-many-1xx'),
+      /interim 1xx/
+    );
+
+    // 8. Excessive Content-Encoding chain (>5) rejected.
+    nextRawResponse = () =>
+      Buffer.from(
+        'HTTP/1.1 200 OK\r\nContent-Encoding: gzip, gzip, gzip, gzip, gzip, gzip\r\nContent-Length: 2\r\n\r\nab',
+        'latin1'
+      );
+    await assert.rejects(
+      () => ctx.get('http://example.test/too-many-enc'),
+      /Content-Encoding chain exceeds/
+    );
+
+    // 9. Zip-bomb decompression cap (101 MiB of zeros compresses to ~100 KiB).
+    const bombGz = await new Promise((resolve, reject) => {
+      const gz = zlib.createGzip({ level: 1 });
+      const parts = [];
+      gz.on('data', (c) => parts.push(c));
+      gz.on('end', () => resolve(Buffer.concat(parts)));
+      gz.on('error', reject);
+      const zeroMb = Buffer.alloc(1024 * 1024);
+      for (let i = 0; i < 101; i++) gz.write(zeroMb);
+      gz.end();
+    });
+    nextRawResponse = () =>
+      Buffer.concat([
+        Buffer.from(
+          `HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: ${bombGz.length}\r\n\r\n`,
+          'latin1'
+        ),
+        bombGz,
+      ]);
+    await assert.rejects(
+      () => ctx.get('http://example.test/zip-bomb'),
+      (err) => err instanceof RangeError || /ERR_BUFFER_TOO_LARGE|maximum size|Buffer larger/i.test(String(err))
+    );
+
+    // 10. Caller Connection: keep-alive is overridden to Connection: close so close-delimited responses complete cleanly,
+    //     and bodyless POST sends Content-Length: 0 while stripping caller CL/TE.
+    seenRequests.length = 0;
+    nextRawResponse = (reqHdr) => {
+      const hasClose = /\r\nconnection:\s*close\b/i.test(reqHdr);
+      const body = hasClose ? 'close-delimited-ok' : 'unexpected-keep-alive';
+      return Buffer.from(`HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\n${body}`, 'latin1');
+    };
+    const rClose = await ctx.get('http://example.test/close-delimited', {
+      headers: { Connection: 'keep-alive' },
+    });
+    assert.equal(rClose.status(), 200);
+    assert.equal(await rClose.text(), 'close-delimited-ok');
+
+    seenRequests.length = 0;
+    nextRawResponse = () =>
+      Buffer.from('HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok', 'latin1');
+    const rPost = await ctx.post('http://example.test/empty-post', {
+      headers: {
+        'Content-Length': '999',
+        'Transfer-Encoding': 'chunked',
+        Connection: 'keep-alive',
+      },
+    });
+    assert.equal(rPost.status(), 200);
+    const postHdr = seenRequests[0];
+    assert.match(postHdr, /\r\ncontent-length:\s*0(?:\r\n|$)/i);
+    assert.doesNotMatch(postHdr, /\r\ntransfer-encoding:/i);
+    assert.match(postHdr, /\r\nconnection:\s*close(?:\r\n|$)/i);
+  } finally {
+    await ctx.dispose();
+    for (const s of rawSockets) s.destroy();
+    await closeServer(rawServer);
+  }
+});
+
+test('security & review regressions: cross-origin credential non-leak (omitted origin), cross-protocol & :0 port rejection, shouldBypassProxy IPv6/ReDoS, multi-Digest, and context.close() request disposal', async () => {
+  // 1. shouldBypassProxy: <local> does NOT bypass public IPv6, still bypasses ::1 & intranet; multi-* glob is linear.
+  assert.equal(shouldBypassProxy(new URL('http://[2606:4700:4700::1111]/'), '<local>'), false);
+  assert.equal(shouldBypassProxy(new URL('http://[::1]:8080/'), '<local>'), true);
+  assert.equal(shouldBypassProxy(new URL('http://intranet/'), '<local>'), true);
+
+  const evilPattern = '*a'.repeat(25) + 'b';
+  const longHost = 'a'.repeat(500) + '.example.com';
+  const t0 = Date.now();
+  assert.equal(shouldBypassProxy(new URL(`http://${longHost}/`), evilPattern), false);
+  assert.ok(Date.now() - t0 < 200, 'wildcard bypass check must run in linear time without ReDoS');
+
+  // 2. Cross-origin redirect credential non-leak when httpCredentials.origin is omitted,
+  //    plus cross-protocol (gopher://) and explicit :0 port rejection,
+  //    plus multiple WWW-Authenticate: Digest challenges (unsupported first -> SHA-256 second) & -sess cnonce.
+  const serverBSeen = [];
+  const serverB = http.createServer((req, res) => {
+    serverBSeen.push({
+      url: req.url,
+      auth: req.headers['authorization'] ?? null,
+      host: req.headers['host'] ?? null,
+    });
+    if (req.url === '/challenge' && !req.headers['authorization']) {
+      res.writeHead(401, { 'www-authenticate': 'Basic realm="serverB"' });
+      res.end('unauthorized');
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ auth: req.headers['authorization'] ?? null, host: req.headers['host'] ?? null }));
+  });
+  const { port: portB } = await listenServer(serverB);
+  const originB = `http://127.0.0.1:${portB}`;
+
+  const digestNonce = 'multi-nonce-123';
+  const digestRealm = 'multi-realm';
+  function verifyMultiDigest(authHeader, method, uri, algName, expectNoQopSess = false) {
+    if (!authHeader || !authHeader.startsWith('Digest ')) return false;
+    const fields = {};
+    for (const m of authHeader.slice(7).matchAll(/(\w+)=(?:"([^"]*)"|([^,\s]+))/g)) {
+      fields[m[1].toLowerCase()] = m[2] ?? m[3];
+    }
+    const hashAlg = algName === 'SHA-512-256' ? 'sha512-256' : 'sha256';
+    const H = (s) => crypto.createHash(hashAlg).update(s).digest('hex');
+    let ha1 = H(`bob:${digestRealm}:p@ss`);
+    if (expectNoQopSess) {
+      if (!fields.cnonce) return false;
+      ha1 = H(`${ha1}:${digestNonce}:${fields.cnonce}`);
+      const ha2 = H(`${method}:${uri}`);
+      const expected = H(`${ha1}:${digestNonce}:${ha2}`);
+      return fields.response === expected;
+    }
+    const ha2 = H(`${method}:${uri}`);
+    const expected = H(`${ha1}:${digestNonce}:${fields.nc}:${fields.cnonce}:auth:${ha2}`);
+    return fields.response === expected && fields.qop === 'auth';
+  }
+
+  const serverA = http.createServer((req, res) => {
+    if (req.url === '/redir-b') {
+      res.writeHead(302, { location: `${originB}/landed` });
+      res.end();
+      return;
+    }
+    if (req.url === '/redir-b-401') {
+      res.writeHead(302, { location: `${originB}/challenge` });
+      res.end();
+      return;
+    }
+    if (req.url === '/redir-gopher') {
+      res.writeHead(302, { location: 'gopher://127.0.0.1:70/1' });
+      res.end();
+      return;
+    }
+    if (req.url === '/redir-port0') {
+      res.writeHead(302, { location: 'http://127.0.0.1:0/bad' });
+      res.end();
+      return;
+    }
+    if (req.url === '/multi-digest') {
+      if (verifyMultiDigest(req.headers['authorization'], req.method, req.url, 'SHA-256')) {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: true }));
+      } else {
+        // First challenge uses unsupported algorithm; second uses SHA-256.
+        res.writeHead(401, {
+          'www-authenticate': [
+            `Digest realm="${digestRealm}", nonce="bad", algorithm=UNSUPPORTED-ALG, qop="auth"`,
+            `Digest realm="${digestRealm}", nonce="${digestNonce}", algorithm=SHA-256, qop="auth"`,
+          ].join(', '),
+        });
+        res.end('need digest');
+      }
+      return;
+    }
+    if (req.url === '/digest-sha512-256-sess') {
+      if (verifyMultiDigest(req.headers['authorization'], req.method, req.url, 'SHA-512-256', true)) {
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, sess: true }));
+      } else {
+        res.writeHead(401, {
+          'www-authenticate': `Digest realm="${digestRealm}", nonce="${digestNonce}", algorithm=SHA-512-256-sess`,
+        });
+        res.end('need sha512-256-sess');
+      }
+      return;
+    }
+    res.writeHead(200);
+    res.end('ok');
+  });
+  const { port: portA } = await listenServer(serverA);
+  const originA = `http://127.0.0.1:${portA}`;
+
+  try {
+    // Omitted httpCredentials.origin + send: 'always': cross-origin redirect must NOT send credentials proactively OR retry 401!
+    const ctxAlways = await createStandaloneRequestContext({
+      baseURL: originA,
+      httpCredentials: { username: 'bob', password: 'p@ss', send: 'always' },
+    });
+    serverBSeen.length = 0;
+    const rLand = await ctxAlways.get('/redir-b');
+    assert.equal(rLand.status(), 200);
+    assert.equal((await rLand.json()).auth, null);
+    assert.equal(serverBSeen.length, 1);
+    assert.equal(serverBSeen[0].auth, null);
+
+    serverBSeen.length = 0;
+    const r401 = await ctxAlways.get('/redir-b-401');
+    assert.equal(r401.status(), 401);
+    // Must NOT retry 401 on cross-origin B!
+    assert.equal(serverBSeen.length, 1);
+    assert.equal(serverBSeen[0].auth, null);
+    await ctxAlways.dispose();
+
+    // Reactive (default send: 'unauthorized'): cross-origin redirect to 401 must NOT retry with credentials,
+    // AND multi-Digest fallback + SHA-512-256-sess without qop (emitting cnonce) succeed on same origin!
+    const ctxReactive = await createStandaloneRequestContext({
+      baseURL: originA,
+      httpCredentials: { username: 'bob', password: 'p@ss' },
+    });
+    serverBSeen.length = 0;
+    const rReactive401 = await ctxReactive.get('/redir-b-401');
+    assert.equal(rReactive401.status(), 401);
+    assert.equal(serverBSeen.length, 1);
+    assert.equal(serverBSeen[0].auth, null);
+
+    const rMulti = await ctxReactive.get('/multi-digest');
+    assert.equal(rMulti.status(), 200);
+    assert.equal((await rMulti.json()).ok, true);
+
+    const rSess = await ctxReactive.get('/digest-sha512-256-sess');
+    assert.equal(rSess.status(), 200);
+    assert.equal((await rSess.json()).sess, true);
+
+    // Non-http/https redirect (gopher://) and explicit :0 port rejected.
+    await assert.rejects(() => ctxReactive.get('/redir-gopher'), /Unsupported URL protocol/);
+    await assert.rejects(() => ctxReactive.get('/redir-port0'), /Invalid URL port/);
+    await assert.rejects(() => ctxReactive.get('http://127.0.0.1:0/direct'), /Invalid URL port/);
+    await ctxReactive.dispose();
+
+    // 3. BrowserContextImpl.close() disposes context.request.
+    const fakeClient = {
+      send: async () => ({ data: {} }),
+      setSessionSlowMo() {},
+      setSessionHook() {},
+      close() {},
+    };
+    const fakePage = new PageImpl(fakeClient, '', 'sess-close-req', {});
+    const bctx = new BrowserContextImpl(fakePage);
+    bctx.request = await createStandaloneRequestContext({
+      baseURL: originA,
+      httpCredentials: { username: 'bob', password: 'p@ss' },
+    });
+    await bctx.close();
+    await assert.rejects(
+      () => bctx.request.get('/ok'),
+      /Browser context closed|disposed/i
+    );
+  } finally {
+    await Promise.all([closeServer(serverA), closeServer(serverB)]);
+  }
+});
