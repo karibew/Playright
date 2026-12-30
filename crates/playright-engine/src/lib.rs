@@ -64,22 +64,45 @@ fn default_true() -> bool {
 }
 
 /// Init script installed when `serviceWorkers: "block"` is enabled on a browser context.
-/// Defines a non-configurable, non-writable `ServiceWorkerContainer.prototype.register` (falling
-/// back to `navigator.serviceWorker.register` when `ServiceWorkerContainer` is not exposed) that
-/// rejects with a `SecurityError` `DOMException`. Safely no-ops in non-secure contexts where
-/// `navigator.serviceWorker` is undefined.
+/// Captures core globals at init time, patches both `ServiceWorkerContainer.prototype.register`
+/// (non-configurable, non-writable) and `navigator.serviceWorker.register` to reject with a
+/// `SecurityError` `DOMException`, and wraps `HTMLIFrameElement.prototype.contentWindow` and
+/// `contentDocument` getters so synchronous `about:blank` iframes are patched before page JS can
+/// access their `ServiceWorkerContainer.prototype.register`. Safely no-ops in non-secure contexts
+/// where `navigator.serviceWorker` is undefined.
 pub const BLOCK_SERVICE_WORKERS_INIT_SCRIPT: &str = r#"(() => {
+  const defineProperty = Object.defineProperty;
+  const getOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+  const CapturedDOMException = typeof DOMException === 'function' ? DOMException : null;
+  const CapturedError = Error;
+  const rejectPromise = Promise.reject.bind(Promise);
+  const fnCall = Function.prototype.call;
+  const applyCall = fnCall.bind(fnCall);
+  const patchedWindows = typeof WeakSet === 'function' ? new WeakSet() : null;
+  const weakSetHas = patchedWindows ? WeakSet.prototype.has : null;
+  const weakSetAdd = patchedWindows ? WeakSet.prototype.add : null;
+
+  const msg = 'Failed to register a ServiceWorker: ServiceWorker registration is blocked by PlayRight (serviceWorkers: "block").';
   const blockedRegister = function register() {
-    const msg = 'Failed to register a ServiceWorker: ServiceWorker registration is blocked by PlayRight (serviceWorkers: "block").';
-    const err = typeof DOMException === 'function'
-      ? new DOMException(msg, 'SecurityError')
-      : Object.assign(new Error(msg), { name: 'SecurityError' });
-    return Promise.reject(err);
+    let err;
+    if (CapturedDOMException) {
+      err = new CapturedDOMException(msg, 'SecurityError');
+    } else {
+      err = new CapturedError(msg);
+      defineProperty(err, 'name', {
+        value: 'SecurityError',
+        writable: true,
+        enumerable: false,
+        configurable: true,
+      });
+    }
+    return rejectPromise(err);
   };
+
   const defineBlocked = (target) => {
     if (!target) return false;
     try {
-      Object.defineProperty(target, 'register', {
+      defineProperty(target, 'register', {
         value: blockedRegister,
         writable: false,
         enumerable: true,
@@ -90,19 +113,90 @@ pub const BLOCK_SERVICE_WORKERS_INIT_SCRIPT: &str = r#"(() => {
       return false;
     }
   };
-  let patched = false;
-  try {
-    if (typeof ServiceWorkerContainer !== 'undefined' && ServiceWorkerContainer.prototype) {
-      patched = defineBlocked(ServiceWorkerContainer.prototype);
-    }
-  } catch (_) {}
-  if (!patched) {
+
+  const wrapIframePrototype = (win) => {
     try {
-      if (typeof navigator !== 'undefined' && navigator.serviceWorker) {
-        defineBlocked(navigator.serviceWorker);
+      const IFrameCtor = win.HTMLIFrameElement;
+      const iframeProto = IFrameCtor && IFrameCtor.prototype;
+      if (!iframeProto) return;
+
+      const cwDesc = getOwnPropertyDescriptor(iframeProto, 'contentWindow');
+      if (cwDesc && typeof cwDesc.get === 'function') {
+        const origGetContentWindow = cwDesc.get;
+        defineProperty(iframeProto, 'contentWindow', {
+          get: function contentWindow() {
+            const childWin = applyCall(origGetContentWindow, this);
+            if (childWin) {
+              try {
+                patchWindow(childWin);
+              } catch (_) {}
+            }
+            return childWin;
+          },
+          set: cwDesc.set,
+          enumerable: cwDesc.enumerable,
+          configurable: cwDesc.configurable,
+        });
+      }
+
+      const cdDesc = getOwnPropertyDescriptor(iframeProto, 'contentDocument');
+      if (cdDesc && typeof cdDesc.get === 'function') {
+        const origGetContentDocument = cdDesc.get;
+        defineProperty(iframeProto, 'contentDocument', {
+          get: function contentDocument() {
+            const doc = applyCall(origGetContentDocument, this);
+            if (doc) {
+              try {
+                const childWin = doc.defaultView;
+                if (childWin) patchWindow(childWin);
+              } catch (_) {}
+            }
+            return doc;
+          },
+          set: cdDesc.set,
+          enumerable: cdDesc.enumerable,
+          configurable: cdDesc.configurable,
+        });
       }
     } catch (_) {}
-  }
+  };
+
+  const patchWindow = (win) => {
+    if (!win) return;
+    let key;
+    try {
+      void win.document;
+      const winObj = win.Object;
+      key = winObj && (typeof winObj === 'object' || typeof winObj === 'function') ? winObj : win;
+    } catch (_) {
+      return;
+    }
+    if (patchedWindows) {
+      try {
+        if (applyCall(weakSetHas, patchedWindows, key)) return;
+        applyCall(weakSetAdd, patchedWindows, key);
+      } catch (_) {}
+    }
+    try {
+      const SWC = win.ServiceWorkerContainer;
+      if (SWC && SWC.prototype) {
+        defineBlocked(SWC.prototype);
+      }
+    } catch (_) {}
+    try {
+      const nav = win.navigator;
+      if (nav && nav.serviceWorker) {
+        defineBlocked(nav.serviceWorker);
+      }
+    } catch (_) {}
+    wrapIframePrototype(win);
+  };
+
+  try {
+    if (typeof window !== 'undefined') {
+      patchWindow(window);
+    }
+  } catch (_) {}
 })();"#;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

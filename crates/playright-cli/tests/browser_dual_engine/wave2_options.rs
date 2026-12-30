@@ -402,6 +402,73 @@ test('browser.newContext({ serviceWorkers: "block" }) blocks registration and va
     expect(res.rejected).toBe(true);
     expect(res.name).toBe('SecurityError');
   }
+
+  // Synchronous about:blank iframe cannot bypass serviceWorkers: 'block' via contentWindow.
+  const iframeRes = await page.evaluate(async () => {
+    if (!('serviceWorker' in navigator) || !navigator.serviceWorker) {
+      return { exposed: false, rejected: false, name: '', message: '' };
+    }
+    const f = document.createElement('iframe');
+    document.body.appendChild(f);
+    try {
+      const win = f.contentWindow as any;
+      if (!win || !win.ServiceWorkerContainer?.prototype?.register) {
+        return { exposed: false, rejected: false, name: '', message: '' };
+      }
+      await win.ServiceWorkerContainer.prototype.register.call(navigator.serviceWorker, '/sw.js');
+      return { exposed: true, rejected: false, name: '', message: '' };
+    } catch (err: any) {
+      return {
+        exposed: true,
+        rejected: true,
+        name: String(err?.name ?? ''),
+        message: String(err?.message ?? err),
+      };
+    } finally {
+      f.remove();
+    }
+  });
+
+  if (browserName === 'chromium') {
+    expect(iframeRes.exposed).toBe(true);
+    expect(iframeRes.rejected).toBe(true);
+    expect(iframeRes.name).toBe('SecurityError');
+    expect(await ctx.serviceWorkers()).toEqual([]);
+  } else if (iframeRes.exposed) {
+    expect(iframeRes.rejected).toBe(true);
+    expect(iframeRes.name).toBe('SecurityError');
+  }
+
+  // Also verify contentDocument.defaultView path without accessing contentWindow first.
+  const docIframeRes = await page.evaluate(async () => {
+    if (!('serviceWorker' in navigator) || !navigator.serviceWorker) {
+      return { exposed: false, rejected: false, name: '' };
+    }
+    const f = document.createElement('iframe');
+    document.body.appendChild(f);
+    try {
+      const win = f.contentDocument?.defaultView as any;
+      if (!win || !win.ServiceWorkerContainer?.prototype?.register) {
+        return { exposed: false, rejected: false, name: '' };
+      }
+      await win.ServiceWorkerContainer.prototype.register.call(navigator.serviceWorker, '/sw.js');
+      return { exposed: true, rejected: false, name: '' };
+    } catch (err: any) {
+      return { exposed: true, rejected: true, name: String(err?.name ?? '') };
+    } finally {
+      f.remove();
+    }
+  });
+
+  if (browserName === 'chromium') {
+    expect(docIframeRes.exposed).toBe(true);
+    expect(docIframeRes.rejected).toBe(true);
+    expect(docIframeRes.name).toBe('SecurityError');
+    expect(await ctx.serviceWorkers()).toEqual([]);
+  } else if (docIframeRes.exposed) {
+    expect(docIframeRes.rejected).toBe(true);
+    expect(docIframeRes.name).toBe('SecurityError');
+  }
   await ctx.close();
 
   // Invalid serviceWorkers value fails cleanly.

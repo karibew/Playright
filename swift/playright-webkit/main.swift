@@ -2711,7 +2711,11 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
             return
         }
         completePendingNavigation(.failure(NSError(domain: "WebKitPage", code: 3, userInfo: [NSLocalizedDescriptionKey: "superseded"])))
+        if webView.isLoading {
+            webView.stopLoading()
+        }
         mainNavGeneration &+= 1
+        let navGen = mainNavGeneration
         let deadline = Date().addingTimeInterval(Double(max(100, timeoutMs)) / 1000.0)
         navReceivedHttpResponse = false
         navDidCommit = false
@@ -2763,7 +2767,7 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
         if nav == nil {
             DispatchQueue.main.async { [weak self] in
                 MainActor.assumeIsolated {
-                    guard let self = self else { return }
+                    guard let self = self, self.pendingHistoryNav, self.mainNavGeneration == navGen else { return }
                     let u = self.webView.url?.absoluteString ?? "about:blank"
                     let t = self.webView.title ?? ""
                     self.trackedFrames["main"]?.url = u
@@ -2968,6 +2972,9 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
+        if let expected = activeNavigation, let nav = navigation, nav !== expected {
+            return
+        }
         provisionalNavigationInFlight = false
         clearPendingDocTracking()
         let finalUrl = webView.url?.absoluteString ?? "about:blank"
@@ -2991,8 +2998,13 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
         let nsErr = error as NSError
         let isCancelled = nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled
-        if isCancelled, let expected = activeNavigation, let nav = navigation, nav !== expected {
-            return
+        if isCancelled {
+            if pendingHistoryNav && activeNavigation == nil {
+                return
+            }
+            if let expected = activeNavigation, let nav = navigation, nav !== expected {
+                return
+            }
         }
         provisionalNavigationInFlight = false
         clearPendingDocTracking()
@@ -3003,8 +3015,13 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
         let nsErr = error as NSError
         let isCancelled = nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled
-        if isCancelled, let expected = activeNavigation, let nav = navigation, nav !== expected {
-            return
+        if isCancelled {
+            if pendingHistoryNav && activeNavigation == nil {
+                return
+            }
+            if let expected = activeNavigation, let nav = navigation, nav !== expected {
+                return
+            }
         }
         provisionalNavigationInFlight = false
         clearPendingDocTracking(keepStaged: isCancelled)
