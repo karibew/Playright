@@ -209,6 +209,17 @@ pub(super) struct AuthRequestMeta {
     pub(super) is_navigation: bool,
 }
 
+/// Context-wide emulation settings shared across all tabs and popups created in a
+/// `ChromiumContext`, populated when `apply_emulation` or `emulate_media` runs on a page.
+#[derive(Debug, Clone, Default)]
+pub(super) struct ContextEmulationState {
+    pub(super) locale: Option<String>,
+    pub(super) timezone_id: Option<String>,
+    pub(super) ua_override: Option<Value>,
+    pub(super) color_scheme: Option<String>,
+    pub(super) media_emulation: MediaEmulation,
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct PendingOriginSeed {
     pub(super) script: String,
@@ -347,6 +358,24 @@ pub(super) fn cap_post_data(s: &str) -> String {
     s[..end].to_string()
 }
 
+/// Wait window for late `*ExtraInfo` CDP events on `hasExtraInfo: true` responses before
+/// emitting `HttpRequest` / `HttpFailure` with `request_headers_complete: Some(false)`.
+pub(super) const PENDING_EXTRA_INFO_TIMEOUT: Duration = Duration::from_millis(400);
+/// Cap on expired `PendingExtraInfoResponse` entries retained for late `requestWillBeSentExtraInfo`.
+pub(super) const RECENTLY_EXPIRED_EXTRA_INFO_MAX: usize = 128;
+/// Cap on early default execution contexts waiting for their frame to enter `frame_tree`.
+pub(super) const PENDING_DEFAULT_CONTEXTS_MAX: usize = 256;
+
+/// Metadata retained briefly after a `PendingExtraInfoResponse` expires without
+/// `requestWillBeSentExtraInfo`, so a late arrival still emits `RequestHeadersUpdated`.
+#[derive(Debug)]
+pub(super) struct RecentlyExpiredExtraInfo {
+    pub(super) hop_id: String,
+    pub(super) headers_overridden_by_route: bool,
+    pub(super) request_headers: BTreeMap<String, String>,
+    pub(super) pending_skipped_request_extra: u32,
+}
+
 /// Most `requestWillBeSentExtraInfo` header sets kept for a request not seen yet.
 pub(super) const EARLY_HEADERS_MAX: usize = 256;
 
@@ -388,6 +417,10 @@ pub(super) struct PageTelemetryState {
     /// Responses with `hasExtraInfo: true` waiting briefly for late `*ExtraInfo` CDP events.
     pub(super) pending_extra_info: HashMap<String, PendingExtraInfoResponse>,
     pub(super) pending_extra_info_order: VecDeque<String>,
+    /// Recently expired `pending_extra_info` entries that emitted without `requestWillBeSentExtraInfo`,
+    /// bounded to `RECENTLY_EXPIRED_EXTRA_INFO_MAX`, so late arrivals still emit `RequestHeadersUpdated`.
+    pub(super) recently_expired_extra_info: HashMap<String, RecentlyExpiredExtraInfo>,
+    pub(super) recently_expired_extra_info_order: VecDeque<String>,
     pub(super) events_tx: broadcast::Sender<EngineRawEvent>,
     pub(super) intercept_queue: VecDeque<InterceptedRequestPayload>,
     pub(super) intercept_notify: Arc<Notify>,
@@ -475,6 +508,10 @@ pub(super) struct PageTelemetryState {
     /// Live frame tree indexed by CDP `frameId` (includes OOPIFs).
     pub(super) frame_tree: HashMap<String, TrackedFrame>,
     pub(super) frame_order_seq: u64,
+    /// Default main-world execution contexts (`frame_id -> (cdp_session_id, ctx_id)`) that
+    /// arrived before `frame_tree` registered the frame, bounded to `PENDING_DEFAULT_CONTEXTS_MAX`.
+    pub(super) pending_default_contexts: HashMap<String, (String, i64)>,
+    pub(super) pending_default_contexts_order: VecDeque<String>,
     /// Attached OOPIF flattened sessions (`cdp_session_id -> root frame_id`).
     pub(super) oopif_sessions: HashMap<String, String>,
     /// Per-frame `"playright"` isolated world execution contexts.
@@ -556,6 +593,7 @@ impl PageTelemetryState {
             self.in_flight.remove(&id);
             self.early_request_headers.remove(&id);
             self.early_response_headers.remove(&id);
+            self.recently_expired_extra_info.remove(&id);
             self.attempted_auth_requests.remove(&id);
             if let Some(pending) = self.pending_extra_info.remove(&id) {
                 let _ = self.events_tx.send(EngineRawEvent::Telemetry(
@@ -686,6 +724,47 @@ impl PageTelemetryState {
         }
     }
 
+    fn record_expired_extra_info(&mut self, req_id: &str, entry: &mut PendingExtraInfoResponse) {
+        if entry.got_request_extra {
+            return;
+        }
+        entry
+            .detail
+            .extra
+            .get_or_insert_with(Default::default)
+            .request_headers_complete = Some(false);
+        if req_id.is_empty() || entry.hop_id.is_empty() {
+            return;
+        }
+        if !self.recently_expired_extra_info.contains_key(req_id) {
+            while self.recently_expired_extra_info.len() >= RECENTLY_EXPIRED_EXTRA_INFO_MAX {
+                match self.recently_expired_extra_info_order.pop_front() {
+                    Some(old) => {
+                        self.recently_expired_extra_info.remove(&old);
+                    }
+                    None => break,
+                }
+            }
+            self.recently_expired_extra_info_order
+                .push_back(req_id.to_string());
+            if self.recently_expired_extra_info_order.len() > RECENTLY_EXPIRED_EXTRA_INFO_MAX * 4 {
+                let live: HashSet<String> =
+                    self.recently_expired_extra_info.keys().cloned().collect();
+                self.recently_expired_extra_info_order
+                    .retain(|k| live.contains(k));
+            }
+        }
+        self.recently_expired_extra_info.insert(
+            req_id.to_string(),
+            RecentlyExpiredExtraInfo {
+                hop_id: entry.hop_id.clone(),
+                headers_overridden_by_route: entry.headers_overridden_by_route,
+                request_headers: entry.detail.request_headers.clone(),
+                pending_skipped_request_extra: entry.pending_skipped_request_extra,
+            },
+        );
+    }
+
     /// Stores a `hasExtraInfo: true` response waiting for late `*ExtraInfo` events.
     /// Bounded to `EARLY_HEADERS_MAX`; returns any evicted oldest entry so the caller can flush it.
     pub(super) fn stash_pending_extra_info(
@@ -698,8 +777,9 @@ impl PageTelemetryState {
             while self.pending_extra_info.len() >= EARLY_HEADERS_MAX {
                 match self.pending_extra_info_order.pop_front() {
                     Some(old_id) => {
-                        if let Some(old_entry) = self.pending_extra_info.remove(&old_id) {
+                        if let Some(mut old_entry) = self.pending_extra_info.remove(&old_id) {
                             self.restore_skipped_extra_counts(&old_id, &old_entry);
+                            self.record_expired_extra_info(&old_id, &mut old_entry);
                             evicted = Some((old_id, old_entry));
                             break;
                         }
@@ -735,12 +815,61 @@ impl PageTelemetryState {
             .collect();
         let mut out = Vec::with_capacity(expired_ids.len());
         for id in expired_ids {
-            if let Some(entry) = self.pending_extra_info.remove(&id) {
+            if let Some(mut entry) = self.pending_extra_info.remove(&id) {
                 self.restore_skipped_extra_counts(&id, &entry);
+                self.record_expired_extra_info(&id, &mut entry);
                 out.push((id, entry));
             }
         }
         out
+    }
+
+    pub(super) fn stash_pending_default_context(
+        &mut self,
+        frame_id: String,
+        cdp_session_id: String,
+        ctx_id: i64,
+    ) {
+        if frame_id.is_empty() {
+            return;
+        }
+        if !self.pending_default_contexts.contains_key(&frame_id) {
+            while self.pending_default_contexts.len() >= PENDING_DEFAULT_CONTEXTS_MAX {
+                match self.pending_default_contexts_order.pop_front() {
+                    Some(old) => {
+                        self.pending_default_contexts.remove(&old);
+                    }
+                    None => break,
+                }
+            }
+            self.pending_default_contexts_order
+                .push_back(frame_id.clone());
+            if self.pending_default_contexts_order.len() > PENDING_DEFAULT_CONTEXTS_MAX * 4 {
+                let live: HashSet<String> = self.pending_default_contexts.keys().cloned().collect();
+                self.pending_default_contexts_order
+                    .retain(|k| live.contains(k));
+            }
+        }
+        self.pending_default_contexts
+            .insert(frame_id, (cdp_session_id, ctx_id));
+    }
+
+    pub(super) fn take_pending_default_context(
+        &mut self,
+        frame_id: &str,
+        cdp_session_id: &str,
+    ) -> Option<i64> {
+        let matches = self
+            .pending_default_contexts
+            .get(frame_id)
+            .is_some_and(|(stored_sid, _)| stored_sid == cdp_session_id);
+        if matches {
+            self.pending_default_contexts
+                .remove(frame_id)
+                .map(|(_, ctx_id)| ctx_id)
+        } else {
+            None
+        }
     }
 
     pub(super) fn mark_ignored_request(&mut self, req_id: String) {
@@ -776,6 +905,8 @@ impl PageTelemetryState {
             early_response_order: VecDeque::new(),
             pending_extra_info: HashMap::new(),
             pending_extra_info_order: VecDeque::new(),
+            recently_expired_extra_info: HashMap::new(),
+            recently_expired_extra_info_order: VecDeque::new(),
             events_tx,
             intercept_queue: VecDeque::new(),
             intercept_notify: Arc::new(Notify::new()),
@@ -827,6 +958,8 @@ impl PageTelemetryState {
             main_cdp_session_id: String::new(),
             frame_tree: HashMap::new(),
             frame_order_seq: 1,
+            pending_default_contexts: HashMap::new(),
+            pending_default_contexts_order: VecDeque::new(),
             oopif_sessions: HashMap::new(),
             isolated_worlds: crate::isolated_world::IsolatedWorldState::default(),
             javascript_enabled: true,
@@ -847,6 +980,7 @@ impl PageTelemetryState {
         self.frames.insert(frame_id.clone());
         self.main_frame_id = frame_id.clone();
         self.main_cdp_session_id = cdp_session_id.clone();
+        let pending_ctx = self.take_pending_default_context(&frame_id, &cdp_session_id);
         self.frame_tree.insert(
             frame_id.clone(),
             TrackedFrame {
@@ -855,7 +989,7 @@ impl PageTelemetryState {
                 name: String::new(),
                 url: "about:blank".to_string(),
                 cdp_session_id,
-                execution_context_id: None,
+                execution_context_id: pending_ctx,
                 loader_id: None,
                 attached_emitted: true,
                 order: 0,
@@ -899,6 +1033,12 @@ impl PageTelemetryState {
             if self.frames.len() > 1 {
                 self.frames.remove(&id);
             }
+        }
+        if root_id != self.main_frame_id {
+            self.pending_default_contexts.remove(root_id);
+        }
+        for id in &removed {
+            self.pending_default_contexts.remove(id);
         }
         self.isolated_worlds.on_frames_removed(&removed);
         removed

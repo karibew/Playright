@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
@@ -56,7 +56,56 @@ struct CdpOutgoing<'a> {
     session_id: Option<&'a str>,
 }
 
-pub type PendingMap = Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, EngineError>>>>>;
+pub type PendingMap =
+    Arc<Mutex<HashMap<u64, (Option<String>, oneshot::Sender<Result<Value, EngineError>>)>>>;
+
+const MAX_DETACHED_SESSIONS: usize = 512;
+
+#[derive(Default)]
+struct DetachedSessionsInner {
+    set: HashSet<String>,
+    order: VecDeque<String>,
+}
+
+#[derive(Default)]
+pub(crate) struct DetachedSessions {
+    inner: std::sync::Mutex<DetachedSessionsInner>,
+}
+
+impl DetachedSessions {
+    fn mark_detached(&self, session_id: &str) {
+        if session_id.is_empty() {
+            return;
+        }
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if inner.set.insert(session_id.to_string()) {
+            while inner.set.len() > MAX_DETACHED_SESSIONS {
+                let Some(oldest) = inner.order.pop_front() else {
+                    break;
+                };
+                inner.set.remove(&oldest);
+            }
+            inner.order.push_back(session_id.to_string());
+            if inner.order.len() > MAX_DETACHED_SESSIONS * 4 {
+                let DetachedSessionsInner { set, order } = &mut *inner;
+                order.retain(|s| set.contains(s));
+            }
+        }
+    }
+
+    fn clear_detached(&self, session_id: &str) {
+        if session_id.is_empty() {
+            return;
+        }
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.set.remove(session_id);
+    }
+
+    fn is_detached(&self, session_id: &str) -> bool {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.set.contains(session_id)
+    }
+}
 
 /// Per CDP session: the main frame's id and its URL after the latest navigation, with its
 /// `next_url_seq` number. Kept by the reader before any later reply resolves.
@@ -342,6 +391,7 @@ pub struct CdpConnection {
     next_id: AtomicU64,
     write_tx: mpsc::UnboundedSender<Vec<u8>>,
     pending: PendingMap,
+    detached_sessions: Arc<DetachedSessions>,
     demux: Arc<CdpEventDemux>,
     main_frame_urls: UrlMap,
     alive: Arc<AtomicBool>,
@@ -450,6 +500,7 @@ impl CdpConnection {
         let (write_tx, write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let demux = Arc::new(CdpEventDemux::default());
         let pending = Arc::new(Mutex::new(HashMap::new()));
+        let detached_sessions = Arc::new(DetachedSessions::default());
         let main_frame_urls: UrlMap = Arc::default();
         let alive = Arc::new(AtomicBool::new(true));
 
@@ -457,6 +508,7 @@ impl CdpConnection {
             next_id: AtomicU64::new(1),
             write_tx,
             pending: pending.clone(),
+            detached_sessions: detached_sessions.clone(),
             demux: demux.clone(),
             main_frame_urls: main_frame_urls.clone(),
             alive: alive.clone(),
@@ -471,7 +523,14 @@ impl CdpConnection {
             demux.clone(),
             alive.clone(),
         ));
-        tokio::spawn(reader_loop(read_async, pending, demux, main_frame_urls, alive));
+        tokio::spawn(reader_loop(
+            read_async,
+            pending,
+            detached_sessions,
+            demux,
+            main_frame_urls,
+            alive,
+        ));
 
         Ok(conn)
     }
@@ -506,6 +565,7 @@ impl CdpConnection {
         let (write_tx, write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         let demux = Arc::new(CdpEventDemux::default());
         let pending = Arc::new(Mutex::new(HashMap::new()));
+        let detached_sessions = Arc::new(DetachedSessions::default());
         let main_frame_urls: UrlMap = Arc::default();
         let alive = Arc::new(AtomicBool::new(true));
 
@@ -513,6 +573,7 @@ impl CdpConnection {
             next_id: AtomicU64::new(1),
             write_tx,
             pending: pending.clone(),
+            detached_sessions: detached_sessions.clone(),
             demux: demux.clone(),
             main_frame_urls: main_frame_urls.clone(),
             alive: alive.clone(),
@@ -527,7 +588,14 @@ impl CdpConnection {
             demux.clone(),
             alive.clone(),
         ));
-        tokio::spawn(reader_loop(read_async, pending, demux, main_frame_urls, alive));
+        tokio::spawn(reader_loop(
+            read_async,
+            pending,
+            detached_sessions,
+            demux,
+            main_frame_urls,
+            alive,
+        ));
 
         let (incoming_cmd_tx, incoming_cmd_rx) = mpsc::unbounded_channel::<Value>();
         let (outgoing_msg_tx, mut outgoing_msg_rx) = mpsc::unbounded_channel::<Value>();
@@ -664,6 +732,9 @@ impl CdpConnection {
         if !self.is_alive() {
             return;
         }
+        if session_id.is_some_and(|sid| self.detached_sessions.is_detached(sid)) {
+            return;
+        }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let msg = CdpOutgoing {
             id,
@@ -736,6 +807,11 @@ impl CdpConnection {
                 "Chromium CDP pipe is closed".to_string(),
             ));
         }
+        if session_id.is_some_and(|sid| self.detached_sessions.is_detached(sid)) {
+            return Err(EngineError::Disconnected(
+                "CDP target session detached".to_string(),
+            ));
+        }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let msg = CdpOutgoing {
             id,
@@ -755,7 +831,12 @@ impl CdpConnection {
                     "Chromium CDP pipe is closed".to_string(),
                 ));
             }
-            guard.insert(id, tx);
+            if session_id.is_some_and(|sid| self.detached_sessions.is_detached(sid)) {
+                return Err(EngineError::Disconnected(
+                    "CDP target session detached".to_string(),
+                ));
+            }
+            guard.insert(id, (session_id.map(ToString::to_string), tx));
         }
 
         if self.write_tx.send(bytes).is_err() {
@@ -866,6 +947,7 @@ async fn writer_loop(
 async fn reader_loop(
     read_fd: AsyncFd<OwnedFd>,
     pending: PendingMap,
+    detached_sessions: Arc<DetachedSessions>,
     demux: Arc<CdpEventDemux>,
     main_frame_urls: UrlMap,
     alive: Arc<AtomicBool>,
@@ -893,7 +975,14 @@ async fn reader_loop(
                 while let Some(end) = unread.iter().position(|&b| b == 0) {
                     buf.extend_from_slice(&unread[..end]);
                     if !buf.is_empty() {
-                        dispatch_incoming(&buf, &pending, &demux, &main_frame_urls).await;
+                        dispatch_incoming(
+                            &buf,
+                            &pending,
+                            &detached_sessions,
+                            &demux,
+                            &main_frame_urls,
+                        )
+                        .await;
                         reset_frame_buffer(&mut buf);
                     }
                     unread = &unread[end + 1..];
@@ -927,16 +1016,37 @@ async fn reader_loop(
 async fn fail_all_pending(pending: &PendingMap, demux: &CdpEventDemux) {
     demux.close_all();
     let mut map = pending.lock().await;
-    for (_, tx) in map.drain() {
+    for (_, (_, tx)) in map.drain() {
         let _ = tx.send(Err(EngineError::Disconnected(
             "Chromium disconnected".to_string(),
         )));
     }
 }
 
+async fn fail_session_pending(
+    pending: &PendingMap,
+    detached_sessions: &DetachedSessions,
+    gone_sid: &str,
+) {
+    let mut map = pending.lock().await;
+    detached_sessions.mark_detached(gone_sid);
+    let gone_ids: Vec<u64> = map
+        .iter()
+        .filter_map(|(&id, (sid, _))| (sid.as_deref() == Some(gone_sid)).then_some(id))
+        .collect();
+    for id in gone_ids {
+        if let Some((_, tx)) = map.remove(&id) {
+            let _ = tx.send(Err(EngineError::Disconnected(
+                "CDP target session detached".to_string(),
+            )));
+        }
+    }
+}
+
 async fn dispatch_incoming(
     slice: &[u8],
     pending: &PendingMap,
+    detached_sessions: &DetachedSessions,
     demux: &CdpEventDemux,
     main_frame_urls: &UrlMap,
 ) {
@@ -953,11 +1063,12 @@ async fn dispatch_incoming(
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
             {
+                detached_sessions.clear_detached(new_sid);
                 demux.pre_register_session(new_sid);
             }
         }
-        let tx = pending.lock().await.remove(&id);
-        if let Some(tx) = tx {
+        let entry = pending.lock().await.remove(&id);
+        if let Some((_, tx)) = entry {
             let res = if let Some(err) = msg.error {
                 Err(map_cdp_error(err.code, err.message))
             } else {
@@ -967,12 +1078,32 @@ async fn dispatch_incoming(
         }
     } else if let Some(method) = msg.method {
         let params = msg.params.unwrap_or(Value::Null);
+        if method == "Target.attachedToTarget" {
+            if let Some(new_sid) = params["sessionId"].as_str().filter(|s| !s.is_empty()) {
+                detached_sessions.clear_detached(new_sid);
+            }
+        }
+        let gone_sid = match method.as_str() {
+            "Target.detachedFromTarget" => params["sessionId"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string),
+            "Inspector.detached" | "Inspector.targetCrashed" => msg
+                .session_id
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string),
+            _ => None,
+        };
         record_main_frame_url(main_frame_urls, msg.session_id.as_deref(), &method, &params);
         demux.route_event(CdpEvent {
             session_id: msg.session_id,
             method,
             params,
         });
+        if let Some(ref gone) = gone_sid {
+            fail_session_pending(pending, detached_sessions, gone).await;
+        }
     }
 }
 
@@ -1035,6 +1166,7 @@ mod tests {
     #[tokio::test]
     async fn per_session_demux_delivers_all_events_under_heavy_burst_without_lag() {
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
+        let detached = DetachedSessions::default();
         let demux = CdpEventDemux::default();
         let urls: UrlMap = Arc::default();
 
@@ -1060,7 +1192,7 @@ mod tests {
                     "params": { "requestId": format!("req-{i}-{seq}"), "seq": seq }
                 }))
                 .unwrap();
-                dispatch_incoming(&raw, &pending, &demux, &urls).await;
+                dispatch_incoming(&raw, &pending, &detached, &demux, &urls).await;
             }
             if seq % 4 == 0 {
                 let raw_browser = serde_json::to_vec(&json!({
@@ -1068,7 +1200,7 @@ mod tests {
                     "params": { "chunk": seq }
                 }))
                 .unwrap();
-                dispatch_incoming(&raw_browser, &pending, &demux, &urls).await;
+                dispatch_incoming(&raw_browser, &pending, &detached, &demux, &urls).await;
             }
         }
 
@@ -1102,6 +1234,7 @@ mod tests {
     #[tokio::test]
     async fn early_oopif_and_attach_events_are_buffered_and_cleaned_up_on_detach() {
         let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
+        let detached = DetachedSessions::default();
         let demux = CdpEventDemux::default();
         let urls: UrlMap = Arc::default();
 
@@ -1119,7 +1252,7 @@ mod tests {
             }
         }))
         .unwrap();
-        dispatch_incoming(&attached, &pending, &demux, &urls).await;
+        dispatch_incoming(&attached, &pending, &detached, &demux, &urls).await;
 
         let early_dialog = serde_json::to_vec(&json!({
             "sessionId": "oopif-sid",
@@ -1127,7 +1260,7 @@ mod tests {
             "params": { "type": "alert", "message": "from-oopif" }
         }))
         .unwrap();
-        dispatch_incoming(&early_dialog, &pending, &demux, &urls).await;
+        dispatch_incoming(&early_dialog, &pending, &detached, &demux, &urls).await;
 
         assert_eq!(parent_rx.try_recv().unwrap().method, "Target.attachedToTarget");
 
@@ -1142,13 +1275,13 @@ mod tests {
         assert!(oopif_rx2.try_recv().is_err());
 
         // 2. Detaching `oopif-sid` notifies `oopif_rx*` and removes `oopif-sid` from the demux map.
-        let detached = serde_json::to_vec(&json!({
+        let detached_ev = serde_json::to_vec(&json!({
             "sessionId": "parent-sid",
             "method": "Target.detachedFromTarget",
             "params": { "sessionId": "oopif-sid" }
         }))
         .unwrap();
-        dispatch_incoming(&detached, &pending, &demux, &urls).await;
+        dispatch_incoming(&detached_ev, &pending, &detached, &demux, &urls).await;
 
         assert_eq!(parent_rx.try_recv().unwrap().method, "Target.detachedFromTarget");
         assert_eq!(oopif_rx1.try_recv().unwrap().method, "Target.detachedFromTarget");
@@ -1169,8 +1302,58 @@ mod tests {
             "params": {}
         }))
         .unwrap();
-        dispatch_incoming(&after_drop, &pending, &demux, &urls).await;
+        dispatch_incoming(&after_drop, &pending, &detached, &demux, &urls).await;
         assert_eq!(demux.tracked_session_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn session_detach_and_crash_fail_only_matching_pending_calls_and_track_detached() {
+        let pending: PendingMap = Arc::new(Mutex::new(HashMap::new()));
+        let detached = DetachedSessions::default();
+        let demux = CdpEventDemux::default();
+        let urls: UrlMap = Arc::default();
+
+        let (tx_gone_1, rx_gone_1) = oneshot::channel();
+        let (tx_keep, mut rx_keep) = oneshot::channel();
+        let (tx_crashed, rx_crashed) = oneshot::channel();
+        {
+            let mut g = pending.lock().await;
+            g.insert(1, (Some("popup-sid".to_string()), tx_gone_1));
+            g.insert(2, (Some("main-sid".to_string()), tx_keep));
+            g.insert(3, (Some("crash-sid".to_string()), tx_crashed));
+        }
+
+        // Parent-session-scoped Target.detachedFromTarget fails popup-sid only.
+        let detach_msg = serde_json::to_vec(&json!({
+            "sessionId": "parent-sid",
+            "method": "Target.detachedFromTarget",
+            "params": { "sessionId": "popup-sid" }
+        }))
+        .unwrap();
+        dispatch_incoming(&detach_msg, &pending, &detached, &demux, &urls).await;
+
+        assert!(matches!(
+            rx_gone_1.await.unwrap(),
+            Err(EngineError::Disconnected(_))
+        ));
+        assert!(detached.is_detached("popup-sid"));
+        assert!(!detached.is_detached("main-sid"));
+        assert!(rx_keep.try_recv().is_err());
+
+        // Inspector.targetCrashed fails crash-sid only.
+        let crash_msg = serde_json::to_vec(&json!({
+            "sessionId": "crash-sid",
+            "method": "Inspector.targetCrashed",
+            "params": {}
+        }))
+        .unwrap();
+        dispatch_incoming(&crash_msg, &pending, &detached, &demux, &urls).await;
+        assert!(matches!(
+            rx_crashed.await.unwrap(),
+            Err(EngineError::Disconnected(_))
+        ));
+        assert!(detached.is_detached("crash-sid"));
+        assert!(rx_keep.try_recv().is_err());
     }
 
     #[test]

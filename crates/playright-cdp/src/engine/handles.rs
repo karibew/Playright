@@ -340,13 +340,20 @@ impl ChromiumPage {
             }
             target = lookup(&guard);
         }
-        let (cdp_sid, ctx_id, _is_root) = target.ok_or_else(|| {
+        let (cdp_sid, ctx_id, is_root) = target.ok_or_else(|| {
             EngineError::coded(
                 ErrorCode::InvalidRequest,
                 format!("frame '{fid}' was detached or not found"),
                 false,
             )
         })?;
+        if !is_root && ctx_id.is_none() {
+            return Err(EngineError::coded(
+                ErrorCode::InvalidRequest,
+                format!("frame '{fid}' was detached or execution context unavailable"),
+                false,
+            ));
+        }
         Ok((cdp_sid, ctx_id))
     }
 

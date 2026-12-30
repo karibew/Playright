@@ -423,6 +423,7 @@ impl BrowserEngine for ChromiumEngine {
             proxy_credentials,
             proxy_spec,
             javascript_enabled: opts.javascript_enabled,
+            emulation: Arc::new(Mutex::new(ContextEmulationState::default())),
         };
 
         let effective_headers =

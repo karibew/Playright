@@ -22,6 +22,15 @@ pub(super) fn merge_cdp_frame_tree(guard: &mut PageTelemetryState, node: &Value,
                 .map(|(sid, _)| sid.clone());
             let effective_sid = owned_by_oopif.unwrap_or_else(|| cdp_session_id.to_string());
             let loader_id = frame_obj["loaderId"].as_str().map(ToString::to_string);
+            let need_ctx = guard
+                .frame_tree
+                .get(frame_id)
+                .is_none_or(|e| e.cdp_session_id != effective_sid || e.execution_context_id.is_none());
+            let pending_ctx = if need_ctx {
+                guard.take_pending_default_context(frame_id, &effective_sid)
+            } else {
+                None
+            };
             if let Some(existing) = guard.frame_tree.get_mut(frame_id) {
                 if parent_id.is_some() {
                     existing.parent_frame_id = parent_id;
@@ -35,7 +44,12 @@ pub(super) fn merge_cdp_frame_tree(guard: &mut PageTelemetryState, node: &Value,
                 if loader_id.is_some() {
                     existing.loader_id = loader_id;
                 }
-                existing.cdp_session_id = effective_sid;
+                if existing.cdp_session_id != effective_sid {
+                    existing.cdp_session_id = effective_sid;
+                    existing.execution_context_id = pending_ctx;
+                } else if existing.execution_context_id.is_none() {
+                    existing.execution_context_id = pending_ctx;
+                }
             } else {
                 let order = guard.next_frame_order();
                 guard.frame_tree.insert(
@@ -46,7 +60,7 @@ pub(super) fn merge_cdp_frame_tree(guard: &mut PageTelemetryState, node: &Value,
                         name,
                         url: full_url,
                         cdp_session_id: effective_sid,
-                        execution_context_id: None,
+                        execution_context_id: pending_ctx,
                         loader_id,
                         attached_emitted: true,
                         order,
@@ -458,8 +472,13 @@ async fn emit_http_request_event(
     sid: &str,
     state_arc: &Arc<Mutex<PageTelemetryState>>,
     req_id: String,
-    pending: PendingExtraInfoResponse,
+    mut pending: PendingExtraInfoResponse,
 ) {
+    pending
+        .detail
+        .extra
+        .get_or_insert_with(Default::default)
+        .request_headers_complete = Some(pending.got_request_extra);
     let effective_sid = if pending.cdp_session_id.is_empty() {
         sid
     } else {
@@ -1076,6 +1095,7 @@ pub(super) async fn cdp_session_event_router(
                     ev.params["redirectHasExtraInfo"].as_bool().unwrap_or(false);
                 if !req_id.is_empty() {
                     let mut guard = state_arc.lock().await;
+                    guard.recently_expired_extra_info.remove(&req_id);
                     let frame_url = if !frame_id.is_empty() {
                         guard
                             .frame_tree
@@ -1291,6 +1311,7 @@ pub(super) async fn cdp_session_event_router(
                         } else {
                             None
                         };
+                        guard.recently_expired_extra_info.remove(&req_id);
                         let _ = guard.events_tx.send(EngineRawEvent::Telemetry(
                             TelemetryEventKind::RequestHeadersUpdated {
                                 request_id: hop_id,
@@ -1301,6 +1322,10 @@ pub(super) async fn cdp_session_event_router(
                     } else if let Some(req) = guard.in_flight.get_mut(&req_id) {
                         if req.pending_skipped_request_extra > 0 {
                             req.pending_skipped_request_extra -= 1;
+                            if let Some(exp) = guard.recently_expired_extra_info.get_mut(&req_id) {
+                                exp.pending_skipped_request_extra =
+                                    exp.pending_skipped_request_extra.saturating_sub(1);
+                            }
                             continue;
                         }
                         if !headers.is_empty() {
@@ -1313,6 +1338,7 @@ pub(super) async fn cdp_session_event_router(
                         req.has_request_extra_info = true;
                         let hop_id = req.active_hop_id.clone();
                         let updated_headers = req.request_headers.clone();
+                        guard.recently_expired_extra_info.remove(&req_id);
                         if let Some(err) = guard.pending_error_bodies.get_mut(&req_id) {
                             if !headers.is_empty() {
                                 if err.headers_overridden_by_route {
@@ -1339,6 +1365,32 @@ pub(super) async fn cdp_session_event_router(
                             }
                         }
                         err.got_request_extra = true;
+                        guard.recently_expired_extra_info.remove(&req_id);
+                        None
+                    } else if let Some(expired) = guard.recently_expired_extra_info.get_mut(&req_id)
+                    {
+                        if expired.pending_skipped_request_extra > 0 {
+                            expired.pending_skipped_request_extra -= 1;
+                            continue;
+                        }
+                        if let Some(mut expired) = guard.recently_expired_extra_info.remove(&req_id)
+                        {
+                            if !headers.is_empty() {
+                                if expired.headers_overridden_by_route {
+                                    expired.request_headers = headers;
+                                } else {
+                                    expired.request_headers.extend(headers);
+                                }
+                            }
+                            if !expired.hop_id.is_empty() {
+                                let _ = guard.events_tx.send(EngineRawEvent::Telemetry(
+                                    TelemetryEventKind::RequestHeadersUpdated {
+                                        request_id: expired.hop_id,
+                                        request_headers: expired.request_headers,
+                                    },
+                                ));
+                            }
+                        }
                         None
                     } else {
                         guard.stash_early_headers(req_id.clone(), headers);
@@ -1532,7 +1584,7 @@ pub(super) async fn cdp_session_event_router(
                     // events have not arrived yet (common on fast localhost). Move any
                     // remaining redirect skip counters from `in_flight` into `pending_extra_info`
                     // so `loadingFinished` removing `in_flight` never drops them, and defer
-                    // emitting `HttpRequest` until they arrive or the 150ms deadline elapses.
+                    // emitting `HttpRequest` until they arrive or `PENDING_EXTRA_INFO_TIMEOUT` elapses.
                     let (pending_skipped_request_extra, pending_skipped_response_extra) =
                         if let Some(req) = guard.in_flight.get_mut(&req_id) {
                             let s_req = std::mem::take(&mut req.pending_skipped_request_extra);
@@ -1555,7 +1607,7 @@ pub(super) async fn cdp_session_event_router(
                         pending_skipped_request_extra,
                         pending_skipped_response_extra,
                         headers_overridden_by_route,
-                        deadline: tokio::time::Instant::now() + Duration::from_millis(150),
+                        deadline: tokio::time::Instant::now() + PENDING_EXTRA_INFO_TIMEOUT,
                     };
                     let evicted = guard.stash_pending_extra_info(req_id, pending);
                     drop(guard);
@@ -1628,7 +1680,7 @@ pub(super) async fn cdp_session_event_router(
                                 pending_skipped_request_extra,
                                 pending_skipped_response_extra,
                                 headers_overridden_by_route: err.headers_overridden_by_route,
-                                deadline: tokio::time::Instant::now() + Duration::from_millis(150),
+                                deadline: tokio::time::Instant::now() + PENDING_EXTRA_INFO_TIMEOUT,
                             };
                             let evicted = guard.stash_pending_extra_info(req_id.clone(), pending);
                             (None, evicted)
@@ -1684,6 +1736,7 @@ pub(super) async fn cdp_session_event_router(
                 guard.early_request_headers.remove(&req_id);
                 guard.early_response_headers.remove(&req_id);
                 guard.early_rewrites.remove(&req_id);
+                guard.recently_expired_extra_info.remove(&req_id);
                 guard.attempted_auth_requests.remove(&format!("proxy:{req_id}"));
                 guard.attempted_auth_requests.remove(&format!("server:{req_id}"));
                 let maybe_err = guard.pending_error_bodies.remove(&req_id);
@@ -2170,9 +2223,13 @@ pub(super) async fn cdp_session_event_router(
                             .oopif_sessions
                             .insert(iframe_sid.to_string(), target_id.to_string());
                         guard.frames.insert(target_id.to_string());
+                        let pending_ctx = guard.take_pending_default_context(target_id, iframe_sid);
+                        if pending_ctx.is_none() {
+                            guard.pending_default_contexts.remove(target_id);
+                        }
                         if let Some(existing) = guard.frame_tree.get_mut(target_id) {
                             existing.cdp_session_id = iframe_sid.to_string();
-                            existing.execution_context_id = None;
+                            existing.execution_context_id = pending_ctx;
                             if !url.is_empty() {
                                 existing.url = url;
                             }
@@ -2191,7 +2248,7 @@ pub(super) async fn cdp_session_event_router(
                                     name: String::new(),
                                     url: url.clone(),
                                     cdp_session_id: iframe_sid.to_string(),
-                                    execution_context_id: None,
+                                    execution_context_id: pending_ctx,
                                     loader_id: None,
                                     attached_emitted: true,
                                     order,
@@ -2246,6 +2303,9 @@ pub(super) async fn cdp_session_event_router(
                         let mut guard = state_arc.lock().await;
                         guard.workers.retain(|w| w.worker_id != detached_sid);
                         guard.isolated_worlds.on_session_detached(detached_sid);
+                        guard
+                            .pending_default_contexts
+                            .retain(|_, (s, _)| s.as_str() != detached_sid);
                         guard.pending_dialogs.retain(|(_, s)| s != detached_sid);
                         guard.intercept_sessions.retain(|_, s| s != detached_sid);
                         guard.oopif_sessions.remove(detached_sid).is_some()
@@ -2267,6 +2327,13 @@ pub(super) async fn cdp_session_event_router(
                         if let Some(f) = guard.frame_tree.get_mut(frame_id) {
                             f.execution_context_id = Some(ctx_id);
                             f.cdp_session_id = sid.clone();
+                            guard.pending_default_contexts.remove(frame_id);
+                        } else {
+                            guard.stash_pending_default_context(
+                                frame_id.to_string(),
+                                sid.clone(),
+                                ctx_id,
+                            );
                         }
                     }
                 } else {
@@ -2281,6 +2348,9 @@ pub(super) async fn cdp_session_event_router(
                 if let Some(ctx_id) = ev.params["executionContextId"].as_i64() {
                     let mut guard = state_arc.lock().await;
                     guard.isolated_worlds.on_context_destroyed(&sid, ctx_id);
+                    guard
+                        .pending_default_contexts
+                        .retain(|_, (s, cid)| !(s.as_str() == sid.as_str() && *cid == ctx_id));
                     for f in guard.frame_tree.values_mut() {
                         if f.cdp_session_id == sid && f.execution_context_id == Some(ctx_id) {
                             f.execution_context_id = None;
@@ -2291,6 +2361,9 @@ pub(super) async fn cdp_session_event_router(
             "Runtime.executionContextsCleared" => {
                 let mut guard = state_arc.lock().await;
                 guard.isolated_worlds.on_contexts_cleared(&sid);
+                guard
+                    .pending_default_contexts
+                    .retain(|_, (s, _)| s.as_str() != sid.as_str());
                 for f in guard.frame_tree.values_mut() {
                     if f.cdp_session_id == sid {
                         f.execution_context_id = None;
@@ -2302,9 +2375,21 @@ pub(super) async fn cdp_session_event_router(
                     let parent_id = ev.params["parentFrameId"].as_str().map(ToString::to_string);
                     let mut guard = state_arc.lock().await;
                     guard.frames.insert(id.to_string());
+                    let need_ctx = guard
+                        .frame_tree
+                        .get(id)
+                        .is_none_or(|e| e.execution_context_id.is_none() && e.cdp_session_id == sid);
+                    let pending_ctx = if need_ctx {
+                        guard.take_pending_default_context(id, &sid)
+                    } else {
+                        None
+                    };
                     if let Some(existing) = guard.frame_tree.get_mut(id) {
                         if parent_id.is_some() {
                             existing.parent_frame_id = parent_id.clone();
+                        }
+                        if existing.execution_context_id.is_none() && existing.cdp_session_id == sid {
+                            existing.execution_context_id = pending_ctx;
                         }
                         if !existing.attached_emitted {
                             existing.attached_emitted = true;
@@ -2330,7 +2415,7 @@ pub(super) async fn cdp_session_event_router(
                                 name: String::new(),
                                 url: String::new(),
                                 cdp_session_id: sid.clone(),
-                                execution_context_id: None,
+                                execution_context_id: pending_ctx,
                                 loader_id: None,
                                 attached_emitted: true,
                                 order,
@@ -2383,6 +2468,15 @@ pub(super) async fn cdp_session_event_router(
                             && (guard.main_cdp_session_id.is_empty()
                                 || sid == guard.main_cdp_session_id);
                         guard.frames.insert(frame_id.to_string());
+                        let need_ctx = guard
+                            .frame_tree
+                            .get(frame_id)
+                            .is_none_or(|e| e.cdp_session_id != sid || e.execution_context_id.is_none());
+                        let pending_ctx = if need_ctx {
+                            guard.take_pending_default_context(frame_id, &sid)
+                        } else {
+                            None
+                        };
                         let effective_parent = if let Some(existing) = guard.frame_tree.get_mut(frame_id) {
                             if is_main {
                                 existing.parent_frame_id = None;
@@ -2394,7 +2488,12 @@ pub(super) async fn cdp_session_event_router(
                             if loader_id.is_some() {
                                 existing.loader_id = loader_id;
                             }
-                            existing.cdp_session_id = sid.clone();
+                            if existing.cdp_session_id != sid {
+                                existing.cdp_session_id = sid.clone();
+                                existing.execution_context_id = pending_ctx;
+                            } else if existing.execution_context_id.is_none() {
+                                existing.execution_context_id = pending_ctx;
+                            }
                             existing.parent_frame_id.clone()
                         } else {
                             let order = guard.next_frame_order();
@@ -2406,7 +2505,7 @@ pub(super) async fn cdp_session_event_router(
                                     name: name.clone(),
                                     url: full_url.clone(),
                                     cdp_session_id: sid.clone(),
-                                    execution_context_id: None,
+                                    execution_context_id: pending_ctx,
                                     loader_id,
                                     attached_emitted: true,
                                     order,

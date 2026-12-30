@@ -33,6 +33,7 @@ pub struct ChromiumContext {
     pub(super) proxy_credentials: Option<Arc<(String, String)>>,
     pub(super) proxy_spec: Option<Arc<ProxySpec>>,
     pub(super) javascript_enabled: bool,
+    pub(super) emulation: Arc<Mutex<ContextEmulationState>>,
 }
 
 /// Playwright permission name to the CDP `PermissionType`s it grants (Playwright 1.65).
@@ -123,6 +124,35 @@ impl ChromiumContext {
             .to_string();
 
         let cur_http_credentials = self.http_credentials.lock().await.clone();
+        let emu = self.emulation.lock().await.clone();
+        let mut effective_media = emu.media_emulation.clone();
+        if effective_media.color_scheme.is_none() {
+            effective_media.color_scheme = emu.color_scheme.clone();
+        }
+        let effective_ua_override = match (&self.user_agent, &emu.locale, &emu.ua_override) {
+            (Some(ua), Some(loc), _) => Some(json!({
+                "userAgent": ua,
+                "acceptLanguage": loc,
+            })),
+            (_, _, Some(ua_ovr)) => Some(ua_ovr.clone()),
+            (Some(ua), None, None) => Some(json!({ "userAgent": ua })),
+            (None, Some(loc), None) => self
+                .conn
+                .call(None, "Browser.getVersion", None)
+                .await
+                .ok()
+                .and_then(|v| {
+                    let ua = v["userAgent"].as_str().filter(|s| !s.is_empty())?;
+                    let meta = derive_ua_metadata(
+                        ua,
+                        v["product"].as_str().unwrap_or_default(),
+                        Some(self.binary_path.as_ref()),
+                        host_os_version(),
+                    );
+                    Some(ua_override_params(ua, loc, meta))
+                }),
+            (None, None, None) => None,
+        };
         let initial_fetch_params = compute_fetch_enable_params(
             &[],
             cur_http_credentials.as_ref(),
@@ -143,6 +173,10 @@ impl ChromiumContext {
         telemetry_state.has_touch = self.has_touch;
         telemetry_state.ignore_https_errors = self.ignore_https_errors;
         telemetry_state.user_agent = self.user_agent.clone();
+        telemetry_state.worker_locale = emu.locale.clone();
+        telemetry_state.worker_timezone = emu.timezone_id.clone();
+        telemetry_state.worker_ua_override = effective_ua_override.clone();
+        telemetry_state.media_emulation = effective_media.clone();
         telemetry_state.javascript_enabled = self.javascript_enabled;
         let events_tx = telemetry_state.events_tx.clone();
         let telemetry = Arc::new(Mutex::new(telemetry_state));
@@ -291,13 +325,43 @@ impl ChromiumContext {
                 )
                 .await;
         }
-        if let Some(ref ua) = self.user_agent {
+        if let Some(ref loc) = emu.locale {
+            let _ = self
+                .conn
+                .call(
+                    Some(&cdp_session_id),
+                    "Emulation.setLocaleOverride",
+                    Some(json!({ "locale": loc })),
+                )
+                .await;
+        }
+        if let Some(ref ua_params) = effective_ua_override {
             let _ = self
                 .conn
                 .call(
                     Some(&cdp_session_id),
                     "Emulation.setUserAgentOverride",
-                    Some(json!({ "userAgent": ua })),
+                    Some(ua_params.clone()),
+                )
+                .await;
+        }
+        if let Some(ref tz) = emu.timezone_id {
+            let _ = self
+                .conn
+                .call(
+                    Some(&cdp_session_id),
+                    "Emulation.setTimezoneOverride",
+                    Some(json!({ "timezoneId": tz })),
+                )
+                .await;
+        }
+        if effective_media.is_active() {
+            let _ = self
+                .conn
+                .call(
+                    Some(&cdp_session_id),
+                    "Emulation.setEmulatedMedia",
+                    Some(effective_media.cdp_params()),
                 )
                 .await;
         }
@@ -364,6 +428,7 @@ impl ChromiumContext {
             proxy_credentials: self.proxy_credentials.clone(),
             proxy_spec: self.proxy_spec.clone(),
             javascript_enabled: self.javascript_enabled,
+            emulation: Arc::clone(&self.emulation),
         };
         let _ = child.apply_viewport(&vp).await;
         Ok(child)
@@ -551,6 +616,7 @@ impl EngineContext for ChromiumContext {
             javascript_enabled: self.javascript_enabled,
             screencast_task: Mutex::new(None),
             handles: Mutex::new(CdpHandleRegistry::default()),
+            context_emulation: Arc::clone(&self.emulation),
         }))
     }
 

@@ -211,6 +211,7 @@ pub struct ChromiumPage {
     pub(super) screencast_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     /// Tracked CDP remote object handles (`objectId` -> owning session/frame), bounded to `MAX_TRACKED_HANDLES`.
     pub(super) handles: Mutex<CdpHandleRegistry>,
+    pub(super) context_emulation: Arc<Mutex<ContextEmulationState>>,
 }
 
 /// CDP modifier bits: Alt 1, Control 2, Meta 4, Shift 8 (canonical names, see
@@ -405,6 +406,24 @@ impl ChromiumPage {
         call_res
             .and_then(|v| v["result"]["value"].as_str().map(ToString::to_string))
             .filter(|s| !s.is_empty())
+    }
+
+    /// Returns `true` when `err` indicates this page's CDP target session detached while the
+    /// underlying Chromium browser process connection is still alive (e.g. a popup calling
+    /// `window.close()` inside a click handler). Never matches a full Chromium crash.
+    fn is_target_session_detached(&self, err: &EngineError) -> bool {
+        if !self.conn.is_alive() {
+            return false;
+        }
+        match err {
+            EngineError::Disconnected(_) => true,
+            EngineError::Internal(msg) => {
+                msg.contains("-32001") || msg.contains("Session with given id not found")
+            }
+            EngineError::Coded { message, .. } => {
+                message.contains("-32001") || message.contains("Session with given id not found")
+            }
+        }
     }
 
     /// Time one CDP round-trip may take given the action deadline: never below 250ms (a call
@@ -1638,7 +1657,8 @@ impl EnginePage for ChromiumPage {
             if delay_ms > 0 {
                 tokio::time::sleep(Duration::from_millis(delay_ms)).await;
             }
-            self.conn
+            let up_res = self
+                .conn
                 .call(
                     Some(&self.cdp_session_id),
                     "Input.dispatchMouseEvent",
@@ -1651,7 +1671,12 @@ impl EnginePage for ChromiumPage {
                         "clickCount": count,
                     })),
                 )
-                .await?;
+                .await;
+            match up_res {
+                Ok(_) => {}
+                Err(err) if self.is_target_session_detached(&err) => return Ok(()),
+                Err(err) => return Err(err),
+            }
         }
         Ok(())
     }
@@ -1666,9 +1691,6 @@ impl EnginePage for ChromiumPage {
         deadline: tokio::time::Instant,
     ) -> Result<(), EngineError> {
         let delay_ms = delay_ms.min(playright_engine::MAX_CLICK_DELAY_MS);
-        if delay_ms == 0 {
-            return self.mouse_click(x, y, button, click_count).await;
-        }
         let btn = match button {
             MouseButton::Left => "left",
             MouseButton::Right => "right",
@@ -1686,7 +1708,7 @@ impl EnginePage for ChromiumPage {
                 ));
             }
             self.conn
-                .call(
+                .call_with_timeout(
                     Some(&self.cdp_session_id),
                     "Input.dispatchMouseEvent",
                     Some(json!({
@@ -1697,19 +1719,24 @@ impl EnginePage for ChromiumPage {
                         "modifiers": modifiers,
                         "clickCount": count,
                     })),
+                    Self::call_budget(deadline),
                 )
                 .await?;
-            let hold_end = now + Duration::from_millis(delay_ms);
-            let timed_out = if hold_end > deadline {
-                tokio::time::sleep_until(deadline).await;
-                true
+            let timed_out = if delay_ms > 0 {
+                let hold_end = now + Duration::from_millis(delay_ms);
+                if hold_end > deadline {
+                    tokio::time::sleep_until(deadline).await;
+                    true
+                } else {
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                    false
+                }
             } else {
-                tokio::time::sleep(Duration::from_millis(delay_ms)).await;
                 false
             };
             let up_res = self
                 .conn
-                .call(
+                .call_with_timeout(
                     Some(&self.cdp_session_id),
                     "Input.dispatchMouseEvent",
                     Some(json!({
@@ -1720,6 +1747,7 @@ impl EnginePage for ChromiumPage {
                         "modifiers": modifiers,
                         "clickCount": count,
                     })),
+                    Self::call_budget(deadline),
                 )
                 .await;
             if timed_out {
@@ -1729,7 +1757,11 @@ impl EnginePage for ChromiumPage {
                     true,
                 ));
             }
-            up_res?;
+            match up_res {
+                Ok(_) => {}
+                Err(err) if self.is_target_session_detached(&err) => return Ok(()),
+                Err(err) => return Err(err),
+            }
         }
         Ok(())
     }
@@ -2565,13 +2597,23 @@ impl EnginePage for ChromiumPage {
                         false,
                     )
                 })?;
+            let cached_ua_params = {
+                let guard = self.context_emulation.lock().await;
+                if guard.locale.as_deref() == Some(loc) {
+                    guard.ua_override.clone()
+                } else {
+                    None
+                }
+            };
             let ua_params = if let Some(ref custom_ua) = self.user_agent {
                 json!({
                     "userAgent": custom_ua,
                     "acceptLanguage": loc,
                 })
+            } else if let Some(cached) = cached_ua_params {
+                cached
             } else {
-                let user_agent = self
+                let mut user_agent = self
                     .eval_json("navigator.userAgent", false)
                     .await
                     .ok()
@@ -2579,24 +2621,35 @@ impl EnginePage for ChromiumPage {
                     .filter(|ua| !ua.is_empty());
                 // Overriding the user agent drops the client hints (`navigator.userAgentData`,
                 // `Sec-CH-UA*`) unless they are passed back: read them and send them along.
-                let mut ua_metadata = self
-                    .eval_json(UA_METADATA_JS, true)
-                    .await
-                    .ok()
-                    .filter(|v| v.is_object());
-                // The page is often still `about:blank` here, where the hints are not exposed
-                // (not a secure context): rebuild them from the browser's own version.
-                if ua_metadata.is_none() {
-                    if let (Some(ua), Ok(version)) = (
-                        user_agent.as_deref(),
-                        self.conn.call(None, "Browser.getVersion", None).await,
-                    ) {
-                        ua_metadata = derive_ua_metadata(
-                            ua,
-                            version["product"].as_str().unwrap_or_default(),
-                            Some(self.binary_path.as_ref()),
-                            host_os_version(),
-                        );
+                let mut ua_metadata = if user_agent.is_some() {
+                    self.eval_json(UA_METADATA_JS, true)
+                        .await
+                        .ok()
+                        .filter(|v| v.is_object())
+                } else {
+                    None
+                };
+                // The page is often still `about:blank` (where hints are not exposed) or its
+                // initial execution context isn't ready yet (so `eval_json("navigator.userAgent")`
+                // fails): fall back to `Browser.getVersion` for both `userAgent` and client hints.
+                if user_agent.is_none() || ua_metadata.is_none() {
+                    if let Ok(version) = self.conn.call(None, "Browser.getVersion", None).await {
+                        if user_agent.is_none() {
+                            user_agent = version["userAgent"]
+                                .as_str()
+                                .map(ToString::to_string)
+                                .filter(|ua| !ua.is_empty());
+                        }
+                        if ua_metadata.is_none() {
+                            if let Some(ua) = user_agent.as_deref() {
+                                ua_metadata = derive_ua_metadata(
+                                    ua,
+                                    version["product"].as_str().unwrap_or_default(),
+                                    Some(self.binary_path.as_ref()),
+                                    host_os_version(),
+                                );
+                            }
+                        }
                     }
                 }
                 let Some(user_agent) = user_agent else {
@@ -2615,6 +2668,11 @@ impl EnginePage for ChromiumPage {
                     Some(ua_params.clone()),
                 )
                 .await?;
+            {
+                let mut emu = self.context_emulation.lock().await;
+                emu.locale = Some(loc.to_string());
+                emu.ua_override = Some(ua_params.clone());
+            }
             let oopifs: Vec<String> = {
                 let mut guard = self.telemetry.lock().await;
                 guard.worker_locale = Some(loc.to_string());
@@ -2655,6 +2713,7 @@ impl EnginePage for ChromiumPage {
                         false,
                     )
                 })?;
+            self.context_emulation.lock().await.timezone_id = Some(tz.to_string());
             let oopifs: Vec<String> = {
                 let mut guard = self.telemetry.lock().await;
                 guard.worker_timezone = Some(tz.to_string());
@@ -2817,6 +2876,18 @@ impl EnginePage for ChromiumPage {
                 Some(params.clone()),
             )
             .await?;
+        {
+            let mut emu = self.context_emulation.lock().await;
+            emu.media_emulation
+                .apply(media, color_scheme, reduced_motion, forced_colors, contrast);
+            if let Some(cs) = color_scheme {
+                emu.color_scheme = if cs == "null" {
+                    None
+                } else {
+                    Some(cs.to_string())
+                };
+            }
+        }
         for osid in oopifs {
             let _ = self
                 .conn
@@ -4888,7 +4959,11 @@ impl ChromiumPage {
                         break;
                     }
                 } else {
-                    break;
+                    return Err(EngineError::coded(
+                        ErrorCode::InvalidRequest,
+                        format!("frame '{frame_id}' was detached or not found"),
+                        false,
+                    ));
                 }
             }
         }
@@ -4902,7 +4977,7 @@ impl ChromiumPage {
                 ));
             }
             // Last resort for an in-process subframe without a default contextId: create an isolated world.
-            if let Ok(world_res) = self
+            let world_res = self
                 .conn
                 .call_with_timeout(
                     Some(&cdp_sid),
@@ -4912,12 +4987,36 @@ impl ChromiumPage {
                         "worldName": "playright_frame_eval",
                         "grantUniveralAccess": false,
                     })),
-                    Duration::from_secs(2).min(total_budget.saturating_sub(eval_start.elapsed()).max(Duration::from_millis(1))),
+                    Duration::from_secs(2).min(
+                        total_budget
+                            .saturating_sub(eval_start.elapsed())
+                            .max(Duration::from_millis(1)),
+                    ),
                 )
                 .await
-            {
-                ctx_id = world_res["executionContextId"].as_i64();
+                .map_err(|_| {
+                    EngineError::coded(
+                        ErrorCode::InvalidRequest,
+                        format!("frame '{frame_id}' was detached or execution context unavailable"),
+                        false,
+                    )
+                })?;
+            ctx_id = world_res["executionContextId"].as_i64();
+            if ctx_id.is_none() {
+                return Err(EngineError::coded(
+                    ErrorCode::InvalidRequest,
+                    format!("frame '{frame_id}' was detached or execution context unavailable"),
+                    false,
+                ));
             }
+        }
+
+        if ctx_id.is_none() && !is_session_root {
+            return Err(EngineError::coded(
+                ErrorCode::InvalidRequest,
+                format!("frame '{frame_id}' was detached or execution context unavailable"),
+                false,
+            ));
         }
 
         let remaining = total_budget.saturating_sub(eval_start.elapsed());
