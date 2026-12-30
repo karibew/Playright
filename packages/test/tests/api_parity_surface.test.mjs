@@ -23,7 +23,7 @@ const pwTestDtsPath = path.join(repoRoot, 'bench/upstream/node_modules/playwrigh
  * Extracts top-level public member names from a TypeScript `export interface <Name>` block.
  */
 function extractInterfaceMembers(dtsSource, interfaceName) {
-  const re = new RegExp(`export\\s+(?:declare\\s+)?interface\\s+${interfaceName}(?:<[^>]*>)?(?:\\s+extends\\s+[^{]+)?\\s*\\{`);
+  const re = new RegExp(`(?:^|\\n)\\s*(?:export\\s+)?(?:declare\\s+)?interface\\s+${interfaceName}(?:<[^>]*>)?(?:\\s+extends\\s+[^{]+)?\\s*\\{`);
   const m = re.exec(dtsSource);
   assert.ok(m, `Could not find interface ${interfaceName}`);
   let idx = m.index + m[0].length;
@@ -293,8 +293,8 @@ function extractPlaywrightMethodOptionKeys(dtsSource, interfaceName, methodName)
     .replace(/\/\/[^\n]*/g, '');
 
   const keys = new Set();
-  // 1. Inline object literal options: `method(..., options?: { ... })`
-  const sigRe = new RegExp(`\\b${methodName}\\s*\\(([^;]*?)options\\??\\s*:\\s*\\{`, 'g');
+  // 1. Inline object literal options: `method<T>(..., options?: { ... })`
+  const sigRe = new RegExp(`\\b${methodName}(?:<[^>()]*>)?\\s*\\(([^;]*?)options\\??\\s*:\\s*\\{`, 'g');
   let m;
   while ((m = sigRe.exec(stripped)) !== null) {
     let i = m.index + m[0].length;
@@ -325,8 +325,8 @@ function extractPlaywrightMethodOptionKeys(dtsSource, interfaceName, methodName)
       }
     }
   }
-  // 2. Named interface options: `method(..., options?: BrowserContextOptions)`
-  const namedRe = new RegExp(`\\b${methodName}\\s*\\(([^;]*?)options\\??\\s*:\\s*([A-Z][A-Za-z0-9_$]*)`, 'g');
+  // 2. Named interface options: `method<T>(..., options?: BrowserContextOptions)`
+  const namedRe = new RegExp(`\\b${methodName}(?:<[^>()]*>)?\\s*\\(([^;]*?)options\\??\\s*:\\s*([A-Z][A-Za-z0-9_$]*)`, 'g');
   while ((m = namedRe.exec(stripped)) !== null) {
     const typeName = m[2];
     try {
