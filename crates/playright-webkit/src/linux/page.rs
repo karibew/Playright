@@ -560,6 +560,12 @@ impl PageSharedState {
             scripts.push("delete window.ondevicemotion".to_string());
             scripts.push("delete window.ondeviceorientation".to_string());
         }
+        if self.ctx.config.has_touch {
+            scripts.push(
+                "try { if (navigator.maxTouchPoints === 0) Object.defineProperty(Navigator.prototype, 'maxTouchPoints', { get: () => 5, configurable: true }); } catch (_) {}"
+                    .to_string(),
+            );
+        }
         scripts.push(
             r#"if (!window.safari) window.safari = { pushNotification: { toString() { return "[object SafariRemoteNotification]"; } } };"#
                 .to_string(),
@@ -2694,6 +2700,8 @@ impl LinuxWebKitPage {
     }
 
     /// Waits for `frame_id` to advance past `start_nav_seq` and reach `wait_until`.
+    /// When `ignore_blank` is true, an in-flight initial `about:blank` commit/load on a freshly
+    /// created page does not prematurely satisfy a navigation to a non-blank URL.
     /// Returns `(final_url, is_cross_document)`.
     async fn wait_for_frame_event(
         &self,
@@ -2701,6 +2709,7 @@ impl LinuxWebKitPage {
         start_nav_seq: u64,
         wait_until: &str,
         deadline: tokio::time::Instant,
+        ignore_blank: bool,
     ) -> Result<(String, bool), EngineError> {
         let target_state = match wait_until {
             "commit" | "domcontentloaded" | "load" | "networkidle" => wait_until,
@@ -2731,7 +2740,9 @@ impl LinuxWebKitPage {
                     frame_id
                 };
                 if let Some(frame) = st.frame_tree.get(effective_fid) {
-                    let progressed = frame.nav_seq > start_nav_seq;
+                    let is_blank = frame.url.is_empty()
+                        || frame.url.eq_ignore_ascii_case("about:blank");
+                    let progressed = frame.nav_seq > start_nav_seq && !(ignore_blank && is_blank);
                     if progressed && frame.same_document {
                         return Ok((frame.url.clone(), false));
                     }
@@ -3041,18 +3052,20 @@ impl EnginePage for LinuxWebKitPage {
             && url.contains('#')
             && prev_url.split('#').next().unwrap_or("") == url.split('#').next().unwrap_or("");
 
+        let ignore_blank = !url.trim().to_ascii_lowercase().starts_with("about:");
         let final_url = if is_same_doc_hash {
             self.wait_for_frame_event(
                 "main",
                 start_nav_seq,
                 "commit",
                 (tokio::time::Instant::now() + Duration::from_millis(250)).min(deadline),
+                false,
             )
             .await
             .map(|(u, _)| u)
             .unwrap_or_else(|_| url.to_string())
         } else {
-            self.wait_for_frame_event("main", start_nav_seq, "load", deadline)
+            self.wait_for_frame_event("main", start_nav_seq, "load", deadline, ignore_blank)
                 .await?
                 .0
         };
@@ -3110,7 +3123,7 @@ impl EnginePage for LinuxWebKitPage {
             Err(err) => return Err(err),
         }
         let (url, cross_doc) = self
-            .wait_for_frame_event("main", start_nav_seq, "load", deadline)
+            .wait_for_frame_event("main", start_nav_seq, "load", deadline, false)
             .await
             .unwrap_or_default();
         Ok(cross_doc && (url.starts_with("http://") || url.starts_with("https://")))
@@ -3141,7 +3154,7 @@ impl EnginePage for LinuxWebKitPage {
             Err(err) => return Err(err),
         }
         let (url, cross_doc) = self
-            .wait_for_frame_event("main", start_nav_seq, "load", deadline)
+            .wait_for_frame_event("main", start_nav_seq, "load", deadline, false)
             .await
             .unwrap_or_default();
         Ok(cross_doc && (url.starts_with("http://") || url.starts_with("https://")))
@@ -3166,7 +3179,7 @@ impl EnginePage for LinuxWebKitPage {
             )
             .await?;
         let _ = self
-            .wait_for_frame_event("main", start_nav_seq, "load", deadline)
+            .wait_for_frame_event("main", start_nav_seq, "load", deadline, false)
             .await?;
         Ok(())
     }
@@ -5122,7 +5135,7 @@ impl EnginePage for LinuxWebKitPage {
         }
         let eff_timeout_ms = timeout_ms.unwrap_or(30_000);
         let deadline = tokio::time::Instant::now() + nav_timeout_duration(eff_timeout_ms);
-        let (target_fid, is_main_frame, start_nav_seq) = {
+        let (target_fid, is_main_frame, start_nav_seq, prev_url) = {
             let mut st = self.shared.state.lock().await;
             let fid = if frame_id.is_empty() || frame_id == "main" {
                 st.main_frame_id.clone()
@@ -5134,7 +5147,12 @@ impl EnginePage for LinuxWebKitPage {
                 st.last_provisional_error = None;
                 st.active_nav_loader_id = None;
             }
-            (fid, is_main, st.nav_counter)
+            let cur_url = st
+                .frame_tree
+                .get(&fid)
+                .map(|f| f.url.clone())
+                .unwrap_or_else(|| if is_main { st.last_url.clone() } else { String::new() });
+            (fid, is_main, st.nav_counter, cur_url)
         };
         let mut params = json!({
             "url": url,
@@ -5170,21 +5188,35 @@ impl EnginePage for LinuxWebKitPage {
             .as_str()
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
-        let has_new_doc = loader_id.is_some();
-        if let (true, Some(lid)) = (is_main_frame, loader_id) {
-            self.shared.state.lock().await.active_nav_loader_id = Some(lid);
+        if let (true, Some(ref lid)) = (is_main_frame, &loader_id) {
+            self.shared.state.lock().await.active_nav_loader_id = Some(lid.clone());
         }
-        if has_new_doc {
+        let is_same_doc_hash = loader_id.is_none()
+            && url.contains('#')
+            && prev_url.split('#').next().unwrap_or("") == url.split('#').next().unwrap_or("");
+        let ignore_blank = !url.trim().to_ascii_lowercase().starts_with("about:");
+        if is_same_doc_hash {
+            Ok(self
+                .wait_for_frame_event(
+                    &target_fid,
+                    start_nav_seq,
+                    "commit",
+                    (tokio::time::Instant::now() + Duration::from_millis(250)).min(deadline),
+                    false,
+                )
+                .await
+                .map(|(u, _)| u)
+                .unwrap_or_else(|_| url.to_string()))
+        } else {
             self.wait_for_frame_event(
                 &target_fid,
                 start_nav_seq,
                 wait_until.unwrap_or("load"),
                 deadline,
+                ignore_blank,
             )
             .await
             .map(|(u, _)| u)
-        } else {
-            Ok(url.to_string())
         }
     }
 
