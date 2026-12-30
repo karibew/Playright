@@ -668,6 +668,8 @@ pub(super) struct OopifInitSnapshot {
     pub(super) context_geolocation: Option<Arc<Mutex<Option<GeolocationSpec>>>>,
     pub(super) origin_seeds: Option<OriginSeedMap>,
     pub(super) http_credentials: Option<HttpCredentialsSpec>,
+    pub(super) bypass_csp: bool,
+    pub(super) block_service_workers: bool,
 }
 
 pub(super) async fn initialize_oopif_session(
@@ -908,6 +910,26 @@ pub(super) async fn initialize_oopif_session(
                 Some(&fsid),
                 "Emulation.setScriptExecutionDisabled",
                 Some(json!({ "value": true })),
+                short,
+            )
+            .await;
+    }
+    if snap.bypass_csp {
+        let _ = conn_f
+            .call_with_timeout(
+                Some(&fsid),
+                "Page.setBypassCSP",
+                Some(json!({ "enabled": true })),
+                short,
+            )
+            .await;
+    }
+    if snap.block_service_workers {
+        let _ = conn_f
+            .call_with_timeout(
+                Some(&fsid),
+                "Network.setBypassServiceWorker",
+                Some(json!({ "bypass": true })),
                 short,
             )
             .await;
@@ -2287,6 +2309,8 @@ pub(super) async fn cdp_session_event_router(
                             context_geolocation: guard.context_geolocation.clone(),
                             origin_seeds: guard.origin_seeds.clone(),
                             http_credentials: guard.http_credentials.clone(),
+                            bypass_csp: guard.bypass_csp,
+                            block_service_workers: guard.block_service_workers,
                         }
                     };
                     download_retry_notify.notify_one();

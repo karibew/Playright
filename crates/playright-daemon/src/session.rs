@@ -19,8 +19,8 @@ use playright_engine::{
 use playright_protocol::{
     BatchStep, ContextCapsule, DaemonLaunchInfo, DaemonStatus, DiffEnginesOpts, ElementLayoutDrift,
     ElementRefSummary, EngineDiffCapsule, EngineKind, ErrorCode, HistoryDirection, MouseButton,
-    RpcError, ScrollDirection, SessionSummary, TabLifecycleState, TelemetryDelta, TelemetryEvent,
-    TelemetryEventKind, ViewportConfig,
+    RpcError, ScrollDirection, ServiceWorkersPolicy, SessionSummary, TabLifecycleState,
+    TelemetryDelta, TelemetryEvent, TelemetryEventKind, ViewportConfig,
 };
 use playright_webkit::{IosSafariDriver, WebKitEngine};
 use tokio::sync::{Mutex, Notify, RwLock};
@@ -316,6 +316,8 @@ pub struct SessionEntry {
     pub accept_downloads: bool,
     pub offline: bool,
     pub proxy: Option<playright_protocol::ProxySpec>,
+    pub bypass_csp: bool,
+    pub service_workers: ServiceWorkersPolicy,
     pub record_video: Option<playright_protocol::RecordVideoSpec>,
     pub video_recorder: Option<crate::video::VideoRecorder>,
     pub engine_kind: EngineKind,
@@ -453,6 +455,8 @@ impl SessionEntry {
             accept_downloads: true,
             offline: false,
             proxy: None,
+            bypass_csp: false,
+            service_workers: ServiceWorkersPolicy::Allow,
             record_video: None,
             video_recorder: None,
             engine_kind: EngineKind::Chromium,
@@ -1891,6 +1895,8 @@ impl DaemonState {
                         accept_downloads: entry.accept_downloads,
                         offline: entry.offline,
                         proxy: entry.proxy.clone(),
+                        bypass_csp: entry.bypass_csp,
+                        service_workers: entry.service_workers,
                     })
                     .await
                 {
@@ -4451,6 +4457,8 @@ async fn capture_engine_for_diff(
             accept_downloads: true,
             offline: false,
             proxy: None,
+            bypass_csp: false,
+            service_workers: ServiceWorkersPolicy::Allow,
         })
         .await
         .map_err(CodedAppError::from_engine)?;
@@ -5347,6 +5355,8 @@ mod engine_recovery_tests {
                 accept_downloads: true,
                 offline: false,
                 proxy: None,
+                bypass_csp: false,
+                service_workers: ServiceWorkersPolicy::Allow,
             })
             .await
             .unwrap();

@@ -81,6 +81,8 @@ pub async fn run_auth_login(
                 accept_downloads: true,
                 offline: false,
                 proxy: None,
+                bypass_csp: false,
+                service_workers: playright_engine::ServiceWorkersPolicy::Allow,
             })
             .await
             .map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -309,6 +311,8 @@ pub async fn run_record(paths: &RuntimePaths, opts: RecordOpts<'_>) -> anyhow::R
                 accept_downloads: true,
                 offline: false,
                 proxy: None,
+                bypass_csp: false,
+                service_workers: playright_engine::ServiceWorkersPolicy::Allow,
             })
             .await
             .map_err(|e| anyhow::anyhow!("{e}"))?;

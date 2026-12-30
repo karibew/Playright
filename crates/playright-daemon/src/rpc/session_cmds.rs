@@ -2,7 +2,8 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use playright_protocol::{
-    Command, ErrorCode, EvalOpts, LeaseContextOpts, ResponsePayload, TelemetryEventKind,
+    Command, ErrorCode, EvalOpts, LeaseContextOpts, ResponsePayload, ServiceWorkersPolicy,
+    TelemetryEventKind,
 };
 use tracing::warn;
 
@@ -93,6 +94,22 @@ pub(super) async fn handle_lease_test_context(
             );
         }
     }
+    let service_workers = match opts.service_workers.as_deref() {
+        None | Some("allow") => ServiceWorkersPolicy::Allow,
+        Some("block") => ServiceWorkersPolicy::Block,
+        Some(other) => {
+            return (
+                Err(CodedAppError::simple(
+                    ErrorCode::InvalidRequest,
+                    format!(
+                        "invalid serviceWorkers policy \"{other}\" (expected \"allow\" or \"block\")"
+                    ),
+                    false,
+                )),
+                None,
+            );
+        }
+    };
     let test_sid = match state.allocate_lease_session_id().await {
         Ok(id) => id,
         Err(e) => return (Err(e), None),
@@ -117,6 +134,8 @@ pub(super) async fn handle_lease_test_context(
     entry.accept_downloads = opts.accept_downloads;
     entry.offline = opts.offline;
     entry.proxy = opts.proxy.clone();
+    entry.bypass_csp = opts.bypass_csp;
+    entry.service_workers = service_workers;
     entry.record_video = opts.record_video.clone();
     entry.sync_meta();
     let effective_viewport = match (opts.viewport.as_ref(), opts.device_scale_factor) {

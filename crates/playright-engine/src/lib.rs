@@ -26,6 +26,7 @@ static URL_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new
 pub fn next_url_seq() -> u64 {
     URL_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1
 }
+pub use playright_protocol::ServiceWorkersPolicy;
 use playright_protocol::{
     EngineKind, ErrorCode, GeolocationSpec, HandleArg, HandlePropertyEntry, HttpCredentialsSpec,
     InterceptedRequestPayload, LocatorAssertionKind, LocatorChain, LocatorQueryKind, MouseButton,
@@ -62,6 +63,48 @@ fn default_true() -> bool {
     true
 }
 
+/// Init script installed when `serviceWorkers: "block"` is enabled on a browser context.
+/// Defines a non-configurable, non-writable `ServiceWorkerContainer.prototype.register` (falling
+/// back to `navigator.serviceWorker.register` when `ServiceWorkerContainer` is not exposed) that
+/// rejects with a `SecurityError` `DOMException`. Safely no-ops in non-secure contexts where
+/// `navigator.serviceWorker` is undefined.
+pub const BLOCK_SERVICE_WORKERS_INIT_SCRIPT: &str = r#"(() => {
+  const blockedRegister = function register() {
+    const msg = 'Failed to register a ServiceWorker: ServiceWorker registration is blocked by PlayRight (serviceWorkers: "block").';
+    const err = typeof DOMException === 'function'
+      ? new DOMException(msg, 'SecurityError')
+      : Object.assign(new Error(msg), { name: 'SecurityError' });
+    return Promise.reject(err);
+  };
+  const defineBlocked = (target) => {
+    if (!target) return false;
+    try {
+      Object.defineProperty(target, 'register', {
+        value: blockedRegister,
+        writable: false,
+        enumerable: true,
+        configurable: false,
+      });
+      return true;
+    } catch (_) {
+      return false;
+    }
+  };
+  let patched = false;
+  try {
+    if (typeof ServiceWorkerContainer !== 'undefined' && ServiceWorkerContainer.prototype) {
+      patched = defineBlocked(ServiceWorkerContainer.prototype);
+    }
+  } catch (_) {}
+  if (!patched) {
+    try {
+      if (typeof navigator !== 'undefined' && navigator.serviceWorker) {
+        defineBlocked(navigator.serviceWorker);
+      }
+    } catch (_) {}
+  }
+})();"#;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ContextOptions {
     pub viewport: ViewportConfig,
@@ -84,6 +127,10 @@ pub struct ContextOptions {
     pub offline: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy: Option<ProxySpec>,
+    #[serde(default)]
+    pub bypass_csp: bool,
+    #[serde(default)]
+    pub service_workers: ServiceWorkersPolicy,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

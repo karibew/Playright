@@ -744,6 +744,14 @@ pub struct RecordVideoSpec {
     pub size: Option<VideoSizeSpec>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ServiceWorkersPolicy {
+    #[default]
+    Allow,
+    Block,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LeaseContextOpts {
     #[serde(default)]
@@ -792,6 +800,10 @@ pub struct LeaseContextOpts {
     pub proxy: Option<ProxySpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub record_video: Option<RecordVideoSpec>,
+    #[serde(default)]
+    pub bypass_csp: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_workers: Option<String>,
 }
 
 impl Default for LeaseContextOpts {
@@ -820,6 +832,8 @@ impl Default for LeaseContextOpts {
             accept_downloads: true,
             proxy: None,
             record_video: None,
+            bypass_csp: false,
+            service_workers: None,
         }
     }
 }
@@ -1132,5 +1146,40 @@ mod tests {
         let json = serde_json::to_value(&payload).unwrap();
         let back: ExposedBindingCallPayload = serde_json::from_value(json).unwrap();
         assert_eq!(back, payload);
+    }
+
+    #[test]
+    fn service_workers_policy_and_lease_context_opts_serde_roundtrip() {
+        assert_eq!(ServiceWorkersPolicy::default(), ServiceWorkersPolicy::Allow);
+        assert_eq!(
+            serde_json::to_value(ServiceWorkersPolicy::Allow).unwrap(),
+            serde_json::json!("allow")
+        );
+        assert_eq!(
+            serde_json::to_value(ServiceWorkersPolicy::Block).unwrap(),
+            serde_json::json!("block")
+        );
+        assert_eq!(
+            serde_json::from_value::<ServiceWorkersPolicy>(serde_json::json!("block")).unwrap(),
+            ServiceWorkersPolicy::Block
+        );
+
+        let minimal: LeaseContextOpts = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert!(!minimal.bypass_csp);
+        assert_eq!(minimal.service_workers, None);
+        let minimal_json = serde_json::to_value(&minimal).unwrap();
+        assert!(minimal_json.get("service_workers").is_none());
+
+        let opts = LeaseContextOpts {
+            bypass_csp: true,
+            service_workers: Some("block".to_string()),
+            ..Default::default()
+        };
+        let json = serde_json::to_value(&opts).unwrap();
+        assert_eq!(json["bypass_csp"], serde_json::json!(true));
+        assert_eq!(json["service_workers"], serde_json::json!("block"));
+        let back: LeaseContextOpts = serde_json::from_value(json).unwrap();
+        assert!(back.bypass_csp);
+        assert_eq!(back.service_workers.as_deref(), Some("block"));
     }
 }

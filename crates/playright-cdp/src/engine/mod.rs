@@ -12,7 +12,7 @@ use playright_engine::{
     EnginePage, EngineRawEvent, FormFieldDraft, GlobSetMatcher, HitGuard, HitTarget,
     InteractiveElementRaw, LifecycleState, LocatorMode, MediaEmulationState as MediaEmulation,
     NavigationOutcome, NavigationSignal, NavigationSignals, OriginStorageSnapshot, ScreencastFrame,
-    SettleStateSnapshot,
+    SettleStateSnapshot, BLOCK_SERVICE_WORKERS_INIT_SCRIPT,
 };
 use playright_protocol::{
     ConsoleLocation, EngineKind, ErrorCode, ExposedBindingCallPayload,
@@ -20,7 +20,8 @@ use playright_protocol::{
     HttpCredentialsSpec, InterceptedDialogPayload, InterceptedFileChooserPayload,
     InterceptedRequestPayload, LocatorAssertionKind, LocatorChain, LocatorQueryKind, LocatorStep,
     MouseButton, NetworkDetail, PageAssertionKind, ProxySpec, RemoteHandleDescriptor,
-    RouteResolution, SelectOptionSpec, TelemetryEventKind, ViewportConfig, WorkerTargetInfo,
+    RouteResolution, SelectOptionSpec, ServiceWorkersPolicy, TelemetryEventKind, ViewportConfig,
+    WorkerTargetInfo,
 };
 use serde_json::{json, Value};
 use tokio::sync::{broadcast, mpsc, oneshot, Mutex, Notify, RwLock};
@@ -360,12 +361,18 @@ impl BrowserEngine for ChromiumEngine {
             }
         }
 
+        let block_sw = opts.service_workers == ServiceWorkersPolicy::Block;
         let mut known = HashSet::new();
         known.insert(slot.target_id.clone());
         let mut sessions = HashSet::new();
         sessions.insert(slot.cdp_session_id.clone());
         let origin_seeds: OriginSeedMap = Arc::new(Mutex::new(HashMap::new()));
-        let init_scripts = Arc::new(Mutex::new(Vec::new()));
+        let initial_scripts = if block_sw {
+            vec![BLOCK_SERVICE_WORKERS_INIT_SCRIPT.to_string()]
+        } else {
+            Vec::new()
+        };
+        let init_scripts = Arc::new(Mutex::new(initial_scripts));
         let extra_headers = Arc::new(Mutex::new(opts.extra_headers.clone()));
         let offline = Arc::new(AtomicBool::new(false));
         let geolocation = Arc::new(Mutex::new(None));
@@ -391,6 +398,8 @@ impl BrowserEngine for ChromiumEngine {
             tel.ignore_https_errors = opts.ignore_https_errors;
             tel.user_agent = opts.user_agent.clone();
             tel.javascript_enabled = opts.javascript_enabled;
+            tel.bypass_csp = opts.bypass_csp;
+            tel.block_service_workers = block_sw;
         }
         let ctx = ChromiumContext {
             conn: self.conn.clone(),
@@ -423,6 +432,8 @@ impl BrowserEngine for ChromiumEngine {
             proxy_credentials,
             proxy_spec,
             javascript_enabled: opts.javascript_enabled,
+            bypass_csp: opts.bypass_csp,
+            block_service_workers: block_sw,
             emulation: Arc::new(Mutex::new(ContextEmulationState::default())),
         };
 
@@ -432,13 +443,25 @@ impl BrowserEngine for ChromiumEngine {
         let extra_headers_arg = opts.extra_headers;
         let ignore_https_errors = opts.ignore_https_errors;
         let disable_js = !opts.javascript_enabled;
+        let bypass_csp = opts.bypass_csp;
         if disable_js {
             ctx.telemetry.lock().await.javascript_enabled = false;
         }
 
         // Pipeline independent context setup CDP calls in one coalesced burst.
         let sid = Some(ctx.cdp_session_id.as_str());
-        let (vp_res, touch_res, ua_res, headers_res, fetch_res, tls_res, js_res) = tokio::join!(
+        let (
+            vp_res,
+            touch_res,
+            ua_res,
+            headers_res,
+            fetch_res,
+            tls_res,
+            js_res,
+            bypass_csp_res,
+            bypass_sw_res,
+            block_sw_script_res,
+        ) = tokio::join!(
             ctx.apply_viewport(&opts.viewport),
             async {
                 if ctx.has_touch {
@@ -515,6 +538,44 @@ impl BrowserEngine for ChromiumEngine {
                     Ok(())
                 }
             },
+            async {
+                if bypass_csp {
+                    ctx.conn
+                        .call(sid, "Page.setBypassCSP", Some(json!({ "enabled": true })))
+                        .await
+                        .map(|_| ())
+                } else {
+                    Ok(())
+                }
+            },
+            async {
+                if block_sw {
+                    ctx.conn
+                        .call(
+                            sid,
+                            "Network.setBypassServiceWorker",
+                            Some(json!({ "bypass": true })),
+                        )
+                        .await
+                        .map(|_| ())
+                } else {
+                    Ok(())
+                }
+            },
+            async {
+                if block_sw {
+                    ctx.conn
+                        .call(
+                            sid,
+                            "Page.addScriptToEvaluateOnNewDocument",
+                            Some(json!({ "source": BLOCK_SERVICE_WORKERS_INIT_SCRIPT })),
+                        )
+                        .await
+                        .map(|_| ())
+                } else {
+                    Ok(())
+                }
+            },
         );
         vp_res?;
         touch_res?;
@@ -523,6 +584,9 @@ impl BrowserEngine for ChromiumEngine {
         fetch_res?;
         tls_res?;
         js_res?;
+        bypass_csp_res?;
+        bypass_sw_res?;
+        block_sw_script_res?;
 
         Ok(Box::new(ctx))
     }

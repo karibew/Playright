@@ -13,7 +13,7 @@ pub use locator::{
     LocatorAssertionKind, LocatorChain, LocatorQueryKind, LocatorStep, OriginStorageEntrySpec,
     OriginStorageSeedSpec, PageAssertionKind, ProxySpec, RecordVideoSpec, RouteResolution,
     ScreenshotAnimations, ScreenshotCaret, ScreenshotClip, ScreenshotImageType, ScreenshotScale,
-    SelectOptionSpec, StringMatcher, VideoSizeSpec, WorkerTargetInfo,
+    SelectOptionSpec, ServiceWorkersPolicy, StringMatcher, VideoSizeSpec, WorkerTargetInfo,
 };
 
 pub const PROTOCOL_VERSION: u16 = 1;

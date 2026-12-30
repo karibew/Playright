@@ -33,6 +33,8 @@ pub struct ChromiumContext {
     pub(super) proxy_credentials: Option<Arc<(String, String)>>,
     pub(super) proxy_spec: Option<Arc<ProxySpec>>,
     pub(super) javascript_enabled: bool,
+    pub(super) bypass_csp: bool,
+    pub(super) block_service_workers: bool,
     pub(super) emulation: Arc<Mutex<ContextEmulationState>>,
 }
 
@@ -178,6 +180,8 @@ impl ChromiumContext {
         telemetry_state.worker_ua_override = effective_ua_override.clone();
         telemetry_state.media_emulation = effective_media.clone();
         telemetry_state.javascript_enabled = self.javascript_enabled;
+        telemetry_state.bypass_csp = self.bypass_csp;
+        telemetry_state.block_service_workers = self.block_service_workers;
         let events_tx = telemetry_state.events_tx.clone();
         let telemetry = Arc::new(Mutex::new(telemetry_state));
         self.page_dispatchers
@@ -395,6 +399,26 @@ impl ChromiumContext {
                 )
                 .await;
         }
+        if self.bypass_csp {
+            let _ = self
+                .conn
+                .call(
+                    Some(&cdp_session_id),
+                    "Page.setBypassCSP",
+                    Some(json!({ "enabled": true })),
+                )
+                .await;
+        }
+        if self.block_service_workers {
+            let _ = self
+                .conn
+                .call(
+                    Some(&cdp_session_id),
+                    "Network.setBypassServiceWorker",
+                    Some(json!({ "bypass": true })),
+                )
+                .await;
+        }
 
         let vp = self.viewport.lock().await.clone();
         let child = ChromiumContext {
@@ -428,6 +452,8 @@ impl ChromiumContext {
             proxy_credentials: self.proxy_credentials.clone(),
             proxy_spec: self.proxy_spec.clone(),
             javascript_enabled: self.javascript_enabled,
+            bypass_csp: self.bypass_csp,
+            block_service_workers: self.block_service_workers,
             emulation: Arc::clone(&self.emulation),
         };
         let _ = child.apply_viewport(&vp).await;

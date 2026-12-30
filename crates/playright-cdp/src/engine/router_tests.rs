@@ -1181,6 +1181,8 @@ async fn event_driven_load_wait_and_about_blank_popup_settle_promptly_without_bu
         proxy_credentials: None,
         proxy_spec: None,
         javascript_enabled: true,
+        bypass_csp: false,
+        block_service_workers: false,
         emulation: Arc::new(Mutex::new(ContextEmulationState::default())),
     };
 
@@ -2743,6 +2745,8 @@ async fn set_http_credentials_revokes_always_auth_headers_and_preserves_proxy_fe
         proxy_credentials: Some(Arc::new(("pu".into(), "pp".into()))),
         proxy_spec: None,
         javascript_enabled: true,
+        bypass_csp: false,
+        block_service_workers: false,
         emulation: Arc::new(Mutex::new(ContextEmulationState::default())),
     };
 
@@ -2893,6 +2897,8 @@ async fn page_set_extra_headers_is_isolated_from_sibling_tabs_and_preserves_on_c
         proxy_credentials: None,
         proxy_spec: None,
         javascript_enabled: true,
+        bypass_csp: false,
+        block_service_workers: false,
         emulation: Arc::new(Mutex::new(ContextEmulationState::default())),
     };
 
@@ -3999,4 +4005,195 @@ async fn recently_expired_extra_info_respects_ttl_and_clears_on_main_frame_navig
     st.forget_requests_of_gone_documents("MAIN", Some("L-new"), true);
     assert!(st.recently_expired_extra_info.is_empty());
     assert!(st.recently_expired_extra_info_order.is_empty());
+}
+
+#[tokio::test]
+async fn oopif_attach_propagates_bypass_csp_and_block_service_workers() {
+    let (conn, mut cmd_rx, msg_tx) = CdpConnection::spawn_mock_for_test();
+    let wire_log: Arc<std::sync::Mutex<Vec<Value>>> =
+        Arc::new(std::sync::Mutex::new(Vec::new()));
+    let wire_clone = Arc::clone(&wire_log);
+    let msg_tx_responder = msg_tx.clone();
+
+    tokio::spawn(async move {
+        while let Some(cmd) = cmd_rx.recv().await {
+            let id = cmd["id"].as_u64().unwrap();
+            let sid = cmd["sessionId"].as_str().map(ToString::to_string);
+            wire_clone.lock().unwrap().push(cmd);
+            let _ = msg_tx_responder.send(json!({
+                "id": id,
+                "sessionId": sid,
+                "result": { "identifier": "script-sw" }
+            }));
+        }
+    });
+
+    let dispatchers: TelemetryMap = Arc::new(RwLock::new(HashMap::new()));
+    let download_notify = Arc::new(Notify::new());
+    let shutting_down = Arc::new(AtomicBool::new(false));
+
+    let ctx_scripts = Arc::new(Mutex::new(vec![
+        BLOCK_SERVICE_WORKERS_INIT_SCRIPT.to_string(),
+    ]));
+    let mut st = PageTelemetryState::new();
+    st.init_main_frame("main-frame".into(), "main-sid".into());
+    st.bypass_csp = true;
+    st.block_service_workers = true;
+    st.context_init_scripts = Some(ctx_scripts);
+    let telemetry = Arc::new(Mutex::new(st));
+    dispatchers
+        .write()
+        .await
+        .insert("main-sid".to_string(), Arc::clone(&telemetry));
+
+    let main_rx = conn.subscribe_session("main-sid");
+    spawn_cdp_session_event_router(
+        "main-sid".to_string(),
+        main_rx,
+        Arc::clone(&conn),
+        Arc::clone(&telemetry),
+        dispatchers.clone(),
+        Arc::clone(&download_notify),
+        Arc::clone(&shutting_down),
+    );
+
+    msg_tx
+        .send(json!({
+            "sessionId": "main-sid",
+            "method": "Target.attachedToTarget",
+            "params": {
+                "sessionId": "oopif-csp-sw",
+                "targetInfo": {
+                    "type": "iframe",
+                    "targetId": "frame-oopif-csp-sw",
+                    "url": "https://sub.example.test/strict"
+                },
+                "waitingForDebugger": true
+            }
+        }))
+        .unwrap();
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let done = wire_log.lock().unwrap().iter().any(|c| {
+            c["sessionId"].as_str() == Some("oopif-csp-sw")
+                && c["method"].as_str() == Some("Runtime.runIfWaitingForDebugger")
+        });
+        if done {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for OOPIF initialization"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    {
+        let log = wire_log.lock().unwrap();
+        let oopif_cmds: Vec<&Value> = log
+            .iter()
+            .filter(|c| c["sessionId"].as_str() == Some("oopif-csp-sw"))
+            .collect();
+        let resume_pos = oopif_cmds
+            .iter()
+            .position(|c| c["method"].as_str() == Some("Runtime.runIfWaitingForDebugger"))
+            .expect("runIfWaitingForDebugger sent");
+
+        let csp_pos = oopif_cmds
+            .iter()
+            .position(|c| {
+                c["method"].as_str() == Some("Page.setBypassCSP")
+                    && c["params"]["enabled"] == json!(true)
+            })
+            .expect("Page.setBypassCSP({ enabled: true }) must be sent to OOPIF");
+        assert!(
+            csp_pos < resume_pos,
+            "Page.setBypassCSP must execute before Runtime.runIfWaitingForDebugger"
+        );
+
+        let sw_pos = oopif_cmds
+            .iter()
+            .position(|c| {
+                c["method"].as_str() == Some("Network.setBypassServiceWorker")
+                    && c["params"]["bypass"] == json!(true)
+            })
+            .expect("Network.setBypassServiceWorker({ bypass: true }) must be sent to OOPIF");
+        assert!(
+            sw_pos < resume_pos,
+            "Network.setBypassServiceWorker must execute before Runtime.runIfWaitingForDebugger"
+        );
+
+        let sw_script_pos = oopif_cmds
+            .iter()
+            .position(|c| {
+                c["method"].as_str() == Some("Page.addScriptToEvaluateOnNewDocument")
+                    && c["params"]["source"]
+                        .as_str()
+                        .is_some_and(|s| s.contains("ServiceWorkerContainer"))
+            })
+            .expect("BLOCK_SERVICE_WORKERS_INIT_SCRIPT must be registered on OOPIF");
+        assert!(
+            sw_script_pos < resume_pos,
+            "BLOCK_SERVICE_WORKERS_INIT_SCRIPT must execute before Runtime.runIfWaitingForDebugger"
+        );
+    }
+
+    // Verify default flags (both false) do NOT emit Page.setBypassCSP or Network.setBypassServiceWorker.
+    {
+        let mut guard = telemetry.lock().await;
+        guard.bypass_csp = false;
+        guard.block_service_workers = false;
+    }
+    msg_tx
+        .send(json!({
+            "sessionId": "main-sid",
+            "method": "Target.attachedToTarget",
+            "params": {
+                "sessionId": "oopif-default",
+                "targetInfo": {
+                    "type": "iframe",
+                    "targetId": "frame-oopif-default",
+                    "url": "https://sub.example.test/plain"
+                },
+                "waitingForDebugger": true
+            }
+        }))
+        .unwrap();
+
+    let deadline2 = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let done = wire_log.lock().unwrap().iter().any(|c| {
+            c["sessionId"].as_str() == Some("oopif-default")
+                && c["method"].as_str() == Some("Runtime.runIfWaitingForDebugger")
+        });
+        if done {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline2,
+            "timed out waiting for default OOPIF initialization"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    {
+        let log = wire_log.lock().unwrap();
+        let default_cmds: Vec<&Value> = log
+            .iter()
+            .filter(|c| c["sessionId"].as_str() == Some("oopif-default"))
+            .collect();
+        assert!(
+            !default_cmds
+                .iter()
+                .any(|c| c["method"].as_str() == Some("Page.setBypassCSP")),
+            "Page.setBypassCSP must NOT be sent when bypass_csp is false"
+        );
+        assert!(
+            !default_cmds
+                .iter()
+                .any(|c| c["method"].as_str() == Some("Network.setBypassServiceWorker")),
+            "Network.setBypassServiceWorker must NOT be sent when block_service_workers is false"
+        );
+    }
 }

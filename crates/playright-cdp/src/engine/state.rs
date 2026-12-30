@@ -534,6 +534,8 @@ pub(super) struct PageTelemetryState {
     pub(super) has_touch: bool,
     pub(super) ignore_https_errors: bool,
     pub(super) user_agent: Option<String>,
+    pub(super) bypass_csp: bool,
+    pub(super) block_service_workers: bool,
 }
 
 impl crate::isolated_world::HasIsolatedWorldState for PageTelemetryState {
@@ -1002,6 +1004,8 @@ impl PageTelemetryState {
             has_touch: false,
             ignore_https_errors: false,
             user_agent: None,
+            bypass_csp: false,
+            block_service_workers: false,
         }
     }
 

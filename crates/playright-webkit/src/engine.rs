@@ -23,13 +23,13 @@ use playright_engine::{
     ContextOptions, CookieRecord, EngineCapabilities, EngineContext, EngineError, EngineHealth,
     EnginePage, EngineRawEvent, GlobSetMatcher, HitGuard, HitTarget, InteractiveElementRaw,
     LifecycleState, LocatorMode, MediaEmulationState, NavigationOutcome, NavigationSignal,
-    NavigationSignals, SettleStateSnapshot,
+    NavigationSignals, SettleStateSnapshot, BLOCK_SERVICE_WORKERS_INIT_SCRIPT,
 };
 use playright_protocol::{
     EngineKind, ErrorCode, ExposedBindingCallPayload, FrameInfo, HandleArg, HandlePropertyEntry,
     InterceptedDialogPayload, InterceptedRequestPayload, LocatorAssertionKind, LocatorChain,
     LocatorQueryKind, MouseButton, PageAssertionKind, RemoteHandleDescriptor, RouteResolution,
-    SelectOptionSpec, TelemetryEventKind, ViewportConfig,
+    SelectOptionSpec, ServiceWorkersPolicy, TelemetryEventKind, ViewportConfig,
 };
 use serde_json::{json, Value};
 use tokio::sync::{broadcast, Mutex};
@@ -172,6 +172,8 @@ impl WebKitEngine {
             && opts.user_agent.is_none()
             && !opts.is_mobile
             && !opts.has_touch
+            && !opts.bypass_csp
+            && opts.service_workers != ServiceWorkersPolicy::Block
     }
 
     async fn create_prewarmed_slot(
@@ -366,6 +368,14 @@ impl BrowserEngine for WebKitEngine {
                 false,
             ));
         }
+        if opts.bypass_csp {
+            return Err(EngineError::coded(
+                ErrorCode::UnsupportedByEngine,
+                "use.{bypassCSP} is not supported by the WebKit engine (WKWebView does not expose a CSP bypass API); run this test on Chromium"
+                    .to_string(),
+                false,
+            ));
+        }
         if let Some(ref ua) = opts.user_agent {
             validate_user_agent(ua)?;
         }
@@ -514,7 +524,7 @@ impl BrowserEngine for WebKitEngine {
             }
         }
 
-        Ok(Box::new(WebKitContext {
+        let ctx = WebKitContext {
             context_id: ctx_id,
             page_id,
             viewport: Arc::new(Mutex::new(opts.viewport)),
@@ -528,7 +538,14 @@ impl BrowserEngine for WebKitEngine {
             is_root: true,
             live_contexts: Arc::clone(&self.live_contexts),
             disposed: AtomicBool::new(false),
-        }))
+        };
+        if opts.service_workers == ServiceWorkersPolicy::Block {
+            if let Err(err) = ctx.add_init_script(BLOCK_SERVICE_WORKERS_INIT_SCRIPT).await {
+                let _ = ctx.dispose().await;
+                return Err(err);
+            }
+        }
+        Ok(Box::new(ctx))
     }
 
     async fn shutdown(&self) -> Result<(), EngineError> {
@@ -4628,6 +4645,8 @@ mod settle_probe_tests {
             accept_downloads: true,
             offline: false,
             proxy: None,
+            bypass_csp: false,
+            service_workers: ServiceWorkersPolicy::Allow,
         };
         assert!(WebKitEngine::can_use_prewarmed(&base));
 
@@ -4646,6 +4665,14 @@ mod settle_probe_tests {
         let mut with_offline = base.clone();
         with_offline.offline = true;
         assert!(!WebKitEngine::can_use_prewarmed(&with_offline));
+
+        let mut with_bypass_csp = base.clone();
+        with_bypass_csp.bypass_csp = true;
+        assert!(!WebKitEngine::can_use_prewarmed(&with_bypass_csp));
+
+        let mut with_block_sw = base.clone();
+        with_block_sw.service_workers = ServiceWorkersPolicy::Block;
+        assert!(!WebKitEngine::can_use_prewarmed(&with_block_sw));
 
         assert!(validate_user_agent("PlayRightBot/2.0").is_ok());
         assert!(validate_user_agent("bad\r\nX-Inject: 1").is_err());

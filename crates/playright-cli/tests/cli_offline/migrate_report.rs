@@ -332,20 +332,26 @@ export default defineConfig({
         r#"import { test, expect } from '@playwright/test';
 import { chromium } from 'playwright';
 
-test('uses unsupported apis and options', async ({ page, browser }) => {
+test('uses unsupported apis and options', async ({ page, browser, request }) => {
   const b = await chromium.launch({ headless: true });
-  const ctx = await browser.newContext({ permissions: ['clipboard-read'], acceptDownloads: false, proxy: { server: 'http://127.0.0.1:8080' }, bypassCSP: true });
+  const ctx = await browser.newContext({ permissions: ['clipboard-read'], acceptDownloads: false, proxy: { server: 'http://127.0.0.1:8080' }, bypassCSP: true, serviceWorkers: 'block', strictSelectors: true, clientCertificates: [{ origin: 'https://example.com' }] });
+  const api = await request.newContext({ proxy: { server: 'http://127.0.0.1:8080' }, httpCredentials: { username: 'u', password: 'p' }, userAgent: 'ua', maxRedirects: 5, failOnStatusCode: true, clientCertificates: [] });
   await page.goto('http://127.0.0.1:3000', {
     waitUntil: 'load',
     referer: 'https://referrer.example',
     unknownNavOpt: true,
   });
+  await page.waitForURL('/done', { waitUntil: 'domcontentloaded' });
+  await page.waitForSelector('#x', { strict: true });
+  const frame = page.mainFrame();
+  await frame.waitForSelector('#x', { strict: true });
   await page.locator('#name').fill('alice', { force: true, unknownFillOpt: 1 });
   await expect(page).toHaveScreenshot({
     stylePath: './hide.css',
     maxDiffPixels: 5,
     _diffColor: '#ff0000',
   });
+  await api.dispose();
   await ctx.close();
   await b.close();
 });
@@ -407,17 +413,29 @@ test('uses unsupported apis and options', async ({ page, browser }) => {
                     })
         })
     };
-    assert!(has_opt("bypassCSP", 6), "missing bypassCSP option finding: {findings:?}");
-    assert!(has_opt("unknownNavOpt", 10), "missing unknownNavOpt option finding: {findings:?}");
-    assert!(has_opt("unknownFillOpt", 12), "missing unknownFillOpt option finding: {findings:?}");
-    assert!(has_opt("_diffColor", 16), "missing _diffColor option finding: {findings:?}");
-    // Options newly implemented in Track 3A-2 & Track 3A-3 must NOT be flagged as unsupported:
+    assert!(has_opt("clientCertificates", 6), "missing browser.newContext clientCertificates option finding: {findings:?}");
+    assert!(has_opt("unknownNavOpt", 11), "missing unknownNavOpt option finding: {findings:?}");
+    assert!(has_opt("unknownFillOpt", 17), "missing unknownFillOpt option finding: {findings:?}");
+    assert!(has_opt("_diffColor", 21), "missing _diffColor option finding: {findings:?}");
+    // Options implemented in Track 3A-2, Track 3A-3 & Wave 2 must NOT be flagged as unsupported:
     assert!(!has_opt("permissions", 6), "permissions should now be supported: {findings:?}");
     assert!(!has_opt("acceptDownloads", 6), "acceptDownloads should now be supported: {findings:?}");
     assert!(!has_opt("proxy", 6), "proxy should now be supported: {findings:?}");
-    assert!(!has_opt("referer", 9), "referer should now be supported: {findings:?}");
-    assert!(!has_opt("force", 12), "fill force should now be supported: {findings:?}");
-    assert!(!has_opt("stylePath", 14), "stylePath should now be supported: {findings:?}");
+    assert!(!has_opt("bypassCSP", 6), "bypassCSP should now be supported: {findings:?}");
+    assert!(!has_opt("serviceWorkers", 6), "serviceWorkers should now be supported: {findings:?}");
+    assert!(!has_opt("strictSelectors", 6), "strictSelectors should now be supported: {findings:?}");
+    assert!(!has_opt("proxy", 7), "request.newContext proxy should now be supported: {findings:?}");
+    assert!(!has_opt("httpCredentials", 7), "request.newContext httpCredentials should now be supported: {findings:?}");
+    assert!(!has_opt("userAgent", 7), "request.newContext userAgent should now be supported: {findings:?}");
+    assert!(!has_opt("maxRedirects", 7), "request.newContext maxRedirects should now be supported: {findings:?}");
+    assert!(!has_opt("failOnStatusCode", 7), "request.newContext failOnStatusCode should now be supported: {findings:?}");
+    assert!(!has_opt("clientCertificates", 7), "request.newContext clientCertificates should now be supported: {findings:?}");
+    assert!(!has_opt("referer", 10), "referer should now be supported: {findings:?}");
+    assert!(!has_opt("waitUntil", 13), "page.waitForURL waitUntil should now be supported: {findings:?}");
+    assert!(!has_opt("strict", 14), "page.waitForSelector strict should now be supported: {findings:?}");
+    assert!(!has_opt("strict", 16), "frame.waitForSelector strict should now be supported: {findings:?}");
+    assert!(!has_opt("force", 17), "fill force should now be supported: {findings:?}");
+    assert!(!has_opt("stylePath", 19), "stylePath should now be supported: {findings:?}");
 }
 
 #[cfg(unix)]
