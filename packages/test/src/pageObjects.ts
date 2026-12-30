@@ -473,6 +473,7 @@ export class WorkerImpl implements Worker {
     cancelWaiters(false);
     this.emitter.emitEvent('close', [this]);
     cancelWaiters(true);
+    this.emitter.clearAll();
   }
 }
 

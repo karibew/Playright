@@ -2858,10 +2858,11 @@ ${rawExpr}
     if (this.closed) return null;
     const targetUrl = this.stripUrlHash(opts.url);
     const includeStarted = opts.field === 'request_headers';
-    const filterByStartedSince = opts.requestId === undefined && opts.sinceSeq !== undefined;
+    let targetRequestId = opts.requestId;
     const deadline = Date.now() + (opts.maxWaitMs ?? 500);
     let fallbackHeaders: Record<string, string> | null = null;
     while (!this.closed) {
+      const filterByStartedSince = targetRequestId === undefined && opts.sinceSeq !== undefined;
       try {
         const resp = await this.client.send(
           this.sessionId,
@@ -2899,9 +2900,12 @@ ${rawExpr}
             evType === 'request_started' &&
             evKind.request_headers_complete === true;
           if (!isTerminal && !isCompleteStarted) continue;
-          const evRid = typeof evKind.request_id === 'string' ? evKind.request_id : undefined;
-          if (opts.requestId !== undefined) {
-            if (evRid !== opts.requestId) continue;
+          const evRid =
+            typeof evKind.request_id === 'string' && evKind.request_id
+              ? evKind.request_id
+              : undefined;
+          if (targetRequestId !== undefined) {
+            if (evRid !== targetRequestId) continue;
           } else {
             if (startedIdsSince && evRid && !startedIdsSince.has(evRid)) continue;
             const matchUrl =
@@ -2918,7 +2922,10 @@ ${rawExpr}
             if (fallbackHeaders === null || Object.keys(hdrs).length > 0) {
               fallbackHeaders = hdrs;
             }
-            continue;
+            if (targetRequestId === undefined && evRid !== undefined) {
+              targetRequestId = evRid;
+            }
+            break;
           }
           return hdrs;
         }
@@ -3629,6 +3636,7 @@ ${rawExpr}
     this.stopDownloadFeed();
     this.ownedByNewPageClose = null;
     this.browserContext?.unregisterPage(this);
+    this.cancelWaitForEventWaiters(false);
     this.emit('close', this);
     this.cancelWaitForEventWaiters(true);
   }

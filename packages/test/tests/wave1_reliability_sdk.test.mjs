@@ -563,11 +563,31 @@ test('Fix 3: PageImpl waitForEvent/waitForResponse/waitForRequest fail-fast and 
     return { ok: true, data: { payload: null } };
   });
 
-  // 1. Live page.waitForEvent('close') resolves to page on markClosed() and close()
+  // 1. Live page.waitForEvent('close') resolves to page on markClosed() and close(),
+  //    and markClosed() cancels pending non-'close' waiters before emitting 'close'.
   const livePage1 = new PageImpl(client, '/tmp/unused.sock', 'sess-close-1', {});
+  const pendingNonClose = livePage1.waitForEvent('console', { timeout: 5000 });
+  const pendingCloseFalsy = livePage1.waitForEvent('close', {
+    predicate: () => false,
+    timeout: 5000,
+  });
   const closeP1 = livePage1.waitForEvent('close', { timeout: 5000 });
+  let consoleListenersDuringClose = -1;
+  livePage1.on('close', () => {
+    consoleListenersDuringClose = livePage1.listenerCount('console');
+  });
+  assert.equal(livePage1.listenerCount('console'), 1);
+  const tMarkClose = Date.now();
   livePage1.markClosed();
+  assert.equal(
+    consoleListenersDuringClose,
+    0,
+    'markClosed() must cancel non-close waitForEvent waiters before emitting close'
+  );
   assert.equal(await closeP1, livePage1);
+  await assert.rejects(() => pendingNonClose, /Target page, context or browser has been closed/);
+  await assert.rejects(() => pendingCloseFalsy, /Target page, context or browser has been closed/);
+  assert.ok(Date.now() - tMarkClose < 200, 'markClosed() must cancel pending waiters promptly');
 
   const livePage2 = new PageImpl(client, '/tmp/unused.sock', 'sess-close-2', {});
   const closeP2 = livePage2.waitForEvent('close', { timeout: 5000 });
@@ -719,15 +739,24 @@ test('Fix 3: BrowserContextImpl and WorkerImpl waitForEvent fail-fast + close pr
     /custom-ctx-predicate-boom/
   );
 
-  // WorkerImpl: active in-flight non-close waiter cancelled on markClosed(), close resolves to worker
+  // WorkerImpl: active in-flight non-close waiter cancelled on markClosed(), close resolves to worker,
+  // and emitter listeners are cleared after close.
   const w1 = new WorkerImpl(client, 'sess-w1', 'worker-1', 'http://example.test/w.js', () => 5000);
+  let w1CloseCount = 0;
+  w1.on('close', () => {
+    w1CloseCount += 1;
+  });
+  w1.on('message', () => {});
   const w1NonClose = w1.waitForEvent('message', { timeout: 5000 });
   const w1Close = w1.waitForEvent('close', { timeout: 5000 });
   const w1CloseFalsy = w1.waitForEvent('close', { predicate: () => false, timeout: 5000 });
   w1.markClosed();
+  assert.equal(w1CloseCount, 1);
   assert.equal(await w1Close, w1);
   await assert.rejects(() => w1NonClose, /Target page, context or browser has been closed/);
   await assert.rejects(() => w1CloseFalsy, /Target page, context or browser has been closed/);
+  assert.equal(w1.hasCloseListeners(), false);
+  assert.deepEqual(w1.emitter.eventNames(), []);
 
   // Already-closed WorkerImpl fail-fast and predicate matrix
   const tw = Date.now();
@@ -894,6 +923,149 @@ test('Fix 4: pollTerminalNetworkHeaders waits while request_headers_complete ===
 
   page.markClosed();
   stalledPage.markClosed();
+});
+
+test('Fix 4 (security): pollTerminalNetworkHeaders without requestId never leaks older request cookies into a newer incomplete request', async () => {
+  // Case 1: Request A (older, same URL+method, complete with cookie=user=A) and
+  // Request B (newer, same URL+method, incomplete initially then completes with cookie=user=B).
+  // Also inject a third Request C (cookie=user=C) on poll 3 to prove targetRequestId pinned to req-B.
+  let polls = 0;
+  const client = makeStubClient(async (_sid, action) => {
+    if (action === 'get_network') {
+      polls += 1;
+      const reqA = {
+        seq: 100,
+        kind: {
+          type: 'http_request',
+          request_id: 'req-A',
+          url: 'http://example.test/profile',
+          method: 'GET',
+          status: 200,
+          request_headers: { accept: '*/*', cookie: 'user=A' },
+          request_headers_complete: true,
+        },
+      };
+      if (polls < 3) {
+        return {
+          ok: true,
+          data: {
+            payload: [
+              reqA,
+              {
+                seq: 101,
+                kind: {
+                  type: 'http_request',
+                  request_id: 'req-B',
+                  url: 'http://example.test/profile',
+                  method: 'GET',
+                  status: 200,
+                  request_headers: { accept: '*/*' },
+                  request_headers_complete: false,
+                },
+              },
+            ],
+          },
+        };
+      }
+      return {
+        ok: true,
+        data: {
+          payload: [
+            reqA,
+            {
+              seq: 101,
+              kind: {
+                type: 'http_request',
+                request_id: 'req-B',
+                url: 'http://example.test/profile',
+                method: 'GET',
+                status: 200,
+                request_headers: { accept: '*/*', cookie: 'user=B' },
+                request_headers_complete: true,
+              },
+            },
+            {
+              seq: 102,
+              kind: {
+                type: 'http_request',
+                request_id: 'req-C',
+                url: 'http://example.test/profile',
+                method: 'GET',
+                status: 200,
+                request_headers: { accept: '*/*', cookie: 'user=C' },
+                request_headers_complete: true,
+              },
+            },
+          ],
+        },
+      };
+    }
+    return { ok: true, data: { payload: null } };
+  });
+
+  const page = new PageImpl(client, '/tmp/unused.sock', 'sess-hdr-isolation', {});
+  const headers = await page.pollTerminalNetworkHeaders({
+    url: 'http://example.test/profile',
+    method: 'GET',
+    field: 'request_headers',
+    maxWaitMs: 400,
+  });
+  assert.ok(polls >= 3, `expected polling until req-B completes, got ${polls}`);
+  assert.notEqual(headers?.cookie, 'user=A', 'must never leak Request A cookie into Request B');
+  assert.equal(headers?.cookie, 'user=B', 'must pin to Request B and return Request B cookie');
+
+  // Case 2: Request B never completes before deadline — must return Request B fallback, never Request A's cookie.
+  let fallbackPolls = 0;
+  const fallbackClient = makeStubClient(async (_sid, action) => {
+    if (action === 'get_network') {
+      fallbackPolls += 1;
+      return {
+        ok: true,
+        data: {
+          payload: [
+            {
+              seq: 200,
+              kind: {
+                type: 'http_request',
+                request_id: 'req-A2',
+                url: 'http://example.test/profile',
+                method: 'GET',
+                status: 200,
+                request_headers: { accept: '*/*', cookie: 'user=A' },
+                request_headers_complete: true,
+              },
+            },
+            {
+              seq: 201,
+              kind: {
+                type: 'http_request',
+                request_id: 'req-B2',
+                url: 'http://example.test/profile',
+                method: 'GET',
+                status: 200,
+                request_headers: { accept: 'application/json', 'x-request': 'B' },
+                request_headers_complete: false,
+              },
+            },
+          ],
+        },
+      };
+    }
+    return { ok: true, data: { payload: null } };
+  });
+  const fallbackPage = new PageImpl(fallbackClient, '/tmp/unused.sock', 'sess-hdr-iso-fallback', {});
+  const fallback = await fallbackPage.pollTerminalNetworkHeaders({
+    url: 'http://example.test/profile',
+    method: 'GET',
+    field: 'request_headers',
+    maxWaitMs: 50,
+  });
+  assert.ok(fallbackPolls >= 2, `expected multiple polls until deadline, got ${fallbackPolls}`);
+  assert.deepEqual(fallback, { accept: 'application/json', 'x-request': 'B' });
+  assert.equal(fallback?.cookie, undefined, 'fallback must never leak Request A cookie');
+
+  page.markClosed();
+  fallbackPage.markClosed();
 });
 
 // ---------------------------------------------------------------------------
