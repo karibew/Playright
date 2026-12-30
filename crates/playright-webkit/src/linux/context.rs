@@ -34,6 +34,28 @@ pub(crate) fn default_webkit_user_agent() -> String {
     )
 }
 
+/// Builds the `Emulation.setAuthCredentials` payload for Playwright WebKit 27.2 (`rev 2420`).
+pub(crate) fn build_auth_credentials_params(
+    creds: Option<&HttpCredentialsSpec>,
+) -> serde_json::Value {
+    let list: Vec<serde_json::Value> = match creds {
+        Some(c) => {
+            let mut entry = json!({
+                "username": &c.username,
+                "password": &c.password,
+            });
+            if let Some(ref origin) = c.origin {
+                if !origin.trim().is_empty() {
+                    entry["origin"] = json!(origin);
+                }
+            }
+            vec![entry]
+        }
+        None => Vec::new(),
+    };
+    json!({ "credentials": list })
+}
+
 #[derive(Clone)]
 pub(crate) struct ContextStaticConfig {
     pub(crate) no_viewport: bool,
@@ -105,6 +127,21 @@ impl ContextShared {
                 .any(|k| k.eq_ignore_ascii_case("proxy-authorization"));
             if !has_proxy_auth {
                 merged.insert("Proxy-Authorization".to_string(), auth.clone());
+            }
+        }
+        if let Some(creds) = self.http_credentials.lock().await.clone() {
+            if creds.send.as_deref() == Some("always")
+                && creds.origin.as_deref().is_none_or(|o| o.trim().is_empty())
+            {
+                let has_auth = merged
+                    .keys()
+                    .chain(page_headers.keys())
+                    .any(|k| k.eq_ignore_ascii_case("authorization"));
+                if !has_auth {
+                    let encoded = base64::engine::general_purpose::STANDARD
+                        .encode(format!("{}:{}", creds.username, creds.password));
+                    merged.insert("Authorization".to_string(), format!("Basic {encoded}"));
+                }
             }
         }
         if let Some(loc) = self.locale.lock().await.clone() {
@@ -739,10 +776,7 @@ impl EngineContext for LinuxWebKitContext {
         http_credentials: Option<HttpCredentialsSpec>,
     ) -> Result<(), EngineError> {
         *self.shared.http_credentials.lock().await = http_credentials.clone();
-        let (username, password, origin) = match http_credentials {
-            Some(c) => (c.username, c.password, c.origin.unwrap_or_default()),
-            None => (String::new(), String::new(), String::new()),
-        };
+        let params = build_auth_credentials_params(http_credentials.as_ref());
         for page in self.shared.live_pages().await {
             let _ = self
                 .shared
@@ -750,13 +784,10 @@ impl EngineContext for LinuxWebKitContext {
                 .call_page_proxy(
                     &page.page_proxy_id,
                     "Emulation.setAuthCredentials",
-                    Some(json!({
-                        "username": &username,
-                        "password": &password,
-                        "origin": &origin,
-                    })),
+                    Some(params.clone()),
                 )
                 .await;
+            page.update_extra_headers().await;
         }
         Ok(())
     }

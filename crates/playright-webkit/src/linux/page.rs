@@ -789,16 +789,9 @@ async fn initialize_page_proxy_session(shared: &Arc<PageSharedState>) -> Result<
     shared.apply_viewport_on_proxy(&vp).await?;
 
     if let Some(creds) = shared.ctx.http_credentials.lock().await.clone() {
+        let params = super::context::build_auth_credentials_params(Some(&creds));
         let _ = conn
-            .call_page_proxy(
-                ppid,
-                "Emulation.setAuthCredentials",
-                Some(json!({
-                    "username": creds.username,
-                    "password": creds.password,
-                    "origin": creds.origin.unwrap_or_default(),
-                })),
-            )
+            .call_page_proxy(ppid, "Emulation.setAuthCredentials", Some(params))
             .await;
     }
 
