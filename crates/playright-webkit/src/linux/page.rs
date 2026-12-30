@@ -61,6 +61,61 @@ const UTILITY_WORLD_NAME: &str = "__playright_utility_world__";
 const WK_INTERNAL_BINDING_NAME: &str = "__playright_binding";
 const MAX_TRACKED_HANDLES: usize = 2048;
 const MAX_LINUX_SCREENSHOT_DIM: f64 = 32767.0;
+const MAX_RESPONSE_BODY_BYTES: usize = 8 * 1024 * 1024;
+
+/// Locale, timezone, and Web Worker emulation page script; `__PR_LOCALE__` / `__PR_TZ__` are filled in.
+const EMULATION_SHIM_JS: &str = include_str!("../emulation_shim.js");
+
+/// Fills `__PR_LOCALE__` / `__PR_TZ__` in one pass over the template, so a value that happens to
+/// contain the other placeholder is never substituted again.
+fn fill_emulation_shim(template: &str, locale: Option<&str>, timezone_id: Option<&str>) -> String {
+    let js = |v: Option<&str>| serde_json::to_string(&v).unwrap_or_else(|_| "null".into());
+    let (loc, tz) = (js(locale), js(timezone_id));
+    let mut out = String::with_capacity(template.len() + loc.len() + tz.len());
+    let mut rest = template;
+    while let Some(i) = rest.find("__PR_") {
+        out.push_str(&rest[..i]);
+        let tail = &rest[i..];
+        if let Some(t) = tail.strip_prefix("__PR_LOCALE__") {
+            out.push_str(&loc);
+            rest = t;
+        } else if let Some(t) = tail.strip_prefix("__PR_TZ__") {
+            out.push_str(&tz);
+            rest = t;
+        } else {
+            out.push_str("__PR_");
+            rest = &tail["__PR_".len()..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+fn nav_timeout_duration(timeout_ms: u64) -> Duration {
+    if timeout_ms == 0 {
+        Duration::from_secs(3600)
+    } else {
+        Duration::from_millis(timeout_ms)
+    }
+}
+
+fn base64_decoded_len(s: &str) -> usize {
+    let trimmed = s.trim_end_matches(|c: char| c.is_ascii_whitespace());
+    let len = trimmed.len();
+    if len == 0 {
+        return 0;
+    }
+    let padding = trimmed.bytes().rev().take(2).filter(|&b| b == b'=').count();
+    (len.saturating_mul(3) / 4).saturating_sub(padding)
+}
+
+fn context_still_present(st: &PageInnerState, target_id: &str, context_id: i64) -> bool {
+    let Some(ctxs) = st.contexts_by_target.get(target_id) else {
+        return false;
+    };
+    ctxs.main_by_frame.values().any(|&id| id == context_id)
+        || ctxs.utility_by_frame.values().any(|&id| id == context_id)
+}
 
 static WK_SETTLE_GLOB_CACHE: CachedPatternMatcher<Arc<GlobSetMatcher>> = CachedPatternMatcher::new();
 static WK_SEQ_GEN: AtomicU64 = AtomicU64::new(1);
@@ -264,6 +319,7 @@ struct PageInnerState {
     main_frame_id: String,
     last_url: String,
     last_provisional_error: Option<String>,
+    active_nav_loader_id: Option<String>,
     nav_counter: u64,
     frame_tree: HashMap<String, TrackedFrame>,
     contexts_by_target: HashMap<String, TargetContexts>,
@@ -455,11 +511,29 @@ impl PageSharedState {
 
     pub(crate) async fn handle_provisional_load_failed(
         &self,
-        _loader_id: Option<String>,
+        loader_id: Option<String>,
         error_text: String,
     ) {
+        let lower = error_text.to_ascii_lowercase();
+        if lower.contains("load request cancelled") || lower.contains("load request canceled") {
+            return;
+        }
+        if lower.contains("frame load interrupted") {
+            let _ = self.events_tx.send(EngineRawEvent::MainFrameNavigationEnded);
+            return;
+        }
         {
             let mut st = self.state.lock().await;
+            let is_stale = matches!(
+                (
+                    st.active_nav_loader_id.as_deref(),
+                    loader_id.as_deref().filter(|s| !s.is_empty()),
+                ),
+                (Some(active), Some(got)) if got != active
+            );
+            if is_stale {
+                return;
+            }
             st.last_provisional_error = Some(error_text);
         }
         let _ = self.events_tx.send(EngineRawEvent::MainFrameNavigationEnded);
@@ -468,6 +542,19 @@ impl PageSharedState {
 
     pub(crate) async fn calculate_bootstrap_script(&self) -> String {
         let mut scripts: Vec<String> = Vec::new();
+        // Inject locale/timezone/Worker emulation BEFORE user/clock init scripts so a fake clock
+        // added later wraps the emulated `Date` and `Intl` globals cleanly.
+        {
+            let loc = self.ctx.locale.lock().await.clone();
+            let tz = self.ctx.timezone_id.lock().await.clone();
+            if loc.is_some() || tz.is_some() {
+                scripts.push(fill_emulation_shim(
+                    EMULATION_SHIM_JS,
+                    loc.as_deref(),
+                    tz.as_deref(),
+                ));
+            }
+        }
         if !self.ctx.config.is_mobile {
             scripts.push("delete window.orientation".to_string());
             scripts.push("delete window.ondevicemotion".to_string());
@@ -974,7 +1061,19 @@ fn extract_origin(url: &str) -> Option<String> {
     Some(format!("{}://{}", scheme.to_ascii_lowercase(), host_port))
 }
 
-fn parse_console_message(event: &Value) -> Option<TelemetryEventKind> {
+struct AbortOnDrop(JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+async fn resolve_console_message(
+    shared: &Arc<PageSharedState>,
+    target_id: Option<&str>,
+    event: &Value,
+) -> Option<TelemetryEventKind> {
     let msg = &event["message"];
     if !msg.is_object() {
         return None;
@@ -1014,21 +1113,67 @@ fn parse_console_message(event: &Value) -> Option<TelemetryEventKind> {
     if let Some(params) = msg["parameters"].as_array() {
         for p in params.iter().take(64) {
             let p_type = p["type"].as_str().unwrap_or("undefined");
-            let preview = p["description"]
-                .as_str()
-                .map(ToString::to_string)
-                .or_else(|| p.get("value").map(|v| match v {
-                    Value::String(s) => s.clone(),
-                    other => other.to_string(),
-                }))
-                .or_else(|| Some(p_type.to_string()));
+            let p_subtype = p["subtype"].as_str();
+            let preview = if p_subtype == Some("null") {
+                Some("null".to_string())
+            } else {
+                p["description"]
+                    .as_str()
+                    .map(ToString::to_string)
+                    .or_else(|| {
+                        p.get("value").map(|v| match v {
+                            Value::String(s) => s.clone(),
+                            other => other.to_string(),
+                        })
+                    })
+                    .or_else(|| Some(p_type.to_string()))
+            };
             if let Some(ref pr) = preview {
                 rendered_parts.push(pr.clone());
             }
             let (value, unserializable) = if p_type == "undefined" {
                 (None, false)
+            } else if p_subtype == Some("null") {
+                (Some(Value::Null), false)
             } else if let Some(v) = p.get("value") {
                 (Some(v.clone()), false)
+            } else if let (true, Some(tid), Some(oid)) =
+                (p_type == "object", target_id, p["objectId"].as_str())
+            {
+                let call_res = shared
+                    .ctx
+                    .conn
+                    .call_target_with_timeout(
+                        &shared.page_proxy_id,
+                        tid,
+                        "Runtime.callFunctionOn",
+                        Some(json!({
+                            "objectId": oid,
+                            "functionDeclaration": "function() { return JSON.stringify(this); }",
+                            "returnByValue": true,
+                        })),
+                        Duration::from_secs(1),
+                    )
+                    .await;
+                shared.ctx.conn.send_target_fire_and_forget(
+                    &shared.page_proxy_id,
+                    tid,
+                    "Runtime.releaseObject",
+                    Some(json!({ "objectId": oid })),
+                );
+                match call_res {
+                    Ok(res) if !res["wasThrown"].as_bool().unwrap_or(false) => {
+                        if let Some(json_str) = res["result"]["value"].as_str() {
+                            match serde_json::from_str::<Value>(json_str) {
+                                Ok(parsed) => (Some(parsed), false),
+                                Err(_) => (None, true),
+                            }
+                        } else {
+                            (None, true)
+                        }
+                    }
+                    _ => (None, true),
+                }
             } else {
                 (None, true)
             };
@@ -1086,6 +1231,22 @@ async fn run_page_event_loop(
     shared: Arc<PageSharedState>,
     mut rx: mpsc::UnboundedReceiver<WkEvent>,
 ) {
+    // Dedicated FIFO worker resolves console object/array args in arrival order without blocking
+    // the page event loop.
+    let (console_tx, mut console_rx) = mpsc::unbounded_channel::<(Option<String>, Value)>();
+    let console_shared = Arc::clone(&shared);
+    let _console_worker = AbortOnDrop(tokio::spawn(async move {
+        while let Some((tid, params)) = console_rx.recv().await {
+            if let Some(telem) =
+                resolve_console_message(&console_shared, tid.as_deref(), &params).await
+            {
+                let _ = console_shared
+                    .events_tx
+                    .send(EngineRawEvent::Telemetry(telem));
+            }
+        }
+    }));
+
     while let Some(ev) = rx.recv().await {
         match ev.method.as_str() {
             "Target.targetCreated" => {
@@ -1162,6 +1323,11 @@ async fn run_page_event_loop(
                 st.contexts_by_target.remove(old_id);
                 st.workers.clear();
                 st.last_provisional_error = None;
+                st.active_nav_loader_id = None;
+                st.network.in_flight.retain(|_, req| req.target_id != old_id);
+                st.network
+                    .stashed_requests
+                    .retain(|_, (tid, _)| tid != old_id);
                 if let Some(new_main_fid) = st.provisional_main_frame_id.take() {
                     let prev_url = st.last_url.clone();
                     let nav_seq = st.nav_counter;
@@ -1193,6 +1359,7 @@ async fn run_page_event_loop(
                 let tid = ev.params["targetId"].as_str().unwrap_or_default();
                 let crashed = ev.params["crashed"].as_bool().unwrap_or(false);
                 let mut emit_crash = false;
+                let mut active_removed = false;
                 {
                     let mut st = shared.state.lock().await;
                     st.contexts_by_target.remove(tid);
@@ -1201,6 +1368,7 @@ async fn run_page_event_loop(
                         st.provisional_main_frame_id = None;
                     } else if st.active_target_id.as_deref() == Some(tid) {
                         st.active_target_id = None;
+                        active_removed = true;
                         if crashed {
                             st.crashed = true;
                             emit_crash = true;
@@ -1212,6 +1380,8 @@ async fn run_page_event_loop(
                         reason: "WebKit page target crashed".to_string(),
                     });
                     shared.nav_notify.notify_waiters();
+                    shared.ctx_notify.notify_waiters();
+                } else if active_removed {
                     shared.ctx_notify.notify_waiters();
                 }
             }
@@ -1268,6 +1438,9 @@ async fn run_page_event_loop(
                 }
                 let mut st = shared.state.lock().await;
                 st.frame_tree.remove(fid);
+                st.network
+                    .in_flight
+                    .retain(|_, req| req.frame_id.as_deref() != Some(fid));
                 if let Some(tid) = ev.target_id.as_deref() {
                     if let Some(ctxs) = st.contexts_by_target.get_mut(tid) {
                         ctxs.main_by_frame.remove(fid);
@@ -1277,6 +1450,7 @@ async fn run_page_event_loop(
                     }
                 }
                 drop(st);
+                shared.ctx_notify.notify_waiters();
                 let _ = shared.events_tx.send(EngineRawEvent::Telemetry(
                     TelemetryEventKind::FrameDetached {
                         frame_id: fid.to_string(),
@@ -1295,6 +1469,7 @@ async fn run_page_event_loop(
                     .map(ToString::to_string);
                 let url = frame["url"].as_str().unwrap_or_default().to_string();
                 let name = frame["name"].as_str().unwrap_or_default().to_string();
+                let loader_id = frame["loaderId"].as_str().filter(|s| !s.is_empty());
                 let is_main = parent.is_none();
 
                 let should_emit = {
@@ -1317,10 +1492,29 @@ async fn run_page_event_loop(
                             st.main_frame_id = fid.to_string();
                             st.last_url = url.clone();
                             st.last_provisional_error = None;
+                            st.active_nav_loader_id = None;
+                            // Clear stale in-flight requests from previous documents so smart
+                            // settle never waits for unconsumed fetches left behind on navigation.
+                            st.network.in_flight.retain(|_, req| {
+                                match (loader_id, req.loader_id.as_deref()) {
+                                    (Some(cur), Some(req_lid)) => req_lid == cur,
+                                    _ => req.resource_type == "document" && req.url == url,
+                                }
+                            });
                             shared
                                 .ctx
                                 .conn
                                 .set_main_frame_id(&shared.page_proxy_id, fid);
+                        } else {
+                            st.network.in_flight.retain(|_, req| {
+                                if req.frame_id.as_deref() != Some(fid) {
+                                    return true;
+                                }
+                                match (loader_id, req.loader_id.as_deref()) {
+                                    (Some(cur), Some(req_lid)) => req_lid == cur,
+                                    _ => false,
+                                }
+                            });
                         }
                         st.frame_tree.insert(
                             fid.to_string(),
@@ -1357,6 +1551,7 @@ async fn run_page_event_loop(
                             url,
                         },
                     ));
+                    shared.ctx_notify.notify_waiters();
                     shared.nav_notify.notify_waiters();
                 }
             }
@@ -1520,9 +1715,7 @@ async fn run_page_event_loop(
                 }
             }
             "Console.messageAdded" => {
-                if let Some(telem) = parse_console_message(&ev.params) {
-                    let _ = shared.events_tx.send(EngineRawEvent::Telemetry(telem));
-                }
+                let _ = console_tx.send((ev.target_id, ev.params));
             }
             "Dialog.javascriptDialogOpening" => {
                 let dialog_type = ev.params["type"].as_str().unwrap_or("alert").to_string();
@@ -1651,7 +1844,8 @@ async fn run_page_event_loop(
                         } else {
                             None
                         };
-                        let tracked = build_tracked_request(&st, &ev.params, redirected_from);
+                        let tracked =
+                            build_tracked_request(&st, &target_id, &ev.params, redirected_from);
                         emit_events.push(build_request_started_event(&tracked));
                         st.network
                             .in_flight
@@ -1676,13 +1870,15 @@ async fn run_page_event_loop(
                         } else {
                             target_id.clone()
                         };
-                        let tracked = build_tracked_request(&st, &req_ev, None);
-                        let started = build_request_started_event(&tracked);
+                        let tracked = build_tracked_request(&st, &tid, &req_ev, None);
                         let matches = st.network.route_matcher.is_match(&tracked.url);
                         st.network
                             .in_flight
                             .insert(request_id.to_string(), tracked.clone());
                         if matches {
+                            // Hold `RequestStarted` until `resolve_route_intercept` runs so any
+                            // `route.continue({ url, method, headers, postData })` rewrite is
+                            // reflected in the emitted `RequestStarted` event.
                             let intercept_id = next_id("wk-route");
                             st.network.pending_intercepts.insert(
                                 intercept_id.clone(),
@@ -1704,8 +1900,9 @@ async fn run_page_event_loop(
                                 frame_url: tracked.frame_url,
                             };
                             st.network.intercept_queue.push_back(payload);
-                            (true, Some(started))
+                            (true, None)
                         } else {
+                            let started = build_request_started_event(&tracked);
                             (false, Some(started))
                         }
                     } else {
@@ -1734,9 +1931,14 @@ async fn run_page_event_loop(
                 let mut emit = Vec::new();
                 {
                     let mut st = shared.state.lock().await;
-                    if let Some((_orig_tid, req_ev)) = st.network.stashed_requests.remove(request_id)
+                    if let Some((orig_tid, req_ev)) = st.network.stashed_requests.remove(request_id)
                     {
-                        let tracked = build_tracked_request(&st, &req_ev, None);
+                        let tid = if target_id.is_empty() {
+                            orig_tid
+                        } else {
+                            target_id.clone()
+                        };
+                        let tracked = build_tracked_request(&st, &tid, &req_ev, None);
                         emit.push(build_request_started_event(&tracked));
                         st.network
                             .in_flight
@@ -1773,15 +1975,21 @@ async fn run_page_event_loop(
                 let Some(request_id) = ev.params["requestId"].as_str() else {
                     continue;
                 };
+                let target_id = ev.target_id.clone().unwrap_or_default();
                 let error_text = ev.params["errorText"]
                     .as_str()
                     .unwrap_or("net::ERR_FAILED");
                 let mut emit = Vec::new();
                 {
                     let mut st = shared.state.lock().await;
-                    if let Some((_orig_tid, req_ev)) = st.network.stashed_requests.remove(request_id)
+                    if let Some((orig_tid, req_ev)) = st.network.stashed_requests.remove(request_id)
                     {
-                        let tracked = build_tracked_request(&st, &req_ev, None);
+                        let tid = if target_id.is_empty() {
+                            orig_tid
+                        } else {
+                            target_id.clone()
+                        };
+                        let tracked = build_tracked_request(&st, &tid, &req_ev, None);
                         emit.push(build_request_started_event(&tracked));
                         emit.push(build_request_failed_event(&tracked, error_text));
                     } else if let Some(tracked) = st.network.in_flight.remove(request_id) {
@@ -1839,9 +2047,7 @@ async fn run_page_event_loop(
                 if let Some(msg_str) = ev.params["message"].as_str() {
                     if let Ok(inner) = serde_json::from_str::<Value>(msg_str) {
                         if inner["method"].as_str() == Some("Console.messageAdded") {
-                            if let Some(telem) = parse_console_message(&inner["params"]) {
-                                let _ = shared.events_tx.send(EngineRawEvent::Telemetry(telem));
-                            }
+                            let _ = console_tx.send((None, inner["params"].clone()));
                         }
                     }
                 }
@@ -1882,10 +2088,15 @@ async fn run_page_event_loop(
 
 fn build_tracked_request(
     st: &PageInnerState,
+    target_id: &str,
     ev: &Value,
     redirected_from: Option<String>,
 ) -> TrackedRequest {
     let request_id = ev["requestId"].as_str().unwrap_or_default().to_string();
+    let loader_id = ev["loaderId"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string);
     let url = ev["request"]["url"].as_str().unwrap_or_default().to_string();
     let method = ev["request"]["method"]
         .as_str()
@@ -1915,6 +2126,8 @@ fn build_tracked_request(
 
     TrackedRequest {
         request_id,
+        target_id: target_id.to_string(),
+        loader_id,
         url,
         method,
         resource_type,
@@ -2144,6 +2357,42 @@ impl LinuxWebKitPage {
         }
     }
 
+    async fn wait_context_invalidated(&self, target_id: &str, context_id: i64) {
+        loop {
+            let notified = self.shared.ctx_notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let st = self.shared.state.lock().await;
+                if st.closed
+                    || st.crashed
+                    || st.active_target_id.as_deref() != Some(target_id)
+                    || !context_still_present(&st, target_id, context_id)
+                {
+                    return;
+                }
+            }
+            notified.await;
+        }
+    }
+
+    async fn map_main_ctx_nav_err(&self, tid: &str, cid: i64, err: EngineError) -> EngineError {
+        if Self::is_nav_interrupted(&err) {
+            {
+                let mut st = self.shared.state.lock().await;
+                if let Some(ctxs) = st.contexts_by_target.get_mut(tid) {
+                    ctxs.main_by_frame.retain(|_, v| *v != cid);
+                }
+            }
+            return EngineError::coded(
+                ErrorCode::ScriptEvaluationError,
+                "Execution context was destroyed",
+                true,
+            );
+        }
+        err
+    }
+
     async fn eval_in_context(
         &self,
         target_id: &str,
@@ -2213,22 +2462,30 @@ impl LinuxWebKitPage {
             return Ok(eval_res["result"]["value"].clone());
         };
 
-        let call_res = self
-            .conn()
-            .call_target_with_timeout(
-                self.ppid(),
-                target_id,
-                "Runtime.callFunctionOn",
-                Some(json!({
-                    "objectId": oid,
-                    "functionDeclaration": "function() { return this; }",
-                    "returnByValue": true,
-                    "emulateUserGesture": true,
-                    "awaitPromise": true,
-                })),
-                timeout,
-            )
-            .await;
+        let call_fut = self.conn().call_target_with_timeout(
+            self.ppid(),
+            target_id,
+            "Runtime.callFunctionOn",
+            Some(json!({
+                "objectId": oid,
+                "functionDeclaration": "function() { return this; }",
+                "returnByValue": true,
+                "emulateUserGesture": true,
+                "awaitPromise": true,
+            })),
+            timeout,
+        );
+        let call_res = tokio::select! {
+            biased;
+            res = call_fut => res,
+            _ = self.wait_context_invalidated(target_id, context_id) => {
+                Err(EngineError::coded(
+                    ErrorCode::ScriptEvaluationError,
+                    "Execution context was destroyed",
+                    true,
+                ))
+            }
+        };
         self.conn().send_target_fire_and_forget(
             self.ppid(),
             target_id,
@@ -2488,7 +2745,7 @@ impl LinuxWebKitPage {
         role_name: Option<(&str, &str)>,
         text_query: Option<&str>,
         timeout: Duration,
-    ) -> Result<Option<(String, String)>, EngineError> {
+    ) -> Result<Option<(String, i64, String)>, EngineError> {
         let (tid, cid, bootstrapped) = self
             .wait_utility_context("main", timeout.min(Duration::from_secs(3)))
             .await?;
@@ -2542,7 +2799,7 @@ impl LinuxWebKitPage {
             return Ok(None);
         }
         let oid = res["result"]["objectId"].as_str().map(ToString::to_string);
-        Ok(oid.map(|id| (tid, id)))
+        Ok(oid.map(|id| (tid, cid, id)))
     }
 
     async fn register_handle(
@@ -2708,11 +2965,12 @@ impl EnginePage for LinuxWebKitPage {
             validate_referer_header(r)
                 .map_err(|msg| EngineError::coded(ErrorCode::InvalidRequest, msg, false))?;
         }
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms.max(1000));
+        let deadline = tokio::time::Instant::now() + nav_timeout_duration(timeout_ms);
         let (_, frame_id) = self.require_active_target().await?;
         let start_nav_seq = {
             let mut st = self.shared.state.lock().await;
             st.last_provisional_error = None;
+            st.active_nav_loader_id = None;
             st.nav_counter
         };
 
@@ -2735,11 +2993,26 @@ impl EnginePage for LinuxWebKitPage {
                 deadline.saturating_duration_since(tokio::time::Instant::now()),
             )
             .await
-            .map_err(|e| EngineError::coded(ErrorCode::NavigationFailed, e.to_string(), false))?;
+            .map_err(|e| {
+                if e.code() == ErrorCode::SettleTimeout {
+                    EngineError::coded(
+                        ErrorCode::NavigationTimeout,
+                        format!("navigation timed out after {timeout_ms}ms: {e}"),
+                        true,
+                    )
+                } else {
+                    EngineError::coded(ErrorCode::NavigationFailed, e.to_string(), false)
+                }
+            })?;
 
-        let has_new_doc = nav_res["loaderId"]
+        let loader_id = nav_res["loaderId"]
             .as_str()
-            .is_some_and(|s| !s.is_empty());
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let has_new_doc = loader_id.is_some();
+        if let Some(lid) = loader_id {
+            self.shared.state.lock().await.active_nav_loader_id = Some(lid);
+        }
 
         let final_url = if has_new_doc {
             self.wait_for_frame_event("main", start_nav_seq, "load", deadline)
@@ -2791,9 +3064,10 @@ impl EnginePage for LinuxWebKitPage {
         let start_nav_seq = {
             let mut st = self.shared.state.lock().await;
             st.last_provisional_error = None;
+            st.active_nav_loader_id = None;
             st.nav_counter
         };
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms.max(1000));
+        let deadline = tokio::time::Instant::now() + nav_timeout_duration(timeout_ms);
         match self
             .conn()
             .call_target_with_timeout(
@@ -2821,9 +3095,10 @@ impl EnginePage for LinuxWebKitPage {
         let start_nav_seq = {
             let mut st = self.shared.state.lock().await;
             st.last_provisional_error = None;
+            st.active_nav_loader_id = None;
             st.nav_counter
         };
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms.max(1000));
+        let deadline = tokio::time::Instant::now() + nav_timeout_duration(timeout_ms);
         match self
             .conn()
             .call_target_with_timeout(
@@ -2851,9 +3126,10 @@ impl EnginePage for LinuxWebKitPage {
         let start_nav_seq = {
             let mut st = self.shared.state.lock().await;
             st.last_provisional_error = None;
+            st.active_nav_loader_id = None;
             st.nav_counter
         };
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms.max(1000));
+        let deadline = tokio::time::Instant::now() + nav_timeout_duration(timeout_ms);
         self.conn()
             .call_target_with_timeout(
                 self.ppid(),
@@ -2974,49 +3250,65 @@ impl EnginePage for LinuxWebKitPage {
                 .await;
 
             match resolved {
-                Ok(Some((tid, obj_id))) => {
-                    let mut res = self
-                        .conn()
-                        .call_target_with_timeout(
-                            self.ppid(),
-                            &tid,
-                            "Runtime.callFunctionOn",
-                            Some(json!({
-                                "objectId": &obj_id,
-                                "functionDeclaration": CHECK_ACTIONABILITY_STUB_FN_JS,
-                                "arguments": [
-                                    { "value": force },
-                                    { "value": lenient },
-                                    { "value": js_disabled }
-                                ],
-                                "awaitPromise": true,
-                                "returnByValue": true,
-                            })),
-                            rem,
-                        )
-                        .await;
+                Ok(Some((tid, cid, obj_id))) => {
+                    let stub_fut = self.conn().call_target_with_timeout(
+                        self.ppid(),
+                        &tid,
+                        "Runtime.callFunctionOn",
+                        Some(json!({
+                            "objectId": &obj_id,
+                            "functionDeclaration": CHECK_ACTIONABILITY_STUB_FN_JS,
+                            "arguments": [
+                                { "value": force },
+                                { "value": lenient },
+                                { "value": js_disabled }
+                            ],
+                            "awaitPromise": true,
+                            "returnByValue": true,
+                        })),
+                        rem,
+                    );
+                    let mut res = tokio::select! {
+                        biased;
+                        r = stub_fut => r,
+                        _ = self.wait_context_invalidated(&tid, cid) => {
+                            Err(EngineError::coded(
+                                ErrorCode::ScriptEvaluationError,
+                                "Execution context was destroyed",
+                                true,
+                            ))
+                        }
+                    };
                     if let Ok(ref r) = res {
                         if r["result"]["value"].as_str() == Some(LOCATOR_RUNTIME_SENTINEL) {
-                            res = self
-                                .conn()
-                                .call_target_with_timeout(
-                                    self.ppid(),
-                                    &tid,
-                                    "Runtime.callFunctionOn",
-                                    Some(json!({
-                                        "objectId": &obj_id,
-                                        "functionDeclaration": CHECK_ACTIONABILITY_FN_JS,
-                                        "arguments": [
-                                            { "value": force },
-                                            { "value": lenient },
-                                            { "value": js_disabled }
-                                        ],
-                                        "awaitPromise": true,
-                                        "returnByValue": true,
-                                    })),
-                                    rem,
-                                )
-                                .await;
+                            let full_fut = self.conn().call_target_with_timeout(
+                                self.ppid(),
+                                &tid,
+                                "Runtime.callFunctionOn",
+                                Some(json!({
+                                    "objectId": &obj_id,
+                                    "functionDeclaration": CHECK_ACTIONABILITY_FN_JS,
+                                    "arguments": [
+                                        { "value": force },
+                                        { "value": lenient },
+                                        { "value": js_disabled }
+                                    ],
+                                    "awaitPromise": true,
+                                    "returnByValue": true,
+                                })),
+                                rem,
+                            );
+                            res = tokio::select! {
+                                biased;
+                                r = full_fut => r,
+                                _ = self.wait_context_invalidated(&tid, cid) => {
+                                    Err(EngineError::coded(
+                                        ErrorCode::ScriptEvaluationError,
+                                        "Execution context was destroyed",
+                                        true,
+                                    ))
+                                }
+                            };
                         }
                     }
                     self.conn().send_target_fire_and_forget(
@@ -3045,6 +3337,11 @@ impl EnginePage for LinuxWebKitPage {
                             last_result = ActionPointResult::NotStable;
                         }
                         Err(err) if Self::is_nav_interrupted(&err) => {
+                            let mut st = self.shared.state.lock().await;
+                            if let Some(ctxs) = st.contexts_by_target.get_mut(&tid) {
+                                ctxs.utility_by_frame.retain(|_, v| *v != cid);
+                                ctxs.bootstrapped_utility.remove(&cid);
+                            }
                             last_result = ActionPointResult::NotFound;
                         }
                         Err(err) => return Err(err),
@@ -3612,7 +3909,7 @@ impl EnginePage for LinuxWebKitPage {
             .map(|p| p.to_string_lossy().to_string())
             .collect();
 
-        let Some((tid, object_id)) = self
+        let Some((tid, _cid, object_id)) = self
             .resolve_utility_object_id(fallback_css, None, None, Duration::from_secs(5))
             .await?
         else {
@@ -3819,6 +4116,9 @@ impl EnginePage for LinuxWebKitPage {
             let st = self.shared.state.lock().await;
             let mut descs = Vec::new();
             for req in st.network.in_flight.values() {
+                if req.resource_type == "websocket" || req.resource_type == "eventsource" {
+                    continue;
+                }
                 if !globset.is_empty() && globset.is_match(&req.url) {
                     continue;
                 }
@@ -3830,15 +4130,14 @@ impl EnginePage for LinuxWebKitPage {
         let val = self
             .eval_internal_json_with_timeout(SETTLE_PROBE_JS, false, 2_000)
             .await
-            .unwrap_or_else(|_| json!({}));
+            .unwrap_or_else(|_| json!({ "last": 0.0, "now": 1000.0, "anims": 0 }));
 
         Ok(SettleStateSnapshot {
             tracked_in_flight,
-            last_dom_mutation_ms: val["last_dom_mutation_ms"].as_f64().unwrap_or(0.0),
-            now_ms: val["now_ms"].as_f64().unwrap_or(0.0),
+            last_dom_mutation_ms: val["last"].as_f64().unwrap_or(0.0),
+            now_ms: val["now"].as_f64().unwrap_or(1000.0),
             pending_descriptions,
-            finite_animations_running: val["finite_animations_running"].as_u64().unwrap_or(0)
-                as usize,
+            finite_animations_running: val["anims"].as_u64().unwrap_or(0) as usize,
         })
     }
 
@@ -3918,6 +4217,18 @@ impl EnginePage for LinuxWebKitPage {
             .await?;
         let body = res["body"].as_str().unwrap_or_default().to_string();
         let is_base64 = res["base64Encoded"].as_bool().unwrap_or(false);
+        let decoded_len = if is_base64 {
+            base64_decoded_len(&body)
+        } else {
+            body.len()
+        };
+        if decoded_len > MAX_RESPONSE_BODY_BYTES {
+            return Err(EngineError::coded(
+                ErrorCode::InvalidRequest,
+                "response body is too large to keep (> 8 MB)",
+                false,
+            ));
+        }
         Ok((body, is_base64))
     }
 
@@ -3961,10 +4272,11 @@ impl EnginePage for LinuxWebKitPage {
                     })),
                 )
                 .await?;
-            self.shared.update_extra_headers().await;
+            for page in self.shared.ctx.live_pages().await {
+                page.update_extra_headers().await;
+            }
         }
         if let Some(tz) = timezone_id {
-            *self.shared.ctx.timezone_id.lock().await = Some(tz.to_string());
             let targets = self.shared.state.lock().await.all_live_targets();
             for tid in targets {
                 self.conn()
@@ -3982,6 +4294,50 @@ impl EnginePage for LinuxWebKitPage {
                             false,
                         )
                     })?;
+            }
+            *self.shared.ctx.timezone_id.lock().await = Some(tz.to_string());
+        }
+        if locale.is_some() || timezone_id.is_some() {
+            let cur_locale = self.shared.ctx.locale.lock().await.clone();
+            let cur_tz = self.shared.ctx.timezone_id.lock().await.clone();
+            let shim = fill_emulation_shim(
+                EMULATION_SHIM_JS,
+                cur_locale.as_deref(),
+                cur_tz.as_deref(),
+            );
+            let live_pages = self.shared.ctx.live_pages().await;
+            for page in &live_pages {
+                page.update_bootstrap_script().await;
+            }
+            let main_ctxs: Vec<(String, String, i64)> = {
+                let mut list = Vec::new();
+                for page in &live_pages {
+                    let st = page.state.lock().await;
+                    for tid in st.all_live_targets() {
+                        if let Some(ctxs) = st.contexts_by_target.get(&tid) {
+                            for &cid in ctxs.main_by_frame.values() {
+                                list.push((page.page_proxy_id.clone(), tid.clone(), cid));
+                            }
+                        }
+                    }
+                }
+                list
+            };
+            for (ppid, tid, cid) in main_ctxs {
+                let _ = self
+                    .conn()
+                    .call_target_with_timeout(
+                        &ppid,
+                        &tid,
+                        "Runtime.evaluate",
+                        Some(json!({
+                            "expression": &shim,
+                            "contextId": cid,
+                            "returnByValue": true,
+                        })),
+                        Duration::from_secs(3),
+                    )
+                    .await;
             }
         }
         Ok(())
@@ -4147,7 +4503,7 @@ impl EnginePage for LinuxWebKitPage {
         _backend_node_id: Option<i64>,
         fallback_css: Option<&str>,
     ) -> Result<Option<String>, EngineError> {
-        let Some((tid, obj_id)) = self
+        let Some((tid, _cid, obj_id)) = self
             .resolve_utility_object_id(fallback_css, None, None, Duration::from_secs(3))
             .await?
         else {
@@ -4203,22 +4559,36 @@ impl EnginePage for LinuxWebKitPage {
         let matcher = GlobSetMatcher::from_patterns(&patterns)
             .map_err(|e| EngineError::coded(ErrorCode::InvalidRequest, e.to_string(), false))?;
         let enabled = !patterns.is_empty();
-        let (targets, drained_intercepts) = {
+        let (targets, drained_intercepts, drained_started) = {
             let mut st = self.shared.state.lock().await;
             st.network.route_patterns = patterns;
             st.network.route_matcher = matcher;
+            let mut started_evs = Vec::new();
             let drained = if !enabled {
                 st.network.intercept_queue.clear();
-                st.network
+                let items = st
+                    .network
                     .pending_intercepts
                     .drain()
                     .map(|(_, v)| v)
-                    .collect::<Vec<_>>()
+                    .collect::<Vec<_>>();
+                for pending in &items {
+                    if let Some(tracked) = st.network.in_flight.get(&pending.request_id) {
+                        started_evs.push(build_request_started_event(tracked));
+                    }
+                }
+                items
             } else {
                 Vec::new()
             };
-            (st.all_live_targets(), drained)
+            (st.all_live_targets(), drained, started_evs)
         };
+        for telem in drained_started {
+            let _ = self
+                .shared
+                .events_tx
+                .send(EngineRawEvent::Telemetry(telem));
+        }
         for pending in drained_intercepts {
             self.conn().send_target_fire_and_forget(
                 self.ppid(),
@@ -4249,17 +4619,49 @@ impl EnginePage for LinuxWebKitPage {
         intercept_id: &str,
         resolution: RouteResolution,
     ) -> Result<(), EngineError> {
-        let pending = self
-            .shared
-            .state
-            .lock()
-            .await
-            .network
-            .pending_intercepts
-            .remove(intercept_id);
+        let (pending, started_ev) = {
+            let mut st = self.shared.state.lock().await;
+            let pending = st.network.pending_intercepts.remove(intercept_id);
+            let started = pending
+                .as_ref()
+                .and_then(|p| st.network.in_flight.get_mut(&p.request_id))
+                .map(|tracked| {
+                    if let RouteResolution::Continue {
+                        ref url,
+                        ref method,
+                        ref headers,
+                        ref post_data_base64,
+                    } = resolution
+                    {
+                        if let Some(u) = url {
+                            tracked.url = u.clone();
+                        }
+                        if let Some(m) = method {
+                            tracked.method = m.clone();
+                        }
+                        if let Some(hdrs) = headers {
+                            tracked.request_headers = hdrs
+                                .iter()
+                                .map(|(k, v)| (k.to_ascii_lowercase(), v.clone()))
+                                .collect();
+                        }
+                        if let Some(b64) = post_data_base64 {
+                            tracked.post_data = decode_wk_post_data(&json!(b64));
+                        }
+                    }
+                    build_request_started_event(tracked)
+                });
+            (pending, started)
+        };
         let Some(p) = pending else {
             return Ok(());
         };
+        if let Some(telem) = started_ev {
+            let _ = self
+                .shared
+                .events_tx
+                .send(EngineRawEvent::Telemetry(telem));
+        }
         resolve_wk_intercept(
             self.conn(),
             self.ppid(),
@@ -4692,16 +5094,21 @@ impl EnginePage for LinuxWebKitPage {
             validate_referer_header(r)
                 .map_err(|msg| EngineError::coded(ErrorCode::InvalidRequest, msg, false))?;
         }
-        let deadline = tokio::time::Instant::now()
-            + Duration::from_millis(timeout_ms.unwrap_or(30_000).max(1000));
-        let (target_fid, start_nav_seq) = {
-            let st = self.shared.state.lock().await;
+        let eff_timeout_ms = timeout_ms.unwrap_or(30_000);
+        let deadline = tokio::time::Instant::now() + nav_timeout_duration(eff_timeout_ms);
+        let (target_fid, is_main_frame, start_nav_seq) = {
+            let mut st = self.shared.state.lock().await;
             let fid = if frame_id.is_empty() || frame_id == "main" {
                 st.main_frame_id.clone()
             } else {
                 frame_id.to_string()
             };
-            (fid, st.nav_counter)
+            let is_main = fid == st.main_frame_id;
+            if is_main {
+                st.last_provisional_error = None;
+                st.active_nav_loader_id = None;
+            }
+            (fid, is_main, st.nav_counter)
         };
         let mut params = json!({
             "url": url,
@@ -4721,11 +5128,26 @@ impl EnginePage for LinuxWebKitPage {
                 deadline.saturating_duration_since(tokio::time::Instant::now()),
             )
             .await
-            .map_err(|e| EngineError::coded(ErrorCode::NavigationFailed, e.to_string(), false))?;
+            .map_err(|e| {
+                if e.code() == ErrorCode::SettleTimeout {
+                    EngineError::coded(
+                        ErrorCode::NavigationTimeout,
+                        format!("navigation timed out after {eff_timeout_ms}ms: {e}"),
+                        true,
+                    )
+                } else {
+                    EngineError::coded(ErrorCode::NavigationFailed, e.to_string(), false)
+                }
+            })?;
 
-        let has_new_doc = nav_res["loaderId"]
+        let loader_id = nav_res["loaderId"]
             .as_str()
-            .is_some_and(|s| !s.is_empty());
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        let has_new_doc = loader_id.is_some();
+        if let (true, Some(lid)) = (is_main_frame, loader_id) {
+            self.shared.state.lock().await.active_nav_loader_id = Some(lid);
+        }
         if has_new_doc {
             self.wait_for_frame_event(
                 &target_fid,
@@ -4746,8 +5168,8 @@ impl EnginePage for LinuxWebKitPage {
         state: &str,
         timeout_ms: Option<u64>,
     ) -> Result<(), EngineError> {
-        let deadline = tokio::time::Instant::now()
-            + Duration::from_millis(timeout_ms.unwrap_or(30_000).max(500));
+        let deadline =
+            tokio::time::Instant::now() + nav_timeout_duration(timeout_ms.unwrap_or(30_000));
         let target_state = if state.is_empty() { "load" } else { state };
         loop {
             let notified = self.shared.nav_notify.notified();
@@ -4801,13 +5223,24 @@ impl EnginePage for LinuxWebKitPage {
         timeout_ms: Option<u64>,
     ) -> Result<Value, EngineError> {
         let fid = frame_id.unwrap_or("main");
-        let timeout = Duration::from_millis(timeout_ms.unwrap_or(30_000));
-        let (tid, cid) = self
+        let timeout = nav_timeout_duration(timeout_ms.unwrap_or(30_000));
+        let (tid, cid) = match self
             .wait_main_context(fid, timeout.min(Duration::from_secs(5)))
-            .await?;
+            .await
+        {
+            Ok(pair) => pair,
+            Err(err) if Self::is_nav_interrupted(&err) => {
+                return Err(EngineError::coded(
+                    ErrorCode::ScriptEvaluationError,
+                    "Execution context was destroyed",
+                    true,
+                ));
+            }
+            Err(err) => return Err(err),
+        };
 
         let res = if args.is_empty() {
-            let eval_res = self
+            let eval_res = match self
                 .conn()
                 .call_target_with_timeout(
                     self.ppid(),
@@ -4820,7 +5253,11 @@ impl EnginePage for LinuxWebKitPage {
                     })),
                     timeout,
                 )
-                .await?;
+                .await
+            {
+                Ok(v) => v,
+                Err(err) => return Err(self.map_main_ctx_nav_err(&tid, cid, err).await),
+            };
             if eval_res["wasThrown"].as_bool().unwrap_or(false) {
                 let msg = eval_res["result"]["description"]
                     .as_str()
@@ -4834,22 +5271,30 @@ impl EnginePage for LinuxWebKitPage {
             }
             if await_promise {
                 if let Some(oid) = eval_res["result"]["objectId"].as_str() {
-                    let awaited = self
-                        .conn()
-                        .call_target_with_timeout(
-                            self.ppid(),
-                            &tid,
-                            "Runtime.callFunctionOn",
-                            Some(json!({
-                                "objectId": oid,
-                                "functionDeclaration": "function() { return this; }",
-                                "returnByValue": return_by_value,
-                                "emulateUserGesture": true,
-                                "awaitPromise": true,
-                            })),
-                            timeout,
-                        )
-                        .await;
+                    let call_fut = self.conn().call_target_with_timeout(
+                        self.ppid(),
+                        &tid,
+                        "Runtime.callFunctionOn",
+                        Some(json!({
+                            "objectId": oid,
+                            "functionDeclaration": "function() { return this; }",
+                            "returnByValue": return_by_value,
+                            "emulateUserGesture": true,
+                            "awaitPromise": true,
+                        })),
+                        timeout,
+                    );
+                    let awaited = tokio::select! {
+                        biased;
+                        r = call_fut => r,
+                        _ = self.wait_context_invalidated(&tid, cid) => {
+                            Err(EngineError::coded(
+                                ErrorCode::ScriptEvaluationError,
+                                "Execution context was destroyed",
+                                true,
+                            ))
+                        }
+                    };
                     let should_release = match &awaited {
                         Ok(v) => {
                             return_by_value || v["result"]["objectId"].as_str() != Some(oid)
@@ -4864,7 +5309,10 @@ impl EnginePage for LinuxWebKitPage {
                             Some(json!({ "objectId": oid })),
                         );
                     }
-                    awaited?
+                    match awaited {
+                        Ok(v) => v,
+                        Err(err) => return Err(self.map_main_ctx_nav_err(&tid, cid, err).await),
+                    }
                 } else {
                     eval_res
                 }
@@ -4872,7 +5320,7 @@ impl EnginePage for LinuxWebKitPage {
                 eval_res
             }
         } else {
-            let global_res = self
+            let global_res = match self
                 .conn()
                 .call_target_with_timeout(
                     self.ppid(),
@@ -4885,7 +5333,11 @@ impl EnginePage for LinuxWebKitPage {
                     })),
                     Duration::from_secs(5),
                 )
-                .await?;
+                .await
+            {
+                Ok(v) => v,
+                Err(err) => return Err(self.map_main_ctx_nav_err(&tid, cid, err).await),
+            };
             let global_oid = global_res["result"]["objectId"]
                 .as_str()
                 .ok_or_else(|| {
@@ -4898,30 +5350,45 @@ impl EnginePage for LinuxWebKitPage {
                 .to_string();
             let call_args = wk_args_from_handle_args(args);
             let fn_decl = format!("function(...__pr_args) {{ return ({expression})(...__pr_args); }}");
-            let call_res = self
-                .conn()
-                .call_target_with_timeout(
-                    self.ppid(),
-                    &tid,
-                    "Runtime.callFunctionOn",
-                    Some(json!({
-                        "objectId": &global_oid,
-                        "functionDeclaration": fn_decl,
-                        "arguments": call_args,
-                        "returnByValue": return_by_value,
-                        "emulateUserGesture": true,
-                        "awaitPromise": await_promise,
-                    })),
-                    timeout,
-                )
-                .await;
+            let call_fut = self.conn().call_target_with_timeout(
+                self.ppid(),
+                &tid,
+                "Runtime.callFunctionOn",
+                Some(json!({
+                    "objectId": &global_oid,
+                    "functionDeclaration": fn_decl,
+                    "arguments": call_args,
+                    "returnByValue": return_by_value,
+                    "emulateUserGesture": true,
+                    "awaitPromise": await_promise,
+                })),
+                timeout,
+            );
+            let call_res = if await_promise {
+                tokio::select! {
+                    biased;
+                    r = call_fut => r,
+                    _ = self.wait_context_invalidated(&tid, cid) => {
+                        Err(EngineError::coded(
+                            ErrorCode::ScriptEvaluationError,
+                            "Execution context was destroyed",
+                            true,
+                        ))
+                    }
+                }
+            } else {
+                call_fut.await
+            };
             self.conn().send_target_fire_and_forget(
                 self.ppid(),
                 &tid,
                 "Runtime.releaseObject",
                 Some(json!({ "objectId": &global_oid })),
             );
-            call_res?
+            match call_res {
+                Ok(v) => v,
+                Err(err) => return Err(self.map_main_ctx_nav_err(&tid, cid, err).await),
+            }
         };
 
         if res["wasThrown"].as_bool().unwrap_or(false) {

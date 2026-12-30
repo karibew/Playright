@@ -37,6 +37,7 @@ struct DownloadTracker {
     url: String,
     suggested_filename: String,
     download_path: PathBuf,
+    started_emitted: bool,
 }
 
 pub(crate) type PageSinkMap = Arc<RwLock<HashMap<String, Arc<PageSharedState>>>>;
@@ -215,27 +216,21 @@ async fn run_browser_event_loop(
                 }
                 let path = download_dir.join(&uuid);
                 downloads.insert(
-                    uuid.clone(),
+                    uuid,
                     DownloadTracker {
                         page_proxy_id: ppid.clone(),
-                        url: url.clone(),
+                        url,
                         suggested_filename: String::new(),
                         download_path: path,
+                        started_emitted: false,
                     },
                 );
+                // Hold TelemetryEventKind::Download { state: "started" } until
+                // `Playwright.downloadFilenameSuggested` (or `downloadFinished` fallback) so
+                // `waitForEvent('download')` receives the real suggested filename.
                 let page_opt = page_sinks.read().await.get(&ppid).cloned();
                 if let Some(page) = page_opt {
                     let _ = page.events_tx.send(EngineRawEvent::MainFrameNavigationEnded);
-                    let _ = page.events_tx.send(EngineRawEvent::Telemetry(
-                        TelemetryEventKind::Download {
-                            download_id: uuid,
-                            url,
-                            suggested_filename: String::new(),
-                            state: "started".to_string(),
-                            path: None,
-                            error: None,
-                        },
-                    ));
                 }
             }
             "Playwright.downloadFilenameSuggested" => {
@@ -246,18 +241,21 @@ async fn run_browser_event_loop(
                     .to_string();
                 if let Some(dl) = downloads.get_mut(uuid) {
                     dl.suggested_filename = suggested.clone();
-                    let page_opt = page_sinks.read().await.get(&dl.page_proxy_id).cloned();
-                    if let Some(page) = page_opt {
-                        let _ = page.events_tx.send(EngineRawEvent::Telemetry(
-                            TelemetryEventKind::Download {
-                                download_id: uuid.to_string(),
-                                url: dl.url.clone(),
-                                suggested_filename: suggested,
-                                state: "started".to_string(),
-                                path: None,
-                                error: None,
-                            },
-                        ));
+                    if !dl.started_emitted {
+                        dl.started_emitted = true;
+                        let page_opt = page_sinks.read().await.get(&dl.page_proxy_id).cloned();
+                        if let Some(page) = page_opt {
+                            let _ = page.events_tx.send(EngineRawEvent::Telemetry(
+                                TelemetryEventKind::Download {
+                                    download_id: uuid.to_string(),
+                                    url: dl.url.clone(),
+                                    suggested_filename: suggested,
+                                    state: "started".to_string(),
+                                    path: None,
+                                    error: None,
+                                },
+                            ));
+                        }
                     }
                 }
             }
@@ -278,13 +276,30 @@ async fn run_browser_event_loop(
                     } else {
                         None
                     };
+                    let suggested_filename = if dl.suggested_filename.is_empty() {
+                        "download".to_string()
+                    } else {
+                        dl.suggested_filename
+                    };
                     let page_opt = page_sinks.read().await.get(&dl.page_proxy_id).cloned();
                     if let Some(page) = page_opt {
+                        if !dl.started_emitted {
+                            let _ = page.events_tx.send(EngineRawEvent::Telemetry(
+                                TelemetryEventKind::Download {
+                                    download_id: uuid.to_string(),
+                                    url: dl.url.clone(),
+                                    suggested_filename: suggested_filename.clone(),
+                                    state: "started".to_string(),
+                                    path: None,
+                                    error: None,
+                                },
+                            ));
+                        }
                         let _ = page.events_tx.send(EngineRawEvent::Telemetry(
                             TelemetryEventKind::Download {
                                 download_id: uuid.to_string(),
                                 url: dl.url,
-                                suggested_filename: dl.suggested_filename,
+                                suggested_filename,
                                 state: state.to_string(),
                                 path,
                                 error,

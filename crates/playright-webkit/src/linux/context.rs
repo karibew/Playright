@@ -657,20 +657,51 @@ impl EngineContext for LinuxWebKitContext {
         &self,
         geolocation: Option<GeolocationSpec>,
     ) -> Result<(), EngineError> {
+        if let Some(ref g) = geolocation {
+            if !g.latitude.is_finite() || !(-90.0..=90.0).contains(&g.latitude) {
+                return Err(EngineError::coded(
+                    ErrorCode::InvalidRequest,
+                    format!(
+                        "geolocation.latitude: expected a number between -90 and 90, got {}",
+                        g.latitude
+                    ),
+                    false,
+                ));
+            }
+            if !g.longitude.is_finite() || !(-180.0..=180.0).contains(&g.longitude) {
+                return Err(EngineError::coded(
+                    ErrorCode::InvalidRequest,
+                    format!(
+                        "geolocation.longitude: expected a number between -180 and 180, got {}",
+                        g.longitude
+                    ),
+                    false,
+                ));
+            }
+            if let Some(acc) = g.accuracy {
+                if !acc.is_finite() || acc < 0.0 {
+                    return Err(EngineError::coded(
+                        ErrorCode::InvalidRequest,
+                        format!(
+                            "geolocation.accuracy: expected a non-negative number, got {acc}"
+                        ),
+                        false,
+                    ));
+                }
+            }
+        }
         let payload = geolocation.map(|g| {
             let now_ms = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_millis() as f64)
                 .unwrap_or(0.0);
-            let mut obj = json!({
+            // WebKit rejects `Playwright.setGeolocationOverride` when `accuracy` is omitted.
+            json!({
                 "latitude": g.latitude,
                 "longitude": g.longitude,
+                "accuracy": g.accuracy.unwrap_or(0.0),
                 "timestamp": now_ms,
-            });
-            if let Some(acc) = g.accuracy {
-                obj["accuracy"] = json!(acc);
-            }
-            obj
+            })
         });
         let mut params = json!({ "browserContextId": &self.shared.browser_context_id });
         if let Some(geo) = payload {

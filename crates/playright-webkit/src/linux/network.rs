@@ -26,6 +26,8 @@ const PLAYWRIGHT_SET_COOKIE_SEPARATOR: &str = "playwright-set-cookie-separator";
 #[derive(Debug, Clone)]
 pub(crate) struct TrackedRequest {
     pub(crate) request_id: String,
+    pub(crate) target_id: String,
+    pub(crate) loader_id: Option<String>,
     pub(crate) url: String,
     pub(crate) method: String,
     pub(crate) resource_type: String,
