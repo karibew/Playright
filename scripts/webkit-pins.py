@@ -8,7 +8,7 @@ SHA-256 of each Linux platform archive in crates/playright-webkit/src/linux_pins
       Stream each pinned Linux WebKit archive and compare its SHA-256 with the pinned hash.
       Exits 1 on any mismatch.
 
-  scripts/webkit-pins.py --update 2215
+  scripts/webkit-pins.py --update 2420
       Bump the pinned Linux WebKit revision: stream each archive across all 8 Linux platforms,
       then rewrite PINNED_WEBKIT_REVISION, PINNED_WEBKIT_SHA256_REVISION, and all 8 hashes in
       crates/playright-webkit/src/linux_pins.rs.

@@ -1688,6 +1688,7 @@ test('a3 forged telemetry without the token is ignored (no response, no stalled 
 });
 
 test('a4 a cross-origin frame gets no token, no header state, and cannot post as the page', async ({ page, browserName }) => {
+  const isMacWebKit = browserName === 'webkit' && process.platform === 'darwin';
   const rid = 'a4-' + browserName;
   await page.goto(B + '/blank');
   await page.evaluate((id) => fetch('/report?id=' + encodeURIComponent(id), { method: 'POST', body: '' }), rid);
@@ -1703,17 +1704,19 @@ test('a4 a cross-origin frame gets no token, no header state, and cannot post as
   await expect.poll(() => page.frames().some((f) => f.url().startsWith(OTHER)), { timeout: 5000 }).toBe(true);
   await expect.poll(() => page.evaluate((id) => fetch('/last-report?id=' + encodeURIComponent(id)).then((r) => r.text()), rid), { timeout: 8000 }).toContain('"done":true');
   const res = JSON.parse(await page.evaluate((id) => fetch('/last-report?id=' + encodeURIComponent(id)).then((r) => r.text()), rid));
-  // WebKit: only the token-less low-trust handle (it configures its own realm and nothing else).
-  expect(res.handles).toBe(browserName === 'webkit' ? 1 : 0);
+  // macOS WKWebView: only the token-less low-trust handle (it configures its own realm and nothing else).
+  // Chromium and Linux WebKit (--inspector-pipe): zero JS page-bridge handles.
+  expect(res.handles).toBe(isMacWebKit ? 1 : 0);
   expect(res.loot).toEqual([]);
-  // Chromium applies the extra header to every request of the page; WebKit adds it in JS, to
-  // the page's own origin only (a documented gap).
-  expect(res.secretLen).toBe(browserName === 'chromium' ? SECRET.length : 0);
+  // Chromium and Linux WebKit apply the extra header natively to every request of the page;
+  // macOS WKWebView adds it in JS, to the page's own origin only (a documented gap).
+  expect(res.secretLen).toBe(isMacWebKit ? 0 : SECRET.length);
   await page.waitForTimeout(150);
-  // A message with a wrong token is dropped; one with the empty token is the frame's own (it is
-  // delivered tagged with the frame's origin, and counts for nothing else).
+  // A message with a wrong token is dropped; on macOS WKWebView one with the empty token is the
+  // frame's own (it is delivered tagged with the frame's origin, and counts for nothing else).
   expect(errors.filter((m) => m.includes('FRAME-FORGED'))).toEqual([]);
-  if (browserName === 'webkit') expect(errors.filter((m) => m.includes('FRAME-OWN-MESSAGE')).length).toBe(1);
+  if (isMacWebKit) expect(errors.filter((m) => m.includes('FRAME-OWN-MESSAGE')).length).toBe(1);
+  else expect(errors.filter((m) => m.includes('FRAME-OWN-MESSAGE'))).toEqual([]);
   expect(seen.filter((u) => u.includes('forged'))).toEqual([]);
 });
 
@@ -1742,6 +1745,7 @@ test('c1 page.route and console telemetry reach a cross-origin iframe (fetch and
 });
 
 test('c2 hostile cross-origin frames (several origins, rolling flood) cannot disturb the main frame routes, headers or settling', async ({ page, browserName }) => {
+  const isMacWebKit = browserName === 'webkit' && process.platform === 'darwin';
   const rid = 'c2-' + browserName;
   await page.goto(B + '/menu');
   await page.evaluate((id) => fetch('/report?id=' + encodeURIComponent(id), { method: 'POST', body: '' }), rid);
@@ -1767,8 +1771,10 @@ test('c2 hostile cross-origin frames (several origins, rolling flood) cannot dis
   await page.getByRole('button', { name: 'Menu' }).click();
   await expect(page.locator('#menu')).toBeVisible();
   expect(Date.now() - t0).toBeLessThan(2500);
-  // Their own messages are delivered (tagged), a guessed token is not.
-  if (browserName === 'webkit') expect(consoleMsgs.filter((m) => m.includes('FLOOD-OWN-MESSAGE')).length).toBeGreaterThan(0);
+  // On macOS WKWebView their own messages are delivered (tagged), a guessed token is not.
+  // On Chromium and Linux WebKit (--inspector-pipe) there is no window.webkit.messageHandlers bridge.
+  if (isMacWebKit) expect(consoleMsgs.filter((m) => m.includes('FLOOD-OWN-MESSAGE')).length).toBeGreaterThan(0);
+  else expect(consoleMsgs.filter((m) => m.includes('FLOOD-OWN-MESSAGE'))).toEqual([]);
   expect(consoleMsgs.filter((m) => m.includes('FLOOD-GUESSED-TOKEN'))).toEqual([]);
 });
 
@@ -1826,6 +1832,7 @@ test('a5 a handle planted in a frame without a bridge (204 src, sandboxed same-o
 });
 
 test('a6 a same-origin iframe the page poisoned before navigating it holds no header value or token', async ({ page, browserName }) => {
+  const isMacWebKit = browserName === 'webkit' && process.platform === 'darwin';
   await page.goto(B + '/blank');
   const { loot, secretLen } = await page.evaluate(async ([base, traps]) => {
     const loot: string[] = [];
@@ -1845,22 +1852,25 @@ test('a6 a same-origin iframe the page poisoned before navigating it holds no he
     await new Promise<void>((resolve) => { const x = new fw.XMLHttpRequest(); x.open('GET', '/echo'); x.onload = () => resolve(); x.send(); });
     return { loot, secretLen };
   }, [B, TRAPS]);
-  // Chromium adds the extra header to every request of the page; on WebKit a subframe has no
-  // header state at all (a documented gap), so there is none to steal.
-  expect(secretLen).toBe(browserName === 'chromium' ? String(SECRET.length) : '0');
+  // Chromium and Linux WebKit add the extra header natively to every request of the page; on
+  // macOS WKWebView a subframe has no header state at all (a documented gap), so there is none to steal.
+  expect(secretLen).toBe(isMacWebKit ? '0' : String(SECRET.length));
   expect(loot.filter((x) => x.includes(SECRET))).toEqual([]);
   expect(loot.filter((x) => /[0-9a-f]{64}/.test(x))).toEqual([]);
 });
 
 test('a7 the token-bearing script never runs in a subframe (a sentinel only the trusted source holds)', async ({ page, browserName }) => {
+  const isMacWebKit = browserName === 'webkit' && process.platform === 'darwin';
   await page.goto(B + '/blank');
   const MARK = 'trusted-source-marker-7f3a';
-  // Positive control: the main frame's handle carries the sentinel (WebKit).
+  // Positive control: the main frame's handle carries the sentinel (macOS WKWebView).
+  // Chromium and Linux WebKit (--inspector-pipe) inject zero JS page-bridge handles.
   const inMain = await page.evaluate((mark) => {
     const keys = Object.getOwnPropertyNames(window).filter((n) => /^__pr_[0-9a-f]{32}$/.test(n));
     return keys.map((k) => String((Object.getOwnPropertyDescriptor(window, k) as any).value.getBody).includes(mark));
   }, MARK);
-  if (browserName === 'webkit') expect(inMain).toEqual([true]);
+  if (isMacWebKit) expect(inMain).toEqual([true]);
+  else expect(inMain).toEqual([]);
   for (const origin of [B, OTHER]) {
     const rid = 'a7-' + browserName + '-' + (origin === B ? 'same' : 'other');
     await page.evaluate((id) => fetch('/report?id=' + encodeURIComponent(id), { method: 'POST', body: '' }), rid);
@@ -1872,8 +1882,9 @@ test('a7 the token-bearing script never runs in a subframe (a sentinel only the 
     await expect.poll(() => page.evaluate((id) => fetch('/last-report?id=' + encodeURIComponent(id)).then((r) => r.text()), rid), { timeout: 8000 }).toContain('"done":true');
     const res = JSON.parse(await page.evaluate((id) => fetch('/last-report?id=' + encodeURIComponent(id)).then((r) => r.text()), rid));
     expect(res.withMark).toEqual([]);
-    // The low-trust handle is what runs there (it takes the empty token, for its own realm).
-    if (browserName === 'webkit') expect(res.handles).toBe(1);
+    // On macOS WKWebView the low-trust handle runs there (it takes the empty token, for its own
+    // realm); on Chromium and Linux WebKit there are zero JS page-bridge handles.
+    expect(res.handles).toBe(isMacWebKit ? 1 : 0);
   }
 });
 

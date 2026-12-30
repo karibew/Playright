@@ -7,54 +7,54 @@
 use std::path::{Path, PathBuf};
 
 /// Playwright patched WebKit revision pinned by this PlayRight release.
-pub const PINNED_WEBKIT_REVISION: &str = "2215";
+pub const PINNED_WEBKIT_REVISION: &str = "2420";
 
 /// Upstream WebKit browser version corresponding to [`PINNED_WEBKIT_REVISION`].
-pub const PINNED_WEBKIT_BROWSER_VERSION: &str = "26.0";
+pub const PINNED_WEBKIT_BROWSER_VERSION: &str = "27.2";
 
 /// Revision that [`PINNED_WEBKIT_SHA256`] was computed for (checked against
 /// [`PINNED_WEBKIT_REVISION`] in unit tests and `scripts/webkit-pins.py --check`).
-pub const PINNED_WEBKIT_SHA256_REVISION: &str = "2215";
+pub const PINNED_WEBKIT_SHA256_REVISION: &str = "2420";
 
 /// Pinned SHA-256 digests of the official Playwright Linux WebKit zip archives.
 /// Run `scripts/webkit-pins.py --update <rev>` to refresh these hashes.
 pub const PINNED_WEBKIT_SHA256: &[(&str, &str)] = &[
     (
         "ubuntu24.04-x64",
-        "5f49f24084d73fbed6792eba16d0d846993dbd9ccd596b4a903d37cd10f5d05f",
+        "1cfaf23d835422842108240a98ce0bc12fe035928f0da8aeb53ce35deb1cfe57",
     ),
     (
         "ubuntu24.04-arm64",
-        "775041352389f306d280245c8d32fc47e77eb3e962e85ba55e4d4064bf5f47fc",
+        "c3e08a899e3679dc5450f1860874e8bc2d32c9078d6b99eaae780d11878e2e6d",
     ),
     (
         "ubuntu22.04-x64",
-        "95e373d17e10514ed0e5de7cf5d92a2ebfba0d03202a140aabe9fdadce58a725",
+        "f96d310c977f028d5fe0c28f2565d19c85972998592852bb7fc8d0b689970b92",
     ),
     (
         "ubuntu22.04-arm64",
-        "bdd8870a9439b93837153a6a7d373dcc7cc54c67e85cd0c42c54ecba18c39100",
+        "cae6426010c28e54f4580704f3ea18afd2d554844690728c717a1e3005e5f56d",
     ),
     (
         "debian12-x64",
-        "207c4365b49af75463958a8de46a228a6afd153779ff9cba528b2913c85453ee",
+        "81e1b5ad84ec4ec1110278ad9e92ce45f2cf49c47ee4e1f090058120a263f672",
     ),
     (
         "debian12-arm64",
-        "cdb7161dc00fa71426d292f0a9777c45e6a915d60f992849f346988dc31ed039",
+        "bef0003b94f15597868303c18cb793a96a02926bc7bb3e8944c28c63ad8ccdb8",
     ),
     (
         "debian13-x64",
-        "d5151b805a036f9e9d0e09c58242977ed296750c25c7c63fb625f54ed770cbb3",
+        "3491e7661fe00f111748e3ece3fa93e18e70bc35dc6b65d04239405ff88a1433",
     ),
     (
         "debian13-arm64",
-        "a611c43feb2107d8e279e068b34720087d1734fbcff9fbf0c4ae34e2ccb832e3",
+        "11652f253d88771a2d25e1e2fcfbaa0379eb00e53452b27575eb48cc8bb5ce03",
     ),
 ];
 
 /// Marker file under `<browsers_dir>` recording the active managed WebKit directory name
-/// (e.g. `webkit-2215`).
+/// (e.g. `webkit-2420`).
 pub const ACTIVE_MANAGED_WEBKIT_FILE: &str = ".active-webkit";
 
 /// Directory name prefix under `<browsers_dir>` for managed Linux WebKit builds.
@@ -600,7 +600,7 @@ mod tests {
     #[test]
     fn pinned_revision_and_sha256_table_are_consistent() {
         assert_eq!(PINNED_WEBKIT_REVISION, PINNED_WEBKIT_SHA256_REVISION);
-        assert_eq!(PINNED_WEBKIT_BROWSER_VERSION, "26.0");
+        assert_eq!(PINNED_WEBKIT_BROWSER_VERSION, "27.2");
         for platform in [
             "ubuntu24.04-x64",
             "ubuntu24.04-arm64",
