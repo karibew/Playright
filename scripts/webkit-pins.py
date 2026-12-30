@@ -21,10 +21,13 @@ import os
 import pathlib
 import re
 import sys
+from typing import Optional
 import urllib.error
+import urllib.parse
 import urllib.request
 
 PINS_FILE = pathlib.Path(__file__).resolve().parent.parent / "crates/playright-webkit/src/linux_pins.rs"
+MAX_ARCHIVE_BYTES = 256 * 1024 * 1024
 
 # Exact platform keys and archive filenames matching Playwright's registry/index.js.
 PLATFORM_ARCHIVES = [
@@ -54,27 +57,140 @@ HASH_RE = re.compile(
 )
 
 
+def is_loopback_http_authority(authority: str, hostname: Optional[str]) -> bool:
+    if not hostname:
+        return False
+    lower_auth = authority.lower()
+    lower_host = hostname.lower()
+    if lower_host == "127.0.0.1":
+        return authority == "127.0.0.1" or authority.startswith("127.0.0.1:")
+    if lower_host == "localhost":
+        return lower_auth == "localhost" or lower_auth.startswith("localhost:")
+    if lower_host == "::1":
+        return authority == "[::1]" or authority.startswith("[::1]:")
+    return False
+
+
+def validate_url(url: str, *, allow_local_http: bool, is_base_url: bool = False) -> str:
+    label = "PLAYRIGHT_WEBKIT_BASE_URL" if is_base_url else "download URL"
+    if (
+        not url
+        or url.startswith("-")
+        or any(ord(c) < 0x20 or ord(c) == 0x7F or c.isspace() for c in url)
+    ):
+        raise ValueError(f"invalid {label} {url!r}: must not be empty or contain whitespace/control characters")
+    if "://" not in url:
+        raise ValueError(f"invalid {label} {url!r}: missing scheme")
+    raw_scheme, rest = url.split("://", 1)
+    authority = re.split(r"[/?#]", rest, maxsplit=1)[0]
+    if not authority or "@" in authority or "\\" in authority:
+        raise ValueError(f"invalid authority in {label} {url!r}: userinfo and backslashes are not allowed")
+
+    parsed = urllib.parse.urlsplit(url)
+    scheme = raw_scheme.lower()
+    if parsed.scheme.lower() != scheme or parsed.username is not None or parsed.password is not None:
+        raise ValueError(f"invalid {label} {url!r}: malformed authority or userinfo")
+    try:
+        _ = parsed.port
+    except ValueError as err:
+        raise ValueError(f"invalid port in {label} {url!r}: {err}") from err
+    if not parsed.hostname:
+        raise ValueError(f"invalid {label} {url!r}: missing host")
+    if is_base_url and (parsed.query or parsed.fragment):
+        raise ValueError(f"invalid {label} {url!r}: query and fragment are not allowed")
+
+    if scheme == "https":
+        return url
+    if scheme == "http":
+        if allow_local_http and is_loopback_http_authority(authority, parsed.hostname):
+            return url
+        raise ValueError(
+            f"disallowed plaintext http:// {label} {url!r}: only https:// or loopback http:// "
+            "(127.0.0.1, localhost, [::1]) is permitted"
+        )
+    raise ValueError(
+        f"disallowed URL scheme {scheme!r} in {label} {url!r}: only https:// "
+        "(or loopback http:// on 127.0.0.1, localhost, [::1]) is permitted"
+    )
+
+
+class SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Reject TLS downgrades (https -> non-https) and disallowed redirect URLs."""
+
+    def __init__(self, initial_scheme: str, allow_local_http: bool):
+        super().__init__()
+        self._initial_scheme = initial_scheme.lower()
+        self._allow_local_http = allow_local_http
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        resolved = urllib.parse.urljoin(req.full_url, newurl)
+        orig_scheme = (urllib.parse.urlsplit(req.full_url).scheme or self._initial_scheme).lower()
+        target_scheme = urllib.parse.urlsplit(resolved).scheme.lower()
+        if (self._initial_scheme == "https" or orig_scheme == "https") and target_scheme != "https":
+            raise urllib.error.HTTPError(
+                resolved,
+                code,
+                f"refusing TLS downgrade redirect from https to {target_scheme or 'unknown'}",
+                headers,
+                fp,
+            )
+        allow_http_target = (
+            self._allow_local_http
+            and self._initial_scheme == "http"
+            and orig_scheme == "http"
+        )
+        try:
+            validate_url(resolved, allow_local_http=allow_http_target)
+        except ValueError as err:
+            raise urllib.error.HTTPError(
+                resolved, code, f"disallowed redirect target: {err}", headers, fp
+            ) from err
+        return super().redirect_request(req, fp, code, msg, headers, resolved)
+
+
 def candidate_urls(revision: str, platform: str) -> list[str]:
     filename = ARCHIVE_BY_PLATFORM[platform]
     env_base = os.environ.get("PLAYRIGHT_WEBKIT_BASE_URL", "").strip()
     if env_base:
+        validate_url(env_base, allow_local_http=True, is_base_url=True)
         base = env_base.rstrip("/")
         return [f"{base}/builds/webkit/{revision}/{filename}"]
     return [f"{mirror}/builds/webkit/{revision}/{filename}" for mirror in CDN_MIRRORS]
 
 
 def archive_sha256(revision: str, platform: str) -> str:
+    allow_local_http = bool(os.environ.get("PLAYRIGHT_WEBKIT_BASE_URL", "").strip())
+    urls = candidate_urls(revision, platform)
     errors = []
-    for url in candidate_urls(revision, platform):
+    for url in urls:
+        validate_url(url, allow_local_http=allow_local_http)
+        initial_scheme = urllib.parse.urlsplit(url).scheme.lower()
+        opener = urllib.request.build_opener(SafeRedirectHandler(initial_scheme, allow_local_http))
         digest = hashlib.sha256()
         size = 0
         try:
-            with urllib.request.urlopen(url, timeout=120) as resp:
-                expected_len = resp.headers.get("Content-Length")
+            with opener.open(url, timeout=120) as resp:
+                raw_len = resp.headers.get("Content-Length")
+                expected_len = None
+                if raw_len is not None:
+                    try:
+                        expected_len = int(raw_len.strip())
+                    except ValueError as err:
+                        raise RuntimeError(f"invalid Content-Length header {raw_len!r}") from err
+                    if expected_len < 0:
+                        raise RuntimeError(f"negative Content-Length header {expected_len}")
+                    if expected_len > MAX_ARCHIVE_BYTES:
+                        raise RuntimeError(
+                            f"archive Content-Length {expected_len} exceeds limit ({MAX_ARCHIVE_BYTES} bytes)"
+                        )
                 while chunk := resp.read(1 << 20):
-                    digest.update(chunk)
                     size += len(chunk)
-                if expected_len is not None and size != int(expected_len):
+                    if size > MAX_ARCHIVE_BYTES:
+                        raise RuntimeError(
+                            f"archive stream exceeded limit ({MAX_ARCHIVE_BYTES} bytes)"
+                        )
+                    digest.update(chunk)
+                if expected_len is not None and size != expected_len:
                     raise RuntimeError(
                         f"truncated download ({size} of {expected_len} bytes)"
                     )
@@ -175,9 +291,13 @@ def update(revision: str) -> int:
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] == ["--check"]:
-        sys.exit(check())
-    if len(sys.argv) == 3 and sys.argv[1] == "--update":
-        sys.exit(update(sys.argv[2]))
+    try:
+        if sys.argv[1:] == ["--check"]:
+            sys.exit(check())
+        if len(sys.argv) == 3 and sys.argv[1] == "--update":
+            sys.exit(update(sys.argv[2]))
+    except ValueError as err:
+        print(f"error: {err}", file=sys.stderr)
+        sys.exit(2)
     print(__doc__, file=sys.stderr)
     sys.exit(2)

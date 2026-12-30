@@ -223,9 +223,11 @@ pub fn pinned_webkit_sha256(platform: &str) -> Option<&'static str> {
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn owned_and_private(dir: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
-    std::fs::metadata(dir).is_ok_and(|m| {
-        // SAFETY: `geteuid` has no preconditions.
-        m.uid() == unsafe { libc::geteuid() } && (m.mode() & 0o022) == 0
+    std::fs::symlink_metadata(dir).is_ok_and(|m| {
+        m.is_dir()
+            // SAFETY: `geteuid` has no preconditions.
+            && m.uid() == unsafe { libc::geteuid() }
+            && (m.mode() & 0o022) == 0
     })
 }
 
@@ -345,6 +347,7 @@ fn discover_linux_webkit_binary_with(
 /// Exact apt runtime dependencies from Playwright's `nativeDeps.js` (`webkit` group)
 /// for Ubuntu 24.04 (x64 & arm64).
 const UBUNTU_24_04_WEBKIT_APT_PACKAGES: &[&str] = &[
+    "libsoup-3.0-0",
     "gstreamer1.0-libav",
     "gstreamer1.0-plugins-bad",
     "gstreamer1.0-plugins-base",
@@ -740,6 +743,7 @@ mod tests {
         let u24 = linux_webkit_apt_packages("ubuntu24.04-x64");
         assert!(u24.contains(&"libicu74"));
         assert!(u24.contains(&"libgtk-4-1"));
+        assert!(u24.contains(&"libsoup-3.0-0"));
         assert_eq!(u24, linux_webkit_apt_packages("ubuntu24.04-arm64"));
 
         let u22 = linux_webkit_apt_packages("ubuntu22.04-x64");
@@ -748,11 +752,39 @@ mod tests {
 
         let d12 = linux_webkit_apt_packages("debian12-x64");
         assert!(d12.contains(&"libicu72"));
+        assert!(d12.contains(&"libsoup-3.0-0"));
 
         let d13 = linux_webkit_apt_packages("debian13-arm64");
         assert!(d13.contains(&"libicu76"));
+        assert!(d13.contains(&"libsoup-3.0-0"));
 
         assert!(linux_webkit_apt_packages("unknown").is_empty());
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn owned_and_private_rejects_symlinks_to_private_dirs() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base = std::env::temp_dir().join(format!(
+            "pr-wk-owned-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let real_dir = base.join("real");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        std::fs::set_permissions(&real_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let sym_dir = base.join("sym");
+        std::os::unix::fs::symlink(&real_dir, &sym_dir).unwrap();
+
+        assert!(owned_and_private(&real_dir));
+        assert!(!owned_and_private(&sym_dir));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

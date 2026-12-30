@@ -747,7 +747,7 @@ fn format_linux_webkit_apt_command(platform: &str) -> Option<String> {
         return None;
     }
     Some(format!(
-        "sudo apt-get update && sudo apt-get install -y --no-install-recommends {}",
+        "sudo env DEBIAN_FRONTEND=noninteractive apt-get update && sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends {}",
         pkgs.join(" ")
     ))
 }
@@ -769,7 +769,7 @@ fn install_linux_webkit_apt_deps(platform: &str, json_out: bool) -> anyhow::Resu
             c
         } else {
             let mut c = Command::new("sudo");
-            c.arg("apt-get");
+            c.args(["env", "DEBIAN_FRONTEND=noninteractive", "apt-get"]);
             c.args(apt_args);
             c
         };
@@ -810,7 +810,58 @@ fn parse_ldd_missing_libs(stdout: &str) -> Vec<String> {
     missing
 }
 
+fn has_verified_sha256_marker(install_dir: &Path) -> bool {
+    let marker = install_dir.join(VERIFIED_SHA256_FILE);
+    if !std::fs::symlink_metadata(&marker).is_ok_and(|m| m.file_type().is_file()) {
+        return false;
+    }
+    std::fs::read_to_string(&marker).is_ok_and(|raw| {
+        let sha = raw.trim();
+        sha.len() == 64
+            && sha.bytes().all(|b| b.is_ascii_hexdigit())
+            && !sha.bytes().all(|b| b == b'0')
+    })
+}
+
+fn is_verified_managed_webkit_install(runtime_dir: &Path, install_dir: &Path) -> bool {
+    let is_webkit_dir = install_dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|n| n.starts_with(WEBKIT_DIR_PREFIX));
+    if !is_webkit_dir || !has_verified_sha256_marker(install_dir) {
+        return false;
+    }
+    #[cfg(unix)]
+    if !is_owned_and_private_dir(install_dir) {
+        return false;
+    }
+    let Some(parent) = install_dir.parent() else {
+        return false;
+    };
+    #[cfg(unix)]
+    if !is_owned_and_private_dir(parent) {
+        return false;
+    }
+    let own_browsers = runtime_dir.join("browsers");
+    let shared_browsers = std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(|h| PathBuf::from(h).join(".playright").join("browsers"));
+    let matches_root = |root: &Path| -> bool {
+        if parent == root {
+            return true;
+        }
+        match (std::fs::canonicalize(parent), std::fs::canonicalize(root)) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
+        }
+    };
+    matches_root(&own_browsers) || shared_browsers.as_deref().is_some_and(matches_root)
+}
+
 fn check_linux_webkit_missing_libs(install_dir: &Path) -> Vec<String> {
+    if !has_verified_sha256_marker(install_dir) {
+        return Vec::new();
+    }
     let wpe_dir = install_dir.join("minibrowser-wpe");
     let mini_browser = wpe_dir.join("MiniBrowser");
     if !mini_browser.is_file() {
@@ -1095,7 +1146,15 @@ fn linux_webkit_doctor_check(runtime_dir: &Path) -> DoctorCheck {
         None => format!("custom binary; pinned is rev {PINNED_WEBKIT_REVISION}"),
     };
 
-    let missing = check_linux_webkit_missing_libs(install_dir);
+    let has_env_override = std::env::var("PLAYRIGHT_WEBKIT_BIN")
+        .ok()
+        .is_some_and(|s| !s.trim().is_empty());
+    let missing = if !has_env_override && is_verified_managed_webkit_install(runtime_dir, install_dir)
+    {
+        check_linux_webkit_missing_libs(install_dir)
+    } else {
+        Vec::new()
+    };
     if missing.is_empty() {
         DoctorCheck {
             name: "webkit",
@@ -1790,7 +1849,11 @@ fn run_curl_command(
     let mut cmd = Command::new("curl");
     cmd.arg("-q");
     cmd.arg("-fsSL");
-    if url.starts_with("https://") {
+    if url
+        .as_bytes()
+        .get(..8)
+        .is_some_and(|b| b.eq_ignore_ascii_case(b"https://"))
+    {
         cmd.args(["--proto", "=https", "--proto-redir", "=https", "--tlsv1.2"]);
     } else {
         cmd.args(["--proto", "=http,https", "--proto-redir", "=http,https"]);
@@ -2038,7 +2101,16 @@ with zipfile.ZipFile(zip_path, 'r') as zf:
         if norm is None:
             continue
         if stat.S_ISLNK(unix_mode):
-            link_target = zf.read(info).decode('utf-8')
+            if info.file_size > 4096:
+                raise RuntimeError(f'symlink entry too large ({info.file_size} bytes): {info.filename}')
+            with zf.open(info, 'r') as src:
+                raw = src.read(4097)
+            if len(raw) > 4096:
+                raise RuntimeError(f'symlink entry exceeded 4096 bytes: {info.filename}')
+            total_written += len(raw)
+            if total_written > max_total:
+                raise RuntimeError(f'ZIP extraction exceeded size limit ({max_total} bytes)')
+            link_target = raw.decode('utf-8')
             symlinks.append((norm, link_target))
             continue
         target = os.path.join(dest, norm)
@@ -2125,11 +2197,44 @@ for norm, link_path in created_links:
         }
     }
 
-    // Fallback when python3 is absent: reject unsafe paths before invoking `unzip`.
+    // Fallback when python3 is absent: enforce total size cap and reject symlinks,
+    // setuid/setgid entries, special files, and unsafe paths before invoking `unzip`.
+    let totals_out = Command::new("unzip")
+        .args(["-Zt", &zip_path.to_string_lossy()])
+        .output()
+        .map_err(|e| anyhow::anyhow!("neither `python3` nor `unzip` could inspect ZIP: {e}"))?;
+    if !totals_out.status.success() {
+        anyhow::bail!(
+            "unzip size inspection failed for {}: {}",
+            zip_path.display(),
+            String::from_utf8_lossy(&totals_out.stderr)
+        );
+    }
+    let uncompressed_bytes =
+        parse_unzip_totals_uncompressed_bytes(&String::from_utf8_lossy(&totals_out.stdout))?;
+    if uncompressed_bytes > WEBKIT_MAX_EXTRACTED_BYTES {
+        anyhow::bail!(
+            "WebKit ZIP uncompressed size ({uncompressed_bytes} bytes) exceeds limit ({WEBKIT_MAX_EXTRACTED_BYTES} bytes)"
+        );
+    }
+
+    let verbose_out = Command::new("unzip")
+        .args(["-Z", &zip_path.to_string_lossy()])
+        .output()
+        .map_err(|e| anyhow::anyhow!("failed to invoke `unzip -Z`: {e}"))?;
+    if !verbose_out.status.success() {
+        anyhow::bail!(
+            "unzip verbose listing failed for {}: {}",
+            zip_path.display(),
+            String::from_utf8_lossy(&verbose_out.stderr)
+        );
+    }
+    validate_unzip_verbose_listing(&String::from_utf8_lossy(&verbose_out.stdout))?;
+
     let list_out = Command::new("unzip")
         .args(["-Z1", &zip_path.to_string_lossy()])
         .output()
-        .map_err(|e| anyhow::anyhow!("neither `python3` nor `unzip` could inspect ZIP: {e}"))?;
+        .map_err(|e| anyhow::anyhow!("failed to invoke `unzip -Z1`: {e}"))?;
     if !list_out.status.success() {
         anyhow::bail!(
             "unzip listing failed for {}: {}",
@@ -2142,7 +2247,11 @@ for norm, link_path in created_links:
         while let Some(stripped) = cleaned.strip_prefix("./") {
             cleaned = stripped;
         }
-        if cleaned.starts_with('/') || cleaned.split('/').any(|seg| seg == "..") {
+        if cleaned.contains('\0')
+            || cleaned.contains('\\')
+            || cleaned.starts_with('/')
+            || cleaned.split('/').any(|seg| seg == "..")
+        {
             anyhow::bail!("unsafe ZIP entry path '{entry}'");
         }
     }
@@ -2159,6 +2268,77 @@ for norm, link_path in created_links:
         .map_err(|e| anyhow::anyhow!("failed to invoke `unzip`: {e}"))?;
     if !status.success() {
         anyhow::bail!("unzip failed extracting {}", zip_path.display());
+    }
+    Ok(())
+}
+
+fn parse_unzip_totals_uncompressed_bytes(stdout: &str) -> anyhow::Result<u64> {
+    for line in stdout.lines().rev() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        for segment in trimmed.split(',') {
+            let parts: Vec<&str> = segment.split_whitespace().collect();
+            if parts.len() == 3
+                && matches!(parts[1], "byte" | "bytes")
+                && parts[2] == "uncompressed"
+            {
+                let bytes = parts[0].parse::<u64>().map_err(|e| {
+                    anyhow::anyhow!(
+                        "invalid uncompressed byte count '{}' in `unzip -Zt` output: {e}",
+                        parts[0]
+                    )
+                })?;
+                return Ok(bytes);
+            }
+        }
+    }
+    anyhow::bail!(
+        "failed to parse uncompressed ZIP size from `unzip -Zt` output; install `python3` for safe Linux WebKit extraction"
+    )
+}
+
+fn validate_unzip_verbose_listing(stdout: &str) -> anyhow::Result<()> {
+    let mut entry_count = 0usize;
+    for line in stdout.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty()
+            || trimmed.starts_with("Archive:")
+            || trimmed.starts_with("Zip file size:")
+            || (trimmed.starts_with(|c: char| c.is_ascii_digit())
+                && trimmed.contains("uncompressed,")
+                && trimmed.contains("compressed:"))
+        {
+            continue;
+        }
+        let Some(mode) = trimmed.split_whitespace().next() else {
+            continue;
+        };
+        let Some(type_char) = mode.chars().next() else {
+            continue;
+        };
+        if type_char == 'l' {
+            anyhow::bail!(
+                "ZIP archive contains symlink entry ({trimmed}); install `python3` for safe Linux WebKit symlink extraction"
+            );
+        }
+        if !matches!(type_char, '-' | 'd' | '?') || mode.len() < 7 || mode.len() > 10 {
+            anyhow::bail!(
+                "ZIP archive contains unsafe or unrecognized entry ({trimmed}); install `python3` for safe Linux WebKit extraction"
+            );
+        }
+        if mode[1..].contains(['s', 'S']) {
+            anyhow::bail!(
+                "ZIP archive contains setuid/setgid entry ({trimmed}); install `python3` for safe Linux WebKit extraction"
+            );
+        }
+        entry_count += 1;
+    }
+    if entry_count == 0 {
+        anyhow::bail!(
+            "failed to inspect ZIP entries from `unzip -Z` output; install `python3` for safe Linux WebKit extraction"
+        );
     }
     Ok(())
 }
@@ -3204,6 +3384,126 @@ with zipfile.ZipFile(esym, 'w') as zf:
 
         let esym_out = root.join("out-esym");
         assert!(extract_webkit_zip(&evil_symlink, &esym_out).is_err());
+
+        let huge_symlink = root.join("huge-sym.zip");
+        let make_huge_sym = r#"import sys, zipfile
+with zipfile.ZipFile(sys.argv[1], 'w') as zf:
+    sym = zipfile.ZipInfo('minibrowser-wpe/huge')
+    sym.external_attr = (0o120777 << 16)
+    zf.writestr(sym, 'a' * 5000)
+"#;
+        let status = Command::new("python3")
+            .args(["-I", "-c", make_huge_sym, huge_symlink.to_str().unwrap()])
+            .status()
+            .expect("python3 available for huge symlink zip test");
+        assert!(status.success());
+        assert!(extract_webkit_zip(&huge_symlink, &root.join("out-huge-sym")).is_err());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn unzip_fallback_helpers_enforce_size_and_reject_symlinks_and_setuid() {
+        assert_eq!(
+            parse_unzip_totals_uncompressed_bytes(
+                "5 files, 28 bytes uncompressed, 28 bytes compressed:  0.0%\n"
+            )
+            .unwrap(),
+            28
+        );
+        assert_eq!(
+            parse_unzip_totals_uncompressed_bytes(
+                "1 file, 1 byte uncompressed, 1 byte compressed:  0.0%\n"
+            )
+            .unwrap(),
+            1
+        );
+        assert!(parse_unzip_totals_uncompressed_bytes("Empty zipfile.\n").is_err());
+        assert!(parse_unzip_totals_uncompressed_bytes("garbage\n").is_err());
+
+        let safe_listing = "\
+Archive:  /tmp/safe.zip\n\
+Zip file size: 200 bytes, number of entries: 2\n\
+-rwxr-xr-x  2.0 unx       18 b- stor 80-Jan-01 00:00 pw_run.sh\n\
+drwxr-xr-x  2.0 unx        0 b- stor 80-Jan-01 00:00 sub/\n\
+?rw-------  2.0 unx        2 b- stor 80-Jan-01 00:00 sub/plain.txt\n\
+3 files, 20 bytes uncompressed, 20 bytes compressed:  0.0%\n";
+        assert!(validate_unzip_verbose_listing(safe_listing).is_ok());
+
+        let symlink_listing = "\
+Archive:  /tmp/sym.zip\n\
+Zip file size: 200 bytes, number of entries: 1\n\
+lrwxrwxrwx  2.0 unx        8 b- stor 80-Jan-01 00:00 sub/lib.so\n\
+1 file, 8 bytes uncompressed, 8 bytes compressed:  0.0%\n";
+        let err = validate_unzip_verbose_listing(symlink_listing)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("symlink"));
+        assert!(err.contains("python3"));
+
+        let suid_listing = "\
+Archive:  /tmp/suid.zip\n\
+Zip file size: 200 bytes, number of entries: 1\n\
+-rwsr-xr-x  2.0 unx        1 b- stor 80-Jan-01 00:00 sub/suid\n\
+1 file, 1 byte uncompressed, 1 byte compressed:  0.0%\n";
+        assert!(validate_unzip_verbose_listing(suid_listing).is_err());
+
+        let sgid_listing = "\
+Archive:  /tmp/sgid.zip\n\
+Zip file size: 200 bytes, number of entries: 1\n\
+-rwxr-Sr-x  2.0 unx        1 b- stor 80-Jan-01 00:00 sub/sgid\n\
+1 file, 1 byte uncompressed, 1 byte compressed:  0.0%\n";
+        assert!(validate_unzip_verbose_listing(sgid_listing).is_err());
+
+        let fifo_listing = "\
+Archive:  /tmp/fifo.zip\n\
+Zip file size: 200 bytes, number of entries: 1\n\
+prw-r--r--  2.0 unx        0 b- stor 80-Jan-01 00:00 sub/pipe\n\
+1 file, 0 bytes uncompressed, 0 bytes compressed:  0.0%\n";
+        assert!(validate_unzip_verbose_listing(fifo_listing).is_err());
+
+        assert!(validate_unzip_verbose_listing("").is_err());
+    }
+
+    #[test]
+    fn format_linux_webkit_apt_command_preserves_noninteractive_and_libsoup() {
+        let cmd = format_linux_webkit_apt_command("ubuntu24.04-x64").unwrap();
+        assert!(cmd.contains("sudo env DEBIAN_FRONTEND=noninteractive apt-get update"));
+        assert!(cmd.contains("sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends"));
+        assert!(cmd.contains("libsoup-3.0-0"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verified_managed_webkit_install_gates_ldd_on_marker_and_location() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = std::env::temp_dir().join(format!("pr-wk-ldd-gate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let browsers = root.join("browsers");
+        let managed = browsers.join("webkit-2420");
+        std::fs::create_dir_all(&managed).unwrap();
+        std::fs::set_permissions(&browsers, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::set_permissions(&managed, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        // Missing .verified-sha256 marker -> rejected.
+        assert!(!has_verified_sha256_marker(&managed));
+        assert!(!is_verified_managed_webkit_install(&root, &managed));
+
+        // Valid .verified-sha256 marker inside managed browsers dir -> accepted.
+        let sha = "a".repeat(64);
+        std::fs::write(managed.join(VERIFIED_SHA256_FILE), format!("{sha}\n")).unwrap();
+        assert!(has_verified_sha256_marker(&managed));
+        assert!(is_verified_managed_webkit_install(&root, &managed));
+
+        // Arbitrary unverified custom directory outside browsers/ -> rejected even with marker.
+        let custom = root.join("custom").join("webkit-2420");
+        std::fs::create_dir_all(&custom).unwrap();
+        std::fs::set_permissions(custom.parent().unwrap(), std::fs::Permissions::from_mode(0o700))
+            .unwrap();
+        std::fs::set_permissions(&custom, std::fs::Permissions::from_mode(0o700)).unwrap();
+        std::fs::write(custom.join(VERIFIED_SHA256_FILE), format!("{sha}\n")).unwrap();
+        assert!(!is_verified_managed_webkit_install(&root, &custom));
 
         let _ = std::fs::remove_dir_all(&root);
     }

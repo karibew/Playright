@@ -27,7 +27,7 @@ jobs:
           BASE_REF: ${{ github.base_ref }}
         run: |
           if git diff "origin/$BASE_REF...HEAD" -- crates/playright-cdp/src/launcher.rs scripts/chrome-headless-shell-pins.py \
-              | grep -qE '^[+-].*(PINNED_CHROME_HEADLESS_SHELL|"(mac-arm64|mac-x64|linux64|linux-arm64)", "[0-9a-f]{64}"|^[+-]{3} .*chrome-headless-shell-pins\.py)'; then
+              | grep -qE '(^[+-].*(PINNED_CHROME_HEADLESS_SHELL|"(mac-arm64|mac-x64|linux64|linux-arm64)", "[0-9a-f]{64}")|^[+-]{3} .*chrome-headless-shell-pins\.py)'; then
             python3 -I scripts/chrome-headless-shell-pins.py --check
           else
             echo "chrome-headless-shell pins unchanged"
@@ -37,7 +37,7 @@ jobs:
           BASE_REF: ${{ github.base_ref }}
         run: |
           if git diff "origin/$BASE_REF...HEAD" -- crates/playright-webkit/src/linux_pins.rs scripts/webkit-pins.py \
-              | grep -qE '^[+-].*(PINNED_WEBKIT_|"(ubuntu24\.04|ubuntu22\.04|debian12|debian13)-(x64|arm64)"|[0-9a-fA-F]{64}|^[+-]{3} .*webkit-pins\.py)'; then
+              | grep -qE '(^[+-].*(PINNED_WEBKIT_|"(ubuntu24\.04|ubuntu22\.04|debian12|debian13)-(x64|arm64)"|[0-9a-fA-F]{64})|^[+-]{3} .*webkit-pins\.py)'; then
             python3 -I scripts/webkit-pins.py --check
           else
             echo "webkit pins unchanged"
