@@ -116,6 +116,12 @@ impl ChromiumEngine {
         (self.conn.is_alive() && pid > 0).then_some(pid)
     }
 
+    /// Cheap in-process liveness check that works for both spawned Chromium (`pid > 0`)
+    /// and external CDP WebSocket connections (`pid == 0`, e.g. `connectOverCDP`).
+    pub fn is_alive(&self) -> bool {
+        self.conn.health_check()
+    }
+
     /// Headless shell can use the same executable name for every process role.
     pub async fn renderer_pids(&self) -> Result<Vec<u32>, EngineError> {
         let result = self.conn.call_with_timeout(

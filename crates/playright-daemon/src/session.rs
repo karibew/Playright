@@ -782,7 +782,7 @@ impl DaemonState {
     async fn engine_is_alive(&self, kind: EngineKind) -> bool {
         match kind {
             EngineKind::Chromium => match self.chromium_engine.read().await.as_ref() {
-                Some(eng) => eng.browser_pid().is_some(),
+                Some(eng) => eng.is_alive(),
                 None => false,
             },
             EngineKind::WebKit => match self.webkit_engine.read().await.as_ref() {
