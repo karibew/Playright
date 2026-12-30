@@ -1012,6 +1012,16 @@ impl EnginePage for ChromiumPage {
             params["referrer"] = json!(r);
             params["referrerPolicy"] = json!("unsafeUrl");
         }
+        let (prev_loader_id, prev_url) = {
+            let guard = self.telemetry.lock().await;
+            guard
+                .frame_tree
+                .get(&self.target_id)
+                .map(|f| (f.loader_id.clone(), f.url.clone()))
+                .unwrap_or((None, String::new()))
+        };
+        let mut nav_rx = self.conn.subscribe_session(&self.cdp_session_id);
+        let nav_deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
         let res = tokio::time::timeout(
             Duration::from_millis(timeout_ms),
             self.conn.call_with_timeout(
@@ -1038,7 +1048,53 @@ impl EnginePage for ChromiumPage {
             ));
         }
 
-        self.wait_load_event(timeout_ms).await?;
+        // Wait for the new document to commit (matching `loaderId` or URL change) before polling
+        // `document.readyState`, so we do not return early on the outgoing `about:blank` document's
+        // "complete" state (especially on non-prewarmed or WebSocket-attached CDP targets).
+        // Also exit promptly on `Page.frameStoppedLoading` (e.g. HTTP 204 No Content).
+        let expected_loader = res["loaderId"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        if expected_loader.is_some() && expected_loader != prev_loader_id {
+            loop {
+                let committed = {
+                    let guard = self.telemetry.lock().await;
+                    guard.frame_tree.get(&self.target_id).is_some_and(|f| {
+                        f.loader_id == expected_loader
+                            || (f.loader_id.is_some() && f.loader_id != prev_loader_id)
+                            || (!f.url.is_empty() && f.url != prev_url)
+                    })
+                };
+                if committed {
+                    break;
+                }
+                let now = tokio::time::Instant::now();
+                if now >= nav_deadline {
+                    break;
+                }
+                let step = (nav_deadline - now).min(Duration::from_millis(25));
+                if let Ok(Some(ev)) = tokio::time::timeout(step, nav_rx.recv()).await {
+                    if ev.method == "Page.frameStoppedLoading"
+                        && ev.params["frameId"].as_str() == Some(&self.target_id)
+                    {
+                        break;
+                    }
+                    if ev.method == "Page.frameNavigated"
+                        && ev.params["frame"]["id"].as_str() == Some(&self.target_id)
+                        && ev.params["frame"]["loaderId"].as_str() == expected_loader.as_deref()
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+        drop(nav_rx);
+
+        let remaining_ms = nav_deadline
+            .saturating_duration_since(tokio::time::Instant::now())
+            .as_millis() as u64;
+        self.wait_load_event(remaining_ms.max(100)).await?;
         let (final_url_res, title_res) = tokio::join!(self.current_url(), self.current_title());
         let final_url = final_url_res.unwrap_or_else(|_| url.to_string());
         let title = title_res.unwrap_or_default();
