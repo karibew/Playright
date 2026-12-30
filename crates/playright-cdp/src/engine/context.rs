@@ -125,10 +125,10 @@ impl ChromiumContext {
 
         let cur_http_credentials = self.http_credentials.lock().await.clone();
         let emu = self.emulation.lock().await.clone();
-        let mut effective_media = emu.media_emulation.clone();
-        if effective_media.color_scheme.is_none() {
-            effective_media.color_scheme = emu.color_scheme.clone();
-        }
+        let effective_media = MediaEmulation {
+            color_scheme: emu.color_scheme.clone(),
+            ..MediaEmulation::default()
+        };
         let effective_ua_override = match (&self.user_agent, &emu.locale, &emu.ua_override) {
             (Some(ua), Some(loc), _) => Some(json!({
                 "userAgent": ua,

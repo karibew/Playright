@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
@@ -61,9 +61,12 @@ pub type PendingMap =
 
 const MAX_DETACHED_SESSIONS: usize = 512;
 
+pub(crate) const CDP_TARGET_DETACHED_REASON: &str = "CDP target session detached";
+pub(crate) const CDP_TARGET_CRASHED_REASON: &str = "CDP target crashed";
+
 #[derive(Default)]
 struct DetachedSessionsInner {
-    set: HashSet<String>,
+    reasons: HashMap<String, &'static str>,
     order: VecDeque<String>,
 }
 
@@ -73,23 +76,30 @@ pub(crate) struct DetachedSessions {
 }
 
 impl DetachedSessions {
-    fn mark_detached(&self, session_id: &str) {
+    fn mark_detached(&self, session_id: &str, reason: &'static str) {
         if session_id.is_empty() {
             return;
         }
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if inner.set.insert(session_id.to_string()) {
-            while inner.set.len() > MAX_DETACHED_SESSIONS {
-                let Some(oldest) = inner.order.pop_front() else {
-                    break;
-                };
-                inner.set.remove(&oldest);
+        if let Some(existing) = inner.reasons.get_mut(session_id) {
+            // Never downgrade a target crash into a benign detach if Target.detachedFromTarget
+            // follows Inspector.targetCrashed.
+            if reason == CDP_TARGET_CRASHED_REASON {
+                *existing = reason;
             }
-            inner.order.push_back(session_id.to_string());
-            if inner.order.len() > MAX_DETACHED_SESSIONS * 4 {
-                let DetachedSessionsInner { set, order } = &mut *inner;
-                order.retain(|s| set.contains(s));
-            }
+            return;
+        }
+        inner.reasons.insert(session_id.to_string(), reason);
+        while inner.reasons.len() > MAX_DETACHED_SESSIONS {
+            let Some(oldest) = inner.order.pop_front() else {
+                break;
+            };
+            inner.reasons.remove(&oldest);
+        }
+        inner.order.push_back(session_id.to_string());
+        if inner.order.len() > MAX_DETACHED_SESSIONS * 4 {
+            let DetachedSessionsInner { reasons, order } = &mut *inner;
+            order.retain(|s| reasons.contains_key(s));
         }
     }
 
@@ -98,12 +108,17 @@ impl DetachedSessions {
             return;
         }
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.set.remove(session_id);
+        inner.reasons.remove(session_id);
     }
 
     fn is_detached(&self, session_id: &str) -> bool {
         let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        inner.set.contains(session_id)
+        inner.reasons.contains_key(session_id)
+    }
+
+    fn reason(&self, session_id: &str) -> Option<&'static str> {
+        let inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.reasons.get(session_id).copied()
     }
 }
 
@@ -807,10 +822,8 @@ impl CdpConnection {
                 "Chromium CDP pipe is closed".to_string(),
             ));
         }
-        if session_id.is_some_and(|sid| self.detached_sessions.is_detached(sid)) {
-            return Err(EngineError::Disconnected(
-                "CDP target session detached".to_string(),
-            ));
+        if let Some(reason) = session_id.and_then(|sid| self.detached_sessions.reason(sid)) {
+            return Err(EngineError::Disconnected(reason.to_string()));
         }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let msg = CdpOutgoing {
@@ -831,10 +844,8 @@ impl CdpConnection {
                     "Chromium CDP pipe is closed".to_string(),
                 ));
             }
-            if session_id.is_some_and(|sid| self.detached_sessions.is_detached(sid)) {
-                return Err(EngineError::Disconnected(
-                    "CDP target session detached".to_string(),
-                ));
+            if let Some(reason) = session_id.and_then(|sid| self.detached_sessions.reason(sid)) {
+                return Err(EngineError::Disconnected(reason.to_string()));
             }
             guard.insert(id, (session_id.map(ToString::to_string), tx));
         }
@@ -1027,18 +1038,17 @@ async fn fail_session_pending(
     pending: &PendingMap,
     detached_sessions: &DetachedSessions,
     gone_sid: &str,
+    reason: &'static str,
 ) {
     let mut map = pending.lock().await;
-    detached_sessions.mark_detached(gone_sid);
+    detached_sessions.mark_detached(gone_sid, reason);
     let gone_ids: Vec<u64> = map
         .iter()
         .filter_map(|(&id, (sid, _))| (sid.as_deref() == Some(gone_sid)).then_some(id))
         .collect();
     for id in gone_ids {
         if let Some((_, tx)) = map.remove(&id) {
-            let _ = tx.send(Err(EngineError::Disconnected(
-                "CDP target session detached".to_string(),
-            )));
+            let _ = tx.send(Err(EngineError::Disconnected(reason.to_string())));
         }
     }
 }
@@ -1083,16 +1093,21 @@ async fn dispatch_incoming(
                 detached_sessions.clear_detached(new_sid);
             }
         }
-        let gone_sid = match method.as_str() {
+        let gone_sid: Option<(String, &'static str)> = match method.as_str() {
             "Target.detachedFromTarget" => params["sessionId"]
                 .as_str()
                 .filter(|s| !s.is_empty())
-                .map(ToString::to_string),
-            "Inspector.detached" | "Inspector.targetCrashed" => msg
+                .map(|s| (s.to_string(), CDP_TARGET_DETACHED_REASON)),
+            "Inspector.detached" => msg
                 .session_id
                 .as_deref()
                 .filter(|s| !s.is_empty())
-                .map(ToString::to_string),
+                .map(|s| (s.to_string(), CDP_TARGET_DETACHED_REASON)),
+            "Inspector.targetCrashed" => msg
+                .session_id
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(|s| (s.to_string(), CDP_TARGET_CRASHED_REASON)),
             _ => None,
         };
         record_main_frame_url(main_frame_urls, msg.session_id.as_deref(), &method, &params);
@@ -1101,8 +1116,8 @@ async fn dispatch_incoming(
             method,
             params,
         });
-        if let Some(ref gone) = gone_sid {
-            fail_session_pending(pending, detached_sessions, gone).await;
+        if let Some((ref gone, reason)) = gone_sid {
+            fail_session_pending(pending, detached_sessions, gone, reason).await;
         }
     }
 }
@@ -1334,13 +1349,14 @@ mod tests {
 
         assert!(matches!(
             rx_gone_1.await.unwrap(),
-            Err(EngineError::Disconnected(_))
+            Err(EngineError::Disconnected(ref msg)) if msg == CDP_TARGET_DETACHED_REASON
         ));
         assert!(detached.is_detached("popup-sid"));
+        assert_eq!(detached.reason("popup-sid"), Some(CDP_TARGET_DETACHED_REASON));
         assert!(!detached.is_detached("main-sid"));
         assert!(rx_keep.try_recv().is_err());
 
-        // Inspector.targetCrashed fails crash-sid only.
+        // Inspector.targetCrashed fails crash-sid with distinct crash reason.
         let crash_msg = serde_json::to_vec(&json!({
             "sessionId": "crash-sid",
             "method": "Inspector.targetCrashed",
@@ -1350,10 +1366,22 @@ mod tests {
         dispatch_incoming(&crash_msg, &pending, &detached, &demux, &urls).await;
         assert!(matches!(
             rx_crashed.await.unwrap(),
-            Err(EngineError::Disconnected(_))
+            Err(EngineError::Disconnected(ref msg)) if msg == CDP_TARGET_CRASHED_REASON
         ));
         assert!(detached.is_detached("crash-sid"));
+        assert_eq!(detached.reason("crash-sid"), Some(CDP_TARGET_CRASHED_REASON));
         assert!(rx_keep.try_recv().is_err());
+
+        // A follow-up Target.detachedFromTarget for the crashed session must not downgrade
+        // its recorded reason back to benign detach.
+        let follow_detach = serde_json::to_vec(&json!({
+            "sessionId": "parent-sid",
+            "method": "Target.detachedFromTarget",
+            "params": { "sessionId": "crash-sid" }
+        }))
+        .unwrap();
+        dispatch_incoming(&follow_detach, &pending, &detached, &demux, &urls).await;
+        assert_eq!(detached.reason("crash-sid"), Some(CDP_TARGET_CRASHED_REASON));
     }
 
     #[test]

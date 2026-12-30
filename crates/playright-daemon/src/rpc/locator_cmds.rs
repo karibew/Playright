@@ -9,7 +9,7 @@ use playright_vision::{
 
 use crate::session::{
     focused_field_is_secret, typed_field_is_secret, CodedAppError, CodedAppErrorDetails,
-    DaemonState,
+    DaemonState, TouchOnDropGuard,
 };
 use crate::settle::wait_for_smart_settle;
 
@@ -31,7 +31,7 @@ pub(super) async fn handle_locator_query(
         timeout_ms,
     } => {
         let arc = state.get_or_create_session(&session_id).await;
-        let mut entry = arc.lock().await;
+        let mut entry = TouchOnDropGuard(arc.lock().await);
         let timeout = timeout_ms.unwrap_or(state.config.settle.default_timeout_ms);
         // Hard stop slightly after the query's own timeout: a user function evaluated in
         // the page can return a promise that never settles.
@@ -371,7 +371,7 @@ pub(super) async fn dispatch_other(
         settle_mode,
     } => {
         let arc = state.get_or_create_session(&session_id).await;
-        let mut entry = arc.lock().await;
+        let mut entry = TouchOnDropGuard(arc.lock().await);
         let timeout = timeout_ms.unwrap_or(state.config.settle.default_timeout_ms);
         let res = async {
             let _ = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
@@ -1111,7 +1111,7 @@ pub(super) async fn dispatch_other(
         timeout_ms,
     } => {
         let arc = state.get_or_create_session(&session_id).await;
-        let mut entry = arc.lock().await;
+        let mut entry = TouchOnDropGuard(arc.lock().await);
         let res = async {
             let _ = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
             let live = entry.live.as_ref().unwrap();
@@ -1154,7 +1154,7 @@ pub(super) async fn dispatch_other(
         timeout_ms,
     } => {
         let arc = state.get_or_create_session(&session_id).await;
-        let mut entry = arc.lock().await;
+        let mut entry = TouchOnDropGuard(arc.lock().await);
         let res = async {
             let _ = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
             let live = entry.live.as_ref().unwrap();
@@ -1199,7 +1199,7 @@ pub(super) async fn dispatch_other(
         } else {
             match state.get_or_create_session_checked(&session_id).await {
                 Ok(arc) => {
-                    let mut entry = arc.lock().await;
+                    let mut entry = TouchOnDropGuard(arc.lock().await);
                     state
                         .ensure_session_hot(&mut entry, None, None, None, false)
                         .await
@@ -1240,7 +1240,7 @@ pub(super) async fn dispatch_other(
         } else {
             match state.get_or_create_session_checked(&session_id).await {
                 Ok(arc) => {
-                    let mut entry = arc.lock().await;
+                    let mut entry = TouchOnDropGuard(arc.lock().await);
                     state
                         .ensure_session_hot(&mut entry, None, None, None, false)
                         .await
@@ -1274,7 +1274,7 @@ pub(super) async fn dispatch_other(
         } else {
             match state.get_or_create_session_checked(&session_id).await {
                 Ok(arc) => {
-                    let mut entry = arc.lock().await;
+                    let mut entry = TouchOnDropGuard(arc.lock().await);
                     state
                         .ensure_session_hot(&mut entry, None, None, None, false)
                         .await
@@ -1342,7 +1342,7 @@ pub(super) async fn dispatch_other(
         } else {
             match state.get_or_create_session_checked(&session_id).await {
                 Ok(arc) => {
-                    let mut entry = arc.lock().await;
+                    let mut entry = TouchOnDropGuard(arc.lock().await);
                     state
                         .ensure_session_hot(&mut entry, None, None, None, false)
                         .await
@@ -1388,7 +1388,7 @@ pub(super) async fn dispatch_other(
         } else {
             match state.get_or_create_session_checked(&session_id).await {
                 Ok(arc) => {
-                    let mut entry = arc.lock().await;
+                    let mut entry = TouchOnDropGuard(arc.lock().await);
                     state
                         .ensure_session_hot(&mut entry, None, None, None, false)
                         .await

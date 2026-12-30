@@ -210,14 +210,13 @@ pub(super) struct AuthRequestMeta {
 }
 
 /// Context-wide emulation settings shared across all tabs and popups created in a
-/// `ChromiumContext`, populated when `apply_emulation` or `emulate_media` runs on a page.
+/// `ChromiumContext`, populated when `apply_emulation` runs on a page.
 #[derive(Debug, Clone, Default)]
 pub(super) struct ContextEmulationState {
     pub(super) locale: Option<String>,
     pub(super) timezone_id: Option<String>,
     pub(super) ua_override: Option<Value>,
     pub(super) color_scheme: Option<String>,
-    pub(super) media_emulation: MediaEmulation,
 }
 
 #[derive(Debug, Clone)]
@@ -363,6 +362,8 @@ pub(super) fn cap_post_data(s: &str) -> String {
 pub(super) const PENDING_EXTRA_INFO_TIMEOUT: Duration = Duration::from_millis(400);
 /// Cap on expired `PendingExtraInfoResponse` entries retained for late `requestWillBeSentExtraInfo`.
 pub(super) const RECENTLY_EXPIRED_EXTRA_INFO_MAX: usize = 128;
+/// TTL for `recently_expired_extra_info` entries so stale IDs cannot match recycled requests.
+pub(super) const RECENTLY_EXPIRED_EXTRA_INFO_TTL: Duration = Duration::from_secs(5);
 /// Cap on early default execution contexts waiting for their frame to enter `frame_tree`.
 pub(super) const PENDING_DEFAULT_CONTEXTS_MAX: usize = 256;
 
@@ -374,6 +375,7 @@ pub(super) struct RecentlyExpiredExtraInfo {
     pub(super) headers_overridden_by_route: bool,
     pub(super) request_headers: BTreeMap<String, String>,
     pub(super) pending_skipped_request_extra: u32,
+    pub(super) expires_at: tokio::time::Instant,
 }
 
 /// Most `requestWillBeSentExtraInfo` header sets kept for a request not seen yet.
@@ -589,6 +591,10 @@ impl PageTelemetryState {
             })
             .map(|(id, _)| id.clone())
             .collect();
+        if main_frame && current_loader.is_some() {
+            self.recently_expired_extra_info.clear();
+            self.recently_expired_extra_info_order.clear();
+        }
         for id in gone {
             self.in_flight.remove(&id);
             self.early_request_headers.remove(&id);
@@ -724,6 +730,26 @@ impl PageTelemetryState {
         }
     }
 
+    pub(super) fn prune_expired_recently_expired_extra_info(
+        &mut self,
+        now: tokio::time::Instant,
+    ) {
+        if self.recently_expired_extra_info.is_empty() {
+            return;
+        }
+        self.recently_expired_extra_info
+            .retain(|_, entry| entry.expires_at > now);
+        if self.recently_expired_extra_info.is_empty() {
+            self.recently_expired_extra_info_order.clear();
+        } else if self.recently_expired_extra_info_order.len()
+            > RECENTLY_EXPIRED_EXTRA_INFO_MAX * 4
+        {
+            let live = &self.recently_expired_extra_info;
+            self.recently_expired_extra_info_order
+                .retain(|k| live.contains_key(k));
+        }
+    }
+
     fn record_expired_extra_info(&mut self, req_id: &str, entry: &mut PendingExtraInfoResponse) {
         if entry.got_request_extra {
             return;
@@ -736,6 +762,8 @@ impl PageTelemetryState {
         if req_id.is_empty() || entry.hop_id.is_empty() {
             return;
         }
+        let now = tokio::time::Instant::now();
+        self.prune_expired_recently_expired_extra_info(now);
         if !self.recently_expired_extra_info.contains_key(req_id) {
             while self.recently_expired_extra_info.len() >= RECENTLY_EXPIRED_EXTRA_INFO_MAX {
                 match self.recently_expired_extra_info_order.pop_front() {
@@ -761,6 +789,7 @@ impl PageTelemetryState {
                 headers_overridden_by_route: entry.headers_overridden_by_route,
                 request_headers: entry.detail.request_headers.clone(),
                 pending_skipped_request_extra: entry.pending_skipped_request_extra,
+                expires_at: now + RECENTLY_EXPIRED_EXTRA_INFO_TTL,
             },
         );
     }

@@ -410,13 +410,16 @@ impl ChromiumPage {
 
     /// Returns `true` when `err` indicates this page's CDP target session detached while the
     /// underlying Chromium browser process connection is still alive (e.g. a popup calling
-    /// `window.close()` inside a click handler). Never matches a full Chromium crash.
-    fn is_target_session_detached(&self, err: &EngineError) -> bool {
+    /// `window.close()` inside a click handler). Never matches a full Chromium crash or a
+    /// renderer target crash (`Inspector.targetCrashed`).
+    pub(super) fn is_target_session_detached(&self, err: &EngineError) -> bool {
         if !self.conn.is_alive() {
             return false;
         }
         match err {
-            EngineError::Disconnected(_) => true,
+            EngineError::Disconnected(msg) => {
+                msg.contains(crate::transport::CDP_TARGET_DETACHED_REASON)
+            }
             EngineError::Internal(msg) => {
                 msg.contains("-32001") || msg.contains("Session with given id not found")
             }
@@ -2579,6 +2582,11 @@ impl EnginePage for ChromiumPage {
     ) -> Result<(), EngineError> {
         if let Some(cs) = color_scheme {
             self.emulate_media(None, Some(cs), None, None, None).await?;
+            self.context_emulation.lock().await.color_scheme = if cs == "null" {
+                None
+            } else {
+                Some(cs.to_string())
+            };
         }
         if let Some(loc) = locale {
             // `setLocaleOverride` only drives Intl/ICU formatting. `navigator.language(s)` and
@@ -2887,18 +2895,6 @@ impl EnginePage for ChromiumPage {
                 Some(params.clone()),
             )
             .await?;
-        {
-            let mut emu = self.context_emulation.lock().await;
-            emu.media_emulation
-                .apply(media, color_scheme, reduced_motion, forced_colors, contrast);
-            if let Some(cs) = color_scheme {
-                emu.color_scheme = if cs == "null" {
-                    None
-                } else {
-                    Some(cs.to_string())
-                };
-            }
-        }
         for osid in oopifs {
             let _ = self
                 .conn

@@ -1930,7 +1930,7 @@ impl EnginePage for WebKitPage {
             let text_json = serde_json::to_string(&tq).unwrap_or_else(|_| "null".into());
             format!("h.resolveSelector({css_json}, {role_json}, {name_json}, {text_json})")
         };
-        let combined_js = if let Some(bnid) = backend_node_id {
+        let el_setup_js = if let Some(bnid) = backend_node_id {
             let fallback_js = match rebound_role_for_lost_node(role_name, fallback_css, text_query) {
                 Some(rebound_role) => {
                     let role_pair = rebound_role.as_ref().map(|(r, n)| (r.as_str(), n.as_str()));
@@ -1939,51 +1939,20 @@ impl EnginePage for WebKitPage {
                 None => "(window.__prAmbiguousTarget = 0, null)".to_string(),
             };
             format!(
-                r#"(async () => {{
-  const h = globalThis.__prDomHelpers;
-  if (!h || h.v !== {DOM_HELPERS_VERSION}) return "{LOCATOR_RUNTIME_SENTINEL}";
-  window.__pr_loc_target = null;
-  window.__pr_loc_probe_gen = 0;
-  const __prById = (id) => {{
+                r#"const __prById = (id) => {{
     const m = window.__pr_node_map;
     if (!m) return null;
     const entry = m.get(id);
     const node = entry && typeof entry.deref === 'function' ? entry.deref() : entry;
     return (node && node.isConnected) ? node : null;
   }};
-  const el = __prById({bnid}) || ({fallback_js});
-  if (!el) {{
-    const n = window.__prAmbiguousTarget | 0;
-    return n > 0 ? {{ status: 'ambiguous', count: n }} : {{ status: 'not_found' }};
-  }}
-  window.__pr_loc_target = el;
-  window.__pr_loc_probe_gen = __PR_PROBE_GEN__;
-  return await h.checkActionability.call(el, {force}, __PR_LENIENT__, {skip_frame_wait});
-}})()"#,
-                skip_frame_wait = !self.javascript_enabled,
+  const el = __prById({bnid}) || ({fallback_js});"#
             )
         } else {
             let resolve_js = resolve_args_call(fallback_css, role_name, text_query);
-            format!(
-                r#"(async () => {{
-  const h = globalThis.__prDomHelpers;
-  if (!h || h.v !== {DOM_HELPERS_VERSION}) return "{LOCATOR_RUNTIME_SENTINEL}";
-  window.__pr_loc_target = null;
-  window.__pr_loc_probe_gen = 0;
-  const el = ({resolve_js});
-  if (!el) {{
-    const n = window.__prAmbiguousTarget | 0;
-    return n > 0 ? {{ status: 'ambiguous', count: n }} : {{ status: 'not_found' }};
-  }}
-  window.__pr_loc_target = el;
-  window.__pr_loc_probe_gen = __PR_PROBE_GEN__;
-  return await h.checkActionability.call(el, {force}, __PR_LENIENT__, {skip_frame_wait});
-}})()"#,
-                skip_frame_wait = !self.javascript_enabled,
-            )
+            format!("const el = ({resolve_js});")
         };
-        let strict_js = combined_js.replace("__PR_LENIENT__", "false");
-        let lenient_js = combined_js.replace("__PR_LENIENT__", "true");
+        let skip_frame_wait = !self.javascript_enabled;
         // See ChromiumPage::check_actionability: ambient motion gets one hit-test-only probe
         // once it has stayed unstable for the grace period.
         let unstable_grace = Duration::from_millis((timeout_ms / 2).min(750));
@@ -1997,8 +1966,22 @@ impl EnginePage for WebKitPage {
             let lenient =
                 !force && unstable_since.is_some_and(|since| since.elapsed() >= unstable_grace);
             let probe_gen = ACTIONABILITY_PROBE_GEN.fetch_add(1, Ordering::Relaxed);
-            let js_template = if lenient { &lenient_js } else { &strict_js };
-            let js = js_template.replace("__PR_PROBE_GEN__", &probe_gen.to_string());
+            let js = format!(
+                r#"(async () => {{
+  const h = globalThis.__prDomHelpers;
+  if (!h || h.v !== {DOM_HELPERS_VERSION}) return "{LOCATOR_RUNTIME_SENTINEL}";
+  window.__pr_loc_target = null;
+  window.__pr_loc_probe_gen = 0;
+  {el_setup_js}
+  if (!el) {{
+    const n = window.__prAmbiguousTarget | 0;
+    return n > 0 ? {{ status: 'ambiguous', count: n }} : {{ status: 'not_found' }};
+  }}
+  window.__pr_loc_target = el;
+  window.__pr_loc_probe_gen = {probe_gen};
+  return await h.checkActionability.call(el, {force}, {lenient}, {skip_frame_wait});
+}})()"#
+            );
             let probe = self
                 .eval_in_world_with_timeout("playright", &js, true, remaining_ms.clamp(250, 5000))
                 .await;
@@ -2542,13 +2525,16 @@ impl EnginePage for WebKitPage {
   const gen = (window.__pr_wk_upload_gen = (window.__pr_wk_upload_gen || 0) + 1);
   window.__pr_wk_upload_done = 0;
   window.__pr_wk_upload_done_match = false;
-  const onChange = () => {{
+  const root = el.getRootNode?.() || el.ownerDocument || window;
+  const onChange = (e) => {{
+    if (!e || e.target !== el || !e.isTrusted) return;
     window.__pr_wk_upload_done = gen;
     window.__pr_wk_upload_done_match = matchFiles(el.files, expected);
+    try {{ root.removeEventListener('change', onChange, {{ capture: true }}); }} catch (_) {{}}
   }};
-  el.addEventListener('change', onChange, {{ capture: true, once: true }});
+  root.addEventListener('change', onChange, {{ capture: true }});
   window.__pr_wk_upload_cleanup = () => {{
-    try {{ el.removeEventListener('change', onChange, {{ capture: true }}); }} catch (_) {{}}
+    try {{ root.removeEventListener('change', onChange, {{ capture: true }}); }} catch (_) {{}}
     window.__pr_wk_upload_cleanup = null;
   }};
   return {{
@@ -2677,7 +2663,7 @@ impl EnginePage for WebKitPage {
             let change_done = st["done"].as_bool().unwrap_or(false);
             let files_match = st["files_match"].as_bool().unwrap_or(false);
             let done_match = st["done_match"].as_bool().unwrap_or(false);
-            if change_done && (files_match || done_match || applied == expected_len as u64) {
+            if change_done && (files_match || done_match) {
                 break true;
             }
             // Re-selecting the exact same path on WebKit triggers `runOpenPanelWith` without a

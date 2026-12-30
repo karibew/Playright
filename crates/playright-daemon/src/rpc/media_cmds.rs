@@ -12,7 +12,7 @@ use playright_vision::{
 
 use crate::recorder::compile_exported_test;
 use crate::retention::{self, Kind};
-use crate::session::{CodedAppError, CodedAppErrorDetails, DaemonState};
+use crate::session::{CodedAppError, CodedAppErrorDetails, DaemonState, TouchOnDropGuard};
 
 use super::helpers::{inject_screenshot_style, next_screenshot_style_id, remove_screenshot_style};
 use super::DispatchResult;
@@ -31,7 +31,7 @@ pub(super) async fn dispatch(
         contrast,
     } => {
         let arc = state.get_or_create_session(&session_id).await;
-        let mut entry = arc.lock().await;
+        let mut entry = TouchOnDropGuard(arc.lock().await);
         let res = async {
             let _ = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
             let live = entry.live.as_ref().unwrap();
@@ -55,7 +55,7 @@ pub(super) async fn dispatch(
     }
     Command::PagePdf(opts) => {
         let arc = state.get_or_create_session(&session_id).await;
-        let mut entry = arc.lock().await;
+        let mut entry = TouchOnDropGuard(arc.lock().await);
         let res = async {
             let _ = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
             let live = entry.live.as_ref().unwrap();
@@ -116,7 +116,7 @@ pub(super) async fn dispatch(
         save_artifacts,
     } => {
         let arc = state.get_or_create_session(&session_id).await;
-        let mut entry = arc.lock().await;
+        let mut entry = TouchOnDropGuard(arc.lock().await);
         let res = async {
             if clip.is_some_and(|c| {
                 !c.x.is_finite()
@@ -527,7 +527,7 @@ pub(super) async fn dispatch(
         include_assertions,
     } => {
         let arc = state.get_or_create_session(&session_id).await;
-        let entry = arc.lock().await;
+        let entry = TouchOnDropGuard(arc.lock().await);
         let final_heading = if include_assertions {
             if let Some(ref live) = entry.live {
                 live.page

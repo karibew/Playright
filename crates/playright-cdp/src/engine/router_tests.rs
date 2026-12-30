@@ -3822,3 +3822,181 @@ async fn apply_emulation_ignores_already_in_effect_locale_and_timezone_and_still
         EngineError::Coded { code: ErrorCode::InvalidRequest, .. }
     ));
 }
+
+#[tokio::test]
+async fn emulate_media_does_not_mutate_context_emulation_while_apply_emulation_records_color_scheme() {
+    let (conn, mut cmd_rx, msg_tx) = CdpConnection::spawn_mock_for_test();
+    tokio::spawn(async move {
+        while let Some(cmd) = cmd_rx.recv().await {
+            let id = cmd["id"].as_u64().unwrap();
+            let sid = cmd["sessionId"].as_str().map(ToString::to_string);
+            let _ = msg_tx.send(json!({ "id": id, "sessionId": sid, "result": {} }));
+        }
+    });
+
+    let mut st = PageTelemetryState::new();
+    st.init_main_frame("t1".into(), "s1".into());
+    let page = make_test_page(&conn, "t1", "s1", Arc::new(Mutex::new(st)));
+
+    // Per-page emulate_media must NOT leak into context_emulation (sibling tabs / popups).
+    page.emulate_media(
+        Some("print"),
+        Some("dark"),
+        Some("reduce"),
+        Some("active"),
+        Some("more"),
+    )
+    .await
+    .expect("per-page emulate_media");
+
+    assert!(
+        page.context_emulation.lock().await.color_scheme.is_none(),
+        "page.emulate_media must not mutate context_emulation.color_scheme"
+    );
+    {
+        let tel = page.telemetry.lock().await;
+        assert_eq!(tel.media_emulation.media.as_deref(), Some("print"));
+        assert_eq!(tel.media_emulation.color_scheme.as_deref(), Some("dark"));
+        assert_eq!(tel.media_emulation.reduced_motion.as_deref(), Some("reduce"));
+        assert_eq!(tel.media_emulation.forced_colors.as_deref(), Some("active"));
+        assert_eq!(tel.media_emulation.contrast.as_deref(), Some("more"));
+    }
+
+    // Context-wide apply_emulation records color_scheme, and a subsequent per-page
+    // emulate_media must not overwrite it.
+    page.apply_emulation(Some("dark"), None, None)
+        .await
+        .expect("context apply_emulation");
+    assert_eq!(
+        page.context_emulation.lock().await.color_scheme.as_deref(),
+        Some("dark")
+    );
+
+    page.emulate_media(Some("screen"), Some("light"), None, None, None)
+        .await
+        .expect("per-page override after apply_emulation");
+    assert_eq!(
+        page.context_emulation.lock().await.color_scheme.as_deref(),
+        Some("dark"),
+        "per-page emulate_media must not overwrite context_emulation.color_scheme"
+    );
+
+    page.apply_emulation(Some("null"), None, None)
+        .await
+        .expect("clear context color_scheme");
+    assert!(page.context_emulation.lock().await.color_scheme.is_none());
+}
+
+#[tokio::test]
+async fn target_crash_during_mouse_released_is_not_swallowed_as_ok() {
+    let (conn, mut cmd_rx, msg_tx) = CdpConnection::spawn_mock_for_test();
+    let msg_tx_resp = msg_tx.clone();
+
+    tokio::spawn(async move {
+        while let Some(cmd) = cmd_rx.recv().await {
+            let id = cmd["id"].as_u64().unwrap();
+            let sid = cmd["sessionId"].as_str().map(ToString::to_string);
+            let method = cmd["method"].as_str().unwrap_or_default();
+            if method == "Input.dispatchMouseEvent"
+                && cmd["params"]["type"].as_str() == Some("mouseReleased")
+            {
+                // Simulate a renderer crash during click: Inspector.targetCrashed must never
+                // be swallowed as Ok(()).
+                let _ = msg_tx_resp.send(json!({
+                    "sessionId": "crash-sid",
+                    "method": "Inspector.targetCrashed",
+                    "params": {}
+                }));
+                continue;
+            }
+            let _ = msg_tx_resp.send(json!({ "id": id, "sessionId": sid, "result": {} }));
+        }
+    });
+
+    let mut st = PageTelemetryState::new();
+    st.init_main_frame("crash-t".into(), "crash-sid".into());
+    let page = make_test_page(&conn, "crash-t", "crash-sid", Arc::new(Mutex::new(st)));
+
+    assert!(page.is_target_session_detached(&EngineError::Disconnected(
+        crate::transport::CDP_TARGET_DETACHED_REASON.to_string()
+    )));
+    assert!(!page.is_target_session_detached(&EngineError::Disconnected(
+        crate::transport::CDP_TARGET_CRASHED_REASON.to_string()
+    )));
+
+    let t0 = tokio::time::Instant::now();
+    let err = page
+        .mouse_click_with_delay_deadline(
+            10.0,
+            20.0,
+            MouseButton::Left,
+            1,
+            0,
+            t0 + Duration::from_secs(8),
+        )
+        .await
+        .expect_err("target crash during mouseReleased must propagate as an error");
+    assert!(
+        matches!(
+            err,
+            EngineError::Disconnected(ref msg)
+                if msg.contains(crate::transport::CDP_TARGET_CRASHED_REASON)
+        ),
+        "expected CDP target crashed Disconnected error, got {err:?}"
+    );
+}
+
+#[tokio::test]
+async fn recently_expired_extra_info_respects_ttl_and_clears_on_main_frame_navigation() {
+    let mut st = PageTelemetryState::new();
+    st.init_main_frame("MAIN".into(), "S1".into());
+    let now = tokio::time::Instant::now();
+    let make_pending = |hop_id: &str| PendingExtraInfoResponse {
+        cdp_session_id: "S1".to_string(),
+        method: "GET".to_string(),
+        url: format!("http://x/{hop_id}"),
+        status: 200,
+        hop_id: hop_id.to_string(),
+        detail: NetworkDetail::default(),
+        needs_post_data: false,
+        is_error: false,
+        got_request_extra: false,
+        got_response_extra: true,
+        pending_skipped_request_extra: 0,
+        pending_skipped_response_extra: 0,
+        headers_overridden_by_route: false,
+        deadline: now,
+    };
+
+    st.stash_pending_extra_info("req-1".to_string(), make_pending("hop-1"));
+    let expired = st.take_expired_pending_extra_info(now + Duration::from_millis(1));
+    assert_eq!(expired.len(), 1);
+    assert!(st.recently_expired_extra_info.contains_key("req-1"));
+
+    // Retained before the 5s TTL elapses.
+    st.prune_expired_recently_expired_extra_info(now + Duration::from_secs(1));
+    assert!(st.recently_expired_extra_info.contains_key("req-1"));
+
+    // Pruned once past the 5s TTL.
+    st.prune_expired_recently_expired_extra_info(
+        now + RECENTLY_EXPIRED_EXTRA_INFO_TTL + Duration::from_secs(1),
+    );
+    assert!(st.recently_expired_extra_info.is_empty());
+    assert!(st.recently_expired_extra_info_order.is_empty());
+
+    // Re-populate and verify main-frame navigation clears both map and order queue,
+    // while subframe navigation preserves unrelated entries.
+    st.stash_pending_extra_info("req-2".to_string(), make_pending("hop-2"));
+    let _ = st.take_expired_pending_extra_info(now + Duration::from_millis(1));
+    assert!(st.recently_expired_extra_info.contains_key("req-2"));
+
+    st.forget_requests_of_gone_documents("SUBFRAME", Some("L-sub"), false);
+    assert!(
+        st.recently_expired_extra_info.contains_key("req-2"),
+        "subframe navigation must not clear unrelated expired extra info"
+    );
+
+    st.forget_requests_of_gone_documents("MAIN", Some("L-new"), true);
+    assert!(st.recently_expired_extra_info.is_empty());
+    assert!(st.recently_expired_extra_info_order.is_empty());
+}

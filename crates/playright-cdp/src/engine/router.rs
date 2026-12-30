@@ -1289,6 +1289,7 @@ pub(super) async fn cdp_session_event_router(
                     if guard.ignored_requests.contains(&req_id) {
                         continue;
                     }
+                    guard.prune_expired_recently_expired_extra_info(tokio::time::Instant::now());
                     if let Some(pending) = guard.pending_extra_info.get_mut(&req_id) {
                         // Discard late `requestWillBeSentExtraInfo` belonging to an earlier
                         // redirect hop even if `loadingFinished` already removed `in_flight`.
