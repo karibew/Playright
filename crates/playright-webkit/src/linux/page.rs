@@ -1946,7 +1946,59 @@ async fn run_page_event_loop(
                     if !target_id.is_empty() {
                         st.network.record_response_target(request_id, &target_id);
                     }
-                    if let Some(tracked) = st.network.in_flight.get(request_id).cloned() {
+                    let tracked_opt = st.network.in_flight.get(request_id).cloned().or_else(|| {
+                        let resp_url = ev.params["response"]["url"]
+                            .as_str()
+                            .unwrap_or_default();
+                        if resp_url.is_empty()
+                            || resp_url.starts_with("data:")
+                            || resp_url.starts_with("about:")
+                        {
+                            return None;
+                        }
+                        let frame_id = ev.params["frameId"]
+                            .as_str()
+                            .filter(|s| !s.is_empty())
+                            .map(ToString::to_string);
+                        let frame_url = frame_id
+                            .as_deref()
+                            .and_then(|fid| st.frame_tree.get(fid))
+                            .map(|f| f.url.clone())
+                            .filter(|u| !u.is_empty())
+                            .or_else(|| {
+                                (!st.last_url.is_empty()).then(|| st.last_url.clone())
+                            });
+                        let frame_origin = frame_id
+                            .as_deref()
+                            .filter(|fid| *fid != st.main_frame_id)
+                            .and(frame_url.as_deref())
+                            .and_then(extract_origin);
+                        let resource_type = ev.params["type"]
+                            .as_str()
+                            .map(|s| s.to_ascii_lowercase())
+                            .unwrap_or_else(|| "other".to_string());
+                        let ts = ev.params["timestamp"].as_f64().unwrap_or(0.0);
+                        Some(TrackedRequest {
+                            request_id: request_id.to_string(),
+                            target_id: target_id.clone(),
+                            loader_id: ev.params["loaderId"]
+                                .as_str()
+                                .filter(|s| !s.is_empty())
+                                .map(ToString::to_string),
+                            url: resp_url.to_string(),
+                            method: "GET".to_string(),
+                            resource_type,
+                            frame_id,
+                            frame_url,
+                            frame_origin,
+                            request_headers: BTreeMap::new(),
+                            post_data: None,
+                            timestamp_s: ts,
+                            wall_time_ms: 0.0,
+                            redirected_from: None,
+                        })
+                    });
+                    if let Some(tracked) = tracked_opt {
                         emit.push(build_response_telemetry_event(
                             &tracked,
                             &ev.params["response"],
