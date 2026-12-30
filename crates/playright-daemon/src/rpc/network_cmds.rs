@@ -717,7 +717,7 @@ pub(super) async fn dispatch(
                 .await
                 .map_err(CodedAppError::from_engine)?;
             let child_sid = state
-                .install_child_context(&session_id, engine, vp.clone(), prof, child_ctx)
+                .install_child_context_strict(&session_id, engine, vp.clone(), prof, child_ctx)
                 .await?;
             let video_path = {
                 let opt = { state.sessions.read().await.get(&child_sid).cloned() };

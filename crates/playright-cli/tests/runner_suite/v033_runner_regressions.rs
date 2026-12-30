@@ -393,9 +393,12 @@ test.describe('locale', () => {{
     expect(nonGrease(derivedHints.fullVersionList)).toEqual(nonGrease(nativeHints.fullVersionList));
   }});
   test('locale also applies to other pages of the context', async ({{ context }}) => {{
-    const second = await context.newPage();
-    await second.goto(B + '/page');
-    await expect(second.locator('#lang')).toHaveText('fr-FR|fr-FR');
+    for (let i = 0; i < 6; i++) {{
+      const extra = await context.newPage();
+      await extra.goto(B + '/page');
+      await expect(extra.locator('#lang')).toHaveText('fr-FR|fr-FR');
+      await extra.close();
+    }}
   }});
 }});
 

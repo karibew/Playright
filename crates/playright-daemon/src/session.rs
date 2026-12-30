@@ -498,6 +498,13 @@ impl SessionEntry {
         }
     }
 
+    /// Stamps `last_used` as now and publishes it to `meta`, so idle freeze/hibernation timers
+    /// measure from when work finishes rather than when it began.
+    pub(crate) fn touch(&mut self) {
+        self.last_used = Instant::now();
+        self.sync_meta();
+    }
+
     pub fn sync_meta(&self) {
         if let Ok(mut m) = self.meta.write() {
             m.engine = self.engine_kind;
@@ -536,6 +543,30 @@ impl SessionEntry {
                 url_after,
             });
         }
+    }
+}
+
+/// RAII wrapper around a `SessionEntry` mutex guard that stamps `last_used` on drop, ensuring
+/// idle freeze/hibernation timers measure from when a command finishes (both `Ok` and `Err`).
+pub(crate) struct TouchOnDropGuard<'a>(pub tokio::sync::MutexGuard<'a, SessionEntry>);
+
+impl std::ops::Deref for TouchOnDropGuard<'_> {
+    type Target = SessionEntry;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for TouchOnDropGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.0
+    }
+}
+
+impl Drop for TouchOnDropGuard<'_> {
+    fn drop(&mut self) {
+        self.0.touch();
     }
 }
 
@@ -1513,6 +1544,34 @@ impl DaemonState {
         auth_profile: Option<String>,
         ctx: Box<dyn EngineContext>,
     ) -> Result<String, CodedAppError> {
+        self.install_child_context_inner(parent_sid, engine, viewport, auth_profile, ctx, false)
+            .await
+    }
+
+    /// Like `install_child_context`, but propagates inherited emulation/media failures instead
+    /// of logging and continuing (used by explicit `context.newPage()` tabs where partial
+    /// locale/timezone state would silently diverge from the context's options).
+    pub async fn install_child_context_strict(
+        &self,
+        parent_sid: &str,
+        engine: EngineKind,
+        viewport: ViewportConfig,
+        auth_profile: Option<String>,
+        ctx: Box<dyn EngineContext>,
+    ) -> Result<String, CodedAppError> {
+        self.install_child_context_inner(parent_sid, engine, viewport, auth_profile, ctx, true)
+            .await
+    }
+
+    async fn install_child_context_inner(
+        &self,
+        parent_sid: &str,
+        engine: EngineKind,
+        viewport: ViewportConfig,
+        auth_profile: Option<String>,
+        ctx: Box<dyn EngineContext>,
+        strict_emulation: bool,
+    ) -> Result<String, CodedAppError> {
         let mut root_parent_sid = parent_sid.to_string();
         for _ in 0..16 {
             let p_arc_opt = { self.sessions.read().await.get(&root_parent_sid).cloned() };
@@ -1639,19 +1698,33 @@ impl DaemonState {
         let _ = live.page.set_allow_popups(true).await;
         if let Some(ref emu) = inherited_emulation {
             // Locale, timezone and media features are context-wide in Playwright.
-            let _ = live
+            if let Err(e) = live
                 .page
                 .apply_emulation(
                     emu.color_scheme.as_deref(),
                     emu.locale.as_deref(),
                     emu.timezone_id.as_deref(),
                 )
-                .await;
+                .await
+            {
+                warn!(
+                    "failed to apply inherited emulation for child session {child_sid}: {e}"
+                );
+                if strict_emulation {
+                    live._event_task.abort();
+                    entry.flight_recorder.evict_on_hibernation();
+                    drop(entry);
+                    drop(cap_guard);
+                    let _ = ctx_arc.dispose().await;
+                    self.close_session(&child_sid).await;
+                    return Err(CodedAppError::from_engine(e));
+                }
+            }
             if emu.reduced_motion.is_some()
                 || emu.forced_colors.is_some()
                 || emu.contrast.is_some()
             {
-                let _ = live
+                if let Err(e) = live
                     .page
                     .emulate_media(
                         None,
@@ -1660,7 +1733,21 @@ impl DaemonState {
                         emu.forced_colors.as_deref(),
                         emu.contrast.as_deref(),
                     )
-                    .await;
+                    .await
+                {
+                    warn!(
+                        "failed to apply inherited media emulation for child session {child_sid}: {e}"
+                    );
+                    if strict_emulation {
+                        live._event_task.abort();
+                        entry.flight_recorder.evict_on_hibernation();
+                        drop(entry);
+                        drop(cap_guard);
+                        let _ = ctx_arc.dispose().await;
+                        self.close_session(&child_sid).await;
+                        return Err(CodedAppError::from_engine(e));
+                    }
+                }
             }
         }
         entry.test_emulation = inherited_emulation;
@@ -1773,7 +1860,7 @@ impl DaemonState {
                     .map_err(CodedAppError::from_engine)?;
                 inject_profile_into_context(live.context.as_ref(), &prof).await?;
             }
-            entry.sync_meta();
+            entry.touch();
             return Ok(false);
         }
 
@@ -1938,6 +2025,7 @@ impl DaemonState {
             }
         }
 
+        entry.touch();
         Ok(is_rehydration)
     }
 
@@ -2347,7 +2435,7 @@ impl DaemonState {
             }
         }
 
-        entry.sync_meta();
+        entry.touch();
         // The refs below go back to the caller, so its view of the table is current again.
         entry.refs_unseen = false;
         entry.seen_ref_url = Some(entry.url.clone());
@@ -5584,6 +5672,30 @@ mod engine_recovery_tests {
 
         let after = st.daemon_status().await;
         assert_eq!(after.active_worker_leases, 0);
+        cleanup(&st).await;
+    }
+
+    #[tokio::test]
+    async fn touch_and_guard_refresh_last_used_on_completion() {
+        let st = state("touch-last-used");
+        let arc = st.get_or_create_session("touch-sess").await;
+        let before = {
+            let entry = arc.lock().await;
+            entry.last_used
+        };
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        {
+            let guard = TouchOnDropGuard(arc.lock().await);
+            assert_eq!(guard.last_used, before);
+        }
+        let entry = arc.lock().await;
+        assert!(
+            entry.last_used > before,
+            "TouchOnDropGuard must advance last_used when dropped"
+        );
+        let meta_last_used = entry.meta.read().unwrap().last_used;
+        assert_eq!(meta_last_used, entry.last_used);
+        drop(entry);
         cleanup(&st).await;
     }
 }

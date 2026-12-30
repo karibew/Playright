@@ -16,7 +16,15 @@ pub async fn wait_for_load_event(page: &dyn EnginePage, timeout_ms: u64) -> bool
     let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
     let mut poll_ms = 2u64;
     loop {
-        let ready = page.eval_internal_json("document.readyState", false).await.ok();
+        let now = tokio::time::Instant::now();
+        let remaining = deadline.saturating_duration_since(now);
+        let ready = tokio::time::timeout(
+            remaining.max(Duration::from_millis(50)),
+            page.eval_internal_json("document.readyState", false),
+        )
+        .await
+        .ok()
+        .and_then(|r| r.ok());
         if ready.as_ref().and_then(|v| v.as_str()) == Some("complete") {
             return true;
         }
@@ -80,7 +88,28 @@ pub async fn wait_for_smart_settle(
     let mut last_in_flight_at: Option<tokio::time::Instant> = None;
 
     loop {
-        let probe = page.settle_probe(ignore_patterns).await?;
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let probe = match tokio::time::timeout(
+            remaining.max(Duration::from_millis(50)),
+            page.settle_probe(ignore_patterns),
+        )
+        .await
+        {
+            Ok(Ok(probe)) => probe,
+            Ok(Err(err)) => return Err(err),
+            Err(_) => {
+                let reason = format!(
+                    "Settle timeout ({timeout_ms}ms): the page did not answer the settle probe"
+                );
+                if strict {
+                    return Err(EngineError::coded(ErrorCode::SettleTimeout, reason, true));
+                }
+                return Ok(SettleOutcome {
+                    settled: false,
+                    warning: Some(reason),
+                });
+            }
+        };
         if probe.tracked_in_flight > 0 {
             last_in_flight_at = Some(tokio::time::Instant::now());
         }
@@ -157,6 +186,8 @@ pub async fn wait_for_smart_settle(
         } else {
             15
         };
-        tokio::time::sleep(Duration::from_millis(poll_ms)).await;
+        let sleep_for =
+            Duration::from_millis(poll_ms).min(deadline.saturating_duration_since(now));
+        tokio::time::sleep(sleep_for).await;
     }
 }

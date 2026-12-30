@@ -353,7 +353,8 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
     var routePatterns: [String] = []
     var inFlight: [String: String] = [:]
     var pendingUploadURLs: [URL]?
-    var openPanelTriggered: Bool = false
+    var pendingUploadGen: UInt64 = 0
+    var triggeredUploadGen: UInt64? = nil
     var frozen: Bool = false
     var allowPopups: Bool = false
     var popupQueue: [(String, String)] = []
@@ -3340,9 +3341,11 @@ final class WebKitPageHost: NSObject, WKNavigationDelegate, WKUIDelegate, WKDown
     }
 
     func webView(_ webView: WKWebView, runOpenPanelWith parameters: WKOpenPanelParameters, initiatedByFrame frame: WKFrameInfo, completionHandler: @escaping @MainActor ([URL]?) -> Void) {
-        openPanelTriggered = true
         let urls = pendingUploadURLs
         pendingUploadURLs = nil
+        if urls != nil {
+            triggeredUploadGen = pendingUploadGen
+        }
         completionHandler(urls)
     }
 
@@ -6427,13 +6430,26 @@ final class WebKitServer {
         case "prepare_file_upload":
             guard let page = pageFor(params) else { sendErr(id: reqId, message: "page not found", to: clientFd); return }
             let files = params["files"] as? [String] ?? []
-            page.openPanelTriggered = false
+            let gen = (params["gen"] as? NSNumber)?.uint64Value ?? 0
+            page.pendingUploadGen = gen
+            page.triggeredUploadGen = nil
             page.pendingUploadURLs = files.isEmpty ? nil : files.map { URL(fileURLWithPath: $0) }
             sendOk(id: reqId, result: ["ok": true], to: clientFd)
 
         case "upload_panel_status":
             guard let page = pageFor(params) else { sendErr(id: reqId, message: "page not found", to: clientFd); return }
-            sendOk(id: reqId, result: ["triggered": page.openPanelTriggered], to: clientFd)
+            let expectedGen = (params["gen"] as? NSNumber)?.uint64Value
+            let triggered: Bool
+            if let expectedGen = expectedGen {
+                triggered = page.triggeredUploadGen == expectedGen
+            } else {
+                triggered = page.triggeredUploadGen != nil
+            }
+            var res: [String: Any] = ["triggered": triggered]
+            if let trigGen = page.triggeredUploadGen {
+                res["gen"] = trigGen
+            }
+            sendOk(id: reqId, result: res, to: clientFd)
 
         case "capture_rgba":
             guard let page = pageFor(params) else { sendErr(id: reqId, message: "page not found", to: clientFd); return }
