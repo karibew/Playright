@@ -83,6 +83,8 @@ pub async fn run_auth_login(
                 proxy: None,
                 bypass_csp: false,
                 service_workers: playright_engine::ServiceWorkersPolicy::Allow,
+                use_default_context: false,
+                no_viewport: false,
             })
             .await
             .map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -313,6 +315,8 @@ pub async fn run_record(paths: &RuntimePaths, opts: RecordOpts<'_>) -> anyhow::R
                 proxy: None,
                 bypass_csp: false,
                 service_workers: playright_engine::ServiceWorkersPolicy::Allow,
+                use_default_context: false,
+                no_viewport: false,
             })
             .await
             .map_err(|e| anyhow::anyhow!("{e}"))?;

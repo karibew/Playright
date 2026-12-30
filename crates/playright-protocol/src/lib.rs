@@ -802,6 +802,9 @@ pub enum Command {
     /// `.zip` bundle + redacted JSON AI Failure Capsule (`0600` permissions, `retention-v1` tracked).
     #[serde(alias = "dump_flight_trace")]
     ExportFlightRecord(ExportFlightRecordOpts),
+    /// Discovers existing browser contexts and open page targets on an externally connected CDP
+    /// browser (`chromium.connectOverCDP`), installing each discovered page as a daemon session.
+    DiscoverCdpContexts,
 }
 
 /// Options for [`Command::ExportFlightRecord`].
@@ -1698,6 +1701,10 @@ pub struct DaemonLaunchInfo {
     pub has_custom_env: bool,
     #[serde(default)]
     pub has_ignore_default_args: bool,
+    /// When the daemon was started by `browserType.launchServer()`, identifies the engine it
+    /// serves (`chromium` | `webkit`) so `browserType.connect()` fails fast on mismatch.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_engine: Option<EngineKind>,
 }
 
 /// Validates a session identifier against path traversal and control characters.
@@ -2358,5 +2365,26 @@ mod frame_origin_tests {
         let creds_dbg = format!("{creds:?}");
         assert!(!creds_dbg.contains("TOP_SECRET_HTTP_PASS"));
         assert!(creds_dbg.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn discover_cdp_contexts_and_server_engine_roundtrip() {
+        let cmd = Command::DiscoverCdpContexts;
+        let val = serde_json::to_value(&cmd).unwrap();
+        assert_eq!(val["type"], "discover_cdp_contexts");
+        let back: Command = serde_json::from_value(val).unwrap();
+        assert!(matches!(back, Command::DiscoverCdpContexts));
+
+        let info = DaemonLaunchInfo {
+            server_engine: Some(EngineKind::Chromium),
+            ..DaemonLaunchInfo::default()
+        };
+        let info_val = serde_json::to_value(&info).unwrap();
+        assert_eq!(info_val["server_engine"], "chromium");
+        let info_back: DaemonLaunchInfo = serde_json::from_value(info_val).unwrap();
+        assert_eq!(info_back.server_engine, Some(EngineKind::Chromium));
+
+        let legacy: DaemonLaunchInfo = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(legacy.server_engine, None);
     }
 }

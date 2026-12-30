@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 
 use playright_cdp::{
     build_hibernation_init_script, build_hibernation_restore_dom_js,
-    discover_chrome_binary_for_mode, resolve_channel_binary, ChromiumEngine, ChromiumLaunchConfig,
-    IgnoreDefaultArgs,
+    discover_chrome_binary_for_options, has_extension_args, resolve_channel_binary,
+    ChromiumEngine, ChromiumLaunchConfig, IgnoreDefaultArgs,
 };
 use playright_engine::process_mem::single_process_rss_bytes;
 use playright_engine::{
@@ -318,6 +318,8 @@ pub struct SessionEntry {
     pub proxy: Option<playright_protocol::ProxySpec>,
     pub bypass_csp: bool,
     pub service_workers: ServiceWorkersPolicy,
+    pub use_default_context: bool,
+    pub no_viewport: bool,
     pub record_video: Option<playright_protocol::RecordVideoSpec>,
     pub video_recorder: Option<crate::video::VideoRecorder>,
     pub engine_kind: EngineKind,
@@ -457,6 +459,8 @@ impl SessionEntry {
             proxy: None,
             bypass_csp: false,
             service_workers: ServiceWorkersPolicy::Allow,
+            use_default_context: false,
+            no_viewport: false,
             record_video: None,
             video_recorder: None,
             engine_kind: EngineKind::Chromium,
@@ -984,6 +988,28 @@ impl DaemonState {
         }
 
         let chrom_cfg = &self.config.engines.chromium;
+        if let Some(ref cdp_endpoint) = chrom_cfg.cdp_endpoint {
+            if let Some(ref err_msg) = chrom_cfg.cdp_headers_error {
+                return Err(CodedAppError::simple(
+                    ErrorCode::InvalidRequest,
+                    err_msg.clone(),
+                    false,
+                ));
+            }
+            let timeout = chrom_cfg
+                .launch_timeout_ms
+                .map(|ms| Duration::from_millis(ms.max(1000)))
+                .unwrap_or(Duration::from_secs(15));
+            let eng = ChromiumEngine::connect_cdp(cdp_endpoint, &chrom_cfg.cdp_headers.0, timeout)
+                .await
+                .map_err(CodedAppError::from_engine)?;
+            *self.chromium_profile_dir.lock().await = None;
+            info!("Connected to external Chromium CDP endpoint");
+            *guard = Some(Arc::clone(&eng));
+            return Ok((eng, self.engine_epoch_for(EngineKind::Chromium)));
+        }
+
+        let prefer_full_browser = has_extension_args(&chrom_cfg.extra_args);
         let bin = if (chrom_cfg.binary_path.is_empty() || chrom_cfg.binary_path == "auto")
             && chrom_cfg.channel.is_some()
         {
@@ -994,13 +1020,44 @@ impl DaemonState {
             )
             .map_err(CodedAppError::from_engine)?
         } else {
-            discover_chrome_binary_for_mode(
+            discover_chrome_binary_for_options(
                 &self.paths.runtime_dir,
                 &chrom_cfg.binary_path,
                 chrom_cfg.headless,
+                prefer_full_browser,
             )
             .map_err(CodedAppError::from_engine)?
         };
+
+        if let Some(ref persistent_dir) = chrom_cfg.persistent_user_data_dir {
+            let launch_cfg = ChromiumLaunchConfig {
+                binary_path: bin,
+                user_data_dir: persistent_dir.clone(),
+                headless: chrom_cfg.headless,
+                renderer_process_limit: chrom_cfg.renderer_process_limit,
+                js_max_old_space_mb: chrom_cfg.js_max_old_space_mb,
+                gpu_mem_available_mb: chrom_cfg.gpu_mem_available_mb,
+                gpu: chrom_cfg.gpu || !chrom_cfg.headless,
+                extra_args: chrom_cfg.extra_args.clone(),
+                ignore_default_args: chrom_cfg.ignore_default_args.clone(),
+                devtools: chrom_cfg.devtools,
+                env: chrom_cfg.env.clone(),
+                proxy_server: chrom_cfg.proxy_server.clone(),
+                proxy_bypass: chrom_cfg.proxy_bypass.clone(),
+                launch_timeout_ms: chrom_cfg.launch_timeout_ms,
+            };
+            let eng = ChromiumEngine::launch_persistent(launch_cfg)
+                .await
+                .map_err(CodedAppError::from_engine)?;
+            // Never track caller's persistent userDataDir as a managed profile dir.
+            *self.chromium_profile_dir.lock().await = None;
+            info!(
+                "Chromium engine started in persistent profile mode (pid={})",
+                eng.health_check().await.ok().and_then(|h| h.pid).unwrap_or(0)
+            );
+            *guard = Some(Arc::clone(&eng));
+            return Ok((eng, self.engine_epoch_for(EngineKind::Chromium)));
+        }
 
         let profile_dir = retention::browser_dir(&self.paths, Kind::Profiles)
             .map_err(|e| CodedAppError::simple(ErrorCode::EngineUnavailable, e.to_string(), false))?;
@@ -1897,6 +1954,8 @@ impl DaemonState {
                         proxy: entry.proxy.clone(),
                         bypass_csp: entry.bypass_csp,
                         service_workers: entry.service_workers,
+                        use_default_context: entry.use_default_context,
+                        no_viewport: entry.no_viewport,
                     })
                     .await
                 {
@@ -3196,7 +3255,8 @@ impl DaemonState {
         let chrom_opt = { self.chromium_engine.read().await.clone() };
         let chrom_binary = chrom_opt
             .as_ref()
-            .map(|eng| eng.launch_config().binary_path.to_string_lossy().to_string());
+            .map(|eng| eng.launch_config().binary_path.to_string_lossy().to_string())
+            .filter(|s| !s.is_empty());
         let chrom_health = if let Some(eng) = chrom_opt {
             eng.health_check().await.ok()
         } else {
@@ -3290,6 +3350,7 @@ impl DaemonState {
                     self.config.engines.chromium.ignore_default_args,
                     IgnoreDefaultArgs::None
                 ),
+                server_engine: self.config.daemon.server_engine,
             }),
         }
     }
@@ -3621,7 +3682,135 @@ impl DaemonState {
         })
     }
 
+    /// Discovers existing browser contexts and open pages on an externally connected CDP
+    /// browser (`chromium.connectOverCDP`), installing each discovered page as a leased session.
+    pub async fn discover_cdp_contexts(
+        &self,
+        client_pid: Option<u32>,
+        peer_pid: Option<u32>,
+    ) -> Result<serde_json::Value, CodedAppError> {
+        let (eng, engine_epoch) = self.ensure_chromium_engine_with_epoch().await?;
+        let discovered = eng
+            .discover_existing_contexts()
+            .await
+            .map_err(CodedAppError::from_engine)?;
+        let browser_version = eng.browser_version();
+
+        let mut contexts_json = Vec::with_capacity(discovered.len());
+        for ctx_group in discovered {
+            let mut pages_json = Vec::with_capacity(ctx_group.pages.len());
+            let mut root_sid: Option<String> = None;
+
+            for (ctx_box, url) in ctx_group.pages {
+                if let Some(ref parent_sid) = root_sid {
+                    let child_sid = self
+                        .install_child_context(
+                            parent_sid,
+                            EngineKind::Chromium,
+                            ViewportConfig::default(),
+                            None,
+                            ctx_box,
+                        )
+                        .await?;
+                    if let Some(child_arc) = { self.sessions.read().await.get(&child_sid).cloned() }
+                    {
+                        let mut child_entry = child_arc.lock().await;
+                        child_entry.no_viewport = true;
+                        child_entry.use_default_context = ctx_group.is_default;
+                        if !url.is_empty() {
+                            child_entry.url = url.clone();
+                        }
+                        child_entry.sync_meta();
+                    }
+                    pages_json.push(serde_json::json!({
+                        "session_id": child_sid,
+                        "url": url,
+                        "viewport": serde_json::Value::Null,
+                    }));
+                } else {
+                    let sid = self.allocate_lease_session_id().await?;
+                    let ctx_arc: Arc<dyn EngineContext> = Arc::from(ctx_box);
+                    let arc = match self.get_or_create_session_checked(&sid).await {
+                        Ok(a) => a,
+                        Err(e) => {
+                            let _ = ctx_arc.dispose().await;
+                            return Err(e);
+                        }
+                    };
+                    let mut entry = arc.lock().await;
+                    entry.lease_owner_pid = peer_pid;
+                    if let Ok(mut meta) = entry.meta.write() {
+                        meta.worker_pid = client_pid;
+                        meta.lease_owner_pid = peer_pid;
+                    }
+                    entry.pinned = true;
+                    entry.allow_popups = true;
+                    entry.engine_kind = EngineKind::Chromium;
+                    entry.no_viewport = true;
+                    entry.use_default_context = ctx_group.is_default;
+                    entry.url = url.clone();
+                    entry.flight_recorder.activate(
+                        &sid,
+                        EngineKind::Chromium,
+                        &entry.viewport,
+                    );
+                    let live = match Self::spawn_live_handles(
+                        Arc::clone(&ctx_arc),
+                        entry.telemetry.clone(),
+                        entry.flight_recorder.clone(),
+                        engine_epoch,
+                    )
+                    .await
+                    {
+                        Ok(l) => l,
+                        Err(e) => {
+                            entry.flight_recorder.evict_on_hibernation();
+                            drop(entry);
+                            let _ = ctx_arc.dispose().await;
+                            self.close_session(&sid).await;
+                            return Err(e);
+                        }
+                    };
+                    let _ = live.page.set_allow_popups(true).await;
+                    self.route_pages
+                        .write()
+                        .await
+                        .insert(sid.clone(), Arc::clone(&live.page));
+                    self.route_contexts
+                        .write()
+                        .await
+                        .insert(sid.clone(), ctx_arc);
+                    entry.state = TabLifecycleState::Hot;
+                    entry.live = Some(live);
+                    entry.sync_meta();
+                    drop(entry);
+
+                    root_sid = Some(sid.clone());
+                    pages_json.push(serde_json::json!({
+                        "session_id": sid,
+                        "url": url,
+                        "viewport": serde_json::Value::Null,
+                    }));
+                }
+            }
+
+            contexts_json.push(serde_json::json!({
+                "browser_context_id": ctx_group.browser_context_id,
+                "is_default": ctx_group.is_default,
+                "pages": pages_json,
+            }));
+        }
+
+        Ok(serde_json::json!({
+            "browser_version": browser_version,
+            "contexts": contexts_json,
+        }))
+    }
+
     pub async fn shutdown(&self) {
+        if let Some(eng) = self.chromium_engine.read().await.as_ref() {
+            eng.mark_shutting_down();
+        }
         self.worker_budget.close();
         let _ = std::fs::remove_file(self.paths.runtime_dir.join(crate::top::SOCKET));
         let _ = std::fs::remove_file(self.paths.runtime_dir.join(crate::budget::SOCKET));
@@ -4459,6 +4648,8 @@ async fn capture_engine_for_diff(
             proxy: None,
             bypass_csp: false,
             service_workers: ServiceWorkersPolicy::Allow,
+            use_default_context: false,
+            no_viewport: false,
         })
         .await
         .map_err(CodedAppError::from_engine)?;
@@ -5357,6 +5548,8 @@ mod engine_recovery_tests {
                 proxy: None,
                 bypass_csp: false,
                 service_workers: ServiceWorkersPolicy::Allow,
+                use_default_context: false,
+                no_viewport: false,
             })
             .await
             .unwrap();

@@ -62,6 +62,9 @@ pub fn webkit_footprint_bytes(helper_pid: u32, baseline_xpc_pids: &HashSet<u32>)
 
 /// Non-blocking wrapper for collecting process-tree physical footprint without stalling Tokio.
 pub async fn process_tree_rss_bytes_async(root_pid: u32) -> u64 {
+    if root_pid == 0 {
+        return 0;
+    }
     tokio::task::spawn_blocking(move || process_tree_rss_bytes(root_pid))
         .await
         .unwrap_or(0)
@@ -81,6 +84,9 @@ pub async fn webkit_footprint_bytes_async(
 /// across `root_pid` and all descendant processes.
 #[cfg(target_os = "linux")]
 pub fn process_tree_rss_bytes(root_pid: u32) -> u64 {
+    if root_pid == 0 {
+        return 0;
+    }
     let mut children: HashMap<u32, Vec<u32>> = HashMap::new();
     let mut found_root = false;
 
@@ -129,6 +135,9 @@ pub fn process_tree_rss_bytes(root_pid: u32) -> u64 {
 
 #[cfg(not(target_os = "linux"))]
 pub fn process_tree_rss_bytes(root_pid: u32) -> u64 {
+    if root_pid == 0 {
+        return 0;
+    }
     let Ok(output) = Command::new("ps")
         .args(["-axo", "pid=,ppid=,rss="])
         .output()

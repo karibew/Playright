@@ -1,4 +1,4 @@
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
@@ -16,6 +16,7 @@ use tokio::sync::{mpsc, oneshot, Mutex};
 use tracing::{debug, warn};
 
 use crate::launcher::{build_chromium_args, ChromiumLaunchConfig};
+use crate::ws_client::{WsIncoming, WsReader, WsWriter, OPCODE_PONG, OPCODE_TEXT};
 
 #[derive(Debug, Clone, Deserialize)]
 struct CdpIncoming {
@@ -402,9 +403,15 @@ fn reset_frame_buffer(buf: &mut Vec<u8>) {
     }
 }
 
+enum OutgoingWire {
+    Json(Vec<u8>),
+    Pong(Vec<u8>),
+    Close(Option<oneshot::Sender<()>>),
+}
+
 pub struct CdpConnection {
     next_id: AtomicU64,
-    write_tx: mpsc::UnboundedSender<Vec<u8>>,
+    write_tx: mpsc::UnboundedSender<OutgoingWire>,
     pending: PendingMap,
     detached_sessions: Arc<DetachedSessions>,
     demux: Arc<CdpEventDemux>,
@@ -512,7 +519,7 @@ impl CdpConnection {
             unsafe { AsyncFd::register_with_interest(parent_write_fd, Interest::WRITABLE) }
                 .map_err(|e| EngineError::Internal(format!("AsyncFd write setup failed: {e}")))?;
 
-        let (write_tx, write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (write_tx, write_rx) = mpsc::unbounded_channel::<OutgoingWire>();
         let demux = Arc::new(CdpEventDemux::default());
         let pending = Arc::new(Mutex::new(HashMap::new()));
         let detached_sessions = Arc::new(DetachedSessions::default());
@@ -550,6 +557,55 @@ impl CdpConnection {
         Ok(conn)
     }
 
+    /// Connects to an external Chromium DevTools Protocol WebSocket endpoint (`ws://...`).
+    /// Never spawns or terminates a child process (`child_pid == 0`, `child == None`).
+    pub async fn connect_ws(
+        ws_url: &str,
+        headers: &BTreeMap<String, String>,
+        timeout: Duration,
+    ) -> Result<Arc<Self>, EngineError> {
+        let (ws_reader, ws_writer) =
+            crate::ws_client::connect_ws(ws_url, headers, timeout).await?;
+
+        let (write_tx, write_rx) = mpsc::unbounded_channel::<OutgoingWire>();
+        let demux = Arc::new(CdpEventDemux::default());
+        let pending = Arc::new(Mutex::new(HashMap::new()));
+        let detached_sessions = Arc::new(DetachedSessions::default());
+        let main_frame_urls: UrlMap = Arc::default();
+        let alive = Arc::new(AtomicBool::new(true));
+
+        let conn = Arc::new(Self {
+            next_id: AtomicU64::new(1),
+            write_tx: write_tx.clone(),
+            pending: pending.clone(),
+            detached_sessions: detached_sessions.clone(),
+            demux: demux.clone(),
+            main_frame_urls: main_frame_urls.clone(),
+            alive: alive.clone(),
+            child_pid: 0,
+            child: Mutex::new(None),
+        });
+
+        tokio::spawn(ws_writer_loop(
+            ws_writer,
+            write_rx,
+            pending.clone(),
+            demux.clone(),
+            alive.clone(),
+        ));
+        tokio::spawn(ws_reader_loop(
+            ws_reader,
+            write_tx,
+            pending,
+            detached_sessions,
+            demux,
+            main_frame_urls,
+            alive,
+        ));
+
+        Ok(conn)
+    }
+
     #[cfg(test)]
     pub(crate) fn spawn_mock_for_test() -> (
         Arc<Self>,
@@ -577,7 +633,7 @@ impl CdpConnection {
             unsafe { AsyncFd::register_with_interest(server_write_fd, Interest::WRITABLE) }
                 .expect("server write async");
 
-        let (write_tx, write_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (write_tx, write_rx) = mpsc::unbounded_channel::<OutgoingWire>();
         let demux = Arc::new(CdpEventDemux::default());
         let pending = Arc::new(Mutex::new(HashMap::new()));
         let detached_sessions = Arc::new(DetachedSessions::default());
@@ -757,9 +813,8 @@ impl CdpConnection {
             params,
             session_id,
         };
-        if let Ok(mut bytes) = serde_json::to_vec(&msg) {
-            bytes.push(0);
-            let _ = self.write_tx.send(bytes);
+        if let Ok(bytes) = serde_json::to_vec(&msg) {
+            let _ = self.write_tx.send(OutgoingWire::Json(bytes));
         }
     }
 
@@ -832,9 +887,8 @@ impl CdpConnection {
             params,
             session_id,
         };
-        let mut bytes = serde_json::to_vec(&msg)
+        let bytes = serde_json::to_vec(&msg)
             .map_err(|e| EngineError::Internal(format!("CDP serialize error: {e}")))?;
-        bytes.push(0);
 
         let (tx, rx) = oneshot::channel();
         {
@@ -850,7 +904,7 @@ impl CdpConnection {
             guard.insert(id, (session_id.map(ToString::to_string), tx));
         }
 
-        if self.write_tx.send(bytes).is_err() {
+        if self.write_tx.send(OutgoingWire::Json(bytes)).is_err() {
             self.pending.lock().await.remove(&id);
             return Err(EngineError::Disconnected(
                 "CDP writer task exited".to_string(),
@@ -870,13 +924,74 @@ impl CdpConnection {
     }
 
     pub async fn shutdown(&self) {
-        self.alive.store(false, Ordering::Release);
-        if let Some(mut child) = self.child.lock().await.take() {
-            let _ = child.kill();
-            let _ = tokio::task::spawn_blocking(move || {
-                let _ = child.wait();
-            })
-            .await;
+        self.shutdown_graceful(Duration::from_millis(500)).await;
+    }
+
+    /// Gracefully shuts down the CDP transport:
+    /// - For external WebSocket connections (`child` is `None`), sends a WebSocket Close frame
+    ///   and drops the stream without ever killing an external browser.
+    /// - For spawned Chromium processes, polls `child.try_wait()` every 25ms up to `grace` so
+    ///   Chromium flushes profile SQLite/LevelDB state cleanly after `Browser.close`, falling
+    ///   back to `SIGTERM` (up to 500ms) and finally `SIGKILL`.
+    pub async fn shutdown_graceful(&self, grace: Duration) {
+        let child_opt = self.child.lock().await.take();
+        if let Some(mut child) = child_opt {
+            self.alive.store(false, Ordering::Release);
+            let _ = self.write_tx.send(OutgoingWire::Close(None));
+            let deadline = tokio::time::Instant::now() + grace;
+            let mut exited = false;
+            loop {
+                match child.try_wait() {
+                    Ok(Some(_)) => {
+                        exited = true;
+                        break;
+                    }
+                    Ok(None) => {}
+                    Err(_) => break,
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            if !exited {
+                #[cfg(unix)]
+                {
+                    let pid = child.id() as libc::pid_t;
+                    if pid > 1 {
+                        unsafe {
+                            libc::kill(pid, libc::SIGTERM);
+                        }
+                    }
+                    let term_deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+                    loop {
+                        match child.try_wait() {
+                            Ok(Some(_)) => {
+                                exited = true;
+                                break;
+                            }
+                            Ok(None) => {}
+                            Err(_) => break,
+                        }
+                        if tokio::time::Instant::now() >= term_deadline {
+                            break;
+                        }
+                        tokio::time::sleep(Duration::from_millis(25)).await;
+                    }
+                }
+            }
+            if !exited {
+                let _ = child.kill();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let _ = child.wait();
+                })
+                .await;
+            }
+        } else {
+            let (done_tx, done_rx) = oneshot::channel();
+            let _ = self.write_tx.send(OutgoingWire::Close(Some(done_tx)));
+            let _ = tokio::time::timeout(grace.min(Duration::from_millis(250)), done_rx).await;
+            self.alive.store(false, Ordering::Release);
         }
         fail_all_pending(&self.pending, &self.demux).await;
     }
@@ -897,7 +1012,7 @@ impl Drop for CdpConnection {
 
 async fn writer_loop(
     write_fd: AsyncFd<OwnedFd>,
-    mut rx: mpsc::UnboundedReceiver<Vec<u8>>,
+    mut rx: mpsc::UnboundedReceiver<OutgoingWire>,
     pending: PendingMap,
     demux: Arc<CdpEventDemux>,
     alive: Arc<AtomicBool>,
@@ -907,12 +1022,33 @@ async fn writer_loop(
 
     while let Some(first) = rx.recv().await {
         batch.clear();
-        batch.extend_from_slice(&first);
+        match first {
+            OutgoingWire::Json(bytes) => {
+                batch.extend_from_slice(&bytes);
+                batch.push(0);
+            }
+            OutgoingWire::Pong(_) => continue,
+            OutgoingWire::Close(ack) => {
+                if let Some(tx) = ack {
+                    let _ = tx.send(());
+                }
+                return;
+            }
+        }
         // Drain any immediately queued messages (e.g. `tokio::join!` bursts or fire-and-forget
         // `Runtime.releaseObject` calls) into a single contiguous write syscall.
+        let mut close_after: Option<Option<oneshot::Sender<()>>> = None;
         while batch.len() < MAX_COALESCE_BYTES {
             match rx.try_recv() {
-                Ok(next) => batch.extend_from_slice(&next),
+                Ok(OutgoingWire::Json(next)) => {
+                    batch.extend_from_slice(&next);
+                    batch.push(0);
+                }
+                Ok(OutgoingWire::Pong(_)) => {}
+                Ok(OutgoingWire::Close(ack)) => {
+                    close_after = Some(ack);
+                    break;
+                }
                 Err(_) => break,
             }
         }
@@ -952,7 +1088,97 @@ async fn writer_loop(
             }
         }
         reset_frame_buffer(&mut batch);
+        if let Some(ack) = close_after {
+            if let Some(tx) = ack {
+                let _ = tx.send(());
+            }
+            return;
+        }
     }
+}
+
+async fn ws_writer_loop(
+    mut writer: WsWriter,
+    mut rx: mpsc::UnboundedReceiver<OutgoingWire>,
+    pending: PendingMap,
+    demux: Arc<CdpEventDemux>,
+    alive: Arc<AtomicBool>,
+) {
+    while let Some(msg) = rx.recv().await {
+        match msg {
+            OutgoingWire::Json(bytes) => {
+                if let Err(err) = writer.write_frame(OPCODE_TEXT, &bytes).await {
+                    warn!("CDP WebSocket write failed: {err}");
+                    alive.store(false, Ordering::Release);
+                    fail_all_pending(&pending, &demux).await;
+                    return;
+                }
+            }
+            OutgoingWire::Pong(payload) => {
+                if let Err(err) = writer.write_frame(OPCODE_PONG, &payload).await {
+                    warn!("CDP WebSocket pong write failed: {err}");
+                    alive.store(false, Ordering::Release);
+                    fail_all_pending(&pending, &demux).await;
+                    return;
+                }
+            }
+            OutgoingWire::Close(ack) => {
+                writer.send_close_and_shutdown().await;
+                if let Some(tx) = ack {
+                    let _ = tx.send(());
+                }
+                return;
+            }
+        }
+    }
+    writer.send_close_and_shutdown().await;
+}
+
+async fn ws_reader_loop(
+    mut reader: WsReader,
+    write_tx: mpsc::UnboundedSender<OutgoingWire>,
+    pending: PendingMap,
+    detached_sessions: Arc<DetachedSessions>,
+    demux: Arc<CdpEventDemux>,
+    main_frame_urls: UrlMap,
+    alive: Arc<AtomicBool>,
+) {
+    loop {
+        match reader.read_message().await {
+            Ok(Some(WsIncoming::Text(bytes))) | Ok(Some(WsIncoming::Binary(bytes))) => {
+                if !bytes.is_empty() {
+                    dispatch_incoming(
+                        &bytes,
+                        &pending,
+                        &detached_sessions,
+                        &demux,
+                        &main_frame_urls,
+                    )
+                    .await;
+                }
+            }
+            Ok(Some(WsIncoming::Ping(payload))) => {
+                let _ = write_tx.send(OutgoingWire::Pong(payload));
+            }
+            Ok(Some(WsIncoming::Close)) => {
+                debug!("CDP WebSocket received Close frame");
+                let _ = write_tx.send(OutgoingWire::Close(None));
+                break;
+            }
+            Ok(None) => {
+                debug!("CDP WebSocket reached EOF");
+                break;
+            }
+            Err(err) => {
+                if alive.load(Ordering::Acquire) {
+                    warn!("CDP WebSocket read error: {err}");
+                }
+                break;
+            }
+        }
+    }
+    alive.store(false, Ordering::Release);
+    fail_all_pending(&pending, &demux).await;
 }
 
 async fn reader_loop(

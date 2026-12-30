@@ -136,6 +136,8 @@ pub(super) async fn handle_lease_test_context(
     entry.proxy = opts.proxy.clone();
     entry.bypass_csp = opts.bypass_csp;
     entry.service_workers = service_workers;
+    entry.use_default_context = opts.use_default_context;
+    entry.no_viewport = opts.no_viewport;
     entry.record_video = opts.record_video.clone();
     entry.sync_meta();
     let effective_viewport = match (opts.viewport.as_ref(), opts.device_scale_factor) {
@@ -243,7 +245,7 @@ pub(super) async fn handle_lease_test_context(
         let browser_version = state.browser_version_for(entry.engine_kind).await;
         Ok(ResponsePayload::LeaseCreated {
             session_id: test_sid.clone(),
-            viewport: Some(vp),
+            viewport: if opts.no_viewport { None } else { Some(vp) },
             video_path,
             browser_version,
         })

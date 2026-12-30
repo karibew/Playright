@@ -701,7 +701,7 @@ pub(super) async fn dispatch(
     Command::ContextNewPage => {
         let arc = state.get_or_create_session(&session_id).await;
         let res = async {
-            let (engine, vp, prof, ctx) = {
+            let (engine, vp, prof, no_viewport, ctx) = {
                 let mut entry = TouchOnDropGuard(arc.lock().await);
                 let _ = state.ensure_session_hot(&mut entry, None, None, None, false).await?;
                 let live = entry.live.as_ref().unwrap();
@@ -709,6 +709,7 @@ pub(super) async fn dispatch(
                     entry.engine_kind,
                     entry.viewport.clone(),
                     entry.auth_profile.clone(),
+                    entry.no_viewport,
                     Arc::clone(&live.context),
                 )
             };
@@ -722,7 +723,8 @@ pub(super) async fn dispatch(
             let video_path = {
                 let opt = { state.sessions.read().await.get(&child_sid).cloned() };
                 if let Some(child_arc) = opt {
-                    let child_entry = child_arc.lock().await;
+                    let mut child_entry = child_arc.lock().await;
+                    child_entry.no_viewport = no_viewport;
                     child_entry
                         .video_recorder
                         .as_ref()
@@ -734,7 +736,7 @@ pub(super) async fn dispatch(
             let browser_version = state.browser_version_for(engine).await;
             Ok(ResponsePayload::LeaseCreated {
                 session_id: child_sid,
-                viewport: Some(vp),
+                viewport: if no_viewport { None } else { Some(vp) },
                 video_path,
                 browser_version,
             })

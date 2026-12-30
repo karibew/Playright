@@ -200,6 +200,7 @@ pub struct ChromiumPage {
     /// moves the pointer (as Playwright's `Mouse` does).
     pub(super) mouse: std::sync::Mutex<MouseState>,
     pub(super) browser_context_id: String,
+    pub(super) is_default_context: bool,
     /// Raw sessions a test attached to this page (`browserContext.newCDPSession`), by id.
     pub(super) raw_sessions: Mutex<HashMap<String, Arc<RawCdpSession>>>,
     pub(super) is_mobile: bool,
@@ -1520,12 +1521,10 @@ impl EnginePage for ChromiumPage {
     }
 
     async fn cancel_download(&self, download_id: &str) -> Result<(), EngineError> {
+        let mut params = json!({ "guid": download_id });
+        maybe_insert_bctx(&mut params, &self.browser_context_id, self.is_default_context);
         self.conn
-            .call(
-                None,
-                "Browser.cancelDownload",
-                Some(json!({ "guid": download_id, "browserContextId": self.browser_context_id })),
-            )
+            .call(None, "Browser.cancelDownload", Some(params))
             .await?;
         Ok(())
     }
@@ -4128,10 +4127,34 @@ impl EnginePage for ChromiumPage {
     }
 
     async fn list_service_workers(&self) -> Result<Vec<WorkerTargetInfo>, EngineError> {
-        let browser_context_id = { self.telemetry.lock().await.browser_context_id.clone() };
-        if browser_context_id.is_empty() {
+        let (browser_context_id, is_default_context) = {
+            let g = self.telemetry.lock().await;
+            (g.browser_context_id.clone(), g.is_default_context)
+        };
+        if !is_default_context && browser_context_id.is_empty() {
             return Ok(Vec::new());
         }
+        let non_default_contexts: HashSet<String> = if is_default_context {
+            self.conn
+                .call_with_timeout(
+                    None,
+                    "Target.getBrowserContexts",
+                    None,
+                    Duration::from_secs(5),
+                )
+                .await
+                .ok()
+                .and_then(|v| {
+                    v["browserContextIds"].as_array().map(|arr| {
+                        arr.iter()
+                            .filter_map(|x| x.as_str().map(ToString::to_string))
+                            .collect()
+                    })
+                })
+                .unwrap_or_default()
+        } else {
+            HashSet::new()
+        };
         let res = self
             .conn
             .call_with_timeout(None, "Target.getTargets", None, Duration::from_secs(5))
@@ -4140,9 +4163,19 @@ impl EnginePage for ChromiumPage {
         let mut live_ids = HashSet::new();
         if let Some(list) = res["targetInfos"].as_array() {
             for info in list {
-                if info["type"].as_str() == Some("service_worker")
-                    && info["browserContextId"].as_str() == Some(browser_context_id.as_str())
-                {
+                let target_bctx = info["browserContextId"].as_str();
+                let matches_ctx = if is_default_context {
+                    match target_bctx {
+                        None | Some("") => true,
+                        Some(id) => {
+                            (!browser_context_id.is_empty() && id == browser_context_id)
+                                || !non_default_contexts.contains(id)
+                        }
+                    }
+                } else {
+                    target_bctx == Some(browser_context_id.as_str())
+                };
+                if info["type"].as_str() == Some("service_worker") && matches_ctx {
                     if let Some(tid) = info["targetId"].as_str().filter(|s| !s.is_empty()) {
                         live_ids.insert(tid.to_string());
                         out.push(WorkerTargetInfo {
@@ -4167,11 +4200,16 @@ impl EnginePage for ChromiumPage {
         expression: &str,
         await_promise: bool,
     ) -> Result<Value, EngineError> {
-        let (is_dedicated, existing_sw_sid, browser_context_id) = {
+        let (is_dedicated, existing_sw_sid, browser_context_id, is_default_context) = {
             let guard = self.telemetry.lock().await;
             let dedicated = guard.workers.iter().any(|w| w.worker_id == worker_id);
             let sw_sid = guard.service_worker_sessions.get(worker_id).cloned();
-            (dedicated, sw_sid, guard.browser_context_id.clone())
+            (
+                dedicated,
+                sw_sid,
+                guard.browser_context_id.clone(),
+                guard.is_default_context,
+            )
         };
 
         let target_sid = if is_dedicated {
@@ -4180,21 +4218,51 @@ impl EnginePage for ChromiumPage {
             sid
         } else {
             // Check if `worker_id` is a live service_worker target in this context and attach.
+            let non_default_contexts: HashSet<String> = if is_default_context {
+                self.conn
+                    .call_with_timeout(
+                        None,
+                        "Target.getBrowserContexts",
+                        None,
+                        Duration::from_secs(5),
+                    )
+                    .await
+                    .ok()
+                    .and_then(|v| {
+                        v["browserContextIds"].as_array().map(|arr| {
+                            arr.iter()
+                                .filter_map(|x| x.as_str().map(ToString::to_string))
+                                .collect()
+                        })
+                    })
+                    .unwrap_or_default()
+            } else {
+                HashSet::new()
+            };
             let res = self
                 .conn
                 .call_with_timeout(None, "Target.getTargets", None, Duration::from_secs(5))
                 .await?;
-            let is_sw = res["targetInfos"]
-                .as_array()
-                .is_some_and(|list| {
-                    list.iter().any(|info| {
-                        info["type"].as_str() == Some("service_worker")
-                            && info["targetId"].as_str() == Some(worker_id)
-                            && (browser_context_id.is_empty()
-                                || info["browserContextId"].as_str()
-                                    == Some(browser_context_id.as_str()))
-                    })
-                });
+            let is_sw = res["targetInfos"].as_array().is_some_and(|list| {
+                list.iter().any(|info| {
+                    let target_bctx = info["browserContextId"].as_str();
+                    let matches_ctx = if is_default_context {
+                        match target_bctx {
+                            None | Some("") => true,
+                            Some(id) => {
+                                (!browser_context_id.is_empty() && id == browser_context_id)
+                                    || !non_default_contexts.contains(id)
+                            }
+                        }
+                    } else {
+                        browser_context_id.is_empty()
+                            || target_bctx == Some(browser_context_id.as_str())
+                    };
+                    info["type"].as_str() == Some("service_worker")
+                        && info["targetId"].as_str() == Some(worker_id)
+                        && matches_ctx
+                })
+            });
             if !is_sw {
                 return Err(EngineError::coded(
                     ErrorCode::InvalidRequest,

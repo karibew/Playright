@@ -310,9 +310,10 @@ async fn run_daemon_with_paths(
                                 Ok(permit) => {
                                     let st = Arc::clone(&state);
                                     let tok = Arc::clone(tok);
+                                    let readonly_lifecycle = st.config.daemon.tcp_readonly_lifecycle;
                                     tokio::spawn(async move {
                                         let _permit = permit;
-                                        handle_tcp_connection(stream, st, tok).await;
+                                        handle_tcp_connection(stream, st, tok, readonly_lifecycle).await;
                                     });
                                 }
                                 Err(_) => {

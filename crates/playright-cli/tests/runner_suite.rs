@@ -44,5 +44,7 @@ mod v180_track3a3;
 mod warm_daemon_soak;
 #[path = "runner_suite/watch_and_live_ui.rs"]
 mod watch_and_live_ui;
+#[path = "runner_suite/wave3_remote.rs"]
+mod wave3_remote;
 #[path = "runner_suite/worker_crash_regressions.rs"]
 mod worker_crash_regressions;

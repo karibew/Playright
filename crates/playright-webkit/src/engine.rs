@@ -4647,6 +4647,8 @@ mod settle_probe_tests {
             proxy: None,
             bypass_csp: false,
             service_workers: ServiceWorkersPolicy::Allow,
+            use_default_context: false,
+            no_viewport: false,
         };
         assert!(WebKitEngine::can_use_prewarmed(&base));
 

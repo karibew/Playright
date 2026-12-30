@@ -638,6 +638,7 @@ fn make_test_page(
         binary_path: Arc::from(Path::new("/usr/bin/chromium")),
         mouse: std::sync::Mutex::new(MouseState::default()),
         browser_context_id: "bctx-1".to_string(),
+        is_default_context: false,
         raw_sessions: Mutex::new(HashMap::new()),
         is_mobile: false,
         user_agent: None,
@@ -1162,6 +1163,9 @@ async fn event_driven_load_wait_and_about_blank_popup_settle_promptly_without_bu
             device_scale_factor: 1.0,
         })),
         owns_browser_context: false,
+        is_default_context: false,
+        is_external_attached: false,
+        no_viewport: false,
         init_scripts: Arc::new(Mutex::new(Vec::new())),
         extra_headers: Arc::new(Mutex::new(BTreeMap::new())),
         known_targets: Arc::new(Mutex::new(HashSet::new())),
@@ -2721,6 +2725,9 @@ async fn set_http_credentials_revokes_always_auth_headers_and_preserves_proxy_fe
         shutting_down: Arc::new(AtomicBool::new(false)),
         viewport: Arc::new(Mutex::new(ViewportConfig::default())),
         owns_browser_context: true,
+        is_default_context: false,
+        is_external_attached: false,
+        no_viewport: false,
         init_scripts: Arc::new(Mutex::new(Vec::new())),
         extra_headers: Arc::new(Mutex::new(extra)),
         known_targets: Arc::new(Mutex::new(HashSet::new())),
@@ -2878,6 +2885,9 @@ async fn page_set_extra_headers_is_isolated_from_sibling_tabs_and_preserves_on_c
         shutting_down: Arc::new(AtomicBool::new(false)),
         viewport: Arc::new(Mutex::new(ViewportConfig::default())),
         owns_browser_context: true,
+        is_default_context: false,
+        is_external_attached: false,
+        no_viewport: false,
         init_scripts: Arc::new(Mutex::new(Vec::new())),
         extra_headers: Arc::clone(&ctx_hdrs_arc),
         known_targets: Arc::new(Mutex::new(HashSet::new())),
@@ -4195,5 +4205,202 @@ async fn oopif_attach_propagates_bypass_csp_and_block_service_workers() {
                 .any(|c| c["method"].as_str() == Some("Network.setBypassServiceWorker")),
             "Network.setBypassServiceWorker must NOT be sent when block_service_workers is false"
         );
+    }
+}
+
+#[tokio::test]
+async fn default_context_omits_browser_context_id_and_uses_default_download_dir() {
+    assert_eq!(download_dir(""), download_root().join("default"));
+    assert_eq!(download_dir("bctx-9"), download_root().join("bctx-9"));
+
+    let (conn, mut cmd_rx, msg_tx) = CdpConnection::spawn_mock_for_test();
+    let wire_log: Arc<std::sync::Mutex<Vec<Value>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let wire_log_bg = Arc::clone(&wire_log);
+    tokio::spawn(async move {
+        while let Some(cmd) = cmd_rx.recv().await {
+            wire_log_bg.lock().unwrap().push(cmd.clone());
+            let id = cmd["id"].as_u64().unwrap_or(0);
+            let method = cmd["method"].as_str().unwrap_or("");
+            let result = match method {
+                "Storage.getCookies" => json!({ "cookies": [] }),
+                _ => json!({}),
+            };
+            let _ = msg_tx.send(json!({ "id": id, "result": result }));
+        }
+    });
+
+    let dispatchers: TelemetryMap = Arc::new(RwLock::new(HashMap::new()));
+    let mut st = PageTelemetryState::new();
+    st.init_main_frame("t-def".into(), "s-def".into());
+    st.browser_context_id = "DEFAULT-GUID".into();
+    st.is_default_context = true;
+    let st_arc = Arc::new(Mutex::new(st));
+    let events_tx = st_arc.lock().await.events_tx.clone();
+    dispatchers
+        .write()
+        .await
+        .insert("s-def".to_string(), Arc::clone(&st_arc));
+
+    let ctx = ChromiumContext {
+        conn: Arc::clone(&conn),
+        browser_context_id: "DEFAULT-GUID".to_string(),
+        target_id: "t-def".to_string(),
+        cdp_session_id: "s-def".to_string(),
+        telemetry: Arc::clone(&st_arc),
+        events_tx,
+        page_dispatchers: dispatchers,
+        download_retry_notify: Arc::new(Notify::new()),
+        shutting_down: Arc::new(AtomicBool::new(false)),
+        viewport: Arc::new(Mutex::new(ViewportConfig::default())),
+        owns_browser_context: false,
+        is_default_context: true,
+        is_external_attached: false,
+        no_viewport: true,
+        init_scripts: Arc::new(Mutex::new(Vec::new())),
+        extra_headers: Arc::new(Mutex::new(BTreeMap::new())),
+        known_targets: Arc::new(Mutex::new(HashSet::new())),
+        context_sessions: Arc::new(Mutex::new(HashSet::new())),
+        origin_seeds: Arc::new(Mutex::new(HashMap::new())),
+        target_create_lock: Arc::new(Mutex::new(())),
+        headless: true,
+        binary_path: Arc::from(Path::new("/usr/bin/chromium")),
+        permissions: Arc::new(Mutex::new(BTreeMap::new())),
+        ignore_https_errors: false,
+        offline: Arc::new(AtomicBool::new(false)),
+        geolocation: Arc::new(Mutex::new(None)),
+        is_mobile: false,
+        has_touch: false,
+        user_agent: None,
+        http_credentials: Arc::new(Mutex::new(None)),
+        proxy_credentials: None,
+        proxy_spec: None,
+        javascript_enabled: true,
+        bypass_csp: false,
+        block_service_workers: false,
+        emulation: Arc::new(Mutex::new(ContextEmulationState::default())),
+    };
+
+    ctx.set_cookies(vec![CookieRecord {
+        name: "k".into(),
+        value: "v".into(),
+        url: Some("http://127.0.0.1/".into()),
+        domain: String::new(),
+        path: "/".into(),
+        expires: None,
+        http_only: false,
+        secure: false,
+        same_site: None,
+    }])
+    .await
+    .unwrap();
+    let _ = ctx.get_cookies().await.unwrap();
+    ctx.clear_cookies().await.unwrap();
+    ctx.grant_permissions(&["geolocation".to_string()], None)
+        .await
+        .unwrap();
+    ctx.clear_permissions().await.unwrap();
+    let page = ctx.primary_page().await.unwrap();
+    page.cancel_download("dl-1").await.unwrap();
+
+    let log = wire_log.lock().unwrap();
+    for expected in [
+        "Storage.setCookies",
+        "Storage.getCookies",
+        "Storage.clearCookies",
+        "Browser.grantPermissions",
+        "Browser.resetPermissions",
+        "Browser.cancelDownload",
+    ] {
+        let call = log
+            .iter()
+            .find(|c| c["method"].as_str() == Some(expected))
+            .unwrap_or_else(|| panic!("missing CDP call {expected}"));
+        assert!(
+            call["params"].get("browserContextId").is_none(),
+            "{expected} must omit browserContextId for default context: {call:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn external_attached_dispose_detaches_on_shutdown_and_closes_on_explicit_close() {
+    let (conn, mut cmd_rx, msg_tx) = CdpConnection::spawn_mock_for_test();
+    let wire_log: Arc<std::sync::Mutex<Vec<Value>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let wire_log_bg = Arc::clone(&wire_log);
+    tokio::spawn(async move {
+        while let Some(cmd) = cmd_rx.recv().await {
+            wire_log_bg.lock().unwrap().push(cmd.clone());
+            let id = cmd["id"].as_u64().unwrap_or(0);
+            let _ = msg_tx.send(json!({ "id": id, "result": {} }));
+        }
+    });
+
+    let make_ctx = |tid: &str, sid: &str, shutting_down: Arc<AtomicBool>| {
+        let mut st = PageTelemetryState::new();
+        st.init_main_frame(tid.into(), sid.into());
+        let events_tx = st.events_tx.clone();
+        ChromiumContext {
+            conn: Arc::clone(&conn),
+            browser_context_id: String::new(),
+            target_id: tid.to_string(),
+            cdp_session_id: sid.to_string(),
+            telemetry: Arc::new(Mutex::new(st)),
+            events_tx,
+            page_dispatchers: Arc::new(RwLock::new(HashMap::new())),
+            download_retry_notify: Arc::new(Notify::new()),
+            shutting_down,
+            viewport: Arc::new(Mutex::new(ViewportConfig::default())),
+            owns_browser_context: false,
+            is_default_context: true,
+            is_external_attached: true,
+            no_viewport: true,
+            init_scripts: Arc::new(Mutex::new(Vec::new())),
+            extra_headers: Arc::new(Mutex::new(BTreeMap::new())),
+            known_targets: Arc::new(Mutex::new(HashSet::new())),
+            context_sessions: Arc::new(Mutex::new(HashSet::new())),
+            origin_seeds: Arc::new(Mutex::new(HashMap::new())),
+            target_create_lock: Arc::new(Mutex::new(())),
+            headless: true,
+            binary_path: Arc::from(Path::new("")),
+            permissions: Arc::new(Mutex::new(BTreeMap::new())),
+            ignore_https_errors: false,
+            offline: Arc::new(AtomicBool::new(false)),
+            geolocation: Arc::new(Mutex::new(None)),
+            is_mobile: false,
+            has_touch: false,
+            user_agent: None,
+            http_credentials: Arc::new(Mutex::new(None)),
+            proxy_credentials: None,
+            proxy_spec: None,
+            javascript_enabled: true,
+            bypass_csp: false,
+            block_service_workers: false,
+            emulation: Arc::new(Mutex::new(ContextEmulationState::default())),
+        }
+    };
+
+    // 1. Shutdown path: MUST detach only, NEVER closeTarget or disposeBrowserContext.
+    let ctx_shutdown = make_ctx("t-ext-1", "s-ext-1", Arc::new(AtomicBool::new(true)));
+    ctx_shutdown.dispose().await.unwrap();
+    {
+        let log = wire_log.lock().unwrap();
+        assert!(log.iter().any(|c| {
+            c["method"] == "Target.detachFromTarget" && c["params"]["sessionId"] == "s-ext-1"
+        }));
+        assert!(!log.iter().any(|c| {
+            c["method"] == "Target.closeTarget" && c["params"]["targetId"] == "t-ext-1"
+        }));
+        assert!(!log.iter().any(|c| c["method"] == "Target.disposeBrowserContext"));
+    }
+
+    // 2. Normal explicit page.close() path (shutting_down == false): MUST closeTarget.
+    let ctx_close = make_ctx("t-ext-2", "s-ext-2", Arc::new(AtomicBool::new(false)));
+    ctx_close.dispose().await.unwrap();
+    {
+        let log = wire_log.lock().unwrap();
+        assert!(log.iter().any(|c| {
+            c["method"] == "Target.closeTarget" && c["params"]["targetId"] == "t-ext-2"
+        }));
+        assert!(!log.iter().any(|c| c["method"] == "Target.disposeBrowserContext"));
     }
 }

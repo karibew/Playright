@@ -607,6 +607,16 @@ fn compat_option_guard_drift_flags_zero_supported_options() {
                 }
             }
             "browserType.launch" => format!("await chromium.launch({{ {obj} }});"),
+            "browserType.launchPersistentContext" => {
+                format!("await chromium.launchPersistentContext('/tmp/profile', {{ {obj} }});")
+            }
+            "browserType.launchServer" => format!("await chromium.launchServer({{ {obj} }});"),
+            "browserType.connect" => {
+                format!("await chromium.connect('ws://127.0.0.1:9444/tok', {{ {obj} }});")
+            }
+            "browserType.connectOverCDP" => {
+                format!("await chromium.connectOverCDP('http://127.0.0.1:9222', {{ {obj} }});")
+            }
             "request.newContext" => format!("await request.newContext({{ {obj} }});"),
             "clock.install" => format!("await page.clock.install({{ {obj} }});"),
             m if m.starts_with("frame.") => {

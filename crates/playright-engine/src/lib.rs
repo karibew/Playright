@@ -225,6 +225,10 @@ pub struct ContextOptions {
     pub bypass_csp: bool,
     #[serde(default)]
     pub service_workers: ServiceWorkersPolicy,
+    #[serde(default)]
+    pub use_default_context: bool,
+    #[serde(default)]
+    pub no_viewport: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -670,12 +674,31 @@ impl EngineError {
     }
 }
 
+/// A browser context discovered on an externally connected CDP browser, along with its
+/// already-open pages attached as `(EngineContext, current_url)` pairs.
+pub struct DiscoveredEngineContext {
+    pub browser_context_id: String,
+    pub is_default: bool,
+    pub pages: Vec<(Box<dyn EngineContext>, String)>,
+}
+
 #[async_trait]
 pub trait BrowserEngine: Send + Sync {
     fn kind(&self) -> EngineKind;
     fn capabilities(&self) -> EngineCapabilities;
     fn browser_version(&self) -> Option<String> {
         None
+    }
+    fn is_external_cdp(&self) -> bool {
+        false
+    }
+    fn mark_shutting_down(&self) {}
+    async fn discover_existing_contexts(&self) -> Result<Vec<DiscoveredEngineContext>, EngineError> {
+        Err(EngineError::coded(
+            ErrorCode::UnsupportedByEngine,
+            "discovering existing browser contexts is only supported on Chromium CDP connections",
+            false,
+        ))
     }
     async fn health_check(&self) -> Result<EngineHealth, EngineError>;
     async fn claim_context(&self, opts: ContextOptions) -> Result<Box<dyn EngineContext>, EngineError>;

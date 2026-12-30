@@ -471,6 +471,9 @@ pub(super) struct PageTelemetryState {
     pub(super) frames: HashSet<String>,
     /// The browser context this page lives in, for the download directory.
     pub(super) browser_context_id: String,
+    /// True when this page belongs to Chromium's default browser context (`launchPersistentContext`
+    /// or discovered default context on `connectOverCDP`).
+    pub(super) is_default_context: bool,
     /// HTTP Basic/Digest credentials configured on the context, if any.
     pub(super) http_credentials: Option<HttpCredentialsSpec>,
     /// Per-context HTTP/SOCKS proxy credentials `(username, password)`, if any.
@@ -551,7 +554,21 @@ impl crate::isolated_world::HasIsolatedWorldState for PageTelemetryState {
 /// Where a browser context's downloads are stored: private to the daemon, removed when the
 /// context is disposed (never the user's Downloads folder).
 pub(super) fn download_dir(browser_context_id: &str) -> PathBuf {
-    download_root().join(browser_context_id)
+    let segment = if browser_context_id.is_empty() {
+        "default"
+    } else {
+        browser_context_id
+    };
+    download_root().join(segment)
+}
+
+/// Inserts `"browserContextId"` into a CDP command parameter object only for non-default
+/// browser contexts (passing `""` or the default context ID causes CDP `-32602` on several
+/// browser-level commands).
+pub(super) fn maybe_insert_bctx(params: &mut Value, browser_context_id: &str, is_default: bool) {
+    if !is_default && !browser_context_id.is_empty() {
+        params["browserContextId"] = json!(browser_context_id);
+    }
 }
 
 pub(super) fn download_root() -> PathBuf {
@@ -970,6 +987,7 @@ impl PageTelemetryState {
             media_emulation: MediaEmulation::default(),
             frames: HashSet::new(),
             browser_context_id: String::new(),
+            is_default_context: false,
             http_credentials: None,
             proxy_credentials: None,
             proxy_spec: None,

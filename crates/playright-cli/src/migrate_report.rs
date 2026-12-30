@@ -30,6 +30,67 @@ const SUPPORTED_METHOD_OPTIONS: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        "browserType.launchPersistentContext",
+        &[
+            "headless",
+            "channel",
+            "executablePath",
+            "args",
+            "devtools",
+            "env",
+            "timeout",
+            "slowMo",
+            "ignoreDefaultArgs",
+            "proxy",
+            "viewport",
+            "deviceScaleFactor",
+            "colorScheme",
+            "reducedMotion",
+            "forcedColors",
+            "contrast",
+            "locale",
+            "timezoneId",
+            "offline",
+            "geolocation",
+            "userAgent",
+            "isMobile",
+            "hasTouch",
+            "httpCredentials",
+            "javaScriptEnabled",
+            "permissions",
+            "acceptDownloads",
+            "extraHTTPHeaders",
+            "ignoreHTTPSErrors",
+            "baseURL",
+            "recordVideo",
+            "recordHar",
+            "actionTimeout",
+            "navigationTimeout",
+        ],
+    ),
+    (
+        "browserType.launchServer",
+        &[
+            "headless",
+            "channel",
+            "executablePath",
+            "args",
+            "devtools",
+            "env",
+            "timeout",
+            "ignoreDefaultArgs",
+            "proxy",
+            "host",
+            "port",
+            "wsPath",
+        ],
+    ),
+    ("browserType.connect", &["headers", "slowMo", "timeout"]),
+    (
+        "browserType.connectOverCDP",
+        &["endpointURL", "headers", "slowMo", "timeout", "isLocal"],
+    ),
+    (
         "request.newContext",
         &[
             "baseURL",
@@ -1394,8 +1455,8 @@ fn scan_source_file(
                 "api_launch_server",
                 "browserType.launchServer()",
                 FindingCategory::Api,
-                SupportStatus::Unsupported,
-                "Remote browser server (`launchServer`) is not supported.",
+                SupportStatus::Supported,
+                "Programmatic `chromium.launchServer()` and `webkit.launchServer()` are supported, backed by isolated authenticated `playrightd` TCP servers.",
                 None,
                 rel_path,
                 line_no,
@@ -1410,8 +1471,8 @@ fn scan_source_file(
                 "api_browser_connect",
                 "browserType.connect()",
                 FindingCategory::Api,
-                SupportStatus::Unsupported,
-                "Remote `browserType.connect()` is not supported.",
+                SupportStatus::Supported,
+                "Remote `browserType.connect()` is supported against `launchServer()` `ws://` endpoints and `tcp://` `playrightd` listeners.",
                 None,
                 rel_path,
                 line_no,
@@ -1422,8 +1483,8 @@ fn scan_source_file(
                 "api_connect_over_cdp",
                 "chromium.connectOverCDP()",
                 FindingCategory::Api,
-                SupportStatus::Unsupported,
-                "`connectOverCDP()` is not supported; PlayRight manages its own shared Chromium daemon.",
+                SupportStatus::Partial,
+                "`connectOverCDP()` is Chromium-only (WebKit and Firefox reject with `UnsupportedByEngine`).",
                 None,
                 rel_path,
                 line_no,
@@ -1500,7 +1561,7 @@ fn scan_source_file(
                 "launchPersistentContext()",
                 FindingCategory::Api,
                 SupportStatus::Partial,
-                "`launchPersistentContext()` is not directly supported; use `storageState` or `playright auth` profiles instead.",
+                "`launchPersistentContext()` is Chromium-only (WebKit rejects with `UnsupportedByEngine` due to macOS `WKWebsiteDataStore` constraints).",
                 None,
                 rel_path,
                 line_no,
@@ -2302,6 +2363,16 @@ fn classify_method_call(receiver: &str, method: &str) -> Option<(&'static str, u
     };
     match (norm_receiver, method) {
         ("chromium" | "webkit" | "browserType", "launch") => Some(("browserType.launch", 0)),
+        ("chromium" | "webkit" | "browserType", "launchPersistentContext") => {
+            Some(("browserType.launchPersistentContext", 1))
+        }
+        ("chromium" | "webkit" | "browserType", "launchServer") => {
+            Some(("browserType.launchServer", 0))
+        }
+        ("chromium" | "webkit" | "browserType", "connect") => Some(("browserType.connect", 1)),
+        ("chromium" | "webkit" | "browserType", "connectOverCDP") => {
+            Some(("browserType.connectOverCDP", 1))
+        }
         ("request", "newContext") => Some(("request.newContext", 0)),
         ("clock", "install") => Some(("clock.install", 0)),
         ("browser", "newContext") => Some(("browser.newContext", 0)),
@@ -3138,5 +3209,49 @@ test('aliases and regexes', async ({ page }) => {
             2,
             "unexpected false-positive unsupported options: {ids:?}"
         );
+    }
+
+    #[test]
+    fn wave3_remote_and_persistent_findings_report_supported_and_partial() {
+        let dir = TempDir::new("wave3-findings");
+        dir.write(
+            "playwright.config.ts",
+            "import { defineConfig } from '@playwright/test';\nexport default defineConfig({ testDir: './tests' });\n",
+        );
+        dir.write(
+            "tests/remote.spec.ts",
+            r#"import { test } from '@playwright/test';
+import { chromium } from 'playwright';
+
+test('wave3 APIs', async () => {
+  const srv = await chromium.launchServer({ host: '127.0.0.1', port: 0, wsPath: '/secret' });
+  const b = await chromium.connect(srv.wsEndpoint(), { timeout: 5000 });
+  const cdp = await chromium.connectOverCDP('http://127.0.0.1:9222', { timeout: 5000 });
+  const ctx = await chromium.launchPersistentContext('/tmp/profile', { viewport: null });
+  await ctx.close();
+  await cdp.close();
+  await b.close();
+  await srv.close();
+});
+"#,
+        );
+        let report = analyze_directory(&dir.0).expect("analyze");
+        assert!(report
+            .findings
+            .iter()
+            .any(|f| f.id == "api_launch_server" && f.status == SupportStatus::Supported));
+        assert!(report
+            .findings
+            .iter()
+            .any(|f| f.id == "api_browser_connect" && f.status == SupportStatus::Supported));
+        assert!(report
+            .findings
+            .iter()
+            .any(|f| f.id == "api_connect_over_cdp" && f.status == SupportStatus::Partial));
+        assert!(report
+            .findings
+            .iter()
+            .any(|f| f.id == "api_persistent_context" && f.status == SupportStatus::Partial));
+        assert_eq!(report.summary.unsupported_count, 0);
     }
 }
