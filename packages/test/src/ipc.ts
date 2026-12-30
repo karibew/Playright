@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto';
 import fs from 'node:fs';
 import net from 'node:net';
 
@@ -385,6 +386,46 @@ interface RemoteTcpConfig {
   displayUrl: string;
 }
 
+export type DaemonTarget =
+  | { kind: 'uds'; path: string }
+  | { kind: 'tcp'; host: string; port: number; token: string; displayUrl: string };
+
+const DAEMON_ENDPOINTS_KEY = Symbol.for('playright.daemonEndpoints');
+export const DAEMON_ENDPOINT_PREFIX = 'playright-ep://';
+
+function daemonEndpointRegistry(): Map<string, DaemonTarget> {
+  const g = globalThis as Record<symbol, unknown>;
+  let map = g[DAEMON_ENDPOINTS_KEY] as Map<string, DaemonTarget> | undefined;
+  if (!map) {
+    map = new Map<string, DaemonTarget>();
+    g[DAEMON_ENDPOINTS_KEY] = map;
+  }
+  return map;
+}
+
+/**
+ * Registers an in-process daemon connection target under an opaque `playright-ep://<uuid>` key.
+ * Bearer tokens stay inside the process registry and never appear in `socketPath` strings or errors.
+ */
+export function registerDaemonEndpoint(target: DaemonTarget): string {
+  const key = `${DAEMON_ENDPOINT_PREFIX}${randomUUID()}`;
+  daemonEndpointRegistry().set(key, target);
+  return key;
+}
+
+/** Removes a previously registered `playright-ep://<uuid>` target from the in-process registry. */
+export function unregisterDaemonEndpoint(key: string): void {
+  if (key.startsWith(DAEMON_ENDPOINT_PREFIX)) {
+    daemonEndpointRegistry().delete(key);
+  }
+}
+
+/** Looks up a registered `playright-ep://<uuid>` target, if still active. */
+export function resolveRegisteredDaemonEndpoint(key: string): DaemonTarget | undefined {
+  if (!key.startsWith(DAEMON_ENDPOINT_PREFIX)) return undefined;
+  return daemonEndpointRegistry().get(key);
+}
+
 const REMOTE_AUTH_TIMEOUT_MS = 10_000;
 const MAX_FRAME_BYTES = 64 * 1024 * 1024;
 
@@ -486,6 +527,9 @@ export class DaemonSocketClient {
   private connecting: Promise<void> | null = null;
   private connectWaiters = 0;
   private closed = false;
+  private onDisconnect?: () => void;
+  private everConnected = false;
+  private disconnectNotified = false;
 
   private clearRxBuffer(): void {
     this.rxChunks.length = 0;
@@ -563,9 +607,38 @@ export class DaemonSocketClient {
     return out.toString('utf8');
   }
 
-  constructor(socketPath: string) {
+  constructor(socketPath: string, options?: { onDisconnect?: () => void }) {
     this.socketPath = socketPath;
+    this.onDisconnect = options?.onDisconnect;
     testAbortState().clients.add(this);
+  }
+
+  /** Registers or replaces the unexpected-disconnect callback invoked once if the socket drops. */
+  setOnDisconnect(cb: (() => void) | undefined): void {
+    this.onDisconnect = cb;
+    if (cb && this.disconnectNotified && !this.closed) {
+      queueMicrotask(() => {
+        if (!this.closed) {
+          try {
+            cb();
+          } catch {
+            // Never let a disconnect listener crash socket teardown.
+          }
+        }
+      });
+    }
+  }
+
+  private notifyUnexpectedDisconnect(): void {
+    if (this.closed || !this.everConnected || this.disconnectNotified) return;
+    this.disconnectNotified = true;
+    if (this.onDisconnect) {
+      try {
+        this.onDisconnect();
+      } catch {
+        // Never let a disconnect listener crash socket teardown.
+      }
+    }
   }
 
   /** Rejects this client's pending calls that belong to aborted sessions. */
@@ -603,13 +676,37 @@ export class DaemonSocketClient {
       let settled = false;
       this.clearRxBuffer();
 
-      let remote: RemoteTcpConfig | null;
-      try {
-        remote = resolveRemoteTcpConfig();
-      } catch (err) {
-        settled = true;
-        reject(err instanceof Error ? err : new Error(String(err)));
-        return;
+      let remote: RemoteTcpConfig | null = null;
+      let udsPath = this.socketPath;
+      if (this.socketPath.startsWith(DAEMON_ENDPOINT_PREFIX)) {
+        const registered = daemonEndpointRegistry().get(this.socketPath);
+        if (!registered) {
+          settled = true;
+          reject(
+            new Error(
+              'PlayRight daemon endpoint is no longer registered (browser or server has been closed)'
+            )
+          );
+          return;
+        }
+        if (registered.kind === 'tcp') {
+          remote = {
+            host: registered.host,
+            port: registered.port,
+            token: registered.token,
+            displayUrl: registered.displayUrl,
+          };
+        } else {
+          udsPath = registered.path;
+        }
+      } else {
+        try {
+          remote = resolveRemoteTcpConfig();
+        } catch (err) {
+          settled = true;
+          reject(err instanceof Error ? err : new Error(String(err)));
+          return;
+        }
       }
 
       if (remote) {
@@ -710,11 +807,12 @@ export class DaemonSocketClient {
           this.rejectAllPending(
             new Error(`Remote playrightd (${remoteCfg.displayUrl}) closed connection unexpectedly`)
           );
+          this.notifyUnexpectedDisconnect();
         });
         return;
       }
 
-      const sock = net.createConnection({ path: this.socketPath }, () => {
+      const sock = net.createConnection({ path: udsPath }, () => {
         if (this.closed) {
           sock.destroy();
           if (!settled) {
@@ -727,6 +825,7 @@ export class DaemonSocketClient {
         sock.write(Buffer.from([0x4a]));
         this.connectingSock = null;
         this.socket = sock;
+        this.everConnected = true;
         settled = true;
         resolve();
       });
@@ -756,6 +855,7 @@ export class DaemonSocketClient {
         }
         this.abandoned.clear();
         this.rejectAllPending(new Error('playrightd socket closed unexpectedly'));
+        this.notifyUnexpectedDisconnect();
       });
     }).finally(() => {
       this.connecting = null;
@@ -814,6 +914,7 @@ export class DaemonSocketClient {
             this.connectingSock = null;
           }
           this.socket = pendingAuth.sock;
+          this.everConnected = true;
           pendingAuth.resolve();
           continue;
         }

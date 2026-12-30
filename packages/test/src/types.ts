@@ -190,6 +190,86 @@ export interface LaunchOptions {
   proxy?: ProxySettings;
 }
 
+/** Options for `browserType.launchPersistentContext(userDataDir, options?)`. */
+export interface LaunchPersistentContextOptions extends LaunchOptions {
+  viewport?: { width: number; height: number } | null;
+  deviceScaleFactor?: number;
+  colorScheme?: 'light' | 'dark' | 'no-preference';
+  reducedMotion?: 'reduce' | 'no-preference';
+  forcedColors?: 'active' | 'none';
+  contrast?: 'no-preference' | 'more';
+  locale?: string;
+  timezoneId?: string;
+  offline?: boolean;
+  geolocation?: Geolocation;
+  userAgent?: string;
+  isMobile?: boolean;
+  hasTouch?: boolean;
+  httpCredentials?: HttpCredentials;
+  javaScriptEnabled?: boolean;
+  permissions?: string[];
+  acceptDownloads?: boolean;
+  extraHTTPHeaders?: Record<string, string>;
+  ignoreHTTPSErrors?: boolean;
+  baseURL?: string;
+  recordVideo?: RecordVideoOptions;
+  recordHar?: RecordHarOptions;
+  actionTimeout?: number;
+  navigationTimeout?: number;
+}
+
+/** Options for `browserType.launchServer(options?)`. */
+export interface LaunchServerOptions {
+  /** Whether to run browser in headless mode. Defaults to `true`. */
+  headless?: boolean;
+  /** Browser distribution channel (e.g. `'chrome'`, `'msedge'`). */
+  channel?: BrowserChannel | (string & {});
+  /** Path to a browser executable to run instead of the bundled one. */
+  executablePath?: string;
+  /** Additional arguments to pass to the browser instance. */
+  args?: string[];
+  /** Whether to auto-open a DevTools panel for each tab (implies `headless: false`). */
+  devtools?: boolean;
+  /** Specify environment variables that will be visible to the browser. */
+  env?: Record<string, string | number | boolean>;
+  /** Maximum time in milliseconds to wait for the browser server to start. */
+  timeout?: number;
+  /** If `true`, do not pass default arguments; if `string[]`, filter out matching default arguments. */
+  ignoreDefaultArgs?: boolean | string[];
+  /** Network proxy settings. */
+  proxy?: ProxySettings;
+  /** Host to bind the TCP server to. Defaults to `'127.0.0.1'`. */
+  host?: string;
+  /** Port to bind the TCP server to. Defaults to `0` (ephemeral port). */
+  port?: number;
+  /** Custom URL path/token for `wsEndpoint()`. Defaults to a random 256-bit hex path. */
+  wsPath?: string;
+}
+
+/** Options for `browserType.connect(wsEndpoint, options?)`. */
+export interface ConnectOptions {
+  /** Additional HTTP headers (e.g. `Authorization: Bearer <token>` or `x-playright-token`). */
+  headers?: Record<string, string>;
+  /** Slows down PlayRight operations by the specified amount of milliseconds. */
+  slowMo?: number;
+  /** Maximum time in milliseconds to wait for the connection to be established. */
+  timeout?: number;
+}
+
+/** Options for `browserType.connectOverCDP(endpointURL, options?)`. */
+export interface ConnectOverCDPOptions {
+  /** CDP HTTP endpoint or WebSocket URL when using the single-object overload. */
+  endpointURL?: string;
+  /** Additional HTTP headers sent with `/json/version` discovery and the WebSocket upgrade. */
+  headers?: Record<string, string>;
+  /** Slows down PlayRight operations by the specified amount of milliseconds. */
+  slowMo?: number;
+  /** Maximum time in milliseconds to wait for the CDP connection to be established. */
+  timeout?: number;
+  /** Playwright compatibility hint indicating whether the CDP endpoint is local. */
+  isLocal?: boolean;
+}
+
 export interface BrowserTracingOptions {
   /** Path to write the JSON trace file to when `stopTracing()` is called. */
   path?: string;
@@ -211,7 +291,7 @@ export interface PlayRightUseOptions {
   /** Browser launch options (`slowMo`, `args`, `executablePath`, `channel`, `headless`, `devtools`, `env`, `timeout`, `ignoreDefaultArgs`, `proxy`). */
   launchOptions?: LaunchOptions;
   as?: string;
-  viewport?: { width: number; height: number };
+  viewport?: { width: number; height: number } | null;
   deviceScaleFactor?: number;
   locale?: string;
   timezoneId?: string;
@@ -2411,11 +2491,74 @@ export interface NewContextOptions {
   navigationTimeout?: number;
 }
 
+/**
+ * Minimal structural contract for a spawned Node `ChildProcess` returned by `browserServer.process()`,
+ * kept self-contained so `@crewkit/playright` declarations typecheck cleanly without `@types/node`.
+ */
+export interface ChildProcessLike {
+  readonly pid?: number;
+  readonly exitCode: number | null;
+  readonly signalCode: string | null;
+  readonly killed: boolean;
+  readonly stdout: DownloadReadStream | null;
+  readonly stderr: DownloadReadStream | null;
+  kill(signal?: string | number): boolean;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  on(event: string | symbol, listener: (...args: any[]) => void): this;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  once(event: string | symbol, listener: (...args: any[]) => void): this;
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  off(event: string | symbol, listener: (...args: any[]) => void): this;
+}
+
+/**
+ * Structural `AsyncDisposable` contract when `lib` includes `esnext.disposable`, degrading cleanly
+ * when compiled without `esnext.disposable` so `dist/index.d.ts` stays self-contained.
+ */
+export type AsyncDisposableCompat = typeof Symbol extends { readonly asyncDispose: infer S }
+  ? S extends symbol
+    ? { [K in S]: () => Promise<void> }
+    : Record<never, never>
+  : Record<never, never>;
+
+/** Handle returned by `browserType.launchServer()`. */
+export interface BrowserServer {
+  /** WebSocket endpoint URL accepted by `browserType.connect(wsEndpoint)`. */
+  wsEndpoint(): string;
+  /** The spawned `playrightd` daemon process backing this browser server. */
+  process(): ChildProcessLike;
+  /** Gracefully shuts down the browser server and its managed browser processes. */
+  close(): Promise<void>;
+  /** Forcefully terminates the browser server process group (`SIGKILL`). */
+  kill(): Promise<void>;
+  on(event: 'close', listener: () => void | Promise<void>): this;
+  on(event: string, listener: (...args: unknown[]) => void): this;
+  once(event: 'close', listener: () => void | Promise<void>): this;
+  once(event: string, listener: (...args: unknown[]) => void): this;
+  off(event: 'close', listener: () => void | Promise<void>): this;
+  off(event: string, listener: (...args: unknown[]) => void): this;
+  addListener(event: 'close', listener: () => void | Promise<void>): this;
+  addListener(event: string, listener: (...args: unknown[]) => void): this;
+  removeListener(event: 'close', listener: () => void | Promise<void>): this;
+  removeListener(event: string, listener: (...args: unknown[]) => void): this;
+  prependListener(event: 'close', listener: () => void | Promise<void>): this;
+  prependListener(event: string, listener: (...args: unknown[]) => void): this;
+  removeAllListeners(event?: string): this;
+  listenerCount(event: string): number;
+}
+
 export interface BrowserType {
   name(): EngineName | 'firefox';
   launch(options?: LaunchOptions): Promise<Browser>;
-  connect(wsEndpoint: string, options?: Record<string, unknown>): Promise<never>;
-  connectOverCDP(endpointURL: string, options?: Record<string, unknown>): Promise<never>;
+  launchPersistentContext(
+    userDataDir: string,
+    options?: LaunchPersistentContextOptions
+  ): Promise<BrowserContext>;
+  launchServer(options?: LaunchServerOptions): Promise<BrowserServer & AsyncDisposableCompat>;
+  connect(wsEndpoint: string, options?: ConnectOptions): Promise<Browser>;
+  connect(options: ConnectOptions & { wsEndpoint: string }): Promise<Browser>;
+  connectOverCDP(endpointURL: string, options?: ConnectOverCDPOptions): Promise<Browser>;
+  connectOverCDP(options: ConnectOverCDPOptions & { wsEndpoint?: string }): Promise<Browser>;
   executablePath(): string;
 }
 

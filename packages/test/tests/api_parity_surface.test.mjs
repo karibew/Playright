@@ -191,9 +191,23 @@ const REQUIRED_PARITY_MEMBERS = {
   BrowserType: [
     'name',
     'launch',
+    'launchPersistentContext',
+    'launchServer',
     'connect',
     'connectOverCDP',
     'executablePath',
+  ],
+  BrowserServer: [
+    'wsEndpoint',
+    'process',
+    'close',
+    'kill',
+    'on',
+    'once',
+    'off',
+    'addListener',
+    'removeListener',
+    'prependListener',
   ],
   Locator: [
     'locator',
@@ -396,6 +410,10 @@ test('Method options parity vs Playwright types & strict unsupported-option reje
 
   const optionChecks = [
     ['browserType.launch', pwCoreDts, 'BrowserType', 'launch', 15],
+    ['browserType.launchPersistentContext', pwCoreDts, 'BrowserType', 'launchPersistentContext', 15],
+    ['browserType.launchServer', pwCoreDts, 'BrowserType', 'launchServer', 8],
+    ['browserType.connect', pwCoreDts, 'BrowserType', 'connect', 2],
+    ['browserType.connectOverCDP', pwCoreDts, 'BrowserType', 'connectOverCDP', 1],
     ['request.newContext', pwCoreDts, 'APIRequest', 'newContext', 3],
     ['clock.install', pwCoreDts, 'Clock', 'install', 0],
     ['browser.newContext', pwCoreDts, 'Browser', 'newContext', 17],
