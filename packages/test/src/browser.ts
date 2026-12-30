@@ -969,9 +969,31 @@ export function parseConnectEndpoint(
   );
 }
 
+function isLoopbackOrWildcardHost(rawHost: string): boolean {
+  if (isLoopbackHost(rawHost)) return true;
+  const trimmed = rawHost.trim().toLowerCase();
+  const bare =
+    trimmed.startsWith('[') && trimmed.endsWith(']') ? trimmed.slice(1, -1) : trimmed;
+  return bare === '0.0.0.0' || bare === '::';
+}
+
+function defaultPortForProtocol(protocol: string): string {
+  switch (protocol) {
+    case 'http:':
+    case 'ws:':
+      return '80';
+    case 'https:':
+    case 'wss:':
+      return '443';
+    default:
+      return '';
+  }
+}
+
 /**
  * Resolves a `connectOverCDP()` endpoint URL (either `ws:`/`wss:` directly, or `http:`/`https:`
- * via `/json/version` discovery with a 1 MiB response cap and loopback-host rewriting).
+ * via `/json/version` discovery with a 1 MiB response cap, redirect refusal, TLS downgrade
+ * protection, and strict origin/port enforcement).
  */
 export async function discoverCdpWebSocketUrl(
   rawEndpoint: string,
@@ -985,8 +1007,11 @@ export async function discoverCdpWebSocketUrl(
   try {
     url = new URL(rawEndpoint.trim());
   } catch {
+    throw new Error('PlayRight: browserType.connectOverCDP() received an invalid endpointURL');
+  }
+  if (url.username !== '' || url.password !== '') {
     throw new Error(
-      `PlayRight: browserType.connectOverCDP() invalid endpointURL: ${JSON.stringify(rawEndpoint)}`
+      'PlayRight: browserType.connectOverCDP() does not allow embedded credentials in endpointURL'
     );
   }
   if (url.protocol === 'ws:' || url.protocol === 'wss:') {
@@ -1019,6 +1044,7 @@ export async function discoverCdpWebSocketUrl(
     const res = await fetch(discoveryUrl, {
       method: 'GET',
       headers,
+      redirect: 'error',
       signal: controller.signal,
     });
     if (!res.ok) {
@@ -1083,21 +1109,31 @@ export async function discoverCdpWebSocketUrl(
         `PlayRight: browserType.connectOverCDP() unexpected webSocketDebuggerUrl protocol "${wsUrl.protocol}"`
       );
     }
-    if (isLoopbackHost(wsUrl.hostname)) {
-      if (!isLoopbackHost(url.hostname)) {
-        wsUrl.hostname = url.hostname;
-        wsUrl.port = url.port;
-      } else {
-        if (url.hostname !== wsUrl.hostname) {
-          wsUrl.hostname = url.hostname;
-        }
-        if (url.port && url.port !== wsUrl.port) {
-          wsUrl.port = url.port;
-        }
-      }
-      if (url.protocol === 'https:' && wsUrl.protocol === 'ws:') {
+    if (wsUrl.username !== '' || wsUrl.password !== '') {
+      throw new Error(
+        `PlayRight: browserType.connectOverCDP() webSocketDebuggerUrl from ${discoveryUrl} must not contain embedded credentials`
+      );
+    }
+    const wsIsLoopbackOrWildcard = isLoopbackOrWildcardHost(wsUrl.hostname);
+    if (url.protocol === 'https:' && wsUrl.protocol === 'ws:') {
+      if (wsIsLoopbackOrWildcard) {
         wsUrl.protocol = 'wss:';
+      } else {
+        throw new Error(
+          `PlayRight: browserType.connectOverCDP() refusing insecure TLS downgrade from ${url.protocol} discovery to ${wsUrl.protocol} webSocketDebuggerUrl`
+        );
       }
+    }
+    if (wsIsLoopbackOrWildcard) {
+      wsUrl.hostname = url.hostname;
+      wsUrl.port = url.port;
+    }
+    const expectedPort = url.port || defaultPortForProtocol(url.protocol);
+    const actualPort = wsUrl.port || defaultPortForProtocol(wsUrl.protocol);
+    if (wsUrl.hostname !== url.hostname || actualPort !== expectedPort) {
+      throw new Error(
+        `PlayRight: browserType.connectOverCDP() webSocketDebuggerUrl origin (${wsUrl.hostname}:${actualPort}) does not match discovery endpoint (${url.hostname}:${expectedPort})`
+      );
     }
     return wsUrl.toString();
   } catch (err) {
@@ -1116,6 +1152,11 @@ async function createWssToWsBridge(
   targetWssUrl: URL,
   deadlineAt: number | undefined
 ): Promise<{ localWsUrl: string; close: () => Promise<void> }> {
+  if (targetWssUrl.username !== '' || targetWssUrl.password !== '') {
+    throw new Error(
+      'PlayRight: browserType.connectOverCDP() does not allow embedded credentials in wss:// URL'
+    );
+  }
   const secretPath = `/${randomBytes(24).toString('hex')}`;
   const expectedPathBuf = Buffer.from(secretPath, 'utf8');
   const targetHost =
@@ -1133,7 +1174,6 @@ async function createWssToWsBridge(
     }
     activeSockets.add(localSock);
     localSock.setNoDelay(true);
-    localSock.on('close', () => activeSockets.delete(localSock));
 
     const chunks: Buffer[] = [];
     let totalLen = 0;
@@ -1141,6 +1181,10 @@ async function createWssToWsBridge(
     const headerTimer = setTimeout(() => {
       if (!upgraded) localSock.destroy();
     }, 10_000);
+    localSock.on('close', () => {
+      clearTimeout(headerTimer);
+      activeSockets.delete(localSock);
+    });
 
     const onData = (chunk: Buffer) => {
       if (upgraded) return;
@@ -1163,6 +1207,12 @@ async function createWssToWsBridge(
       const headerText = combined.subarray(0, headerEnd).toString('latin1');
       const remainder = combined.subarray(headerEnd + 4);
       const lines = headerText.split('\r\n');
+      for (const line of lines) {
+        if (line.includes('\r') || line.includes('\n')) {
+          localSock.destroy();
+          return;
+        }
+      }
       const reqLine = lines[0] ?? '';
       const match = /^GET (\S+) HTTP\/1\.1$/.exec(reqLine);
       if (!match) {
@@ -1316,6 +1366,7 @@ async function spawnPrivateDaemon(opts: {
   phase: string;
   methodName: string;
   waitForRemoteAddr?: boolean;
+  daemonToken?: string;
 }): Promise<PrivateDaemonHandle> {
   // @ts-expect-error -- JS helper shipped under ../bin/resolveBinary.mjs
   const { resolveBinaryPath } = (await import('../bin/resolveBinary.mjs')) as {
@@ -1344,6 +1395,7 @@ async function spawnPrivateDaemon(opts: {
     'PLAYRIGHT_DAEMON_LISTEN',
     'PLAYRIGHT_DAEMON_ALLOW_REMOTE_BIND',
     'PLAYRIGHT_DAEMON_TOKEN',
+    'PLAYRIGHT_DAEMON_TOKEN_FILE',
     'PLAYRIGHT_TCP_READONLY_LIFECYCLE',
     'PLAYRIGHT_SERVER_ENGINE',
   ]) {
@@ -1357,6 +1409,12 @@ async function spawnPrivateDaemon(opts: {
 
   let child: ChildProcess;
   try {
+    if (opts.daemonToken !== undefined) {
+      const tokenFilePath = path.join(runtimeDir, 'server.token');
+      await fs.writeFile(tokenFilePath, opts.daemonToken, { encoding: 'utf8', mode: 0o600 });
+      await fs.chmod(tokenFilePath, 0o600).catch(() => undefined);
+      childEnv.PLAYRIGHT_DAEMON_TOKEN_FILE = tokenFilePath;
+    }
     child = spawn(binPath, ['daemon', 'run', '--detached'], {
       detached: true,
       stdio: ['ignore', 'ignore', 'pipe'],
@@ -1534,7 +1592,9 @@ async function spawnPrivateDaemon(opts: {
   };
 }
 
-function buildLaunchOptionsEnvOverrides(options: LaunchOptions): Record<string, string | undefined> {
+export function buildLaunchOptionsEnvOverrides(
+  options: LaunchOptions
+): Record<string, string | undefined> {
   const overrides: Record<string, string | undefined> = {};
   if (options.headless === true) {
     overrides.PLAYRIGHT_HEADED = undefined;
@@ -1562,6 +1622,15 @@ function buildLaunchOptionsEnvOverrides(options: LaunchOptions): Record<string, 
   if (options.env !== undefined) launchPayload.env = options.env;
   if (options.ignoreDefaultArgs !== undefined) {
     launchPayload.ignoreDefaultArgs = options.ignoreDefaultArgs;
+  }
+  if (options.proxy !== undefined) {
+    const proxyPayload: Record<string, unknown> = {
+      server: options.proxy.server,
+    };
+    if (options.proxy.bypass !== undefined) {
+      proxyPayload.bypass = options.proxy.bypass;
+    }
+    launchPayload.proxy = proxyPayload;
   }
   if (Object.keys(launchPayload).length > 0) {
     overrides.PLAYRIGHT_LAUNCH_OPTIONS_JSON = JSON.stringify(launchPayload);
@@ -1905,13 +1974,30 @@ async function launchPersistentBrowserContext(
   const deadlineAt = timeoutMs !== undefined ? Date.now() + timeoutMs : undefined;
   let resolvedUserDataDir: string;
   let ephemeralUserDataDir = false;
+  let onProfileExit: (() => void) | null = null;
+  const cleanupEphemeralProfile = async (): Promise<void> => {
+    if (!ephemeralUserDataDir) return;
+    if (onProfileExit) {
+      process.off('exit', onProfileExit);
+      onProfileExit = null;
+    }
+    await fs.rm(resolvedUserDataDir, { recursive: true, force: true }).catch(() => undefined);
+  };
   if (userDataDir === '') {
     resolvedUserDataDir = await fs.mkdtemp(path.join(os.tmpdir(), 'playright-profile-'));
     await fs.chmod(resolvedUserDataDir, 0o700).catch(() => undefined);
     ephemeralUserDataDir = true;
+    onProfileExit = () => {
+      try {
+        fsSync.rmSync(resolvedUserDataDir, { recursive: true, force: true });
+      } catch {
+        // Best-effort temp profile dir cleanup on process exit
+      }
+    };
+    process.once('exit', onProfileExit);
   } else {
     resolvedUserDataDir = path.resolve(userDataDir);
-    await fs.mkdir(resolvedUserDataDir, { recursive: true });
+    await fs.mkdir(resolvedUserDataDir, { recursive: true, mode: 0o700 });
   }
 
   const daemonEnv: Record<string, string | undefined> = {
@@ -1929,9 +2015,7 @@ async function launchPersistentBrowserContext(
       methodName: 'browserType.launchPersistentContext',
     });
   } catch (err) {
-    if (ephemeralUserDataDir) {
-      await fs.rm(resolvedUserDataDir, { recursive: true, force: true }).catch(() => undefined);
-    }
+    await cleanupEphemeralProfile();
     throw err;
   }
 
@@ -1986,9 +2070,7 @@ async function launchPersistentBrowserContext(
   } catch (err) {
     client.close();
     await daemon.stopGraceful(3_000).catch(() => undefined);
-    if (ephemeralUserDataDir) {
-      await fs.rm(resolvedUserDataDir, { recursive: true, force: true }).catch(() => undefined);
-    }
+    await cleanupEphemeralProfile();
     throw err;
   }
 
@@ -2005,9 +2087,7 @@ async function launchPersistentBrowserContext(
         client.close();
       }
       await daemon.stopGraceful(5_000).catch(() => undefined);
-      if (ephemeralUserDataDir) {
-        await fs.rm(resolvedUserDataDir, { recursive: true, force: true }).catch(() => undefined);
-      }
+      await cleanupEphemeralProfile();
       triggerBrowserDisconnect?.();
     })();
     return shutdownPromise;
@@ -2160,6 +2240,7 @@ async function connectBrowserOverCDP(
   };
   const configDir = process.cwd();
   const discoveredContexts: BrowserContextImpl[] = [];
+  const contextClients: DaemonSocketClient[] = [];
   const rawContexts =
     Array.isArray(payload.contexts) && payload.contexts.length > 0
       ? payload.contexts
@@ -2168,13 +2249,43 @@ async function connectBrowserOverCDP(
   try {
     for (const ctxInfo of rawContexts) {
       const rawPages = Array.isArray(ctxInfo.pages) ? ctxInfo.pages : [];
+      const contextClient = new DaemonSocketClient(daemon.endpointKey);
+      contextClients.push(contextClient);
+      const isDefault = ctxInfo.is_default !== false;
+      const createFreshPage = async (): Promise<PageImpl> => {
+        const leaseResp = await client.send(
+          'default',
+          'lease_test_context',
+          {
+            engine: 'chromium',
+            use_default_context: isDefault,
+            no_viewport: true,
+          },
+          { privileged: true }
+        );
+        const leased = leaseResp.data?.payload as {
+          session_id?: string;
+          viewport?: unknown;
+        };
+        if (!leased?.session_id) {
+          throw new Error('connectOverCDP: failed to create page in empty context');
+        }
+        return new PageImpl(contextClient, daemon.endpointKey, leased.session_id, {
+          ownsClient: false,
+          isPrimary: true,
+          closeSessionOnClose: true,
+          viewport: viewportOf(leased.viewport),
+          slowMo,
+        });
+      };
+
       let ctxImpl: BrowserContextImpl;
       if (rawPages.length > 0) {
         const builtPages = rawPages.map((p, idx) => {
-          const pageClient = new DaemonSocketClient(daemon.endpointKey);
-          const page = new PageImpl(pageClient, daemon.endpointKey, p.session_id, {
-            ownsClient: true,
+          const page = new PageImpl(contextClient, daemon.endpointKey, p.session_id, {
+            ownsClient: false,
             isPrimary: idx === 0,
+            closeSessionOnClose: true,
             viewport: viewportOf(p.viewport),
             slowMo,
           });
@@ -2184,43 +2295,23 @@ async function connectBrowserOverCDP(
           return page;
         });
         ctxImpl = new BrowserContextImpl(builtPages[0]);
+        ctxImpl.setEmptyContextPageFactory(createFreshPage);
         ctxImpl.engineName = 'chromium';
         if (builtPages.length > 1) {
           ctxImpl.attachDiscoveredPages(builtPages.slice(1));
         }
       } else {
-        const isDefault = ctxInfo.is_default !== false;
         ctxImpl = BrowserContextImpl.createEmpty({
           socketPath: daemon.endpointKey,
-          onFirstNewPage: async () => {
-            const leaseResp = await client.send(
-              'default',
-              'lease_test_context',
-              {
-                engine: 'chromium',
-                use_default_context: isDefault,
-                no_viewport: true,
-              },
-              { privileged: true }
-            );
-            const leased = leaseResp.data?.payload as {
-              session_id?: string;
-              viewport?: unknown;
-            };
-            if (!leased?.session_id) {
-              throw new Error('connectOverCDP: failed to create page in empty context');
-            }
-            const pageClient = new DaemonSocketClient(daemon.endpointKey);
-            return new PageImpl(pageClient, daemon.endpointKey, leased.session_id, {
-              ownsClient: true,
-              isPrimary: true,
-              viewport: viewportOf(leased.viewport),
-              slowMo,
-            });
-          },
+          onFirstNewPage: createFreshPage,
         });
         ctxImpl.engineName = 'chromium';
       }
+      ctxImpl.onClose(async () => {
+        const idx = discoveredContexts.indexOf(ctxImpl);
+        if (idx >= 0) discoveredContexts.splice(idx, 1);
+        contextClient.close();
+      });
       const reqInit = await buildRequestContextInit(
         {},
         baseUseOpts,
@@ -2233,6 +2324,9 @@ async function connectBrowserOverCDP(
   } catch (err) {
     for (const ctx of discoveredContexts) {
       await ctx.cleanupLocal().catch(() => undefined);
+    }
+    for (const ctxClient of contextClients) {
+      ctxClient.close();
     }
     client.close();
     await daemon.stopGraceful(3_000).catch(() => undefined);
@@ -2259,6 +2353,9 @@ async function connectBrowserOverCDP(
       await daemon.stopGraceful(3_000).catch(() => undefined);
       for (const ctx of discoveredContexts) {
         await ctx.cleanupLocal().catch(() => undefined);
+      }
+      for (const ctxClient of contextClients) {
+        ctxClient.close();
       }
       if (wssBridge) {
         await wssBridge.close().catch(() => undefined);
@@ -2309,6 +2406,15 @@ async function launchBrowserServer(
     }
   }
   if (
+    options.proxy !== undefined &&
+    (options.proxy.username !== undefined || options.proxy.password !== undefined)
+  ) {
+    throw new Error(
+      'PlayRight: browserType.launchServer() does not support server-level proxy credentials (username/password); ' +
+        'pass authenticated proxy settings per context via browser.newContext({ proxy }) instead.'
+    );
+  }
+  if (
     options.executablePath !== undefined &&
     (typeof options.executablePath !== 'string' || !fsSync.existsSync(options.executablePath))
   ) {
@@ -2356,7 +2462,6 @@ async function launchBrowserServer(
   const daemonEnv: Record<string, string | undefined> = {
     ...buildLaunchOptionsEnvOverrides(options),
     PLAYRIGHT_DAEMON_LISTEN: listenAddr,
-    PLAYRIGHT_DAEMON_TOKEN: token,
     PLAYRIGHT_TCP_READONLY_LIFECYCLE: '1',
     PLAYRIGHT_SERVER_ENGINE: engine,
     ...(explicitNonLoopback ? { PLAYRIGHT_DAEMON_ALLOW_REMOTE_BIND: '1' } : {}),
@@ -2364,6 +2469,7 @@ async function launchBrowserServer(
 
   const daemon = await spawnPrivateDaemon({
     env: daemonEnv,
+    daemonToken: token,
     deadlineAt,
     phase: 'starting BrowserServer playrightd',
     methodName: 'browserType.launchServer',

@@ -477,6 +477,14 @@ export class BrowserContextImpl implements BrowserContext {
   }
 
   /**
+   * Registers a fallback page factory used if all open pages in this context are closed
+   * and `newPage()` is called again (e.g. discovered `connectOverCDP()` contexts).
+   */
+  setEmptyContextPageFactory(factory: () => Promise<PageImpl>): void {
+    this.emptyContextPageFactory = factory;
+  }
+
+  /**
    * Registers pre-existing pages discovered during `connectOverCDP()` without emitting
    * spurious `'page'` events.
    */
@@ -629,6 +637,12 @@ export class BrowserContextImpl implements BrowserContext {
   unregisterPage(page: PageImpl): void {
     this.detachAllForwardersFromPage(page);
     this.openPages = this.openPages.filter((p) => p !== page);
+    if (this.primaryPage === page) {
+      this.primaryPage = this.openPages.find((p) => !p.isClosed()) ?? null;
+      if (this.primaryPage === null) {
+        this.primaryDeferred = false;
+      }
+    }
   }
 
   async newPage(): Promise<Page> {
@@ -640,8 +654,14 @@ export class BrowserContextImpl implements BrowserContext {
         const factory = this.emptyContextPageFactory;
         this.emptyContextInitPromise = (async () => {
           const page = await factory();
+          if (this.closed) {
+            await page.cleanup().catch(() => undefined);
+            page.markClosed();
+            throw new Error(
+              'browserContext.newPage: Target page, context or browser has been closed'
+            );
+          }
           this.primaryPage = page;
-          this.emptyContextPageFactory = null;
           const video = page.videoHandle();
           if (video) {
             this.recordedVideos.push(video);
@@ -655,19 +675,28 @@ export class BrowserContextImpl implements BrowserContext {
           for (const [name, entry] of this.contextBindings) {
             await page.registerExposedBinding(name, entry.callback, entry.needsHandle, true);
           }
+          if (this.closed) {
+            await page.cleanup().catch(() => undefined);
+            page.markClosed();
+            throw new Error(
+              'browserContext.newPage: Target page, context or browser has been closed'
+            );
+          }
           this.attachAllForwardersToPage(page, false);
           this.emit('page', page);
           if (this.hasPageWaiters()) {
             page.ensurePopupLoop();
           }
           return page;
-        })().catch((err) => {
+        })().finally(() => {
           this.emptyContextInitPromise = null;
-          throw err;
         });
         return await this.emptyContextInitPromise;
       }
       await this.emptyContextInitPromise;
+      if (this.closed) {
+        throw new Error('browserContext.newPage: Target page, context or browser has been closed');
+      }
     }
     if (this.primaryDeferred && this.primaryPage) {
       this.primaryDeferred = false;
@@ -1374,8 +1403,13 @@ export class BrowserContextImpl implements BrowserContext {
       await child.close();
     }
     if (this.primaryPage) {
-      await this.primaryPage.cleanup();
-      this.primaryPage.markClosed();
+      const primary = this.primaryPage;
+      if (primary.closeSessionOnClose) {
+        await primary.close();
+      } else {
+        await primary.cleanup();
+        primary.markClosed();
+      }
     }
     if (this.closeHook) {
       const hook = this.closeHook;
@@ -1435,6 +1469,7 @@ export class BrowserContextImpl implements BrowserContext {
 
 instrumentApi(BrowserContextImpl.prototype, 'browserContext', undefined, [
   'setBrowser',
+  'setEmptyContextPageFactory',
   'attachChildSession',
   'attachDiscoveredPages',
   'cleanupLocal',

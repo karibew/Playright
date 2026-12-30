@@ -7,6 +7,7 @@ import path from 'node:path';
 import test from 'node:test';
 
 import {
+  buildLaunchOptionsEnvOverrides,
   chromium,
   discoverCdpWebSocketUrl,
   firefox,
@@ -630,5 +631,391 @@ test('BrowserContextImpl: attachDiscoveredPages avoids spurious page events and 
     assert.equal(emptyCtx2.isClosed(), true);
   } finally {
     fakeClient.close();
+  }
+});
+
+test('connectOverCDP discovery hardening: rejects 3xx redirects, cross-host/port pivots (including default port), non-loopback TLS downgrades, and embedded credentials', async () => {
+  // 1. Embedded credentials in endpointURL (HTTP, HTTPS, WS, WSS) must be rejected without leaking secrets.
+  for (const badEndpoint of [
+    'http://admin:TOPSECRET@127.0.0.1:9222',
+    'https://admin:TOPSECRET@remote.example:8443',
+    'ws://admin:TOPSECRET@127.0.0.1:9222/devtools/browser/1',
+    'wss://admin:TOPSECRET@remote.example:8443/devtools/browser/1',
+  ]) {
+    await assert.rejects(
+      () => discoverCdpWebSocketUrl(badEndpoint, {}, undefined),
+      (err) => {
+        assert.ok(err instanceof Error);
+        assert.match(err.message, /embedded credentials/i);
+        assert.ok(!err.message.includes('TOPSECRET'), `Error leaked password: ${err.message}`);
+        return true;
+      }
+    );
+  }
+
+  // 2. Real HTTP server: 3xx redirect must fail without following redirect or forwarding headers;
+  //    cross-host pivot, embedded WS credentials, and wildcard 0.0.0.0 / [::] normalization.
+  let redirectTargetHit = false;
+  const server = http.createServer((req, res) => {
+    if (req.url === '/redirect/json/version') {
+      res.writeHead(302, { location: '/redirected-secret-sink' });
+      res.end();
+      return;
+    }
+    if (req.url === '/redirected-secret-sink') {
+      redirectTargetHit = true;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ webSocketDebuggerUrl: 'ws://127.0.0.1:9222/devtools/browser/ok' }));
+      return;
+    }
+    if (req.url === '/cross-host/json/version') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          webSocketDebuggerUrl: `ws://169.254.169.254:${addrPort}/devtools/browser/ssrf`,
+        })
+      );
+      return;
+    }
+    if (req.url === '/ws-creds/json/version') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          webSocketDebuggerUrl: `ws://user:WS_SECRET@127.0.0.1:${addrPort}/devtools/browser/1`,
+        })
+      );
+      return;
+    }
+    if (req.url === '/wildcard-v4/json/version') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          webSocketDebuggerUrl: 'ws://0.0.0.0:9999/devtools/browser/v4',
+        })
+      );
+      return;
+    }
+    if (req.url === '/wildcard-v6/json/version') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          webSocketDebuggerUrl: 'ws://[::]:9999/devtools/browser/v6',
+        })
+      );
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  const { port: addrPort } = await listenHttpServer(server);
+  try {
+    // 3xx redirect refused.
+    await assert.rejects(
+      () =>
+        discoverCdpWebSocketUrl(
+          `http://127.0.0.1:${addrPort}/redirect`,
+          { Authorization: 'Bearer do-not-forward' },
+          Date.now() + 5_000
+        ),
+      (err) => err instanceof Error
+    );
+    assert.equal(redirectTargetHit, false, 'redirect target must never be contacted');
+
+    // Cross-host pivot refused.
+    await assert.rejects(
+      () => discoverCdpWebSocketUrl(`http://127.0.0.1:${addrPort}/cross-host`, {}, Date.now() + 5_000),
+      /does not match discovery endpoint/
+    );
+
+    // Embedded credentials in returned webSocketDebuggerUrl refused without leaking secret.
+    await assert.rejects(
+      () => discoverCdpWebSocketUrl(`http://127.0.0.1:${addrPort}/ws-creds`, {}, Date.now() + 5_000),
+      (err) => {
+        assert.ok(err instanceof Error);
+        assert.match(err.message, /embedded credentials/i);
+        assert.ok(!err.message.includes('WS_SECRET'));
+        return true;
+      }
+    );
+
+    // Wildcard 0.0.0.0 and [::] normalize unconditionally to discovery host and port.
+    assert.equal(
+      await discoverCdpWebSocketUrl(`http://127.0.0.1:${addrPort}/wildcard-v4`, {}, Date.now() + 5_000),
+      `ws://127.0.0.1:${addrPort}/devtools/browser/v4`
+    );
+    assert.equal(
+      await discoverCdpWebSocketUrl(`http://127.0.0.1:${addrPort}/wildcard-v6`, {}, Date.now() + 5_000),
+      `ws://127.0.0.1:${addrPort}/devtools/browser/v6`
+    );
+  } finally {
+    await closeHttpServer(server);
+  }
+
+  // 3. Mocked fetch for non-loopback / HTTPS / default-port scenarios without external network calls.
+  const origFetch = globalThis.fetch;
+  const mockJsonResponse = (webSocketDebuggerUrl) =>
+    new Response(JSON.stringify({ webSocketDebuggerUrl }), {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+    });
+  try {
+    // Verify redirect: 'error' is passed to fetch.
+    let seenRedirectOption = null;
+    globalThis.fetch = async (_input, init) => {
+      seenRedirectOption = init?.redirect;
+      return mockJsonResponse('ws://remote.example:9222/devtools/browser/ok');
+    };
+    assert.equal(
+      await discoverCdpWebSocketUrl('http://remote.example:9222', {}, Date.now() + 5_000),
+      'ws://remote.example:9222/devtools/browser/ok'
+    );
+    assert.equal(seenRedirectOption, 'error');
+
+    // Cross-port pivot (explicit port -> different explicit port).
+    globalThis.fetch = async () => mockJsonResponse('ws://remote.example:9333/devtools/browser/pivot');
+    await assert.rejects(
+      () => discoverCdpWebSocketUrl('http://remote.example:9222', {}, Date.now() + 5_000),
+      /does not match discovery endpoint/
+    );
+
+    // Cross-port pivot involving default port (discovery default 80 -> explicit 9222).
+    globalThis.fetch = async () => mockJsonResponse('ws://remote.example:9222/devtools/browser/pivot');
+    await assert.rejects(
+      () => discoverCdpWebSocketUrl('http://remote.example', {}, Date.now() + 5_000),
+      /does not match discovery endpoint/
+    );
+
+    // Cross-port pivot involving default port (discovery explicit 9222 -> default 80).
+    globalThis.fetch = async () => mockJsonResponse('ws://remote.example/devtools/browser/pivot');
+    await assert.rejects(
+      () => discoverCdpWebSocketUrl('http://remote.example:9222', {}, Date.now() + 5_000),
+      /does not match discovery endpoint/
+    );
+
+    // Cross-port pivot via protocol default mismatch (http://127.0.0.1 [80] -> wss://127.0.0.1 [443]).
+    globalThis.fetch = async () => mockJsonResponse('wss://127.0.0.1/devtools/browser/pivot');
+    await assert.rejects(
+      () => discoverCdpWebSocketUrl('http://127.0.0.1', {}, Date.now() + 5_000),
+      /does not match discovery endpoint/
+    );
+
+    // Non-loopback https: -> ws: TLS downgrade MUST be rejected.
+    globalThis.fetch = async () => mockJsonResponse('ws://remote.example:8443/devtools/browser/downgrade');
+    await assert.rejects(
+      () => discoverCdpWebSocketUrl('https://remote.example:8443', {}, Date.now() + 5_000),
+      /TLS downgrade/i
+    );
+
+    // Loopback/wildcard ws: behind https: reverse proxy upgrades cleanly to wss: on discovery origin/port.
+    globalThis.fetch = async () => mockJsonResponse('ws://0.0.0.0:9222/devtools/browser/proxied');
+    assert.equal(
+      await discoverCdpWebSocketUrl('https://remote.example', {}, Date.now() + 5_000),
+      'wss://remote.example/devtools/browser/proxied'
+    );
+    globalThis.fetch = async () => mockJsonResponse('ws://[::]:9222/devtools/browser/proxied6');
+    assert.equal(
+      await discoverCdpWebSocketUrl('https://remote.example:8443', {}, Date.now() + 5_000),
+      'wss://remote.example:8443/devtools/browser/proxied6'
+    );
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
+test('proxy forwarding: buildLaunchOptionsEnvOverrides strips credentials and launchServer rejects authenticated proxy', async () => {
+  const overrides = buildLaunchOptionsEnvOverrides({
+    proxy: {
+      server: 'http://proxy.internal:8080',
+      bypass: 'localhost,127.0.0.1',
+      username: 'secret-user',
+      password: 'secret-password',
+    },
+  });
+  assert.ok(overrides.PLAYRIGHT_LAUNCH_OPTIONS_JSON);
+  const parsed = JSON.parse(overrides.PLAYRIGHT_LAUNCH_OPTIONS_JSON);
+  assert.deepEqual(parsed.proxy, {
+    server: 'http://proxy.internal:8080',
+    bypass: 'localhost,127.0.0.1',
+  });
+  assert.ok(!overrides.PLAYRIGHT_LAUNCH_OPTIONS_JSON.includes('secret-user'));
+  assert.ok(!overrides.PLAYRIGHT_LAUNCH_OPTIONS_JSON.includes('secret-password'));
+
+  // launchServer rejects proxy credentials instead of silently dropping them.
+  await assert.rejects(
+    () =>
+      chromium.launchServer({
+        proxy: {
+          server: 'http://proxy.internal:8080',
+          username: 'u',
+          password: 'p',
+        },
+      }),
+    /browser\.newContext\(\{ proxy \}\)/
+  );
+  await assert.rejects(
+    () =>
+      chromium.launchServer({
+        proxy: {
+          server: 'http://proxy.internal:8080',
+          username: 'u',
+        },
+      }),
+    /proxy credentials/i
+  );
+});
+
+test('BrowserContextImpl.newPage() race with close() / cleanupLocal() on 0-page empty context cleans up and rejects without emitting page', async () => {
+  const fakeClient = new DaemonSocketClient('/nonexistent-unused.sock');
+  try {
+    // 1. Race with close()
+    let resolveFactory;
+    let createdPage;
+    const ctx1 = BrowserContextImpl.createEmpty({
+      socketPath: '/nonexistent-unused.sock',
+      onFirstNewPage: () =>
+        new Promise((resolve) => {
+          resolveFactory = () => {
+            createdPage = new PageImpl(fakeClient, '/nonexistent-unused.sock', 'cdp-race-1', {
+              ownsClient: false,
+            });
+            resolve(createdPage);
+          };
+        }),
+    });
+    const pageEvents1 = [];
+    ctx1.on('page', (p) => pageEvents1.push(p));
+
+    const newPagePromise1 = ctx1.newPage();
+    await ctx1.close();
+    resolveFactory();
+
+    await assert.rejects(
+      () => newPagePromise1,
+      /browserContext\.newPage: Target page, context or browser has been closed/
+    );
+    assert.equal(pageEvents1.length, 0);
+    assert.deepEqual(ctx1.pages(), []);
+    assert.equal(createdPage.isClosed(), true);
+
+    // 2. Race with cleanupLocal()
+    let resolveFactory2;
+    let createdPage2;
+    const ctx2 = BrowserContextImpl.createEmpty({
+      socketPath: '/nonexistent-unused.sock',
+      onFirstNewPage: () =>
+        new Promise((resolve) => {
+          resolveFactory2 = () => {
+            createdPage2 = new PageImpl(fakeClient, '/nonexistent-unused.sock', 'cdp-race-2', {
+              ownsClient: false,
+            });
+            resolve(createdPage2);
+          };
+        }),
+    });
+    const pageEvents2 = [];
+    ctx2.on('page', (p) => pageEvents2.push(p));
+
+    const newPagePromise2 = ctx2.newPage();
+    await ctx2.cleanupLocal();
+    resolveFactory2();
+
+    await assert.rejects(
+      () => newPagePromise2,
+      /browserContext\.newPage: Target page, context or browser has been closed/
+    );
+    assert.equal(pageEvents2.length, 0);
+    assert.deepEqual(ctx2.pages(), []);
+    assert.equal(createdPage2.isClosed(), true);
+  } finally {
+    fakeClient.close();
+  }
+});
+
+test('BrowserContextImpl.unregisterPage() promotes remaining open page on pages()[0].close() and keeps context usable', async () => {
+  const closedSessions = [];
+  const udsServer = await startMockDaemonServer({
+    kind: 'uds',
+    onCommand: (msg) => {
+      if (msg.command?.type === 'close_session') {
+        closedSessions.push(msg.command.args?.target_session);
+        return {
+          protocol_version: 1,
+          request_id: msg.request_id,
+          session_id: msg.session_id,
+          status: 'ok',
+          elapsed_ms: 1,
+          data: { kind: 'ok', payload: null },
+        };
+      }
+      if (msg.command?.type === 'context_get_cookies') {
+        return {
+          protocol_version: 1,
+          request_id: msg.request_id,
+          session_id: msg.session_id,
+          status: 'ok',
+          elapsed_ms: 1,
+          data: {
+            kind: 'cookies',
+            payload: [{ name: 'sid', value: msg.session_id, domain: 'example.test', path: '/' }],
+          },
+        };
+      }
+      return undefined;
+    },
+  });
+  const udsKey = registerDaemonEndpoint({ kind: 'uds', path: udsServer.sockPath });
+  const sharedClient = new DaemonSocketClient(udsKey);
+  try {
+    const p1 = new PageImpl(sharedClient, udsKey, 'cdp-tab-1', {
+      ownsClient: false,
+      isPrimary: true,
+      closeSessionOnClose: true,
+    });
+    const p2 = new PageImpl(sharedClient, udsKey, 'cdp-tab-2', {
+      ownsClient: false,
+      isPrimary: false,
+      closeSessionOnClose: true,
+    });
+    const ctx = new BrowserContextImpl(p1);
+    let recreatedCount = 0;
+    ctx.setEmptyContextPageFactory(async () => {
+      recreatedCount++;
+      return new PageImpl(sharedClient, udsKey, `cdp-tab-fresh-${recreatedCount}`, {
+        ownsClient: false,
+        isPrimary: true,
+        closeSessionOnClose: true,
+      });
+    });
+    ctx.attachDiscoveredPages([p2]);
+
+    // Closing pages()[0] sends close_session for cdp-tab-1, does NOT close sharedClient,
+    // and promotes cdp-tab-2 to primaryPage so context operations keep working.
+    await ctx.pages()[0].close();
+    assert.deepEqual(closedSessions, ['cdp-tab-1']);
+    assert.equal(ctx.pages().length, 1);
+    assert.equal(ctx.pages()[0], p2);
+
+    const cookiesAfterFirstClose = await ctx.cookies();
+    assert.equal(cookiesAfterFirstClose.length, 1);
+    assert.equal(cookiesAfterFirstClose[0].value, 'cdp-tab-2');
+
+    // Closing the last remaining page promotes primaryPage -> null, and newPage() recovers via factory.
+    await p2.close();
+    assert.deepEqual(closedSessions, ['cdp-tab-1', 'cdp-tab-2']);
+    assert.equal(ctx.pages().length, 0);
+
+    const freshPage = await ctx.newPage();
+    assert.equal(recreatedCount, 1);
+    assert.equal(ctx.pages().length, 1);
+    assert.equal(ctx.pages()[0], freshPage);
+
+    // Closing the context closes the remaining discovered primary page session cleanly.
+    await ctx.close();
+    assert.deepEqual(closedSessions, ['cdp-tab-1', 'cdp-tab-2', 'cdp-tab-fresh-1']);
+    assert.equal(ctx.isClosed(), true);
+  } finally {
+    sharedClient.close();
+    unregisterDaemonEndpoint(udsKey);
+    await udsServer.close();
   }
 });

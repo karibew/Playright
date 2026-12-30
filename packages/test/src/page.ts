@@ -166,6 +166,8 @@ export interface PageInitOptions {
   settleMode?: string;
   ownsClient?: boolean;
   isPrimary?: boolean;
+  /** Whether `page.close()` sends `close_session` even when `isPrimary` is true (e.g. discovered CDP tabs). */
+  closeSessionOnClose?: boolean;
   /** The viewport the daemon reported for the session. */
   viewport?: ViewportSize | null;
   /** The page that opened this popup, if any. */
@@ -201,6 +203,7 @@ export class PageImpl implements Page {
   readonly initOptions: PageInitOptions;
   private readonly ownsClient: boolean;
   readonly isPrimary: boolean;
+  readonly closeSessionOnClose: boolean;
   private currentUrl = 'about:blank';
   /** Sequence of the latest `page_url` stamp applied (see `onPageUrl`). */
   private pageUrlSeq = 0;
@@ -303,6 +306,7 @@ export class PageImpl implements Page {
     this.settleMode = options.settleMode ?? 'navigation';
     this.ownsClient = !!options.ownsClient;
     this.isPrimary = options.isPrimary !== false;
+    this.closeSessionOnClose = options.closeSessionOnClose ?? !this.isPrimary;
     this.openerPage = options.opener ?? null;
     this.viewport = viewportOf(options.viewport);
     this.videoImpl = options.videoPath ? new VideoImpl(options.videoPath) : null;
@@ -3693,7 +3697,7 @@ ${rawExpr}
     onPageUrl(this.sessionId, null);
     this.browserContext?.unregisterPage(this);
     await this.cleanup();
-    if (!this.isPrimary) {
+    if (this.closeSessionOnClose) {
       const closeClient = new DaemonSocketClient(this.socketPath);
       try {
         await this.raceWithTimeout(
@@ -3707,7 +3711,7 @@ ${rawExpr}
           undefined
         );
       } catch {
-        // Best-effort close of child tab session
+        // Best-effort close of tab session
       } finally {
         closeClient.close();
       }
